@@ -102,6 +102,8 @@ fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         match listener.accept() {
             Ok((connection, _)) => {
+                // Darwin can inherit the listener's nonblocking mode.
+                connection.set_nonblocking(false).unwrap();
                 connection
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

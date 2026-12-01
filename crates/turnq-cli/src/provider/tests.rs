@@ -69,6 +69,8 @@ fn server(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Darwin can inherit the listener's nonblocking mode.
+                    stream.set_nonblocking(false).unwrap();
                     sender.send(read_request(&mut stream)).unwrap();
                     reply(stream);
                     return;
@@ -278,7 +280,12 @@ fn cancellation_drops_an_open_response() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         // Cancellation must close the stream while the client remains alive.
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            stream
+                .read(&mut [0])
+                .expect("observe a client disconnect before the read deadline"),
+            0
+        );
     });
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
