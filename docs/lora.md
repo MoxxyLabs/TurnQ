@@ -1,0 +1,61 @@
+# Automatic LoRA routing
+
+A managed llama.cpp profile can select a compatible LoRA adapter on each turn. The first matching rule sets the starting adapter. The configured default applies when no rule matches. By default, the starting point is the base model.
+
+3B, 7B, and other model variants can have different underlying weights. Register an adapter for the exact base model and revision used by the profile. Set available file and base SHA-256 digests in the adapter registration. The managed server keeps the configured model and its adapters loaded across turns and applies scales per request.
+
+```toml
+[profiles.local]
+provider = "llama.cpp"
+engine = "llama-server"
+model = "local-model"
+adapters = ["frontend", "documentation"]
+tools = true
+
+[profiles.local.lora_routing]
+default = "off"
+model_select = true
+
+[profiles.local.lora_routing.descriptions]
+frontend = "UI layout, web components, and accessibility."
+documentation = "Developer guides and API reference prose."
+
+[[profiles.local.lora_routing.rules]]
+contains = ["accessibility", "CSS", "web component"]
+adapter = "frontend"
+scale = 0.8
+
+[[profiles.local.lora_routing.rules]]
+skill = "write-docs"
+adapter = "documentation"
+```
+
+[Complete configuration example](../examples/lora-routing.toml)
+
+## Rule order and overrides
+
+| Priority | Selection |
+| --- | --- |
+| Manual | `/adapter NAME [SCALE]` pins an adapter for the profile in the current session. `/adapter off` pins the base model. Use `/adapter auto` to return to automatic routing. For one scripted turn, use `--adapter NAME --scale 0.8` or `--adapter off`. |
+| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. If the rule also names a `skill`, the user-selected skill must match as well. A skill alone can be a rule. |
+| Default | The value of `default` applies when no rule matches. Omit it or use `"off"` for the base model. Set `default_scale` for an adapter default. |
+
+Adapter scales are finite numbers from 0 to 2. A named adapter defaults to scale 1. The base selection uses scale 0. Rules and defaults may refer only to adapters enabled for the profile and registered against its base model.
+
+A model can also bring a configured skill into the turn with `load_skill`. A matching skill rule can change the adapter once for the next model request. The rule uses the original user prompt and the loaded skill. A manual pin continues to apply. An explicit `select_adapter` choice takes precedence, including when both tools are called in the same model response.
+
+## Model-assisted selection
+
+Set `model_select = true` together with `tools = true` to offer a tool-capable model the built-in `select_adapter` tool. The tool receives the enabled aliases, `off`, and any configured descriptions. Provide concise, task-oriented descriptions so the model can choose when an adapter fits. The model may keep the configured selection by answering directly.
+
+A valid call has the shape `{"adapter":"frontend","scale":0.8}`. The model can make one adapter decision per automatic turn. Its choice applies to the very next model request and later requests in that turn, using the same managed process. The next user turn evaluates the rules again. A manual pin takes precedence and removes the selector from the model's available tools. TurnQ removes the adapter control call and its result before retaining the completed conversation turn.
+
+## JSONL events
+
+With `--jsonl`, an automatic-routing profile emits `adapter.selected` before a model request takes its initial or changed selection. The `reason` is `default`, `rule`, `model`, or `manual`. The `alias` is null for the base model and `scale` is 0. For example:
+
+```json
+{"v":1,"turn_id":"t1","seq":1,"type":"adapter.selected","alias":"frontend","scale":0.8,"reason":"rule"}
+```
+
+Profiles without a `lora_routing` section continue to use their existing explicit adapter selection.

@@ -1,7 +1,11 @@
 use crate::config::{AdapterSelection, Config, Profile};
 use crate::events::TurnOutput;
+use crate::extensions;
+use crate::mcp::{self, RegisteredMcpTool};
 use crate::plugins::Plugin;
 use crate::provider::{self, Backend, Provider, Request};
+use crate::routing;
+use crate::skills;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -15,6 +19,7 @@ pub struct Selection<'a> {
     pub profile: &'a Profile,
     pub backend: Backend,
     pub adapter: Option<AdapterSelection>,
+    pub manual_adapter: bool,
 }
 
 impl<'a> Selection<'a> {
@@ -28,6 +33,7 @@ impl<'a> Selection<'a> {
             profile,
             backend: config.backend(profile)?,
             adapter: None,
+            manual_adapter: false,
         })
     }
 }
@@ -37,6 +43,7 @@ pub struct Session {
     pub provider: Provider,
     history: Vec<Vec<Value>>,
     next_turn: u64,
+    applied_adapter: Option<routing::Decision>,
 }
 
 #[derive(Debug)]
@@ -62,7 +69,8 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "cancelled" => 130,
-            "invalid_prompt" | "configuration" | "plugin_config" => 2,
+            "invalid_prompt" | "configuration" | "plugin_config" | "skill_config"
+            | "mcp_config" => 2,
             _ => 1,
         }
     }
@@ -105,15 +113,25 @@ impl Session {
         self.history.clear();
     }
 
+    pub fn applied_adapter(&self) -> Option<&routing::Decision> {
+        self.applied_adapter.as_ref()
+    }
+
+    pub fn clear_applied_adapter(&mut self) {
+        self.applied_adapter = None;
+    }
+
     pub fn generate(
         &mut self,
         selection: &Selection<'_>,
         prompt: &str,
+        skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Failure> {
+        self.clear_applied_adapter();
         out.event("turn.started", Value::Null)?;
-        match self.converse(selection, prompt, cancel, out) {
+        match self.converse(selection, prompt, skill, cancel, out) {
             Ok(usage) => {
                 let fields = usage.map_or(Value::Null, |usage| json!({"usage": usage}));
                 out.event("turn.completed", fields)?;
@@ -138,6 +156,7 @@ impl Session {
         &mut self,
         selection: &Selection<'_>,
         prompt: &str,
+        skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Option<Value>, Failure> {
@@ -150,22 +169,43 @@ impl Session {
         check_cancel(cancel)?;
         let profile = selection.profile;
         let turn_id = out.turn_id().to_owned();
+        let system_prompt = turn_instructions(profile, skill)?;
+        let mut routing = profile.lora_routing.as_ref().map(|settings| {
+            settings.start(
+                &profile.adapters,
+                prompt,
+                skill,
+                selection.manual_adapter,
+                selection.adapter.as_ref(),
+            )
+        });
+        let transformed =
+            extensions::transform_prompt(profile, prompt, cancel).map_err(plugin_error)?;
+        let prompt = transformed.as_deref().unwrap_or(prompt);
         let registry = discover_tools(profile, Some(cancel))?;
-        let definitions: Vec<_> = registry
+        let has_skill_tool = registry
+            .get(skills::TOOL_NAME)
+            .is_some_and(RegisteredTool::turn_scoped);
+        let has_adapter_tool = registry
+            .get(routing::TOOL_NAME)
+            .is_some_and(|tool| matches!(&tool.host, RegisteredHost::Adapter));
+        let mut definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
-        let system = profile
-            .system_prompt
-            .as_ref()
-            .map(|system_prompt| json!({"role": "system", "content": system_prompt}));
+        let system = system_prompt.map(|content| json!({"role": "system", "content": content}));
         let mut current = vec![json!({"role": "user", "content": prompt})];
+        let mut skill_results: Vec<usize> = Vec::new();
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
 
         for step in 0..MAX_MODEL_STEPS {
             check_cancel(cancel)?;
+            if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
+                definitions
+                    .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
+            }
             let (messages, first_turn) = context_messages(
                 profile,
                 &self.history,
@@ -173,6 +213,13 @@ impl Session {
                 system.as_ref(),
                 &definitions,
             )?;
+            if let Some(decision) = routing.as_mut().and_then(routing::Turn::pending_decision) {
+                out.event("adapter.selected", decision.fields())?;
+                self.applied_adapter = Some(decision.clone());
+            }
+            let adapter = routing
+                .as_ref()
+                .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
             let mut text = String::new();
             let completion = self.provider.generate(
                 &selection.backend,
@@ -181,10 +228,7 @@ impl Session {
                     turn_id: &turn_id,
                     messages: &messages,
                     tools: &definitions,
-                    adapter: selection
-                        .adapter
-                        .as_ref()
-                        .map(|adapter| (adapter.alias.as_str(), adapter.scale)),
+                    adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
                     max_tokens: Some(profile.max_output_tokens()),
                     temperature: profile.temperature,
                     seed: profile.seed,
@@ -200,6 +244,13 @@ impl Session {
             usage = completion.usage.or(usage);
             if completion.tool_calls.is_empty() {
                 current.push(json!({"role": "assistant", "content": text}));
+                for index in skill_results {
+                    current[index]["content"] =
+                        json!("These skill instructions applied to that turn.");
+                }
+                if let Some(routing) = &routing {
+                    routing.remove_control_messages(&mut current);
+                }
                 self.history.drain(..first_turn);
                 self.history.push(current);
                 return Ok(usage);
@@ -215,11 +266,38 @@ impl Session {
             current.push(json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }, "tool_calls": completion.tool_calls}));
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
-                current.push(run_tool(call, &registry, &mut ids, cancel, out)?);
+                if has_skill_tool && call["function"]["name"].as_str() == Some(skills::TOOL_NAME) {
+                    skill_results.push(current.len());
+                }
+                current.push(run_tool(
+                    call,
+                    &registry,
+                    &mut ids,
+                    routing.as_mut(),
+                    cancel,
+                    out,
+                )?);
             }
         }
         unreachable!("every model step ends or continues to a bounded tool call")
     }
+}
+
+fn turn_instructions(profile: &Profile, skill: Option<&str>) -> Result<Option<String>, Failure> {
+    let Some(name) = skill else {
+        return Ok(profile.system_prompt.clone());
+    };
+    let skill =
+        skills::selected(profile, name).map_err(|error| Failure::new("skill_config", error))?;
+    let mut system = profile.system_prompt.clone().unwrap_or_default();
+    if !system.is_empty() {
+        system.push_str("\n\n");
+    }
+    system.push_str(&format!(
+        "The user selected the {name} skill for this turn.\n\n{}",
+        skill.instructions
+    ));
+    Ok(Some(system))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
@@ -272,12 +350,28 @@ fn context_messages(
 
 pub struct RegisteredTool {
     definition: Value,
-    host: std::rc::Rc<Plugin>,
+    host: RegisteredHost,
+}
+
+enum RegisteredHost {
+    Native(std::rc::Rc<Plugin>),
+    Mcp(RegisteredMcpTool),
+    Skill(BTreeMap<String, skills::Skill>),
+    Adapter,
 }
 
 impl RegisteredTool {
     pub fn plugin_id(&self) -> &str {
-        self.host.id()
+        match &self.host {
+            RegisteredHost::Native(host) => host.id(),
+            RegisteredHost::Mcp(tool) => tool.server_id(),
+            RegisteredHost::Skill(_) => "TurnQ skills",
+            RegisteredHost::Adapter => "TurnQ LoRA routing",
+        }
+    }
+
+    fn turn_scoped(&self) -> bool {
+        matches!(&self.host, RegisteredHost::Skill(_))
     }
 }
 
@@ -322,13 +416,68 @@ pub fn discover_tools(
                     name.to_owned(),
                     RegisteredTool {
                         definition,
-                        host: host.clone(),
+                        host: RegisteredHost::Native(host.clone()),
                     },
                 );
             }
         }
     }
+    for tool in mcp::discover(&profile.mcp, cancel).map_err(mcp_error)? {
+        if tools.contains_key(&tool.alias) {
+            return Err(Failure::new(
+                "mcp_config",
+                format!("Multiple tools use the model alias {:?}.", tool.alias),
+            ));
+        }
+        tools.insert(
+            tool.alias.clone(),
+            RegisteredTool {
+                definition: tool.definition.clone(),
+                host: RegisteredHost::Mcp(tool),
+            },
+        );
+    }
+    let inventory =
+        skills::inventory(profile).map_err(|error| Failure::new("skill_config", error))?;
+    if let Some(definition) = skills::tool_definition(&inventory) {
+        if tools.contains_key(skills::TOOL_NAME) {
+            return Err(Failure::new(
+                "skill_config",
+                "The tool name load_skill is reserved when the profile includes skills.",
+            ));
+        }
+        tools.insert(
+            skills::TOOL_NAME.into(),
+            RegisteredTool {
+                definition,
+                host: RegisteredHost::Skill(inventory),
+            },
+        );
+    }
+    if let Some(routing) = profile
+        .lora_routing
+        .as_ref()
+        .filter(|routing| routing.model_select)
+    {
+        if tools.contains_key(routing::TOOL_NAME) {
+            return Err(Failure::new(
+                "configuration",
+                "The tool name select_adapter is reserved when model LoRA routing is enabled.",
+            ));
+        }
+        tools.insert(
+            routing::TOOL_NAME.into(),
+            RegisteredTool {
+                definition: routing.tool_definition(&profile.adapters),
+                host: RegisteredHost::Adapter,
+            },
+        );
+    }
     Ok(tools)
+}
+
+fn mcp_error(error: mcp::Error) -> Failure {
+    Failure::new(error.code, error.message)
 }
 
 fn plugin_error(message: String) -> Failure {
@@ -347,6 +496,7 @@ fn run_tool(
     call: &Value,
     registry: &BTreeMap<String, RegisteredTool>,
     ids: &mut BTreeSet<String>,
+    routing: Option<&mut routing::Turn<'_>>,
     cancel: &AtomicBool,
     out: &mut TurnOutput<'_>,
 ) -> Result<Value, Failure> {
@@ -379,11 +529,33 @@ fn run_tool(
                 "The model returned invalid JSON object arguments for a tool.",
             )
         })?;
+    if matches!(&tool.host, RegisteredHost::Adapter)
+        && !routing.as_ref().is_some_and(|routing| routing.can_select())
+    {
+        return Err(Failure::new(
+            "tool_unavailable",
+            "Model adapter selection is unavailable for this turn.",
+        ));
+    }
     out.event("tool.started", json!({"name": name}))?;
-    let result = tool
-        .host
-        .call_read_only_with_cancel(name, arguments, cancel)
-        .map_err(plugin_error)?;
+    let result = match &tool.host {
+        RegisteredHost::Native(host) => host
+            .call_read_only_with_cancel(name, arguments, cancel)
+            .map_err(plugin_error)?,
+        RegisteredHost::Mcp(tool) => tool.call(arguments, cancel).map_err(mcp_error)?,
+        RegisteredHost::Adapter => routing
+            .expect("routing availability checked")
+            .select(id, &arguments)
+            .map_err(|error| Failure::new("tool_arguments", error))?,
+        RegisteredHost::Skill(skills) => {
+            let result = skills::tool_call(skills, &arguments)
+                .map_err(|error| Failure::new("tool_arguments", error))?;
+            if let (Some(routing), Some(skill)) = (routing, arguments["name"].as_str()) {
+                routing.skill_loaded(skill);
+            }
+            result
+        }
+    };
     check_cancel(cancel)?;
     out.event("tool.completed", json!({"name": name}))?;
     Ok(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}))

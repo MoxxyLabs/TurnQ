@@ -24,7 +24,9 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | `/model [MODEL]` | Choose a model from profiles at the current destination. |
 | `/provider [PROFILE]` | Choose a profile. Use `/provider PROFILE new` to switch and start with empty history. |
 | `/adapter [NAME [SCALE]\|off]` | Choose a registered LoRA adapter or switch to base weights. |
-| `/tools` | Show the read-only tools available for model calls. |
+| `/tools` | Show tools available for model calls. |
+| `/skills` | List the skills configured for the current profile. |
+| `/skill NAME PROMPT` | Run one turn with a selected skill. |
 | `/exit` | End the session and close the managed engine. |
 
 Use the arrow keys to navigate a picker, Enter to confirm and Escape to close it. At the prompt, Tab completes commands and aliases. Use Ctrl+C during generation to cancel the active turn and return to the prompt. TurnQ drops incomplete turns from conversation history. The context estimate uses UTF-8 bytes and reserves `max_output_tokens` for generation. When history exceeds the estimate, TurnQ drops the oldest complete turns before its next request. Configure `context_tokens` to fit the model and backend. Ctrl+C closes a remote stream on the client. The remote service controls its own cancellation and billing behavior.
@@ -81,3 +83,9 @@ model = "provider-model-id"
 ```
 
 Use `turnq run --profile external "Hello"` or choose the profile interactively. Provider plugins stream text and may supply usage. TurnQ treats a provider plugin as a remote destination for history consent because the process decides where its input goes. See the [provider plugin protocol](provider-plugins.md) for wire details.
+
+## Skills and extensions
+
+Add trusted `SKILL.md` files, skill directories or collections to a profile and use `/skill NAME PROMPT` or `turnq run --skill NAME PROMPT`. Tool-capable profiles can let the model load a configured skill on demand. See the [skills guide](skills.md).
+
+Trusted process extensions can register additional slash actions or transform the current prompt when explicitly enabled in the profile. See the [extension guide](extensions.md).

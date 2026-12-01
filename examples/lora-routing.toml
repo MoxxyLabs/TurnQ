@@ -1,0 +1,39 @@
+schema = 1
+default_profile = "local"
+
+[profiles.local]
+provider = "llama.cpp"
+engine = "llama-server"
+model = "local-model"
+context_tokens = 4096
+max_output_tokens = 256
+adapters = ["frontend", "documentation"]
+tools = true
+
+[profiles.local.lora_routing]
+default = "off"
+model_select = true
+
+[profiles.local.lora_routing.descriptions]
+frontend = "UI layout, web components, and accessibility."
+documentation = "Developer guides and API reference prose."
+
+[[profiles.local.lora_routing.rules]]
+contains = ["accessibility", "CSS", "web component"]
+adapter = "frontend"
+scale = 0.8
+
+[[profiles.local.lora_routing.rules]]
+skill = "write-docs"
+adapter = "documentation"
+
+[models.local-model]
+file = "./model.gguf"
+
+[adapters.frontend]
+file = "./frontend.gguf"
+base = "local-model"
+
+[adapters.documentation]
+file = "./documentation.gguf"
+base = "local-model"

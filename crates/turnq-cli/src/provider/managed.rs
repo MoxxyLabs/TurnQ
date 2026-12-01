@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::{check_cancel, wait_or_cancel, Backend, Endpoint, Error, LocalAdapter, Transport};
 
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(180);
+const ENGINE_START_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const ENGINE_PROBE_TIMEOUT: Duration = Duration::from_millis(225);
 const ENGINE_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 const ENGINE_PROBE_INTERVAL: Duration = Duration::from_millis(45);
@@ -204,15 +205,17 @@ impl Managed {
             tokio::time::sleep(ENGINE_PROBE_INTERVAL).await;
         }
         let slots = self.slot_url();
+        // These one-shot checks establish authentication. A busy engine can answer
+        // them more slowly than a health or recovery polling interval.
         let unauthenticated = client
             .get(slots.clone())
-            .timeout(ENGINE_PROBE_TIMEOUT)
+            .timeout(ENGINE_START_REQUEST_TIMEOUT)
             .send()
             .await;
         let authenticated = client
             .get(slots)
             .bearer_auth(&self.key)
-            .timeout(ENGINE_PROBE_TIMEOUT)
+            .timeout(ENGINE_START_REQUEST_TIMEOUT)
             .send()
             .await;
         if !unauthenticated.is_ok_and(|response| {
@@ -237,7 +240,7 @@ impl Managed {
         let response = client
             .get(url)
             .bearer_auth(&self.key)
-            .timeout(Duration::from_secs(4))
+            .timeout(ENGINE_START_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|_| {

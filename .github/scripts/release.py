@@ -36,6 +36,7 @@ TAG_PATTERN = re.compile(
 )
 DIST = Path("dist")
 MANIFEST = "SHA256SUMS"
+RELEASE_NOTES = Path(__file__).resolve().parents[1] / "release-notes"
 PROPAGATION_DELAYS = (0, 1, 2, 4, 8)
 
 
@@ -285,6 +286,16 @@ def verify_existing_release(repo, tag, release, hashes):
     verify_remote_assets(release_assets(repo, release), published_hashes)
 
 
+def draft_notes(repo, tag, commit, marker):
+    notes_file = RELEASE_NOTES / f"{tag}.md"
+    try:
+        notes = notes_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return f"{marker}\n\nSee the [installation guide](https://github.com/{repo}/blob/{commit}/docs/install.md).", True
+    require(notes, f"Release notes for {tag} are empty")
+    return f"{marker}\n\n{notes}", False
+
+
 def publish(tag, commit, create_tag):
     hashes = verify_dist(tag)
     prerelease = parse_tag(tag)
@@ -299,11 +310,12 @@ def publish(tag, commit, create_tag):
 
     new_draft = release is None
     if new_draft:
-        notes = f"{marker}\n\nSee the [installation guide](https://github.com/{repo}/blob/{commit}/docs/install.md)."
+        notes, generate_notes = draft_notes(repo, tag, commit, marker)
         release = json.loads(api(repo, "releases", "--method", "POST", "-f", f"tag_name={tag}",
                                  "-f", f"target_commitish={commit}", "-f", f"name=TurnQ {tag}",
                                  "-f", f"body={notes}", "-F", "draft=true", "-f", "make_latest=false",
-                                 "-F", f"prerelease={str(prerelease).lower()}", "-F", "generate_release_notes=true"))
+                                 "-F", f"prerelease={str(prerelease).lower()}", "-F",
+                                 f"generate_release_notes={str(generate_notes).lower()}"))
         require(release["draft"], f"GitHub did not create a draft for {tag}")
 
     require(release["tag_name"] == tag, f"GitHub returned an unexpected release for {tag}")

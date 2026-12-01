@@ -96,10 +96,9 @@ impl Plugin {
         }
         let mut kinds = HashSet::new();
         if manifest.kinds.is_empty()
-            || manifest
-                .kinds
-                .iter()
-                .any(|kind| !matches!(kind.as_str(), "tool" | "provider") || !kinds.insert(kind))
+            || manifest.kinds.iter().any(|kind| {
+                !matches!(kind.as_str(), "tool" | "provider" | "extension") || !kinds.insert(kind)
+            })
         {
             return Err(invalid("kinds must list supported, unique plugin kinds"));
         }
@@ -146,6 +145,15 @@ impl Plugin {
 
     pub(crate) fn call(&self, name: &str, arguments: Value) -> Result<Value> {
         self.call_with_policy(name, arguments, false, None)
+    }
+
+    pub(crate) fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value> {
+        self.connect(cancel)?.rpc(method, params, TOOL_TIMEOUT)
     }
 
     pub(crate) fn call_read_only_with_cancel(
@@ -301,22 +309,84 @@ fn valid_version(version: &str) -> bool {
         && build.is_none_or(|build| build.split('.').all(identifier))
 }
 
-pub(crate) struct PluginChild(Child);
+pub(crate) struct PluginChild {
+    process: Child,
+    reaped: bool,
+}
+
+impl PluginChild {
+    pub(crate) fn graceful_stop(&mut self, grace: Duration) {
+        if self.wait_for_exit(grace) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.signal_group(15);
+            self.wait_for_exit(grace);
+        }
+    }
+
+    fn wait_for_exit(&mut self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.process.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    return true;
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                _ => return false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: std::ffi::c_int) {
+        unsafe extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: spawn_stdio assigns the child its own process group. Only signal before reaping.
+        unsafe { kill(-(self.process.id() as std::ffi::c_int), signal) };
+    }
+}
 
 impl Drop for PluginChild {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            unsafe extern "C" {
-                fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-            }
-            // SAFETY: Launch assigned this child its own process group. Kill that group before
-            // reaping the child so descendants cannot keep the stdio pipes open.
-            unsafe { kill(-(self.0.id() as std::ffi::c_int), 9) };
+        if self.reaped {
+            return;
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(unix)]
+        self.signal_group(9);
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
+}
+
+pub(crate) fn spawn_stdio(
+    command: &mut Command,
+) -> std::io::Result<(PluginChild, ChildStdin, ChildStdout)> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = PluginChild {
+        process: command.spawn()?,
+        reaped: false,
+    };
+    let input = child.process.stdin.take().expect("piped stdio input");
+    let output = child.process.stdout.take().expect("piped stdio output");
+    Ok((child, input, output))
 }
 
 struct Session<'a> {
@@ -345,10 +415,7 @@ impl Plugin {
         command
             .args(&self.manifest.args)
             .current_dir(package)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .env_clear();
         if !search_path.is_empty() {
             let search_path = env::join_paths(search_path)
                 .map_err(|error| format!("cannot prepare plugin PATH ({error})"))?;
@@ -356,8 +423,6 @@ impl Plugin {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
             if !command.get_envs().any(|(key, _)| key == "PATH") {
                 command.env("PATH", "/usr/bin:/bin");
             }
@@ -366,14 +431,8 @@ impl Plugin {
         if let Some(root) = env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }
-        let mut child = PluginChild(
-            command
-                .spawn()
-                .map_err(|error| format!("cannot start plugin {} ({error})", self.id()))?,
-        );
-        let input = child.0.stdin.take().expect("piped plugin stdin");
-        let output = child.0.stdout.take().expect("piped plugin stdout");
-        Ok((child, input, output))
+        spawn_stdio(&mut command)
+            .map_err(|error| format!("cannot start plugin {} ({error})", self.id()))
     }
 
     #[cfg(windows)]

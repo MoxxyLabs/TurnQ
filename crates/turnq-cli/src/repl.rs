@@ -1,290 +1,417 @@
-use crate::config::Config;
+use crate::config::{Config, Profile, ProviderKind};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
+use crate::extensions::{self, Actions};
 use crate::provider::Backend;
 use crate::session::{discover_tools, Selection, Session};
-use crate::{adapter_scale, cancel_token, select_adapter, terminal, CliError};
-use std::env;
-use std::io::{self, BufRead, IsTerminal, Write};
-use std::sync::atomic::Ordering;
+use crate::skills::{self, Skill};
+use crate::terminal::{self, Chat, Choice, Header};
+use crate::{adapter_scale, cancel_token, select_adapter, CliError};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, IsTerminal, StderrLock, StdinLock, StdoutLock, Write};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const SLASH_COMMANDS: &[&str] = &[
-    "/help",
-    "/status",
-    "/model",
-    "/provider",
-    "/adapter",
-    "/tools",
-    "/exit",
+const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show commands and keyboard shortcuts"),
+    ("/status", "Show the active model, provider and adapter"),
+    ("/model", "Choose a model at the current destination"),
+    ("/provider", "Choose a local or cloud profile"),
+    (
+        "/adapter",
+        "Choose automatic routing, a specific LoRA, or base weights",
+    ),
+    ("/tools", "List tools available to the model"),
+    ("/mcp", "Show MCP servers and their allowed tools"),
+    ("/skills", "List skills enabled for this profile"),
+    ("/skill", "Use a skill for the next turn"),
+    ("/exit", "Close this session"),
 ];
-
-const SESSION_HELP: &str = "\
-/help                        Show these commands\n\
-/status                      Show the active profile and context\n\
-/model [MODEL]               List or select a model at the same destination\n\
-/provider [PROFILE [new]]    List or switch profiles, optionally clear history\n\
-/adapter [NAME [SCALE]|off]   List, select or disable a LoRA adapter\n\
-/tools                       List read-only tools enabled for model calls\n\
-/exit                        End the session\n\
-Ctrl+C during generation cancels the turn. Use Tab to complete commands.";
 
 pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
     let name = config
         .initial_profile(explicit_profile)
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut input = stdin.lock();
-    let mut out = stdout.lock();
-    let tty = stdin.is_terminal() && stdout.is_terminal();
-    let picker = terminal::enabled();
-    let mut editor = terminal::Input::default();
-    let mut ui = io::stderr().lock();
-    let color =
-        tty && env::var_os("NO_COLOR").is_none() && env::var("TERM").as_deref() != Ok("dumb");
-    if current.profile.remote() && explicit_profile.is_none() {
-        if !tty {
-            return Err(CliError::usage(
-                "Specify --profile NAME explicitly to start a remote session with piped input.",
-            ));
-        }
-        writeln!(
-            ui,
-            "Use remote profile {:?} at {} with model {}? Type yes to continue.",
-            current.name,
-            terminal_text(&current.profile.destination()),
-            terminal_text(&current.profile.model)
-        )?;
-        if read_line(&mut input)?.as_deref().map(str::trim) != Some("yes") {
-            return Ok(());
-        }
+    let mut session = Session::new();
+    let mut console = Console::open(&current, &session)?;
+    if current.profile.remote()
+        && explicit_profile.is_none()
+        && !confirm_start(&current, &mut console)?
+    {
+        return Ok(());
     }
     let cancel = cancel_token()?;
-    let mut session = Session::new();
-    if tty {
-        let brand = if color {
-            "\x1b[1;92mTurnQ\x1b[0m"
-        } else {
-            "TurnQ"
-        };
-        writeln!(ui, "{brand}  ·  /help for commands")?;
-        show_status(&current, &mut session, &mut ui)?;
-    }
+    let mut catalog = Catalog::load(&current, &mut console, &cancel)?;
+    console.palette(&config, &current, &catalog);
     loop {
         cancel.store(false, Ordering::Relaxed);
-        let line = if picker {
-            let aliases = command_aliases(&config, &current);
-            let choices: Vec<_> = SLASH_COMMANDS
-                .iter()
-                .copied()
-                .chain(aliases.iter().map(String::as_str))
-                .collect();
-            match editor.read_line("turnq ›", &choices) {
-                Ok(Some(line)) => line,
-                Ok(None) => continue,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    writeln!(ui, "Use /exit to end the session.")?;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            if tty {
-                write!(ui, "\nturnq › ")?;
-                ui.flush()?;
-            }
-            let Some(line) = read_line(&mut input)? else {
-                return Ok(());
-            };
-            line
+        let Some(line) = console.read()? else {
+            return Ok(());
         };
-        cancel.store(false, Ordering::Relaxed);
-        let line = line.trim_end_matches(['\r', '\n']);
+        let line = line.as_str();
         if line.trim().is_empty() {
             continue;
         }
-        if line.starts_with('/') {
-            if command(
-                line,
+        cancel.store(false, Ordering::Relaxed);
+        if let Some(command) = line.strip_prefix('/') {
+            match handle_command(
+                command,
                 &config,
                 &mut current,
                 &mut session,
-                &mut input,
-                &mut ui,
-                tty,
-                picker,
+                &mut console,
+                &catalog,
+                &cancel,
             )? {
-                return Ok(());
+                CommandResult::Exit => return Ok(()),
+                CommandResult::ProfileChanged => {
+                    catalog = Catalog::load(&current, &mut console, &cancel)?;
+                    console.palette(&config, &current, &catalog);
+                }
+                CommandResult::Continue => {}
             }
-            continue;
-        }
-        let mode = if stdout.is_terminal() {
-            OutputMode::Terminal
         } else {
-            OutputMode::Plain
+            console.generate(&mut session, &current, line, None, &cancel)?;
+        }
+    }
+}
+
+struct Catalog {
+    skills: BTreeMap<String, Skill>,
+    actions: Actions,
+}
+
+impl Catalog {
+    fn load(
+        current: &Selection<'_>,
+        console: &mut Console,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        let skills = match skills::inventory(current.profile) {
+            Ok(skills) => skills,
+            Err(error) => {
+                console.notice(&error)?;
+                BTreeMap::new()
+            }
         };
-        let mut events = TurnOutput::new(&mut out, mode, session.next_turn());
-        let result = session.generate(&current, line, &cancel, &mut events);
-        out.write_all(b"\n")?;
-        out.flush()?;
-        if let Err(error) = result {
-            writeln!(ui, "{} ({})", terminal_text(&error.message), error.code)?;
-        }
-    }
-}
-
-fn command_aliases(config: &Config, current: &Selection<'_>) -> Vec<String> {
-    let mut aliases = vec!["/adapter off".to_owned()];
-    for (name, profile) in &config.profiles {
-        aliases.push(format!("/provider {name}"));
-        if current.profile.same_destination(profile)
-            && !profile.model.chars().any(char::is_whitespace)
-        {
-            aliases.push(format!("/model {}", profile.model));
-        }
-    }
-    aliases.extend(
-        current
+        let actions = if current
             .profile
-            .adapters
+            .extensions
             .iter()
-            .map(|name| format!("/adapter {name}")),
-    );
-    aliases.retain(|alias| !alias.chars().any(char::is_control));
-    aliases.sort_unstable();
-    aliases.dedup();
-    aliases
-}
-
-fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    loop {
-        match input.read_line(&mut line) {
-            Ok(0) if line.is_empty() => return Ok(None),
-            Ok(_) => return Ok(Some(line)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
+            .any(|extension| extension.actions)
+        {
+            match console.task(cancel, || {
+                extensions::actions(current.profile, Some(cancel))
+            })? {
+                Ok(actions) => actions,
+                Err(error) => {
+                    console.notice(&error)?;
+                    Actions::default()
+                }
+            }
+        } else {
+            Actions::default()
+        };
+        Ok(Self { skills, actions })
     }
 }
 
-fn command<'a>(
-    line: &str,
+#[derive(Clone, Copy)]
+enum CommandResult {
+    Continue,
+    ProfileChanged,
+    Exit,
+}
+
+fn handle_command<'a>(
+    command: &str,
     config: &'a Config,
     current: &mut Selection<'a>,
     session: &mut Session,
-    input: &mut dyn BufRead,
-    ui: &mut dyn Write,
-    tty: bool,
-    picker: bool,
-) -> io::Result<bool> {
-    let words: Vec<_> = line.split_whitespace().collect();
-    match words.as_slice() {
-        ["/exit"] => return Ok(true),
-        ["/help"] => writeln!(ui, "{SESSION_HELP}")?,
-        ["/status"] => show_status(current, session, ui)?,
-        ["/model"] if picker => {
-            let profiles: Vec<_> = config.profiles.iter().filter(|(_, profile)| current.profile.same_destination(profile)).collect();
-            let choices: Vec<_> = profiles.iter().map(|(name, profile)| terminal_text(&format!("{}  [{name}]", profile.model))).collect();
-            let initial = profiles.iter().position(|(name, _)| *name == current.name).unwrap_or(0);
-            if let Some(index) = choose("Model", &choices, initial)? {
-                activate(config, profiles[index].0, current, session, ui)?;
-            }
+    console: &mut Console,
+    catalog: &Catalog,
+    cancel: &AtomicBool,
+) -> io::Result<CommandResult> {
+    let (name, arguments) = split_argument(command);
+    let words: Vec<_> = arguments.split_whitespace().collect();
+    match (name, words.as_slice()) {
+        ("exit", []) => return Ok(CommandResult::Exit),
+        ("help", []) => {
+            let commands = COMMANDS
+                .iter()
+                .map(|(command, description)| format!("{command}  {description}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nPage Up and Page Down scroll."))?;
         }
-        ["/model"] => {
-            writeln!(ui, "Models at this destination")?;
-            for (name, profile) in &config.profiles {
-                if current.profile.same_destination(profile) {
-                    listing(ui, name == current.name, &profile.model, name)?;
+        ("status", []) => console.notice(&status(current, session))?,
+        ("model", []) => {
+            let profiles: Vec<_> = config
+                .profiles
+                .iter()
+                .filter(|(_, profile)| current.profile.same_destination(profile))
+                .collect();
+            let choices: Vec<_> = profiles
+                .iter()
+                .map(|(name, profile)| Choice::new(&profile.model, name.as_str()))
+                .collect();
+            let initial = current_index(current, &profiles);
+            if let Some(index) = console.select("Model", &choices, initial)? {
+                if switch_profile(config, profiles[index].0, current, session, console, false)? {
+                    return Ok(CommandResult::ProfileChanged);
                 }
             }
-            writeln!(ui, "Choose with /model MODEL or /provider PROFILE.")?;
         }
-        ["/model", model] => {
-            if *model != current.profile.model {
-                let mut matching = config.profiles.iter().filter(|(_, profile)| {
+        ("model", [model]) => {
+            if *model == current.profile.model {
+                console.notice(&format!("Model {model} is already active."))?;
+            } else {
+                let mut candidates = config.profiles.iter().filter(|(_, profile)| {
                     profile.model == *model && current.profile.same_destination(profile)
                 });
-                match (matching.next(), matching.next()) {
-                    (Some((name, _)), None) => activate(config, name, current, session, ui)?,
-                    (Some(_), Some(_)) => writeln!(ui, "Several profiles use that model. Select one with /provider PROFILE.")?,
-                    _ => writeln!(ui, "No matching model at this destination. Use /model to list models.")?,
+                match (candidates.next(), candidates.next()) {
+                    (Some((name, _)), None) => {
+                        if switch_profile(config, name, current, session, console, false)? { return Ok(CommandResult::ProfileChanged); }
+                    }
+                    (Some(_), Some(_)) => console.notice("Several profiles use that model. Select the profile with /provider.")?,
+                    _ => console.notice("No matching model at this destination. Use /model to list available models.")?,
+                }
+            }
+        }
+        ("provider", []) => {
+            let profiles: Vec<_> = config.profiles.iter().collect();
+            let choices: Vec<_> = profiles
+                .iter()
+                .map(|(name, profile)| {
+                    Choice::new(
+                        name.as_str(),
+                        format!("{} · {}", location(profile), profile.destination()),
+                    )
+                })
+                .collect();
+            if let Some(index) = console.select(
+                "Provider profile",
+                &choices,
+                current_index(current, &profiles),
+            )? {
+                if switch_profile(config, profiles[index].0, current, session, console, false)? {
+                    return Ok(CommandResult::ProfileChanged);
+                }
+            }
+        }
+        ("provider", [requested] | [requested, "new"]) => {
+            if let Some((profile, _)) = config.profiles.get_key_value(*requested) {
+                if switch_profile(config, profile, current, session, console, words.len() == 2)? {
+                    return Ok(CommandResult::ProfileChanged);
                 }
             } else {
-                writeln!(ui, "Model {} is already active.", terminal_text(model))?;
+                console.notice(&format!(
+                    "Unknown profile {requested:?}. Use /provider to list profiles."
+                ))?;
             }
         }
-        ["/provider"] if picker => {
-            let profiles: Vec<_> = config.profiles.iter().collect();
-            let choices: Vec<_> = profiles.iter().map(|(name, profile)| terminal_text(&format!("{name}  [{} · {}]", profile.provider.label(), profile.destination()))).collect();
-            let initial = profiles.iter().position(|(name, _)| *name == current.name).unwrap_or(0);
-            if let Some(index) = choose("Provider profile", &choices, initial)? {
-                switch_profile(config, profiles[index].0, current, session, input, ui, tty, false)?;
+        ("adapter", []) => {
+            let mut choices = Vec::new();
+            if current.profile.lora_routing.is_some() {
+                choices.push(Choice::new("auto", "Follow this profile's routing rules"));
             }
-        }
-        ["/provider"] => {
-            writeln!(ui, "Configured profiles")?;
-            for (name, profile) in &config.profiles {
-                listing(ui, name == current.name, name, &format!("{} · {}", profile.provider.label(), profile.destination()))?;
-            }
-            writeln!(ui, "Choose with /provider PROFILE.")?;
-        }
-        ["/provider", profile] | ["/provider", profile, "new"] => {
-            let clear = words.len() == 3;
-            let Some((name, _)) = config.profiles.get_key_value(*profile) else {
-                writeln!(ui, "Unknown profile {profile:?}. Use /provider to list profiles.")?;
-                return Ok(false);
+            choices.push(Choice::new("off", "Pin base model weights"));
+            choices.extend(
+                current
+                    .profile
+                    .adapters
+                    .iter()
+                    .map(|name| Choice::new(name, "Pin this GGUF LoRA")),
+            );
+            let active = if current.profile.lora_routing.is_some() && !current.manual_adapter {
+                "auto"
+            } else {
+                current
+                    .adapter
+                    .as_ref()
+                    .map_or("off", |adapter| &adapter.alias)
             };
-            switch_profile(config, name, current, session, input, ui, tty, clear)?;
-        }
-        ["/adapter"] if picker && !current.profile.adapters.is_empty() => {
-            let choices: Vec<_> = std::iter::once("off  [base model]".to_owned())
-                .chain(current.profile.adapters.iter().map(|alias| terminal_text(&format!("{alias}  [GGUF LoRA]"))))
-                .collect();
-            let initial = current.adapter.as_ref().and_then(|adapter| current.profile.adapters.iter().position(|name| *name == adapter.alias).map(|pos| pos + 1)).unwrap_or(0);
-            match choose("LoRA adapter", &choices, initial)? {
-                Some(0) => adapter_off(current, ui)?,
-                Some(index) if index != initial => {
-                    let name = &current.profile.adapters[index - 1];
-                    change_adapter(current, session, name, Ok(1.0), ui)?;
+            let selected = choices
+                .iter()
+                .position(|choice| choice.label() == active)
+                .unwrap_or(0);
+            if let Some(index) = console.select("LoRA adapter", &choices, selected)? {
+                if index != selected {
+                    set_adapter(current, session, choices[index].label(), None, console)?;
                 }
-                _ => {}
             }
         }
-        ["/adapter"] => {
-            writeln!(ui, "LoRA adapters for {}", terminal_text(current.name))?;
-            listing(ui, current.adapter.is_none(), "off", "base model")?;
-            for alias in &current.profile.adapters {
-                let active = current.adapter.as_ref().is_some_and(|adapter| &adapter.alias == alias);
-                listing(ui, active, alias, "GGUF LoRA")?;
-            }
-            if !current.profile.adapters.is_empty() {
-                writeln!(ui, "Choose with /adapter NAME [SCALE] or /adapter off.")?;
-            }
+        ("adapter", [name] | [name, _]) => {
+            set_adapter(current, session, name, words.get(1).copied(), console)?
         }
-        ["/adapter", "off"] => adapter_off(current, ui)?,
-        ["/adapter", name] | ["/adapter", name, _] => {
-            change_adapter(current, session, name, words.get(2).map_or(Ok(1.0), |value| adapter_scale(value)), ui)?;
-        }
-        ["/tools"] => {
-            match discover_tools(current.profile, None) {
-                Ok(tools) if tools.is_empty() => writeln!(ui, "No read-only tools are enabled for model calls in this profile. Use turnq tool list --plugin MANIFEST for direct discovery.")?,
-                Ok(tools) => {
-                    writeln!(ui, "Read-only tools enabled for model calls")?;
-                    for (name, tool) in tools { writeln!(ui, "  {}  {}", terminal_text(&name), terminal_text(tool.plugin_id()))?; }
+        ("tools", []) => match console.task(cancel, || {
+            discover_tools(current.profile, Some(cancel)).map(|tools| {
+                tools
+                    .into_iter()
+                    .map(|(name, tool)| (name, tool.plugin_id().to_owned()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+        })? {
+            Ok(tools) if tools.is_empty() => {
+                console.notice("No tools are available to the model in this profile.")?
+            }
+            Ok(tools) => {
+                let tools = tools
+                    .iter()
+                    .map(|(name, plugin)| format!("{name}  {plugin}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                console.notice(&format!("Tools available to the model\n{tools}"))?;
+            }
+            Err(error) => console.notice(&format!("{} ({})", error.message, error.code))?,
+        },
+        ("mcp", []) => {
+            if current.profile.mcp.is_empty() {
+                console.notice("No MCP servers are configured for this profile.")?;
+            } else {
+                let mut lines = vec!["MCP servers in this profile".to_owned()];
+                if !current.profile.tools {
+                    lines.push(
+                        "Set tools = true in the profile to offer these tools to the model.".into(),
+                    );
                 }
-                Err(error) => writeln!(ui, "{} ({})", terminal_text(&error.message), error.code)?,
+                for (name, server) in &current.profile.mcp {
+                    lines.push(name.to_owned());
+                    for (tool, original) in server.allowed_tools() {
+                        lines.push(format!("  {tool} → {original}"));
+                    }
+                }
+                console.notice(&lines.join("\n"))?;
             }
         }
-        _ => writeln!(ui, "Unrecognized command or arguments. Use /help.")?,
+        ("skills", []) => {
+            if catalog.skills.is_empty() {
+                console.notice("No skills are enabled for this profile.")?;
+            } else {
+                let skills = catalog
+                    .skills
+                    .iter()
+                    .map(|(name, skill)| format!("{name}  {}", skill.description))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                console.notice(&format!(
+                    "Skills in this profile\n{skills}\nUse /skill NAME PROMPT to apply one."
+                ))?;
+            }
+        }
+        ("skill", _) => {
+            let (skill, prompt) = split_argument(arguments);
+            if skill.is_empty() {
+                console
+                    .notice("Use /skill NAME PROMPT. /skills lists the skills in this profile.")?;
+            } else if prompt.trim().is_empty() {
+                console.prefill(&format!("/skill {skill} "));
+                console.notice(&format!("Enter a message for skill {skill:?}."))?;
+            } else {
+                console.generate(session, current, prompt, Some(skill), cancel)?;
+            }
+        }
+        _ if catalog.actions.iter().any(|(action, _)| action == name) => {
+            match console.task(cancel, || catalog.actions.invoke(name, arguments, cancel))? {
+                Ok(Some(text)) => console.notice(&text)?,
+                Ok(None) => console.notice(
+                    "Unrecognized command or arguments. Open the palette with / or use /help.",
+                )?,
+                Err(error) => console.notice(&error)?,
+            }
+        }
+        _ => console
+            .notice("Unrecognized command or arguments. Open the palette with / or use /help.")?,
     }
-    Ok(false)
+    Ok(CommandResult::Continue)
 }
 
-fn choose(prompt: &str, choices: &[String], initial: usize) -> io::Result<Option<usize>> {
-    match terminal::select(prompt, choices, initial) {
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
-        result => result,
+fn split_argument(text: &str) -> (&str, &str) {
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(word, tail)| (word, tail.trim_start()))
+}
+
+fn current_index(
+    selection: &Selection<'_>,
+    profiles: &[(&String, &crate::config::Profile)],
+) -> usize {
+    profiles
+        .iter()
+        .position(|(name, _)| *name == selection.name)
+        .unwrap_or(0)
+}
+
+fn set_adapter(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    name: &str,
+    scale: Option<&str>,
+    console: &mut Console,
+) -> io::Result<()> {
+    if name == "auto" && scale.is_none() {
+        if current.profile.lora_routing.is_none() {
+            return console.notice(
+                "Automatic LoRA routing is available on managed profiles that configure it.",
+            );
+        }
+        current.adapter = None;
+        current.manual_adapter = false;
+        session.clear_applied_adapter();
+        console.update(current, session);
+        return console.notice("Automatic LoRA routing is active for the next turn.");
+    }
+    if name == "off" && scale.is_none() {
+        current.adapter = None;
+        current.manual_adapter = true;
+        session.clear_applied_adapter();
+        console.update(current, session);
+        return console.notice("Adapter off. Base model pinned.");
+    }
+    let result = scale
+        .map_or(Ok(1.0), adapter_scale)
+        .and_then(|scale| select_adapter(current, session, name, scale).map(|()| scale));
+    match result {
+        Ok(scale) => {
+            current.manual_adapter = true;
+            session.clear_applied_adapter();
+            console.update(current, session);
+            console.notice(&format!("Selected adapter {name} at scale {scale}."))
+        }
+        Err(error) => console.notice(&error),
+    }
+}
+
+fn confirm_start(current: &Selection<'_>, console: &mut Console) -> Result<bool, CliError> {
+    if !console.tty() {
+        return Err(CliError::usage(
+            "Specify --profile NAME explicitly to start a remote session with piped input.",
+        ));
+    }
+    let destination = format!(
+        "{} · {} · model {}",
+        current.name,
+        current.profile.destination(),
+        current.profile.model
+    );
+    match console {
+        Console::Screen(chat) => {
+            let options = [
+                Choice::new("Start session", "Send new messages to this destination"),
+                Choice::new("Cancel", "Exit without sending a request"),
+            ];
+            Ok(
+                chat.select_with_note("Confirm destination", Some(&destination), &options, 1)?
+                    == Some(0),
+            )
+        }
+        Console::Plain { input, ui, .. } => {
+            writeln!(
+                ui,
+                "Use {}? Type yes to continue.",
+                terminal_text(&destination)
+            )?;
+            Ok(read_line(input)?.as_deref().map(str::trim) == Some("yes"))
+        }
     }
 }
 
@@ -293,166 +420,387 @@ fn switch_profile<'a>(
     name: &'a str,
     current: &mut Selection<'a>,
     session: &mut Session,
-    input: &mut dyn BufRead,
-    ui: &mut dyn Write,
-    tty: bool,
+    console: &mut Console,
     clear: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if name == current.name && !clear {
-        return writeln!(ui, "Profile {name:?} is already active.");
+        console.notice(&format!("Profile {name:?} is already active."))?;
+        return Ok(false);
     }
-    let next = match Selection::new(config, name) {
+    let mut next = match Selection::new(config, name) {
         Ok(next) => next,
-        Err(message) => return writeln!(ui, "{}", terminal_text(&message)),
+        Err(error) => {
+            console.notice(&error)?;
+            return Ok(false);
+        }
     };
-    let transfer = if clear {
-        Transfer::New
+    let new_session = if clear {
+        true
     } else if next.profile.remote() && !next.profile.same_destination(current.profile) {
-        confirm_remote(&next, session, input, ui, tty)?
+        let Some(new_session) = confirm_switch(&next, session, console)? else {
+            return Ok(false);
+        };
+        new_session
     } else {
-        Transfer::Carry
+        false
     };
-    match transfer {
-        Transfer::New => session.clear_history(),
-        Transfer::Carry => {}
-        Transfer::Cancel => return Ok(()),
+    if new_session {
+        session.clear_history();
+        console.clear();
     }
-    commit_profile(next, current, session, ui)
-}
-
-fn adapter_off(current: &mut Selection<'_>, ui: &mut dyn Write) -> io::Result<()> {
-    current.adapter = None;
-    writeln!(ui, "Adapter off. Using the base model.")
-}
-
-fn change_adapter(
-    current: &mut Selection<'_>,
-    session: &Session,
-    name: &str,
-    scale: Result<f64, String>,
-    ui: &mut dyn Write,
-) -> io::Result<()> {
-    let result =
-        scale.and_then(|scale| select_adapter(current, session, name, scale).map(|()| scale));
-    match result {
-        Ok(scale) => writeln!(
-            ui,
-            "Selected adapter {} at scale {scale}.",
-            terminal_text(name)
-        ),
-        Err(message) => writeln!(ui, "{}", terminal_text(&message)),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Transfer {
-    New,
-    Carry,
-    Cancel,
-}
-
-fn confirm_remote(
-    next: &Selection<'_>,
-    session: &Session,
-    input: &mut dyn BufRead,
-    ui: &mut dyn Write,
-    tty: bool,
-) -> io::Result<Transfer> {
-    if !tty {
-        writeln!(ui, "Use /provider {} new to switch with an empty history. Carrying history requires a terminal confirmation.", terminal_text(next.name))?;
-        return Ok(Transfer::Cancel);
-    }
-    writeln!(
-        ui,
-        "Remote profile {} at {} with model {}",
-        terminal_text(next.name),
-        terminal_text(&next.profile.destination()),
-        terminal_text(&next.profile.model)
-    )?;
-    writeln!(ui, "Type new for an empty session, carry to send up to {} history messages with the next turn, or cancel.", session.history_count())?;
-    ui.flush()?;
-    let answer = match read_line(input)?.as_deref().map(str::trim) {
-        Some("new") => Transfer::New,
-        Some("carry") => Transfer::Carry,
-        _ => Transfer::Cancel,
-    };
-    if answer == Transfer::Cancel {
-        writeln!(ui, "Profile switch cancelled.")?;
-    }
-    Ok(answer)
-}
-
-fn activate<'a>(
-    config: &'a Config,
-    name: &'a str,
-    current: &mut Selection<'a>,
-    session: &mut Session,
-    ui: &mut dyn Write,
-) -> io::Result<()> {
-    match Selection::new(config, name) {
-        Ok(next) => commit_profile(next, current, session, ui),
-        Err(message) => writeln!(ui, "{}", terminal_text(&message)),
-    }
-}
-
-fn commit_profile<'a>(
-    mut next: Selection<'a>,
-    current: &mut Selection<'a>,
-    session: &mut Session,
-    ui: &mut dyn Write,
-) -> io::Result<()> {
-    if next.backend == current.backend && next.profile.model == current.profile.model {
+    session.clear_applied_adapter();
+    if next.name == current.name {
         next.adapter = current.adapter.take();
-    } else {
+        next.manual_adapter = current.manual_adapter;
+    } else if next.backend != current.backend || next.profile.model != current.profile.model {
         session.provider.stop();
     }
     *current = next;
-    show_status(current, session, ui)
+    console.update(current, session);
+    console.notice(&status(current, session))?;
+    Ok(true)
 }
 
-fn listing(ui: &mut dyn Write, active: bool, label: &str, detail: &str) -> io::Result<()> {
-    writeln!(
-        ui,
-        " {} {}  [{}]",
-        if active { '*' } else { ' ' },
-        terminal_text(label),
-        terminal_text(detail)
-    )
+fn confirm_switch(
+    next: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<Option<bool>> {
+    if !console.tty() {
+        console.notice(&format!("Use /provider {} new to switch with an empty history. Carrying history requires a terminal confirmation.", next.name))?;
+        return Ok(None);
+    }
+    let destination = format!(
+        "{} · {} · model {}",
+        next.name,
+        next.profile.destination(),
+        next.profile.model
+    );
+    let history = session.history_count();
+    let response = match console {
+        Console::Screen(chat) => {
+            let mut choices = vec![Choice::new("New session", "Send only new messages")];
+            if history > 0 {
+                choices.push(Choice::new(
+                    format!("Carry {history} messages"),
+                    "Send history with the next turn",
+                ));
+            }
+            choices.push(Choice::new("Cancel", "Stay in the current profile"));
+            match chat.select_with_note(
+                "Switch destination",
+                Some(&destination),
+                &choices,
+                choices.len() - 1,
+            )? {
+                Some(0) => Some(true),
+                Some(1) if history > 0 => Some(false),
+                _ => None,
+            }
+        }
+        Console::Plain { input, ui, .. } => {
+            writeln!(ui, "Switch to {}?", terminal_text(&destination))?;
+            writeln!(ui, "Type new for an empty session, carry to send up to {history} history messages with the next turn, or cancel.")?;
+            ui.flush()?;
+            match read_line(input)?.as_deref().map(str::trim) {
+                Some("new") => Some(true),
+                Some("carry") => Some(false),
+                _ => None,
+            }
+        }
+    };
+    if response.is_none() {
+        console.notice("Profile switch cancelled.")?;
+    }
+    Ok(response)
 }
 
-fn show_status(
-    current: &Selection<'_>,
-    session: &mut Session,
-    ui: &mut dyn Write,
-) -> io::Result<()> {
+fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let profile = current.profile;
-    let location = if profile.remote() { "Remote" } else { "Local" };
+    let place = location(profile);
     let engine = match &current.backend {
         Backend::Llama { .. } if session.provider.is_ready() => " · running",
         Backend::Llama { .. } => " · starts with the first turn",
         _ => "",
     };
-    let adapter = current.adapter.as_ref().map_or_else(
-        || "off".into(),
-        |adapter| format!("{} @ {}", terminal_text(&adapter.alias), adapter.scale),
-    );
-    writeln!(
-        ui,
-        "{location} · {} ({})",
-        terminal_text(current.name),
-        profile.provider.label()
-    )?;
-    writeln!(ui, "  Model   {}", terminal_text(&profile.model))?;
-    writeln!(
-        ui,
-        "  Source  {}{engine}",
-        terminal_text(&profile.destination())
-    )?;
-    writeln!(ui, "  LoRA    {adapter}")?;
-    writeln!(
-        ui,
-        "  Context {} tokens · {} history messages",
-        profile.context_tokens(),
-        session.history_count()
-    )
+    format!("{place} · {} ({})\n  Model   {}\n  Source  {}{engine}\n  LoRA    {}\n  Context {} tokens · {} history messages", current.name, profile.provider.label(), profile.model, profile.destination(), adapter(current, session), profile.context_tokens(), session.history_count())
+}
+
+fn adapter(current: &Selection<'_>, session: &Session) -> String {
+    let label = |selection: Option<&crate::config::AdapterSelection>| {
+        selection.map_or_else(
+            || "off".to_owned(),
+            |active| format!("{} @ {}", active.alias, active.scale),
+        )
+    };
+    if current.manual_adapter {
+        format!("manual · {}", label(current.adapter.as_ref()))
+    } else if current.profile.lora_routing.is_some() {
+        session.applied_adapter().map_or_else(
+            || "auto".to_owned(),
+            |decision| format!("auto · {}", label(decision.adapter.as_ref())),
+        )
+    } else {
+        label(current.adapter.as_ref())
+    }
+}
+
+fn location(profile: &Profile) -> &'static str {
+    match profile.provider {
+        ProviderKind::Llama => "Local",
+        ProviderKind::Demo => "Offline demo",
+        ProviderKind::Plugin => "Plugin",
+        ProviderKind::OpenAi => {
+            let local = reqwest::Url::parse(&profile.destination())
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .is_some_and(|host| {
+                    host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<IpAddr>()
+                            .is_ok_and(|address| address.is_loopback())
+                });
+            if local {
+                "Local"
+            } else {
+                "Cloud"
+            }
+        }
+    }
+}
+
+fn header(current: &Selection<'_>, session: &Session) -> Header {
+    let identity = location(current.profile);
+    Header {
+        identity: format!("{identity} · {}", current.name),
+        model: current.profile.model.clone(),
+        provider: current.profile.provider.label().to_owned(),
+        adapter: adapter(current, session),
+    }
+}
+
+enum Console {
+    Screen(Box<Chat>),
+    Plain {
+        tty: bool,
+        input: StdinLock<'static>,
+        out: StdoutLock<'static>,
+        ui: StderrLock<'static>,
+    },
+}
+
+impl Console {
+    fn task<T: Send>(
+        &mut self,
+        cancel: &AtomicBool,
+        work: impl FnOnce() -> T + Send,
+    ) -> io::Result<T> {
+        match self {
+            Self::Screen(chat) => chat.task(cancel, work),
+            Self::Plain { .. } => Ok(work()),
+        }
+    }
+
+    fn open(current: &Selection<'_>, session: &Session) -> io::Result<Self> {
+        if terminal::enabled() {
+            return Ok(Self::Screen(Box::new(Chat::open(header(
+                current, session,
+            ))?)));
+        }
+        let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+        let mut ui = io::stderr().lock();
+        if tty {
+            writeln!(ui, "TurnQ · /help for commands")?;
+        }
+        Ok(Self::Plain {
+            tty,
+            input: io::stdin().lock(),
+            out: io::stdout().lock(),
+            ui,
+        })
+    }
+
+    fn tty(&self) -> bool {
+        match self {
+            Self::Screen(_) => true,
+            Self::Plain { tty, .. } => *tty,
+        }
+    }
+
+    fn read(&mut self) -> io::Result<Option<String>> {
+        match self {
+            Self::Screen(chat) => chat.read(),
+            Self::Plain { tty, input, ui, .. } => {
+                if *tty {
+                    write!(ui, "\nturnq > ")?;
+                    ui.flush()?;
+                }
+                read_line(input)
+            }
+        }
+    }
+
+    fn update(&mut self, current: &Selection<'_>, session: &Session) {
+        if let Self::Screen(chat) = self {
+            chat.header(header(current, session));
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Self::Screen(chat) = self {
+            chat.clear();
+        }
+    }
+
+    fn prefill(&mut self, value: &str) {
+        if let Self::Screen(chat) = self {
+            chat.prefill(value);
+        }
+    }
+
+    fn notice(&mut self, notice: &str) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => {
+                chat.notice(notice);
+                Ok(())
+            }
+            Self::Plain { ui, .. } => writeln!(ui, "{}", terminal_text(notice)),
+        }
+    }
+
+    fn select(
+        &mut self,
+        title: &str,
+        choices: &[Choice],
+        initial: usize,
+    ) -> io::Result<Option<usize>> {
+        match self {
+            Self::Screen(chat) => chat.select(title, choices, initial),
+            Self::Plain { ui, .. } => {
+                writeln!(ui, "{title}")?;
+                for (index, choice) in choices.iter().enumerate() {
+                    writeln!(
+                        ui,
+                        " {} {}  [{}]",
+                        if index == initial { '*' } else { ' ' },
+                        choice.label(),
+                        choice.detail()
+                    )?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn palette(&mut self, config: &Config, current: &Selection<'_>, catalog: &Catalog) {
+        let Self::Screen(chat) = self else {
+            return;
+        };
+        let mut choices: Vec<_> = COMMANDS
+            .iter()
+            .map(|(command, hint)| {
+                if *command == "/skill" {
+                    Choice::new(*command, *hint).edit("/skill ")
+                } else {
+                    Choice::new(*command, *hint)
+                }
+            })
+            .collect();
+        for (name, description) in catalog.actions.iter() {
+            choices.push(Choice::new(format!("/{name}"), description));
+        }
+        for (name, skill) in &catalog.skills {
+            choices.push(
+                Choice::new(format!("/skill {name}"), &skill.description)
+                    .edit(format!("/skill {name} ")),
+            );
+        }
+        for (name, profile) in &config.profiles {
+            if valid_alias(name) {
+                choices.push(Choice::new(format!("/provider {name}"), &profile.model));
+            }
+            if current.profile.same_destination(profile) && valid_alias(&profile.model) {
+                choices.push(Choice::new(format!("/model {}", profile.model), name));
+            }
+        }
+        if current.profile.lora_routing.is_some() {
+            choices.push(Choice::new(
+                "/adapter auto",
+                "Follow this profile's LoRA routing rules",
+            ));
+        }
+        choices.push(Choice::new("/adapter off", "Pin base model weights"));
+        for name in &current.profile.adapters {
+            choices.push(Choice::new(format!("/adapter {name}"), "GGUF LoRA"));
+        }
+        chat.set_palette(choices);
+    }
+
+    fn generate(
+        &mut self,
+        session: &mut Session,
+        current: &Selection<'_>,
+        prompt: &str,
+        skill: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let number = session.next_turn();
+        let result = match self {
+            Self::Screen(chat) => {
+                if let Some(skill) = skill {
+                    chat.user(&format!("[Skill: {skill}]\n{prompt}"));
+                } else {
+                    chat.user(prompt);
+                }
+                chat.stream(cancel, |out| {
+                    let mut events = TurnOutput::new(out, OutputMode::Plain, number);
+                    session.generate(current, prompt, skill, cancel, &mut events)
+                })?
+            }
+            Self::Plain { out, .. } => {
+                let mode = if io::stdout().is_terminal() {
+                    OutputMode::Terminal
+                } else {
+                    OutputMode::Plain
+                };
+                let mut events = TurnOutput::new(out, mode, number);
+                let result = session.generate(current, prompt, skill, cancel, &mut events);
+                out.write_all(b"\n")?;
+                out.flush()?;
+                result
+            }
+        };
+        self.update(current, session);
+        if let Err(error) = result {
+            if error.code == "cancelled" {
+                self.notice("Generation cancelled.")?;
+            } else {
+                self.notice(&format!("{} ({})", error.message, error.code))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_alias(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    loop {
+        match input.read_line(&mut line) {
+            Ok(0) if line.is_empty() => return Ok(None),
+            Ok(_) => {
+                line.truncate(line.trim_end_matches(['\r', '\n']).len());
+                return Ok(Some(line));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }

@@ -35,6 +35,11 @@ jobs:
       - run: cargo +1.85.1 check --workspace --all-targets --locked --offline
       - run: cargo +1.85.1 test --workspace --locked --offline
       - run: cargo +1.85.1 build --workspace --release --locked --offline
+      - name: Test first-run terminal flow
+        if: runner.os == 'Linux'
+        env:
+          TURNQ_BIN: ${{ github.workspace }}/target/release/turnq
+        run: python -m unittest discover -s tests -p test_terminal_pty.py
       - run: python -m unittest discover -s examples/echo -p 'test_*.py'
       - name: Test release publication offline
         if: runner.os == 'Linux'

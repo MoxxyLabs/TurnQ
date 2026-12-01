@@ -20,8 +20,9 @@ SPEC.loader.exec_module(release)
 class ReleasePublicationTests(unittest.TestCase):
     def test_publishes_by_returned_id_when_draft_tag_listing_is_stale(self):
         repo = "example/TurnQ"
-        tag = "v0.1.0-alpha.1"
+        tag = "v0.1.0-alpha.2"
         commit = "1" * 40
+        marker = f"<!-- TurnQ release commit: {commit} -->"
         release_id = 724
         release_path = f"releases/{release_id}"
         releases_path = "releases?per_page=100"
@@ -33,7 +34,7 @@ class ReleasePublicationTests(unittest.TestCase):
             "tag_name": tag,
             "draft": True,
             "prerelease": True,
-            "body": f"<!-- TurnQ release commit: {commit} -->",
+            "body": marker,
             "upload_url": upload_url + "{?name,label}",
         }
         published = {**draft, "draft": False, "html_url": published_url}
@@ -46,7 +47,10 @@ class ReleasePublicationTests(unittest.TestCase):
             if path == releases_path:
                 return "[[]]"  # GitHub has not indexed the draft under its tag yet.
             if path == "releases" and "POST" in args:
-                return json.dumps(draft)
+                curated = (release.RELEASE_NOTES / f"{tag}.md").read_text(encoding="utf-8").strip()
+                self.assertIn(f"body={marker}\n\n{curated}", args)
+                self.assertIn("generate_release_notes=false", args)
+                return json.dumps({**draft, "body": f"{marker}\n\n{curated}"})
             if path == assets_path:
                 return json.dumps([next(asset_reads)])
             if path == release_path and "PATCH" in args:
@@ -77,3 +81,11 @@ class ReleasePublicationTests(unittest.TestCase):
         )
         self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
         self.assertEqual(output.getvalue().strip(), published_url)
+
+    def test_unlisted_tag_uses_generated_notes_and_commit_pinned_guide(self):
+        commit = "2" * 40
+        marker = f"<!-- TurnQ release commit: {commit} -->"
+        notes, generated = release.draft_notes("example/TurnQ", "v9.9.9", commit, marker)
+        self.assertTrue(generated)
+        self.assertTrue(notes.startswith(marker + "\n\n"))
+        self.assertIn(f"https://github.com/example/TurnQ/blob/{commit}/docs/install.md", notes)

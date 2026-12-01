@@ -27,6 +27,8 @@ pub enum ProviderKind {
     OpenAi,
     #[serde(rename = "plugin")]
     Plugin,
+    #[serde(rename = "demo")]
+    Demo,
 }
 
 impl ProviderKind {
@@ -35,6 +37,7 @@ impl ProviderKind {
             Self::Llama => "llama.cpp",
             Self::OpenAi => "openai-compatible",
             Self::Plugin => "plugin",
+            Self::Demo => "demo",
         }
     }
 }
@@ -50,17 +53,35 @@ pub struct Profile {
     manifest: Option<PathBuf>,
     #[serde(default)]
     pub adapters: Vec<String>,
+    #[serde(default)]
+    pub lora_routing: Option<crate::routing::Routing>,
     context_tokens: Option<u32>,
     max_output_tokens: Option<u32>,
     #[serde(default)]
     pub tools: bool,
     #[serde(default)]
     pub plugins: Vec<PathBuf>,
+    #[serde(default)]
+    pub skills: Vec<PathBuf>,
+    #[serde(default)]
+    pub extensions: Vec<ExtensionConfig>,
+    #[serde(default)]
+    pub mcp: BTreeMap<String, crate::mcp::ServerConfig>,
     pub system_prompt: Option<String>,
     pub seed: Option<u64>,
     pub temperature: Option<f64>,
     #[serde(default)]
     pub include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionConfig {
+    pub manifest: PathBuf,
+    #[serde(default)]
+    pub actions: bool,
+    #[serde(default)]
+    pub prompt_hook: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,7 +100,7 @@ struct AdapterConfig {
     base_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdapterSelection {
     pub alias: String,
     pub scale: f64,
@@ -87,21 +108,11 @@ pub struct AdapterSelection {
 
 impl Config {
     pub fn load(explicit: Option<PathBuf>) -> Result<Self, String> {
-        let path = match explicit.or_else(|| env::var_os("TURNQ_CONFIG").map(PathBuf::from)) {
-            Some(path) => path,
-            None => default_path().ok_or("Set TURNQ_CONFIG to the path of your config.toml.")?,
-        };
-        let path = if path.is_absolute() {
-            path
-        } else {
-            env::current_dir()
-                .map_err(|error| error.to_string())?
-                .join(path)
-        };
+        let path = resolve_path(explicit)?;
         let content = fs::read_to_string(&path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 format!(
-                    "Configuration not found at {}. Create it using the setup guide at https://github.com/MoxxyLabs/TurnQ/blob/main/docs/usage.md",
+                    "Configuration not found at {}. Run turnq setup or see the setup guide at https://github.com/MoxxyLabs/TurnQ/blob/main/docs/usage.md",
                     path.display()
                 )
             } else {
@@ -143,6 +154,15 @@ impl Config {
             }
             for plugin in &mut profile.plugins {
                 *plugin = directory.join(&*plugin);
+            }
+            for path in &mut profile.skills {
+                *path = directory.join(&*path);
+            }
+            for extension in &mut profile.extensions {
+                extension.manifest = directory.join(&extension.manifest);
+            }
+            for (name, server) in &mut profile.mcp {
+                server.resolve(name, directory)?;
             }
             if let Some(manifest) = &mut profile.manifest {
                 *manifest = directory.join(&*manifest);
@@ -195,8 +215,18 @@ impl Config {
                 }
                 Backend::Plugin { manifest: profile.manifest.clone().ok_or("Set manifest on the plugin profile.")? }
             }
+            ProviderKind::Demo => {
+                if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some()
+                    || !profile.adapters.is_empty() || profile.tools || !profile.plugins.is_empty() || !profile.mcp.is_empty() {
+                    return Err("The offline demo uses the built-in provider without an engine, endpoint, adapters, or tools.".into());
+                }
+                Backend::Demo
+            }
         };
         provider::validate_backend(&backend).map_err(|error| error.message)?;
+        if let Some(routing) = &profile.lora_routing {
+            routing.validate(profile, &backend)?;
+        }
         Ok(backend)
     }
 
@@ -243,6 +273,15 @@ impl Config {
 }
 
 impl Profile {
+    pub fn plugin_manifests(&self) -> Vec<PathBuf> {
+        self.plugins
+            .iter()
+            .chain(self.manifest.iter())
+            .chain(self.extensions.iter().map(|extension| &extension.manifest))
+            .cloned()
+            .collect()
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.model.trim().is_empty() {
             return Err("A profile needs a nonempty model alias or deployment ID.".into());
@@ -280,7 +319,7 @@ impl Profile {
 
     pub fn context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(match self.provider {
-            ProviderKind::Llama => 4096,
+            ProviderKind::Llama | ProviderKind::Demo => 4096,
             ProviderKind::OpenAi | ProviderKind::Plugin => 32768,
         })
     }
@@ -291,13 +330,13 @@ impl Profile {
     }
 
     pub fn remote(&self) -> bool {
-        self.provider != ProviderKind::Llama
+        matches!(self.provider, ProviderKind::OpenAi | ProviderKind::Plugin)
     }
 
     pub fn same_destination(&self, other: &Self) -> bool {
         self.provider == other.provider
             && match self.provider {
-                ProviderKind::Llama => true,
+                ProviderKind::Llama | ProviderKind::Demo => true,
                 ProviderKind::OpenAi => {
                     self.base_url
                         .as_deref()
@@ -315,6 +354,9 @@ impl Profile {
     }
 
     pub fn destination(&self) -> String {
+        if self.provider == ProviderKind::Demo {
+            return "built-in offline demo".into();
+        }
         if let Some(manifest) = &self.manifest {
             return format!("plugin {}", manifest.display());
         }
@@ -333,6 +375,19 @@ impl Profile {
             "managed local process".into()
         }
     }
+}
+
+pub fn resolve_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    let path = explicit
+        .or_else(|| env::var_os("TURNQ_CONFIG").map(PathBuf::from))
+        .or_else(default_path)
+        .ok_or("Set TURNQ_CONFIG to the path of your config.toml.")?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    env::current_dir()
+        .map_err(|error| error.to_string())
+        .map(|dir| dir.join(path))
 }
 
 fn default_path() -> Option<PathBuf> {

@@ -17,6 +17,11 @@ const STREAM: &str = concat!(
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\r\n\r\n",
     "data: [DONE]\r\n\r\n",
 );
+const LOAD_SKILL_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"skill1\",\"type\":\"function\",\"function\":{\"name\":\"load_skill\",\"arguments\":\"{\\\"name\\\":\\\"release-notes\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+    "data: [DONE]\r\n\r\n"
+);
+const SKILL_TEXT: &str = "Start with a short summary of user-visible changes.";
 
 struct ConfigFile {
     root: PathBuf,
@@ -160,6 +165,134 @@ fn assert_event_order(events: &[Value], types: &[&str]) {
 
 fn local_config(url: &str) -> String {
     format!("schema = 1\ndefault_profile = 'local'\n[profiles.local]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'fixture'\nseed = 1\ntemperature = 0.0\ninclude_usage = true\n")
+}
+
+fn skill_config(url: &str, paths: &[&str], with_tools: bool) -> ConfigFile {
+    let paths = toml::Value::Array(
+        paths
+            .iter()
+            .map(|path| toml::Value::String((*path).into()))
+            .collect(),
+    );
+    let config = ConfigFile::new(&format!(
+        "{}\nskills = {paths}\ntools = {with_tools}\n",
+        local_config(url),
+    ));
+    let dir = config.root.join("skills/release-notes");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        include_str!("../../../examples/skills/release-notes/SKILL.md"),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn configured_skill_is_listed_and_sent_with_an_explicit_prompt() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = skill_config(&url, &["skills"], false);
+    let listed = run(&config.path(), &["skills", "list"], None);
+    assert!(listed.status.success(), "{listed:?}");
+    let listing = std::str::from_utf8(&listed.stdout).unwrap();
+    assert!(listing.contains("release-notes"));
+    assert!(listing.contains("Turn a list of changes into concise release notes"));
+    let output = run(
+        &config.path(),
+        &[
+            "run",
+            "--skill",
+            "release-notes",
+            "Draft notes for the menu fix",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.join().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains(SKILL_TEXT));
+    assert_eq!(
+        messages[1],
+        json!({"role": "user", "content": "Draft notes for the menu fix"})
+    );
+}
+
+#[test]
+fn the_model_can_read_a_skill_without_retaining_its_instructions() {
+    let (url, server) = mocked_endpoint("200 OK", vec![LOAD_SKILL_STREAM, STREAM, STREAM]);
+    let config = skill_config(&url, &["skills/release-notes/SKILL.md"], true);
+    let output = run(
+        &config.path(),
+        &[],
+        Some("Draft the release notes\nNext question\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, "Héllo\nHéllo\n".as_bytes());
+    let requests = server.join().unwrap();
+    let function = &requests[0]["tools"][0]["function"];
+    assert_eq!(function["name"], "load_skill");
+    assert_eq!(
+        function["parameters"]["properties"]["name"]["enum"],
+        json!(["release-notes"])
+    );
+    assert!(!requests[0].to_string().contains(SKILL_TEXT));
+    let tool_result = &requests[1]["messages"][2];
+    assert_eq!(tool_result["role"], "tool");
+    assert_eq!(tool_result["tool_call_id"], "skill1");
+    assert!(tool_result["content"]
+        .as_str()
+        .unwrap()
+        .contains(SKILL_TEXT));
+    assert!(!requests[2].to_string().contains(SKILL_TEXT));
+    assert_eq!(requests[2]["messages"][2]["tool_call_id"], "skill1");
+}
+
+#[test]
+fn duplicate_skill_names_across_explicit_paths_are_rejected() {
+    let config = skill_config(
+        "http://127.0.0.1:8080/v1",
+        &["skills", "skills/release-notes"],
+        false,
+    );
+    let output = run(&config.path(), &["skills", "list"], None);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .contains("Duplicate skill name"));
+}
+
+#[test]
+fn trusted_slash_action_writes_locally_and_prompt_hook_reaches_the_provider() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prompt-style/turnq-plugin.toml");
+    let quoted = toml::Value::String(manifest.to_str().unwrap().to_owned());
+    let config = ConfigFile::new(&format!(
+        "{}\n[[profiles.local.extensions]]\nmanifest = {quoted}\nactions = true\nprompt_hook = true\n",
+        local_config(&url),
+    ));
+    let output = run(
+        &config.path(),
+        &[],
+        Some("/style Show   this\nDraft a heading\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, "Héllo\n".as_bytes());
+    let console = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(
+        console.contains("Answer concisely. Preview: Show   this"),
+        "{console}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[0]["messages"][0]["content"],
+        "Answer concisely.\n\nDraft a heading"
+    );
 }
 
 #[test]
@@ -335,7 +468,7 @@ fn piped_session_preserves_local_history_and_starts_remote_fresh() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("Remote · cloud (openai-compatible)"),
+        stderr.contains("Local · cloud (openai-compatible)"),
         "{stderr}"
     );
     let locals = local_server.join().unwrap();

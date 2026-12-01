@@ -1,0 +1,7 @@
+schema = 1
+id = "turnq/prompt-style"
+version = "0.1.0"
+protocol_major = 1
+protocol_minor = 0
+kinds = ["extension"]
+entrypoint = "./style.py"

@@ -1,90 +1,74 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/turnq-on-dark.svg">
-  <img src="assets/turnq-on-light.svg" alt="TurnQ" width="255">
+  <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
 </picture>
 
 # TurnQ
 
-TurnQ is a command-line harness for language models on your machine. Run interactive or scripted prompts with llama.cpp, apply compatible GGUF LoRA adapters, and call executable tool plugins. TurnQ can stream JSON Lines for automation and connect to configured OpenAI-compatible providers.
+TurnQ connects local and cloud language models from one terminal, including OpenAI-compatible endpoints and executable provider plugins. Profiles can match a compatible LoRA to each turn automatically. Use the slash command palette to change models or providers and override the adapter. The same profiles work in scripts, with JSON Lines for structured output.
 
 [![Public checks](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml)
 
-## Local session
+## See it in action
 
-![Terminal recording of TurnQ selecting a LoRA adapter and streaming a response from a local model](docs/media/turnq-demo.gif)
+![TurnQ opening its setup wizard, streaming local model output, and opening the slash command palette](docs/media/turnq-demo.gif)
 
-In this CPU-only session, TurnQ selects the Shakespeare LoRA adapter, streams a response from the Stories15M_MOE GGUF model through llama.cpp, and switches back to the base model. [View the static screenshot](docs/media/turnq-terminal.png).
+This recording follows setup into a live Qwen3 0.6B conversation on CPU and opens the slash command palette. [Setup](docs/media/turnq-setup.png) · [Review](docs/media/turnq-review.png) · [Welcome](docs/media/turnq-welcome.png) · [Conversation](docs/media/turnq-terminal.png) · [Slash commands](docs/media/turnq-palette.png)
 
 ## Install
 
-The first release is a prerelease. Pin `v0.1.0-alpha.1` to install it. The installers verify archive checksums from [GitHub Releases](https://github.com/MoxxyLabs/TurnQ/releases) before installing the CLI.
+The installers verify each archive against the checksums published with the release. Use the full tag to install a prerelease.
 
 **macOS and Linux**
 
 ```sh
-curl -q --proto '=https' --proto-redir '=https' -fL -o install.sh https://raw.githubusercontent.com/MoxxyLabs/TurnQ/v0.1.0-alpha.1/install.sh
-sh install.sh --version v0.1.0-alpha.1
+version=v0.1.0-alpha.2
+curl -q --proto '=https' --proto-redir '=https' -fL -o install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
+sh install.sh --version "$version"
 ```
 
 **Windows PowerShell**
 
 ```powershell
-curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 https://raw.githubusercontent.com/MoxxyLabs/TurnQ/v0.1.0-alpha.1/install.ps1
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version v0.1.0-alpha.1
+$version = 'v0.1.0-alpha.2'
+curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
 
-For the stable channel, run `sh install.sh` or `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1` once a stable release is available. See the [installation guide](docs/install.md) for platform support and configurable install paths.
+See the [installation guide](docs/install.md) for executable locations, platform packages, and release selection.
 
-## Quick start
+## Start a session
 
-Run these commands after adding the install directory to your `PATH`. The defaults are `~/.local/bin` on macOS and Linux and `%LOCALAPPDATA%\TurnQ\bin` on Windows.
+Launch `turnq` in a terminal to start setup on the first run, or run `turnq setup` to set up a profile explicitly. Choose Offline demo to explore the interface without model weights, a local GGUF model with `llama-server`, or a local or cloud OpenAI-compatible endpoint. [Setup guide](docs/setup.md)
 
 ```sh
-turnq --version
-turnq --help
+turnq
 ```
 
-For a local session, put `llama-server` on your `PATH` and save [the example configuration](examples/config.toml) as `config.toml` beside your GGUF model. Set `file` to the model filename, then try a question and start an interactive session.
+Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to open commands. Move with the arrow keys, use Tab to complete a command, and press Esc to close the palette. Use `/provider` to switch profiles, `/adapter` to choose a registered LoRA, and Ctrl+C to cancel a generation. Managed llama.cpp profiles keep their engine running across turns. [Usage guide](docs/usage.md)
+
+Managed profiles can select a compatible LoRA per turn using configured rules, a default, or an optional model decision. [Automatic LoRA routing](docs/lora.md) · [Live rule-based routing example](docs/media/turnq-lora.png)
+
+## Script turns and extend providers
 
 ```sh
-turnq --config ./config.toml run --profile local "Hello"
-turnq --config ./config.toml --profile local
+turnq run 'Explain this code'
+turnq run --jsonl - < prompt.txt
 ```
 
-In a session, use `/help` for commands, `/model` for model choices, and `/exit` to leave. Tab completes a slash command or inserts a highlighted suggestion, including recent prompts. Select menu items with the arrow keys and Enter, or return to the prompt with Esc. See the [usage guide](docs/usage.md) for provider configuration, scripted turns, and session controls.
+For an explicit selection, add `--profile NAME`. TurnQ can use configured OpenAI-compatible endpoints and executable provider plugins. Profiles can expose approved tools from executable plugins and local MCP servers to models with tool-calling support. Prompt skills add reusable instructions to a turn. [Extensions](docs/extensions.md) · [MCP tools](docs/mcp.md) · [Prompt skills](docs/skills.md) · [Provider plugins](docs/provider-plugins.md)
 
-## Tool plugins
-
-From a source checkout on macOS or Linux with Python 3.11 or newer, try the [echo plugin](examples/echo/) directly.
+Try the read-only Echo tool from a source checkout with Python 3.11 or newer.
 
 ```sh
 turnq tool call --plugin examples/echo/turnq-plugin.toml echo '{"text":"Hello"}'
 ```
 
-See the [protocol reference](docs/protocol.md) for executable plugins and JSON Lines events.
-
-## Build and run
-
-Build from the repository root with Rust 1.85 or newer.
+## Build and contribute
 
 ```sh
 cargo build --release --locked
 ./target/release/turnq --version
 ```
 
-On Windows the executable is `target\release\turnq.exe`.
-
-## Releases
-
-GitHub Releases provides `.tar.gz` archives for Linux and macOS on x86-64 and ARM64, and a `.zip` for Windows on x86-64. Each archive contains one executable at its root. `SHA256SUMS` lists a SHA-256 checksum for every archive. Use the GitHub CLI to read the release notes and download all assets for a specific tag.
-
-```sh
-gh release view v0.1.0-alpha.1 --repo MoxxyLabs/TurnQ
-gh release download v0.1.0-alpha.1 --repo MoxxyLabs/TurnQ --dir turnq-release
-```
-
-Maintainers can publish by pushing a `v<version>` tag on a commit from `main`, changing [the release selector](.github/release-version) on `main`, or running **CLI release** on `main` with repository write access. The tag must match the Cargo workspace version. With manual dispatch, `tag` defaults to the current Cargo version. An explicit existing tag selects that tagged commit for a retry. The workflow publishes a draft after it verifies all five assets. SemVer prereleases stay outside the latest stable channel.
-
-## Project
-
-See [contributing](CONTRIBUTING.md) and the [MIT license](LICENSE).
+Build with Rust 1.85 or newer. On Windows the executable is `target\release\turnq.exe`. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)

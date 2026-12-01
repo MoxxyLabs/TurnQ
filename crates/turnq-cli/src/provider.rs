@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
+mod demo;
 mod external;
 mod managed;
 mod sse;
@@ -35,6 +36,7 @@ pub struct LocalAdapter {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Backend {
+    Demo,
     LocalEndpoint {
         base_url: String,
     },
@@ -204,6 +206,10 @@ impl Provider {
             self.stop();
             return external::generate(manifest, model, request, cancel, &mut emit);
         }
+        if matches!(backend, Backend::Demo) {
+            self.stop();
+            return demo::generate(request, cancel, &mut emit);
+        }
         validate_backend(backend)?;
         if matches!(backend, Backend::Llama { .. }) {
             self.finish_recovery(cancel)?;
@@ -224,7 +230,9 @@ impl Provider {
                 api_key_env.as_deref().map(api_key_from_env).transpose()?,
                 None,
             ),
-            Backend::Plugin { .. } => unreachable!("plugin handled before HTTP transport"),
+            Backend::Demo | Backend::Plugin { .. } => {
+                unreachable!("handled without HTTP transport")
+            }
             Backend::Llama { .. } => {
                 if !self.managed.as_mut().is_some_and(|engine| {
                     engine.matches(backend) && engine.has_model(model) && engine.is_running()
@@ -332,7 +340,7 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
                 "Managed llama-server context_tokens must be greater than zero.",
             ));
         }
-        Backend::Llama { .. } => {}
+        Backend::Demo | Backend::Llama { .. } => {}
         Backend::Plugin { manifest } => external::validate(manifest)?,
     }
     Ok(())

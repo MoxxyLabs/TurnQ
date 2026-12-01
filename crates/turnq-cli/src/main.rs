@@ -1,9 +1,14 @@
 mod config;
 mod events;
+mod extensions;
+mod mcp;
 mod plugins;
 mod provider;
 mod repl;
+mod routing;
 mod session;
+mod setup;
+mod skills;
 mod terminal;
 
 use config::{AdapterSelection, Config};
@@ -12,6 +17,7 @@ use serde_json::Value;
 use session::{Selection, Session};
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,15 +26,18 @@ use std::sync::Arc;
 
 const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const HELP: &str = "\
-TurnQ | On-device model harness
+TurnQ | Terminal for local and cloud language models
 
 Usage: turnq [--config FILE] [--profile NAME]
-       turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] PROMPT
+       turnq setup [--config FILE] [--profile NAME]
+       turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] [--skill NAME] PROMPT
+       turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
        turnq tool call --plugin MANIFEST TOOL JSON_ARGS
 
-Start an interactive session with turnq. Use /help in the session.
+Start an interactive session with turnq. First use opens setup in a terminal.
+Use turnq setup to add a profile, and /help during a session.
 Use - as PROMPT to read UTF-8 from stdin. Use -- before a prompt beginning with -.
 Use --profile NAME explicitly when sending stdin to a remote profile.
 
@@ -38,6 +47,7 @@ Options
   --jsonl        Write one versioned event per line to stdout
   --adapter NAME Select a registered LoRA adapter for a single turn
   --scale N      Set the adapter scale to a number from 0 to 2 (default 1)
+  --skill NAME   Apply a configured prompt skill to a single turn
   -h, --help     Show this help
   -V, --version  Print the CLI version";
 
@@ -48,6 +58,7 @@ struct Args {
     jsonl: bool,
     adapter: Option<String>,
     scale: Option<f64>,
+    skill: Option<String>,
     plugin: Option<PathBuf>,
     positionals: Vec<String>,
 }
@@ -99,7 +110,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["-h" | "--help"] | ["run" | "plugin" | "tool", "-h" | "--help"] => {
+        ["-h" | "--help"] | ["setup" | "run" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -110,6 +121,17 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         _ => {}
     }
     let args = parse_args(raw_args)?;
+    let run = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "run");
+    if !run
+        && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
+    {
+        return Err(CliError::usage(
+            "--jsonl, --adapter, --scale and --skill require turnq run.",
+        ));
+    }
     if matches!(
         args.positionals.first().map(String::as_str),
         Some("plugin" | "tool")
@@ -122,16 +144,48 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         ));
     }
     match args.positionals.as_slice() {
-        [] if !args.jsonl && args.adapter.is_none() && args.scale.is_none() => {
-            let config = Config::load(args.config).map_err(CliError::usage)?;
-            repl::run(config, args.profile.as_deref())
+        [] => interactive(args),
+        [command] if command == "setup" => {
+            let path = config::resolve_path(args.config).map_err(CliError::usage)?;
+            setup_and_chat(path, args.profile.as_deref())
         }
         [command, ..] if command == "run" => run_once(args),
-        [] => Err(CliError::usage(
-            "--jsonl, --adapter and --scale require turnq run.",
-        )),
+        [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
+}
+
+fn interactive(args: Args) -> Result<(), CliError> {
+    let path = config::resolve_path(args.config).map_err(CliError::usage)?;
+    if setup::has_terminal()
+        && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return setup_and_chat(path, args.profile.as_deref());
+    }
+    let config = Config::load(Some(path)).map_err(CliError::usage)?;
+    repl::run(config, args.profile.as_deref())
+}
+
+fn setup_and_chat(path: PathBuf, profile: Option<&str>) -> Result<(), CliError> {
+    if let Some((config, name)) = setup::run(path, profile)? {
+        repl::run(config, Some(&name))?;
+    }
+    Ok(())
+}
+
+fn list_skills(args: Args) -> Result<(), CliError> {
+    let config = Config::load(args.config).map_err(CliError::usage)?;
+    let name = config
+        .initial_profile(args.profile.as_deref())
+        .map_err(CliError::usage)?;
+    for (name, skill) in skills::inventory(&config.profiles[name]).map_err(CliError::usage)? {
+        println!(
+            "{}\t{}",
+            terminal_text(&name),
+            terminal_text(&skill.description)
+        );
+    }
+    Ok(())
 }
 
 fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
@@ -167,6 +221,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.adapter = Some(utf8(value("--adapter")?, "Adapter name")?);
                     continue;
                 }
+                Some("--skill") if args.skill.is_none() => {
+                    args.skill = Some(utf8(value("--skill")?, "Skill name")?);
+                    continue;
+                }
                 Some("--scale") if args.scale.is_none() => {
                     args.scale = Some(
                         adapter_scale(&utf8(value("--scale")?, "Adapter scale")?)
@@ -194,11 +252,6 @@ fn utf8(value: OsString, subject: &str) -> Result<String, CliError> {
 }
 
 fn plugin_command(args: Args) -> Result<(), CliError> {
-    if args.jsonl || args.adapter.is_some() || args.scale.is_some() {
-        return Err(CliError::usage(
-            "--jsonl, --adapter and --scale require turnq run.",
-        ));
-    }
     let required = || {
         args.plugin
             .as_deref()
@@ -213,7 +266,7 @@ fn plugin_command(args: Args) -> Result<(), CliError> {
                     let selected = config
                         .initial_profile(args.profile.as_deref())
                         .map_err(CliError::usage)?;
-                    config.profiles[selected].plugins.clone()
+                    config.profiles[selected].plugin_manifests()
                 }
             };
             plugins::list_manifests(&paths)
@@ -285,13 +338,22 @@ fn run_once(args: Args) -> Result<(), CliError> {
     let cancel = cancel_token()?;
     let mut session = Session::new();
     if let Some(adapter) = args.adapter {
-        select_adapter(
-            &mut selection,
-            &session,
-            &adapter,
-            args.scale.unwrap_or(1.0),
-        )
-        .map_err(CliError::usage)?;
+        if adapter == "off" {
+            if args.scale.is_some_and(|scale| scale != 0.0) {
+                return Err(CliError::usage(
+                    "Use scale 0 or omit the scale when the adapter is off.",
+                ));
+            }
+        } else {
+            select_adapter(
+                &mut selection,
+                &session,
+                &adapter,
+                args.scale.unwrap_or(1.0),
+            )
+            .map_err(CliError::usage)?;
+        }
+        selection.manual_adapter = true;
     }
     let stdout = io::stdout();
     let mode = if args.jsonl {
@@ -304,7 +366,13 @@ fn run_once(args: Args) -> Result<(), CliError> {
     let mut out = stdout.lock();
     let mut events = TurnOutput::new(&mut out, mode, session.next_turn());
     session
-        .generate(&selection, &prompt, &cancel, &mut events)
+        .generate(
+            &selection,
+            &prompt,
+            args.skill.as_deref(),
+            &cancel,
+            &mut events,
+        )
         .map_err(|error| CliError {
             code: error.exit_code(),
             message: if args.jsonl && error.code != "output" {

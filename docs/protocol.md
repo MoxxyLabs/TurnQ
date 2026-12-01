@@ -1,6 +1,6 @@
 # Public plugin protocol 1.0
 
-A tool plugin is an executable with a UTF-8 TOML manifest. Authors can use any language. The [Echo example](../examples/echo/README.md) implements this protocol.
+A TurnQ plugin is an executable with a UTF-8 TOML manifest. Authors can use any language. The [Echo example](../examples/echo/README.md) implements the tool protocol.
 
 ## Manifest
 
@@ -45,6 +45,10 @@ The example uses `-32700` for parse errors, `-32600` for invalid requests, `-326
 ## Provider plugins
 
 A provider plugin uses the same manifest, process and JSON-RPC framing conventions with `kinds = ["provider"]`. The provider API also streams notifications. See the [provider plugin protocol](provider-plugins.md) for methods, event order and configuration.
+
+## Extension plugins
+
+An extension plugin declares `extension` in its manifest kinds and uses the same handshake. It can add custom commands and transform prompts when enabled for a profile. See the [slash action and prompt hook protocol](extensions.md).
 
 ## Turn event format
 
