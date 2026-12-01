@@ -1,0 +1,7 @@
+schema = 1
+id = "test/compactor"
+version = "1.0.0"
+protocol_major = 1
+protocol_minor = 0
+kinds = ["extension"]
+entrypoint = "compact.py"

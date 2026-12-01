@@ -1,3 +1,4 @@
+mod checkpoints;
 use crate::config::{Config, ConnectionGroup, Profile, ProviderKind, StatuslineConfig};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
 use crate::extensions::{self, Actions, Presentation};
@@ -5,7 +6,7 @@ use crate::provider::Backend;
 use crate::session::{discover_tools, Selection, Session};
 use crate::setup;
 use crate::skills::{self, Skill};
-use crate::terminal::{self, Chat, Choice, Header};
+use crate::terminal::{self, Chat, ChatInput, Choice, Header, Role, SavedMessage};
 use crate::{adapter_scale, cancel_token, select_adapter, CliError};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, StderrLock, StdinLock, StdoutLock, Write};
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("/compact", "Compact earlier conversation into a summary"),
     ("/help", "Show commands and keyboard shortcuts"),
     ("/status", "Show the current connection and context"),
     (
@@ -33,16 +35,39 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "Show MCP servers and their allowed tools"),
     ("/skills", "List skills enabled for this profile"),
     ("/skill", "Use a skill for the next turn"),
+    (
+        "/save",
+        "Save the current session in this working directory",
+    ),
+    (
+        "/resume",
+        "Restore a session saved in this working directory",
+    ),
+    (
+        "/restore",
+        "Restore the last failed or cancelled message for editing",
+    ),
+    ("/new", "Start an empty conversation on the current profile"),
+    (
+        "/clear",
+        "Clear the transcript view and keep the model context",
+    ),
     ("/exit", "Close this session"),
 ];
+
+pub(crate) fn is_builtin_command(name: &str) -> bool {
+    COMMANDS
+        .iter()
+        .any(|(command, _)| command.strip_prefix('/') == Some(name))
+}
 
 pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
     let name = config
         .initial_profile(explicit_profile)
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
-    let mut session = Session::new();
-    let mut console = Console::open(&current, &session, config.statusline)?;
+    let mut session = Session::chat(config.path());
+    let mut console = Console::open(&current, &session, config.statusline.clone())?;
     if current.profile.remote()
         && explicit_profile.is_none()
         && !confirm_start(&current, &mut console)?
@@ -54,10 +79,10 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
     console.palette(&config, &current, &catalog);
     loop {
         cancel.store(false, Ordering::Relaxed);
-        let Some(line) = console.read()? else {
+        let Some(input) = console.read()? else {
             return Ok(());
         };
-        let line = line.as_str();
+        let line = input.text.as_str();
         if line.trim().is_empty() {
             continue;
         }
@@ -65,6 +90,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
         if let Some(command) = line.strip_prefix('/') {
             match handle_command(
                 command,
+                &input,
                 &config,
                 &mut current,
                 &mut session,
@@ -95,7 +121,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                             if let Some(new_session) = transfer {
                                 if new_session {
                                     session.clear_history();
-                                    console.clear();
+                                    console.clear_for_profile_change()?;
                                 }
                                 console.clear_panels();
                                 session.clear_applied_adapter();
@@ -133,7 +159,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                     current = Selection::new(&config, profile).map_err(CliError::usage)?;
                     current.adapter = adapter;
                     current.manual_adapter = manual;
-                    console.set_statusline(config.statusline);
+                    console.set_statusline(config.statusline.clone());
                     console.update(&current, &session);
                     if changed {
                         console.notice(&status(&current, &mut session))?;
@@ -144,7 +170,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                 CommandResult::Continue => {}
             }
         } else {
-            console.generate(&mut session, &current, line, None, &cancel)?;
+            console.generate(&mut session, &current, line, &input, None, &cancel)?;
         }
     }
 }
@@ -197,8 +223,10 @@ enum CommandResult {
     Exit,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command<'a>(
     command: &str,
+    input: &ChatInput,
     config: &'a Config,
     current: &mut Selection<'a>,
     session: &mut Session,
@@ -208,8 +236,41 @@ fn handle_command<'a>(
 ) -> io::Result<CommandResult> {
     let (name, arguments) = split_argument(command);
     let words: Vec<_> = arguments.split_whitespace().collect();
+    if !input.images.is_empty() && name != "skill" {
+        console.notice("Paste images into a chat message or a /skill prompt.")?;
+        return Ok(CommandResult::Continue);
+    }
     match (name, words.as_slice()) {
         ("exit", []) => return Ok(CommandResult::Exit),
+        ("save", [] | [_]) => checkpoints::save(
+            current,
+            session,
+            console,
+            words.first().copied().unwrap_or("latest"),
+        )?,
+        ("resume", [] | [_]) => {
+            return checkpoints::resume(config, current, session, console, words.first().copied())
+        }
+        ("restore", []) => console.restore_input()?,
+        ("new", []) => {
+            session.clear_history();
+            session.clear_applied_adapter();
+            console.clear()?;
+            console.update(current, session);
+            console.notice("New conversation started on the current profile.")?;
+        }
+        ("clear", []) => {
+            console.clear_view()?;
+            console.notice("Conversation context kept. Use /new for an empty conversation.")?;
+        }
+        ("compact", []) => {
+            let result = console.task(cancel, || session.compact(current, cancel))?;
+            console.update(current, session);
+            match result {
+                Ok(notice) => console.notice(&notice)?,
+                Err(error) => console.notice(&format!("{} ({})", error.message, error.code))?,
+            }
+        }
         ("help", []) => {
             let commands = COMMANDS
                 .iter()
@@ -219,7 +280,7 @@ fn handle_command<'a>(
             console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nCtrl+R opens provider reasoning. Ctrl+F focuses a plugin panel.\nPage Up and Page Down scroll.\nThe context meter estimates use against the profile's token budget."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
-        ("statusline", args) => set_statusline(config, console, args)?,
+        ("statusline", args) => set_statusline(config, console, args, split_argument(arguments).1)?,
         ("reasoning", []) => console.reasoning()?,
         ("model", []) => {
             let profiles: Vec<_> = config
@@ -324,7 +385,7 @@ fn handle_command<'a>(
             set_adapter(current, session, name, words.get(1).copied(), console)?
         }
         ("tools", []) => match console.task(cancel, || {
-            discover_tools(current.profile, Some(cancel)).map(|tools| {
+            discover_tools(current.profile, Some(config.path()), Some(cancel)).map(|tools| {
                 tools
                     .into_iter()
                     .map(|(name, tool)| (name, tool.plugin_id().to_owned()))
@@ -387,12 +448,15 @@ fn handle_command<'a>(
                 console.prefill(&format!("/skill {skill} "));
                 console.notice(&format!("Enter a message for skill {skill:?}."))?;
             } else {
-                console.generate(session, current, prompt, Some(skill), cancel)?;
+                console.generate(session, current, prompt, input, Some(skill), cancel)?;
             }
         }
         _ if catalog.actions.iter().any(|(action, _)| action == name) => {
             match console.task(cancel, || catalog.actions.invoke(name, arguments, cancel))? {
-                Ok(Some(presentation)) => console.present(presentation)?,
+                Ok(Some(mut presentation)) => {
+                    presentation.refresh(&header(current, session, None));
+                    console.present(presentation)?;
+                }
                 Ok(None) => console.notice(
                     "Unrecognized command or arguments. Open the palette with / or use /help.",
                 )?,
@@ -460,9 +524,16 @@ const STATUS_FIELDS: &[(&str, &str, fn(&mut StatuslineConfig) -> &mut bool)] = &
 enum FooterChange {
     Mode(bool),
     Field(usize, Option<bool>),
+    Custom(crate::statusline::Edit),
 }
 
-fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::Result<()> {
+fn set_statusline(
+    config: &Config,
+    console: &mut Console,
+    args: &[&str],
+    template: &str,
+) -> io::Result<()> {
+    use crate::statusline::{Edit, Operation};
     let mut settings = console.statusline();
     let change = match args {
         [] => {
@@ -498,6 +569,19 @@ fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::
                 )
                 .grouped("Statusline fields")
             }));
+            choices.extend(
+                settings
+                    .segments
+                    .iter()
+                    .map(|s| Choice::new(s, "Remove this custom field").grouped("Custom segments")),
+            );
+            choices.push(
+                Choice::new(
+                    "Add custom segment",
+                    "Enter text with variables such as {branch} or {pr}",
+                )
+                .grouped("Custom segments"),
+            );
             let Some(index) =
                 console.select("Footer display", &choices, usize::from(settings.enabled))?
             else {
@@ -506,9 +590,20 @@ fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::
             match index {
                 0 => FooterChange::Mode(false),
                 1 => FooterChange::Mode(true),
-                index => FooterChange::Field(index - 2, None),
+                index if index < 2 + STATUS_FIELDS.len() => FooterChange::Field(index - 2, None),
+                index => {
+                    let Some(segment) = settings.segments.get(index - 2 - STATUS_FIELDS.len())
+                    else {
+                        console.prefill("/statusline add ");
+                        return Ok(());
+                    };
+                    FooterChange::Custom(Edit::segment(Operation::Remove, segment))
+                }
             }
         }
+        ["add", ..] => FooterChange::Custom(Edit::segment(Operation::Add, template)),
+        ["remove", ..] => FooterChange::Custom(Edit::segment(Operation::Remove, template)),
+        ["set", ..] => FooterChange::Custom(Edit::segment(Operation::Set, template)),
         ["on"] => FooterChange::Mode(true),
         ["off"] => FooterChange::Mode(false),
         [name] | [name, _] => {
@@ -523,10 +618,18 @@ fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::
             };
             FooterChange::Field(index, enabled)
         }
-        _ => return console.notice("Use /statusline on, off, or FIELD [on|off|toggle]."),
+        _ => {
+            return console.notice(
+                "Use /statusline on, off, FIELD [on|off|toggle], or add/remove/set TEMPLATE.",
+            )
+        }
     };
     let updated = config.update_statusline(|mut settings| {
         let notice = match change {
+            FooterChange::Custom(edit) => {
+                edit.apply(&mut settings)?;
+                "Updated the statusline.".to_owned()
+            }
             FooterChange::Mode(true) if !settings.has_fields() => {
                 return Err("Enable a statusline field first. Showing keybindings.".into());
             }
@@ -687,7 +790,7 @@ fn switch_profile<'a>(
     };
     if new_session {
         session.clear_history();
-        console.clear();
+        console.clear_for_profile_change()?;
     }
     session.clear_applied_adapter();
     if next.name == current.name {
@@ -809,6 +912,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&str>) -> He
         provider: current.profile.provider.label().to_owned(),
         adapter: adapter(current, session),
         context: session.context_usage(current, draft),
+        usage: session.last_usage,
     }
 }
 
@@ -819,7 +923,10 @@ enum Console {
         input: StdinLock<'static>,
         out: StdoutLock<'static>,
         ui: StderrLock<'static>,
+        failed_input: Option<ChatInput>,
+        editing_failed: bool,
         statusline: StatuslineConfig,
+        transcript: std::collections::VecDeque<SavedMessage>,
     },
 }
 
@@ -856,6 +963,9 @@ impl Console {
             input: io::stdin().lock(),
             out: io::stdout().lock(),
             ui,
+            failed_input: None,
+            editing_failed: false,
+            transcript: Default::default(),
             statusline,
         })
     }
@@ -867,15 +977,31 @@ impl Console {
         }
     }
 
-    fn read(&mut self) -> io::Result<Option<String>> {
+    fn read(&mut self) -> io::Result<Option<ChatInput>> {
         match self {
             Self::Screen(chat) => chat.read(),
-            Self::Plain { tty, input, ui, .. } => {
+            Self::Plain {
+                tty,
+                input,
+                ui,
+                editing_failed,
+                failed_input,
+                ..
+            } => {
                 if *tty {
                     write!(ui, "\nturnq > ")?;
                     ui.flush()?;
                 }
-                read_line(input)
+                let Some(line) = read_line(input)? else {
+                    return Ok(None);
+                };
+                if *editing_failed && !line.trim().is_empty() {
+                    *editing_failed = false;
+                    if line == "/send" {
+                        return Ok(failed_input.clone());
+                    }
+                }
+                Ok(Some(line.into()))
             }
         }
     }
@@ -886,10 +1012,78 @@ impl Console {
         }
     }
 
-    fn clear(&mut self) {
+    fn failed_input(&mut self) -> &mut Option<ChatInput> {
+        match self {
+            Self::Screen(chat) => &mut chat.failed_input,
+            Self::Plain { failed_input, .. } => failed_input,
+        }
+    }
+
+    fn clear_for_profile_change(&mut self) -> io::Result<()> {
+        // The local recovery copy is only sent after /restore and explicit submission.
+        let failed = self.failed_input().take();
+        let cleared = self.clear();
+        *self.failed_input() = failed;
+        cleared
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        if let Self::Plain {
+            failed_input,
+            editing_failed,
+            ..
+        } = self
+        {
+            *failed_input = None;
+            *editing_failed = false;
+        }
         if let Self::Screen(chat) = self {
             chat.clear();
+            Ok(())
+        } else {
+            self.clear_view()
         }
+    }
+
+    fn restore_input(&mut self) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => chat.restore_input(),
+            Self::Plain {
+                failed_input,
+                editing_failed,
+                ui,
+                ..
+            } => {
+                if let Some(input) = failed_input {
+                    writeln!(ui, "Restored message:\n{}\nType a revised message, or /send to submit this message as a new turn.", terminal_text(&input.text))?;
+                    *editing_failed = true;
+                    Ok(())
+                } else {
+                    writeln!(ui, "There is no failed message to restore.")
+                }
+            }
+        }
+    }
+
+    fn clear_view(&mut self) -> io::Result<()> {
+        if let Self::Plain { transcript, .. } = self {
+            transcript.clear();
+        }
+        match self {
+            Self::Screen(chat) => chat.clear_view(),
+            Self::Plain { tty: true, ui, .. }
+                if ui.is_terminal()
+                    && std::env::var_os("TERM").is_none_or(|term| term != "dumb") =>
+            {
+                crossterm::execute!(
+                    ui,
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                    crossterm::cursor::MoveTo(0, 0)
+                )?;
+            }
+            Self::Plain { .. } => {}
+        }
+        Ok(())
     }
 
     fn clear_panels(&mut self) {
@@ -901,7 +1095,7 @@ impl Console {
     fn statusline(&self) -> StatuslineConfig {
         match self {
             Self::Screen(chat) => chat.statusline(),
-            Self::Plain { statusline, .. } => *statusline,
+            Self::Plain { statusline, .. } => statusline.clone(),
         }
     }
 
@@ -964,7 +1158,10 @@ impl Console {
                 chat.notice(notice);
                 Ok(())
             }
-            Self::Plain { ui, .. } => writeln!(ui, "{}", terminal_text(notice)),
+            Self::Plain { ui, transcript, .. } => {
+                checkpoints::push_message(transcript, SavedMessage::new(Role::Notice, notice));
+                writeln!(ui, "{}", terminal_text(notice))
+            }
         }
     }
 
@@ -1063,43 +1260,99 @@ impl Console {
         session: &mut Session,
         current: &Selection<'_>,
         prompt: &str,
+        input: &ChatInput,
         skill: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         let number = session.next_turn();
-        let result = match self {
+        let images = &input.images;
+        let (result, tools_started) = match self {
             Self::Screen(chat) => {
                 if let Some(skill) = skill {
                     chat.user(&format!("[Skill: {skill}]\n{prompt}"));
                 } else {
                     chat.user(prompt);
                 }
-                chat.header(header(current, session, Some(prompt)));
-                let (elapsed, result) = chat.stream(number, cancel, |out| {
-                    session.generate(current, prompt, skill, cancel, out)
+                let mut next = header(current, session, Some(prompt));
+                next.context.used = next.context.used.saturating_add(
+                    images
+                        .len()
+                        .saturating_mul(crate::images::ESTIMATED_IMAGE_TOKENS),
+                );
+                chat.header(next);
+                let (elapsed, (result, started)) = chat.stream(number, cancel, |out| {
+                    let result =
+                        session.generate_with_images(current, prompt, images, skill, cancel, out);
+                    (result, out.tools_started)
                 })?;
                 chat.finish_response(result.is_ok().then_some(elapsed));
-                result
+                (result, started)
             }
-            Self::Plain { out, .. } => {
+            Self::Plain {
+                out, transcript, ..
+            } => {
+                let user = skill.map_or_else(
+                    || prompt.to_owned(),
+                    |skill| format!("[Skill: {skill}]\n{prompt}"),
+                );
+                checkpoints::push_message(transcript, SavedMessage::new(Role::User, &user));
                 let mode = if io::stdout().is_terminal() {
                     OutputMode::Terminal
                 } else {
                     OutputMode::Plain
                 };
-                let mut events = TurnOutput::new(out, mode, number);
-                let result = session.generate(current, prompt, skill, cancel, &mut events);
+                let mut writer = TurnOutput::new(out, mode, number);
+                let mut reply = SavedMessage::new(Role::Assistant, "");
+                let mut observe = |kind: &str, data: &serde_json::Value| {
+                    let text = data["text"].as_str().unwrap_or_default();
+                    match kind {
+                        "text.delta" => {
+                            reply.append(text);
+                            return writer.text(text);
+                        }
+                        "reasoning.delta" => reply.append_reasoning(text, false),
+                        "reasoning.summary" => reply.append_reasoning(text, true),
+                        _ => {}
+                    }
+                    writer.event(kind, data.clone())
+                };
+                let start = std::time::Instant::now();
+                let result = session.generate_with_images(
+                    current,
+                    prompt,
+                    images,
+                    skill,
+                    cancel,
+                    &mut TurnOutput::observe(number, &mut observe),
+                );
+                if result.is_ok() || !reply.is_empty() {
+                    reply.elapsed = result.is_ok().then(|| start.elapsed());
+                    checkpoints::push_message(transcript, reply);
+                }
+                let started = writer.tools_started;
                 out.write_all(b"\n")?;
                 out.flush()?;
-                result
+                (result, started)
             }
         };
+        *self.failed_input() = result.as_ref().err().map(|_| input.clone());
+        if let Some(settings) = session.updated_statusline.take() {
+            self.set_statusline(settings);
+        }
         self.update(current, session);
-        if let Err(error) = result {
-            if error.code == "cancelled" {
-                self.notice("Generation cancelled.")?;
-            } else {
-                self.notice(&format!("{} ({})", error.message, error.code))?;
+        match result {
+            Ok(Some(report)) => self.notice(&report.notice(true))?,
+            Ok(None) => {}
+            Err(error) => {
+                if error.code == "cancelled" {
+                    self.notice("Generation cancelled.")?;
+                } else {
+                    self.notice(&format!("{} ({})", error.message, error.code))?;
+                }
+                if tools_started {
+                    self.notice("A tool already started during this turn. Sending the message again can repeat its actions.")?;
+                }
+                self.notice("Use /restore to edit the message and its attachments.")?;
             }
         }
         Ok(())

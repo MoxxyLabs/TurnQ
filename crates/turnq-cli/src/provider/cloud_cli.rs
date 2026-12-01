@@ -8,7 +8,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Map, Value};
+
+use super::vision::{self, Part};
 
 use crate::plugins::{read_frame, spawn_stdio_with_stderr, PluginChild};
 
@@ -263,9 +266,6 @@ fn cli_command(
     if model != "default" {
         command.arg(format!("--model={model}"));
     }
-    if flavor == CloudFlavor::Codex {
-        command.arg("-");
-    }
     Ok(command)
 }
 
@@ -294,28 +294,62 @@ fn check_codex_auth(executable: &Path, directory: &Path, cancel: &AtomicBool) ->
     }
 }
 
-fn prompt(request: &Request<'_>) -> Result<Vec<u8>, Error> {
+/// Native CLIs receive one prompt. Number images across the replayed transcript
+/// so references from earlier turns keep pointing to the right attachment.
+fn prompt(
+    flavor: CloudFlavor,
+    command: &mut Command,
+    directory: &Path,
+    request: &Request<'_>,
+) -> Result<Vec<u8>, Error> {
     if !request.tools.is_empty()
         || request.adapter.is_some()
         || request.seed.is_some()
         || request.temperature.is_some()
     {
-        return Err(Error::new("provider_request", "Provider CLI profiles accept text turns without TurnQ tools, adapters, seed, or temperature settings."));
+        return Err(Error::new("provider_request", "Provider CLI profiles accept turns without TurnQ tools, adapters, seed, or temperature settings."));
     }
-    if request.messages.iter().any(|message| {
-        !matches!(
-            message["role"].as_str(),
-            Some("system" | "user" | "assistant")
-        ) || !message["content"].is_string()
-            || message.get("tool_calls").is_some()
-    }) {
-        return Err(Error::new(
-            "provider_request",
-            "Provider CLI profiles require text-only message history.",
-        ));
+    let mut messages = Vec::new();
+    let mut images = Vec::new();
+    for message in request.messages {
+        let role = message["role"].as_str().unwrap_or_default();
+        let content = &message["content"];
+        if !matches!(role, "system" | "user" | "assistant") || message.get("tool_calls").is_some() {
+            return Err(Error::new(
+                "provider_request",
+                "Provider CLI profiles cannot replay tool history.",
+            ));
+        }
+        let text = if let Some(text) = content.as_str() {
+            text.to_owned()
+        } else if role == "user" {
+            let mut text = String::new();
+            for part in vision::parts(content)? {
+                match part {
+                    Part::Text(value) => text.push_str(value),
+                    image @ Part::Image { .. } => {
+                        images.push(image);
+                        text.push_str(&format!("[Attached image {}]", images.len()));
+                    }
+                }
+            }
+            text
+        } else {
+            return Err(Error::protocol(
+                "The conversation contains invalid message content.",
+            ));
+        };
+        messages.push(json!({"role":role, "content":text}));
     }
-    let mut prompt = b"Continue this conversation and answer its final user message as plain text. The JSON array records system instructions and previous messages in order. Answer without calling tools or accessing files.\n\n".to_vec();
-    serde_json::to_writer(&mut prompt, request.messages).map_err(|_| {
+
+    let mut prompt = b"Continue this conversation and answer its final user message as plain text. The JSON array records system instructions and previous messages in order. Answer without calling tools or accessing files.".to_vec();
+    if !images.is_empty() {
+        prompt.extend_from_slice(
+            b" Each numbered image marker refers to the corresponding attached image in order.",
+        );
+    }
+    prompt.extend_from_slice(b"\n\n");
+    serde_json::to_writer(&mut prompt, &messages).map_err(|_| {
         Error::new(
             "provider_request",
             "Could not encode the provider CLI prompt.",
@@ -324,8 +358,43 @@ fn prompt(request: &Request<'_>) -> Result<Vec<u8>, Error> {
     if prompt.len() > MAX_PROMPT {
         return Err(Error::new(
             "provider_request",
-            "Provider CLI prompt exceeds 1 MiB.",
+            "Provider CLI prompt text exceeds 1 MiB.",
         ));
+    }
+    if flavor == CloudFlavor::Codex {
+        for (number, image) in images.iter().enumerate() {
+            let Part::Image { data, mime, .. } = image else {
+                unreachable!()
+            };
+            let extension = match *mime {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                _ => {
+                    return Err(Error::new(
+                        "provider_request",
+                        "Unsupported clipboard image format.",
+                    ))
+                }
+            };
+            let path = directory.join(format!("attachment-{}.{extension}", number + 1));
+            let bytes = STANDARD
+                .decode(data)
+                .map_err(|_| Error::protocol("Invalid attachment encoding."))?;
+            fs::write(&path, bytes)
+                .map_err(|_| Error::new("cli_io", "Cannot prepare the image for Codex."))?;
+            command.arg("--image").arg(path);
+        }
+        command.arg("-");
+    } else if !images.is_empty() {
+        command.args(["--input-format", "stream-json"]);
+        let text = String::from_utf8(prompt).expect("JSON and instructions are UTF-8");
+        let mut blocks = vec![json!({"type":"text", "text":text})];
+        blocks.extend(images.iter().map(Part::anthropic));
+        prompt = serde_json::to_vec(&json!({"type":"user","message":{"role":"user","content":blocks},"parent_tool_use_id":null,"session_id":""}))
+            .map_err(|_| Error::protocol("Could not encode the Claude Code input."))?;
+        prompt.push(b'\n');
     }
     Ok(prompt)
 }
@@ -338,13 +407,13 @@ pub(super) fn generate(
     cancel: &AtomicBool,
     emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
 ) -> Result<Completion, Error> {
-    let prompt = prompt(&request)?;
     let executable = resolve_executable(flavor, executable)?;
     let work_dir = WorkDir::create()?;
     if flavor == CloudFlavor::Codex {
         check_codex_auth(&executable, &work_dir.0, cancel)?;
     }
     let mut command = cli_command(flavor, &executable, model, &work_dir.0)?;
+    let prompt = prompt(flavor, &mut command, &work_dir.0, &request)?;
     check_cancel(cancel)?;
     let (mut child, mut stdin, stdout, stderr) = spawn_stdio_with_stderr(&mut command)
         .map_err(|_| Error::new("cli_start", format!("Could not start {}.", flavor.label())))?;
@@ -501,6 +570,9 @@ fn wait_status(
 }
 
 fn summarize_error(flavor: CloudFlavor, text: &str) -> Error {
+    if let Some(error) = super::diagnostics::message(text) {
+        return error;
+    }
     let text = text.to_ascii_lowercase();
     if [
         "unauthorized",
@@ -797,4 +869,43 @@ fn tool_event() -> Error {
         "cli_policy",
         "Provider CLI attempted an external action during a conversation turn.",
     )
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cli_images_are_numbered_across_turns_and_sent_as_native_inputs() {
+        let media = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}});
+        let messages = [
+            json!({"role":"user","content":[media]}),
+            json!({"role":"assistant","content":"first"}),
+            json!({"role":"user","content":[{"type":"text","text":"compare "},media]}),
+        ];
+        let request = crate::provider::tests::test_request(&messages);
+        let work = WorkDir::create().unwrap();
+        let mut command = Command::new("codex");
+        let text = prompt(CloudFlavor::Codex, &mut command, &work.0, &request).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[0], OsStr::new("--image"));
+        assert_eq!(args[2], OsStr::new("--image"));
+        assert_eq!(args[4], OsStr::new("-"));
+        assert_ne!(args[1], args[3]);
+        assert_eq!(fs::read(args[3]).unwrap(), b"a");
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("compare [Attached image 2]"));
+        assert!(!text.contains("base64"));
+        let mut command = Command::new("claude");
+        let input = prompt(CloudFlavor::ClaudeCode, &mut command, &work.0, &request).unwrap();
+        assert!(input.ends_with(b"\n"));
+        assert_eq!(command.get_args().last(), Some(OsStr::new("stream-json")));
+        let envelope: Value = serde_json::from_slice(&input).unwrap();
+        assert_eq!(envelope["type"], "user");
+        let blocks = envelope["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["text"], text);
+        assert_eq!(blocks[1]["source"]["data"], "YQ==");
+        assert_eq!(blocks[1], blocks[2]);
+    }
 }

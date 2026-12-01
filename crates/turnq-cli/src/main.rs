@@ -1,14 +1,19 @@
+mod compaction;
 mod config;
 mod events;
 mod extensions;
+mod images;
 mod mcp;
 mod plugins;
 mod provider;
 mod repl;
+mod reply_links;
 mod routing;
 mod session;
 mod setup;
 mod skills;
+mod snapshots;
+mod statusline;
 mod terminal;
 
 use config::{AdapterSelection, Config};
@@ -115,6 +120,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             println!("{HELP}");
             return Ok(());
         }
+        ["--stdio-compactor"] => return compaction::serve().map_err(CliError::runtime),
         ["-V" | "--version"] => {
             println!("turnq {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -260,17 +266,21 @@ fn plugin_command(args: Args) -> Result<(), CliError> {
     };
     let result = match args.positionals.as_slice() {
         [command, action] if command == "plugin" && action == "list" => {
-            let paths = match args.plugin {
-                Some(path) => vec![path],
+            let (paths, bundled_compactor) = match args.plugin {
+                Some(path) => (vec![path], false),
                 None => {
                     let config = Config::load(args.config).map_err(CliError::usage)?;
                     let selected = config
                         .initial_profile(args.profile.as_deref())
                         .map_err(CliError::usage)?;
-                    config.profiles[selected].plugin_manifests()
+                    let profile = &config.profiles[selected];
+                    (
+                        profile.plugin_manifests(),
+                        profile.compaction_plugin.is_none(),
+                    )
                 }
             };
-            plugins::list_manifests(&paths)
+            plugins::list_manifests(&paths, bundled_compactor)
         }
         [command, action] if command == "tool" && action == "list" => {
             plugins::list_tools(required()?)

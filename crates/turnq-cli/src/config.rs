@@ -29,7 +29,7 @@ pub struct Config {
     pub statusline: StatuslineConfig,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(from = "StoredStatusline")]
 pub struct StatuslineConfig {
     pub enabled: bool,
@@ -38,6 +38,7 @@ pub struct StatuslineConfig {
     pub adapter: bool,
     pub context: bool,
     pub duration: bool,
+    pub segments: Vec<String>,
 }
 
 impl Default for StatuslineConfig {
@@ -49,13 +50,19 @@ impl Default for StatuslineConfig {
             adapter: true,
             context: false,
             duration: false,
+            segments: Vec::new(),
         }
     }
 }
 
 impl StatuslineConfig {
     pub(crate) fn has_fields(&self) -> bool {
-        self.provider || self.model || self.adapter || self.context || self.duration
+        self.provider
+            || self.model
+            || self.adapter
+            || self.context
+            || self.duration
+            || !self.segments.is_empty()
     }
 }
 
@@ -68,6 +75,8 @@ struct StoredStatusline {
     adapter: Option<bool>,
     context: Option<bool>,
     duration: Option<bool>,
+    #[serde(default)]
+    segments: Vec<String>,
 }
 
 impl From<StoredStatusline> for StatuslineConfig {
@@ -87,6 +96,8 @@ impl From<StoredStatusline> for StatuslineConfig {
         settings.adapter = saved.adapter.unwrap_or(settings.adapter);
         settings.context = saved.context.unwrap_or(settings.context);
         settings.duration = saved.duration.unwrap_or(settings.duration);
+        settings.segments = saved.segments;
+        let has_saved_fields = has_saved_fields || !settings.segments.is_empty();
         // Alpha.3 saved fields without a mode. Keep their visible statusline.
         settings.enabled = saved.enabled.unwrap_or(has_saved_fields) && settings.has_fields();
         settings
@@ -255,10 +266,12 @@ pub(crate) const CLOUD_PRESETS: &[Preset] = &[
 pub struct Profile {
     pub provider: ProviderKind,
     pub model: String,
+    pub image_input: Option<bool>,
     engine: Option<PathBuf>,
     base_url: Option<String>,
     api_key_env: Option<String>,
     manifest: Option<PathBuf>,
+    pub compaction_plugin: Option<PathBuf>,
     #[serde(default)]
     pub adapters: Vec<String>,
     #[serde(default)]
@@ -349,6 +362,7 @@ impl Config {
             };
             format!("Invalid configuration at {location} ({})", error.message())
         })?;
+        crate::statusline::validate(&config.statusline.segments)?;
         if config.schema != 1 {
             return Err("Unsupported configuration schema. Set schema = 1.".into());
         }
@@ -365,6 +379,9 @@ impl Config {
                 {
                     *engine = directory.join(&*engine);
                 }
+            }
+            if let Some(path) = &mut profile.compaction_plugin {
+                *path = directory.join(&*path);
             }
             for plugin in &mut profile.plugins {
                 *plugin = directory.join(&*plugin);
@@ -535,6 +552,7 @@ impl Profile {
         self.plugins
             .iter()
             .chain(self.manifest.iter())
+            .chain(self.compaction_plugin.iter())
             .chain(self.extensions.iter().map(|extension| &extension.manifest))
             .cloned()
             .collect()
@@ -573,6 +591,20 @@ impl Profile {
             return Err("Adapter aliases must be nonempty words other than off.".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn accepts_images(&self) -> bool {
+        let transport_supports_images = match self.provider {
+            ProviderKind::Llama => self.base_url.is_some(),
+            ProviderKind::Demo | ProviderKind::Plugin => false,
+            ProviderKind::OpenAi
+            | ProviderKind::OpenAiResponses
+            | ProviderKind::Anthropic
+            | ProviderKind::LocalCompatible
+            | ProviderKind::Codex
+            | ProviderKind::ClaudeCode => true,
+        };
+        transport_supports_images && self.image_input != Some(false)
     }
 
     pub fn context_tokens(&self) -> u32 {

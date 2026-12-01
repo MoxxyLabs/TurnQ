@@ -1,5 +1,7 @@
 """Exercise the Linux first-run terminal flow using a built TurnQ binary."""
 
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,9 +11,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
+from unittest.mock import patch
 
 if sys.platform == "linux":
     import pty
@@ -25,10 +29,11 @@ TIMEOUT = 8
 
 
 class Terminal:
-    def __init__(self, binary, root, *, cols=104, rows=30, color=False):
+    def __init__(self, binary, root, *, cols=104, rows=30, color=False, plain=False):
         self.binary = str(binary)
         self.root = root
         self.size = (rows, cols)
+        self.plain = plain
         self.color = color
 
     def __enter__(self):
@@ -45,6 +50,8 @@ class Terminal:
                 LC_ALL="C.UTF-8",
                 NO_COLOR="1",
             )
+            if self.plain:
+                env["TURNQ_PLAIN"] = "1"
             if self.color:
                 env.pop("NO_COLOR")
             self.process = subprocess.Popen(
@@ -69,6 +76,18 @@ class Terminal:
         finally:
             os.close(self.master)
             os.close(self.slave)
+
+    def wait_for_exit(self):
+        # A terminal keeps reading during shutdown. Otherwise the renderer can
+        # fill the PTY buffer before it processes the last input event.
+        deadline = time.monotonic() + TIMEOUT
+        while self.process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("TurnQ did not exit after its final input")
+            if select.select([self.master], [], [], min(0.05, remaining))[0]:
+                os.read(self.master, 65536)
+        return self.process.returncode
 
     def send(self, keys):
         os.write(self.master, keys)
@@ -134,6 +153,213 @@ class Terminal:
 
 @unittest.skipUnless(sys.platform == "linux", "Linux PTY regression")
 class TerminalTests(unittest.TestCase):
+    def test_answer_contains_activatable_web_and_local_image_links(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-links-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+            )
+            web = b"https://example.org/details"
+            local = (root / "figure.png").as_uri().encode()
+            prompt = b"See [docs](" + web + b") and ![plot](figure.png)"
+            for plain in [False, True]:
+                with self.subTest(plain=plain), Terminal(binary, root, plain=plain) as terminal:
+                    terminal.expect("/help for commands" if plain else "Message TurnQ")
+                    terminal.send(prompt + b"\r")
+                    terminal.expect(b"\x1b]8;;" + web + b"\x1b\\",
+                                    b"\x1b]8;;" + local + b"\x1b\\", raw=True)
+                    terminal.send(b"/exit\r")
+                    self.assertEqual(terminal.wait_for_exit(), 0)
+            for options in [[], ["--jsonl"]]:
+                result = subprocess.run(
+                    [binary, "--config", config, "run", *options, prompt.decode()],
+                    cwd=root, capture_output=True, check=True,
+                )
+                if options:
+                    events = [json.loads(record) for record in result.stdout.splitlines()]
+                    answer = "".join(event["text"] for event in events if event["type"] == "text.delta")
+                    self.assertIn(web.decode(), answer)
+                else:
+                    self.assertIn(web, result.stdout)
+                self.assertNotIn(b"\x1b", result.stdout)
+
+    def test_auto_compaction_notice_follows_successful_answer(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-compact-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema=1\ndefault_profile="demo"\n[profiles.demo]\nprovider="demo"\n'
+                'model="offline-demo"\ncontext_tokens=430\nmax_output_tokens=50\n'
+            )
+            with Terminal(binary, root) as terminal:
+                terminal.expect("Message TurnQ")
+                terminal.send(b"SQLite " + b"A" * 140 + b"\r")
+                terminal.expect("1 prompt in this session.", "Enter send")
+                terminal.send(b"Follow up\r")
+                terminal.expect("You wrote: Follow up", "Automatically compacted conversation history from",
+                                "estimated tokens.", "Enter send")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_inline_image_paste_delete_and_text_only_error(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-images-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+            )
+            image = root / "pixel.png"
+            image.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+                "/x8AAwMCAO+aWHkAAAAASUVORK5CYII="
+            ))
+            clipboard = root / "wl-paste"
+            clipboard.write_text(
+                '#!/bin/sh\nif [ "$1" = "--list-types" ]; then echo image/png; '
+                'else cat pixel.png; fi\n'
+            )
+            clipboard.chmod(0o755)
+            with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", WAYLAND_DISPLAY="fixture"):
+                with Terminal(binary, root) as terminal:
+                    terminal.expect("Message TurnQ")
+                    terminal.send(b"Look " + b"\x16")
+                    terminal.expect("Look [Image#1]")
+                    terminal.send(b"\x7fhere\r")
+                    terminal.expect("You wrote: Look here", "Enter send")
+                    terminal.send(b"\x1b[200~" + os.fsencode(image) + b"\x1b[201~")
+                    terminal.expect("[Image#1]", "Enter send")
+                    terminal.send(b"\r")
+                    terminal.expect("Use /restore", "Enter send")
+                    # Restoring retains image bytes after the source disappears.
+                    image.unlink()
+                    terminal.send(b"/restore\r")
+                    terminal.expect("Message restored.", "[Image#1]", "Enter send")
+                    terminal.send(b"\r")
+                    terminal.expect("does not support image input", "Enter send")
+                    terminal.send(b"/restore\r")
+                    terminal.expect("Message restored.", "[Image#1]", "Enter send")
+                    terminal.send(b"\x7frevised question\r")
+                    terminal.expect("You wrote: revised question", "Enter send")
+                    terminal.send(b"/restore\r")
+                    terminal.expect("There is no failed message to restore.", "Enter send")
+                    terminal.send(b"/exit\r")
+                    self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_saved_image_survives_restart_and_respects_directory_and_destination(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        requests = []
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, body["messages"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Fixture reply"},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n'
+                )
+
+        with tempfile.TemporaryDirectory(prefix="turnq-image-session-") as directory, HTTPServer(
+            ("127.0.0.1", 0), Endpoint
+        ) as server:
+            root = Path(directory)
+            work = root / "project"
+            other = root / "other-project"
+            other.mkdir()
+            config = work / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            settings = (
+                'schema=1\ndefault_profile="vision"\n[profiles.vision]\n'
+                'provider="local-openai-compatible"\nmodel="vision"\n'
+                f'base_url="{server_url}/original"\n'
+            )
+            config.write_text(settings, encoding="utf-8")
+            state = root / "state"
+            image = work / "pixel.png"
+            encoded = (
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+                "/x8AAwMCAO+aWHkAAAAASUVORK5CYII="
+            )
+            image.write_bytes(base64.b64decode(encoded))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with patch.dict(os.environ, XDG_STATE_HOME=str(state)):
+                    with Terminal(binary, work) as terminal:
+                        terminal.expect("Message TurnQ")
+                        terminal.send(b"Before " + b"\x1b[200~" + os.fsencode(image) + b"\x1b[201~")
+                        terminal.expect("Before [Image#1]")
+                        terminal.send(b" after\r")
+                        terminal.expect("Fixture reply", "Enter send")
+                        terminal.send(b"/save screenshot\r")
+                        terminal.expect("Saved screenshot", "Enter send")
+                        terminal.send(b"/exit\r")
+                        self.assertEqual(terminal.wait_for_exit(), 0)
+                    # The saved conversation owns the bytes even after the
+                    # clipboard and original file are gone.
+                    image.unlink()
+                    snapshots = [path for path in state.rglob("*.json") if encoded in path.read_text()]
+                    self.assertEqual(len(snapshots), 1)
+                    self.assertEqual(snapshots[0].stat().st_mode & 0o077, 0)
+                    self.assertEqual(snapshots[0].parent.stat().st_mode & 0o077, 0)
+
+                    def resume_and_ask(cwd, question):
+                        return subprocess.run(
+                            [binary, "--profile", "vision", "--config", config],
+                            input=f"/resume screenshot\n{question}\n/exit\n",
+                            text=True, cwd=cwd, timeout=TIMEOUT, capture_output=True, check=True,
+                        )
+
+                    resumed = resume_and_ask(work, "same project")
+                    self.assertIn("Before [Image#1] after", resumed.stderr)
+                    self.assertNotIn(encoded, resumed.stdout + resumed.stderr)
+                    unrelated = resume_and_ask(other, "another project")
+                    self.assertNotIn("Before [Image#1] after", unrelated.stderr)
+                    # An edited profile can retain its name while pointing to
+                    # a different deployment. Headless input cannot grant consent.
+                    settings = settings.replace("local-openai-compatible", "openai-compatible")
+                    config.write_text(settings.replace("/original", "/changed"), encoding="utf-8")
+                    changed = resume_and_ask(work, "changed endpoint")
+                    self.assertIn("confirm", changed.stderr)
+                    self.assertNotIn("Before [Image#1] after", changed.stderr)
+            finally:
+                server.shutdown()
+                thread.join(timeout=TIMEOUT)
+
+            self.assertEqual(len(requests), 4)
+            self.assertEqual(requests[0][1][0]["content"], [
+                {"type": "text", "text": "Before "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
+                {"type": "text", "text": " after"},
+            ])
+            self.assertEqual(requests[1][1], [
+                requests[0][1][0], {"role": "assistant", "content": "Fixture reply"},
+                {"role": "user", "content": "same project"},
+            ])
+            self.assertEqual(requests[2][1], [{"role": "user", "content": "another project"}])
+            self.assertEqual(requests[3], (
+                "/changed/chat/completions", [{"role": "user", "content": "changed endpoint"}]
+            ))
+
     def test_footer_switches_modes_on_one_row_at_wide_and_narrow_widths(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
         binary = shutil.which(requested)
@@ -156,7 +382,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"\x1b")
                 terminal.expect_footer("Model offline-demo", "Enter send")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
             with Terminal(Path(binary).resolve(), root, cols=40, rows=21) as terminal:
                 terminal.expect_footer("Model offline-demo", "Enter send")
                 terminal.send(b"/statusline off\r")
@@ -166,7 +392,29 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"/statusline duration off\r")
                 terminal.expect_footer("Enter send", "No completed turn")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_custom_statusline_shows_branch_and_pull_request_in_the_working_tree(self):
+        binary = Path(os.environ.get("TURNQ_BIN", ROOT / "target/release/turnq")).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-repo-footer-") as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", "-b", "feature/footer"], cwd=root, check=True)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+                '[statusline]\nmodel = false\nadapter = false\n'
+                'segments = ["Branch {branch}", "PR #{pr}"]\n',
+                encoding="utf-8",
+            )
+            gh = root / "gh"
+            gh.write_text("#!/bin/sh\n[ \"$*\" = 'pr view --json number --jq .number' ] && echo 73\n")
+            gh.chmod(0o755)
+            with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), Terminal(binary, root) as terminal:
+                terminal.expect_footer("Branch feature/footer  ·  PR #73", "Enter send")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_chat_context_meter_keeps_ten_contiguous_colored_cells_at_narrow_and_wide_sizes(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
@@ -197,13 +445,13 @@ class TerminalTests(unittest.TestCase):
                     self.assertIn("offline-demo · demo | |||||||||| 20%".encode(), CSI.sub(b"", active))
                     terminal.expect("You wrote:", "Enter send")
                     terminal.send(b"/exit\r")
-                    self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                    self.assertEqual(terminal.wait_for_exit(), 0)
             with Terminal(Path(binary).resolve(), root, cols=40) as terminal:
                 mono = terminal.expect("offline-demo · demo | |||||||||| 0%", "Message TurnQ")
                 self.assertNotIn(b"\x1b[38;2;", mono)
                 self.assertNotIn(b"\x1b[48;2;", mono)
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_cloud_presets_offer_official_and_api_connections_in_order(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
@@ -217,7 +465,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect("Cloud connections", "Claude Code", "Codex", "ChatGPT / OpenAI", "Claude · API key", "Custom remote")
                 terminal.send(b"\x03")
                 terminal.expect("Setup cancelled")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
                 self.assertFalse((root / "config/turnq/config.toml").exists())
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
 
@@ -248,16 +496,43 @@ class TerminalTests(unittest.TestCase):
                     "Enter send",
                 )
 
+                terminal.send(b"/clear\r")
+                frame = terminal.expect("Conversation context kept.", "Enter send")
+                self.assertNotIn(b"PTY smoke check", frame.rsplit(b"\x1b[2J", 1)[-1])
+                terminal.send(b"follow up\r")
+                terminal.expect("You wrote: follow up", "You’ve sent 2 prompts in this session.", "Enter send")
+
+                terminal.send(b"/new\r")
+                frame = terminal.expect("New conversation started", "Enter send")
+                self.assertNotIn(b"follow up", frame.rsplit(b"\x1b[2J", 1)[-1])
+                terminal.send(b"fresh question\r")
+                terminal.expect("You wrote: fresh question", "You’ve sent 1 prompt in this session.", "Enter send")
+
                 terminal.send(b"/ex")
                 terminal.expect("Commands", "/exit", "Tab complete")
                 # Close the palette after Tab. Enter then submits the completed
                 # draft, so a selected menu entry cannot mask broken completion.
-                terminal.send(b"\t\x1b")
-                terminal.expect("Enter send")
+                terminal.send(b"\t")
+                terminal.expect("/exit", "Tab complete", "/exit", "Enter send")
+                terminal.send(b"\x1b")
+                # The bottom prompt alone also appears in frames with the palette
+                # open. Wait for the redraw triggered by Esc before sending Enter.
+                terminal.expect(b"\x1b[2J", b"/exit", b"Enter send", b"\x1b[?25h", raw=True)
                 terminal.send(b"\r")
                 terminal.expect(b"\x1b[?2004l", b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
+
+    def test_custom_segment_can_bind_to_an_extension_rail_field(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-extension-footer-") as temporary:
+            with self.extension_terminal(Path(temporary), cols=128) as terminal:
+                terminal.expect("Message TurnQ", "Enter send")
+                terminal.send(b"/statusline set Pinned {rail.Context estimate}\r")
+                terminal.expect_footer("Pinned —", "Enter send")
+                terminal.send(b"/style-panel\r")
+                terminal.expect_footer("Pinned 0%", "Enter send")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_extension_rail_and_modal_return_to_the_wide_composer(self):
         with tempfile.TemporaryDirectory(prefix="turnq-extension-wide-") as temporary:
@@ -281,7 +556,7 @@ class TerminalTests(unittest.TestCase):
 
                 terminal.send(b"/exit\r")
                 terminal.expect(b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_extension_rail_opens_a_dismissible_narrow_overlay(self):
         with tempfile.TemporaryDirectory(prefix="turnq-extension-narrow-") as temporary:
@@ -296,7 +571,7 @@ class TerminalTests(unittest.TestCase):
 
                 terminal.send(b"/exit\r")
                 terminal.expect(b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def extension_terminal(self, root, *, cols):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))

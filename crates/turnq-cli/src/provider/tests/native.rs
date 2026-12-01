@@ -419,3 +419,107 @@ fn cancel_closes_both_native_http_streams_while_the_client_lives() {
         drop(transport);
     }
 }
+
+#[test]
+fn http_apis_send_ordered_image_parts_using_each_native_schema() {
+    let messages = [json!({"role":"user","content":[
+        {"type":"text","text":"before"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},
+        {"type":"text","text":"after"}
+    ]})];
+    let request = test_request(&messages);
+    assert_eq!(chat_body("model", &request)["messages"], json!(messages));
+    assert_eq!(
+        responses::body("model", &request).unwrap()["input"][0]["content"],
+        json!([
+            {"type":"input_text","text":"before"},
+            {"type":"input_image","image_url":"data:image/png;base64,YQ=="},
+            {"type":"input_text","text":"after"}
+        ])
+    );
+    assert_eq!(
+        anthropic::body("model", &request).unwrap()["messages"][0]["content"],
+        json!([
+            {"type":"text","text":"before"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},
+            {"type":"text","text":"after"}
+        ])
+    );
+}
+
+#[test]
+fn session_submits_pasted_image_and_keeps_text_only_profiles_off_the_network() {
+    use crate::config::Profile;
+    use crate::events::{OutputMode, TurnOutput};
+    use crate::images::ImageAttachment;
+    use crate::session::{Selection, Session};
+
+    let (url, received, server) = server(|mut stream| {
+        reply(&mut stream, "200 OK", "Content-Type: text/event-stream\r\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"A screenshot.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    });
+    let profile: Profile = toml::from_str(&format!(
+        "provider='llama.cpp'\nbase_url='{url}'\nmodel='test'"
+    ))
+    .unwrap();
+    let mut selection = Selection {
+        name: "test",
+        profile: &profile,
+        backend: Backend::LocalEndpoint { base_url: url },
+        adapter: None,
+        manual_adapter: false,
+    };
+    let images = [ImageAttachment {
+        id: 1,
+        mime: "image/png",
+        bytes: vec![0; 32000],
+    }];
+    let mut session = Session::new();
+    let mut log = Vec::new();
+    session
+        .generate_with_images(
+            &selection,
+            "inspect [Image#1]",
+            &images,
+            None,
+            &AtomicBool::new(false),
+            &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+        )
+        .unwrap();
+    server.join().unwrap();
+    let body = received.recv().unwrap().body;
+    assert_eq!(body["messages"][0]["content"][0]["text"], "inspect ");
+    let payload = body["messages"][0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap();
+    assert!(payload.starts_with("data:image/png;base64,") && payload.len() > images[0].bytes.len());
+    assert!(!String::from_utf8_lossy(&log).contains("base64"));
+    // Follow-up requests replay actual images, including after switching profiles.
+    let text_profile: Profile =
+        toml::from_str("provider='local-openai-compatible'\nmodel='text'\nimage_input=false")
+            .unwrap();
+    selection.profile = &text_profile;
+    let failure = session
+        .generate(
+            &selection,
+            "what color?",
+            None,
+            &AtomicBool::new(false),
+            &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 2),
+        )
+        .unwrap_err();
+    assert_eq!(failure.code, "images_unsupported");
+    session.clear_history();
+    let failure = session
+        .generate_with_images(
+            &selection,
+            "[Image#1]",
+            &images,
+            None,
+            &AtomicBool::new(false),
+            &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 3),
+        )
+        .unwrap_err();
+    assert_eq!(failure.code, "images_unsupported");
+    assert_eq!(session.history_count(), 0);
+}

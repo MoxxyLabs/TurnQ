@@ -14,10 +14,12 @@ use tokio::task::JoinHandle;
 mod anthropic;
 mod cloud_cli;
 mod demo;
+mod diagnostics;
 mod external;
 mod managed;
 mod responses;
 mod sse;
+mod vision;
 
 #[cfg(test)]
 mod tests;
@@ -670,7 +672,7 @@ async fn stream_request(
         }
     })?;
     if !response.status().is_success() {
-        return Err(status_error(&response));
+        return Err(status_error(response).await);
     }
     let mut parser = Sse::default();
     let mut completion = Decoder::new(wire.api);
@@ -724,12 +726,13 @@ fn token_usage(prompt: u64, completion: u64) -> Value {
     json!({ "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt.saturating_add(completion) })
 }
 
-fn status_error(response: &reqwest::Response) -> Error {
+async fn status_error(mut response: reqwest::Response) -> Error {
     let status = response.status();
     let (code, message) = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             ("auth", "Provider rejected authentication or permission.")
         }
+        StatusCode::PAYMENT_REQUIRED => ("insufficient_credits", "Provider requires payment. Check the account balance and spending limit, or switch profiles."),
         StatusCode::NOT_FOUND => (
             "endpoint_or_model",
             "Provider endpoint or model was not found.",
@@ -738,11 +741,32 @@ fn status_error(response: &reqwest::Response) -> Error {
         status if status.is_server_error() => ("server_error", "Provider reported a server error."),
         _ => (
             "provider_request",
-            "Provider rejected the generation request.",
+            "Provider rejected the generation request. Check the model, endpoint and generation settings.",
         ),
     };
-    let mut error = Error::new(code, format!("{message} (HTTP {})", status.as_u16()));
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    let mut error = Error::new(code, message);
+    if status.is_client_error() {
+        // A broken endpoint must not keep chat waiting on a diagnostic body.
+        let details = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len() + chunk.len() > 16 * 1024 {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&body).ok()?;
+            diagnostics::classify(value.get("error").unwrap_or(&value))
+        })
+        .await;
+        if let Ok(Some(classified)) = details {
+            error = classified;
+        }
+    }
+    error
+        .message
+        .push_str(&format!(" (HTTP {})", status.as_u16()));
+    if error.code == "rate_limited" {
         error.retry_after = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)

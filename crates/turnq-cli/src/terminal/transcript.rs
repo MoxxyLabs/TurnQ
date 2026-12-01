@@ -1,19 +1,28 @@
+use crate::reply_links as links;
+pub(super) use links::Link;
+
 use super::render;
 use crate::events::terminal_text;
+use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::time::Duration;
 
 const MAX_DISPLAY_BYTES: usize = 120 * 1024;
 const MAX_REASONING_BYTES: usize = 48 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
     User,
     Assistant,
     Notice,
 }
 
-pub(super) struct Message {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Message {
     pub role: Role,
+    #[serde(skip)]
+    links: OnceCell<Vec<Link>>,
     text: Text,
     reasoning: Text,
     summary: Text,
@@ -22,6 +31,7 @@ pub(super) struct Message {
 }
 
 pub(super) struct Line {
+    pub links: Vec<Link>,
     pub left: String,
     pub right: Option<String>,
     pub role: Role,
@@ -30,9 +40,29 @@ pub(super) struct Line {
 }
 
 impl Message {
+    pub(crate) fn valid(&self) -> bool {
+        let safe = |text: &Text, limit| {
+            text.value.len() <= limit + "\n[Display limit reached]".len()
+                && text.value.chars().all(|c| !c.is_control() || c == '\n')
+        };
+        safe(&self.text, MAX_DISPLAY_BYTES)
+            && safe(&self.reasoning, MAX_REASONING_BYTES)
+            && safe(&self.summary, MAX_REASONING_BYTES)
+    }
+
+    pub(crate) fn plain_text(&self) -> (&str, &str) {
+        let label = match self.role {
+            Role::User => "YOU",
+            Role::Assistant => "TURNQ",
+            Role::Notice => "SESSION",
+        };
+        (label, &self.text.value)
+    }
+
     pub fn new(role: Role, text: &str) -> Self {
         let mut message = Self {
             role,
+            links: OnceCell::new(),
             text: Text::default(),
             reasoning: Text::default(),
             summary: Text::default(),
@@ -44,6 +74,7 @@ impl Message {
     }
 
     pub fn append(&mut self, content: &str) {
+        self.links.take();
         self.text.append(content, MAX_DISPLAY_BYTES);
     }
 
@@ -71,7 +102,7 @@ impl Message {
             .unwrap_or("Reasoning only")
     }
 
-    pub fn lines(&self, width: usize) -> Vec<Line> {
+    pub(super) fn lines(&self, width: usize) -> Vec<Line> {
         let label = match self.role {
             Role::User => "YOU",
             Role::Assistant => "TURNQ",
@@ -82,6 +113,7 @@ impl Message {
             .as_ref()
             .is_some_and(|time| render::width(time) + label.len() + 1 > width);
         let mut lines = vec![Line {
+            links: Vec::new(),
             left: label.into(),
             right: elapsed.clone().filter(|_| !elapsed_on_own_line),
             role: self.role,
@@ -90,6 +122,7 @@ impl Message {
         }];
         if elapsed_on_own_line {
             lines.push(Line {
+                links: Vec::new(),
                 left: String::new(),
                 right: elapsed,
                 role: self.role,
@@ -105,6 +138,7 @@ impl Message {
                 ] {
                     if !text.value.is_empty() {
                         lines.push(Line {
+                            links: Vec::new(),
                             left: title.into(),
                             right: None,
                             role: self.role,
@@ -122,7 +156,31 @@ impl Message {
                 lines.push(self.line("Reasoning hidden · Ctrl+R to view".into(), true));
             }
         }
-        if !self.text.value.is_empty() || self.role != Role::Assistant {
+        if self.role == Role::Assistant && !self.text.value.is_empty() {
+            let text = &self.text.value;
+            let links = self.links.get_or_init(|| links::find(text));
+            let mut offset = 0;
+            for paragraph in text.split('\n') {
+                for row in render::wrapped_rows(paragraph, width) {
+                    let mut line = self.line(paragraph[row.clone()].to_owned(), false);
+                    let start = offset + row.start;
+                    let end = offset + row.end;
+                    let first = links.partition_point(|link| link.bytes.end <= start);
+                    for link in links[first..]
+                        .iter()
+                        .take_while(|link| link.bytes.start < end)
+                    {
+                        line.links.push(Link {
+                            bytes: link.bytes.start.max(start) - start
+                                ..link.bytes.end.min(end) - start,
+                            target: link.target.clone(),
+                        });
+                    }
+                    lines.push(line);
+                }
+                offset += paragraph.len() + 1;
+            }
+        } else if self.role != Role::Assistant {
             lines.extend(
                 render::wrap(&self.text.value, width)
                     .into_iter()
@@ -134,6 +192,7 @@ impl Message {
 
     fn line(&self, left: String, muted: bool) -> Line {
         Line {
+            links: Vec::new(),
             left,
             right: None,
             role: self.role,
@@ -146,6 +205,7 @@ impl Message {
 impl Line {
     pub fn blank() -> Self {
         Self {
+            links: Vec::new(),
             left: String::new(),
             right: None,
             role: Role::Notice,
@@ -155,7 +215,7 @@ impl Line {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Text {
     value: String,
     truncated: bool,
@@ -166,7 +226,7 @@ impl Text {
         if self.truncated {
             return;
         }
-        let text = terminal_text(text);
+        let text = terminal_text(text).replace('\t', "    ");
         let remaining = limit.saturating_sub(self.value.len());
         if text.len() <= remaining {
             self.value.push_str(&text);

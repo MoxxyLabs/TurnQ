@@ -1,6 +1,6 @@
 # Codex CLI and Claude Code providers
 
-TurnQ can send text conversations through the official Codex and Claude Code executables. Install a current version of the vendor CLI and authenticate outside TurnQ. Then add a profile with `turnq setup` or edit your configuration.
+TurnQ can send conversations with text and pasted images through the official Codex and Claude Code executables. Install a current version of the vendor CLI and authenticate outside TurnQ. Then add a profile with `turnq setup` or edit your configuration.
 
 ```toml
 schema = 1
@@ -38,6 +38,6 @@ TurnQ checks `codex login status` before a turn. Codex runs with `exec --json`, 
 
 Claude Code runs in restricted print mode with an isolated configuration directory, an empty MCP configuration and tool-deny settings. It uses `stream-json` partial messages for text deltas. Restricted mode requires Claude Code 2.1.248 or later. Use a current version for the full set of flags. [Claude Code CLI flags](https://code.claude.com/docs/en/cli-reference)
 
-These profiles accept text turns. TurnQ tool grants and LoRA adapters are outside the native CLI interface. The vendor CLI controls sampling and generation length. When available, `include_usage = true` returns the provider's numeric token counts. `include_reasoning = true` shows a reasoning phase when the CLI reports one. Codex can also display its published reasoning summaries. Claude Code's thinking text and signatures stay outside TurnQ's terminal events. [Codex JSON event types](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs)
+For a conversation with images, Codex receives numbered local images from the temporary directory through its native `--image` option. Claude Code receives base64 image blocks on stdin. TurnQ removes the temporary directory when the turn ends. TurnQ tool grants and LoRA adapters are outside the native CLI interface. The vendor CLI controls sampling and generation length. When available, `include_usage = true` returns the provider's numeric token counts. `include_reasoning = true` shows a reasoning phase when the CLI reports one. Codex can also display its published reasoning summaries. Claude Code's thinking text and signatures stay outside TurnQ's terminal events. [Codex JSON event types](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs)
 
 Credential-free Linux checks used Codex CLI `0.172.0-alpha.2` and Claude Code `2.1.333`. Protocol fixtures exercise streamed text, reasoning signals, auth errors and cancellation.

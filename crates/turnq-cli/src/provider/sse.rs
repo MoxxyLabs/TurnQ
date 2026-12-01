@@ -117,7 +117,10 @@ impl CompletionStream {
         }
         let event: Value = serde_json::from_str(data)
             .map_err(|_| Error::protocol("Provider SSE event was not valid JSON."))?;
-        if event.get("error").is_some_and(|error| !error.is_null()) {
+        if let Some(error) = event.get("error").filter(|error| !error.is_null()) {
+            if let Some(diagnostic) = super::diagnostics::classify(error) {
+                return Err(diagnostic);
+            }
             return Err(Error::new(
                 "server_error",
                 "Provider reported a stream error.",

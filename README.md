@@ -11,15 +11,15 @@ TurnQ connects local and cloud language models from one terminal, using provider
 
 ## See it in action
 
-![TurnQ opening the Local and Cloud setup groups, streaming a local reply, and opening the slash palette](docs/media/turnq-demo.gif)
+![A chart is pasted as Image #1, then /compact reduces estimated context from 1777 to 223 tokens](docs/media/turnq-conversation.gif)
 
-The recording shows both setup groups and a local setup, then a separate live chat with Qwen3 0.6B running on CPU. The final view has statusline mode enabled. [Local connections](docs/media/turnq-local.png) · [Cloud connections](docs/media/turnq-cloud.png) · [Setup review](docs/media/turnq-review.png) · [Slash palette](docs/media/turnq-palette.png)
+A user pastes a chart into a question, then runs `/compact`. The footer shows the Git branch and estimated context use dropping from 1777 to 223 tokens. This recording uses the running terminal app and a local test endpoint that receives the PNG and returns a scripted answer. To try these controls, build this checkout. [Build from source](#build-and-contribute) · [Chat commands](docs/usage.md#interactive-commands)
 
-A scripted loopback provider supplies the response and reasoning in these captures. The bundled Prompt Style extension supplies the rail and modal. [Extension views](docs/extensions.md) · [Collapsed reasoning and plugin rail](docs/media/turnq-thinking.png) · [Plugin modal](docs/media/turnq-plugins.png)
+For a walkthrough of first-run setup and local inference, the alpha.4 recording shows the Local and Cloud setup groups followed by a conversation with Qwen3 0.6B running on CPU. [Watch the setup and local chat recording](docs/media/turnq-demo.gif) · [Local connections](docs/media/turnq-local.png) · [Cloud connections](docs/media/turnq-cloud.png) · [Setup review](docs/media/turnq-review.png)
 
 ## Install
 
-The installers verify each archive against the checksums published with the release. Use the full tag to install a prerelease.
+The commands below install the published `v0.1.0-alpha.4` prerelease. The installers verify each archive against the checksums published with that release.
 
 **macOS and Linux**
 
@@ -49,7 +49,22 @@ turnq
 
 Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to open commands. Move with the arrow keys, use Tab to complete a command, and press Esc to close the palette. Use `/provider` to switch profiles, `/adapter` to choose a registered LoRA, and Ctrl+C to cancel a generation. Managed llama.cpp profiles keep their engine running across turns. [Usage guide](docs/usage.md)
 
-The header shows the model and provider beside a ten-pipe context meter. The percentage shows how much of the context budget the conversation uses. A `~` in the statusline marks an estimate. Completed replies show elapsed time. The footer shows shortcut hints by default. Use `/statusline on` to show status fields, `/statusline off` to restore shortcuts, and `/statusline` to choose fields. Ctrl+R opens available provider reasoning, and Ctrl+F focuses an open plugin rail. [Keyboard hints](docs/media/turnq-terminal.png) · [Statusline on](docs/media/turnq-footer.png) · [Footer settings](docs/media/turnq-statusline.png)
+### During a conversation
+
+| To | In TurnQ |
+| --- | --- |
+| Start fresh or clear the screen | `/new` starts an empty conversation on the same profile. `/clear` clears the view and keeps the model's history. |
+| Return to a conversation later | Use `/save review` to take a local snapshot. In a later TurnQ session opened in the same directory, `/resume review` restores the profile and retained history, including images. |
+| Edit a failed question | In full-screen chat, use `/restore` after a failed turn. The question and images return to the composer for editing and explicit resubmission. You can switch profiles before restoring. |
+| Free up context | `/compact` condenses older turns. TurnQ also runs the bundled offline compactor when the estimated input would leave too little room for the reply. An automatic compaction reports the estimated token counts before and after and whether any images need to be attached again. A profile can select a replacement plugin. |
+| Ask about a screenshot | Paste an image at the cursor with Ctrl+V in the full-screen chat. Type around its `[Image#1]` marker or delete the marker to remove the attachment. Cmd+V also works in macOS terminals that forward the paste. Use a vision-capable model. |
+| Open a link or image in a reply | Use your terminal’s open-link gesture on a web link or local image path. In terminals with OSC 8 support this is often Cmd+click or Ctrl+click. |
+| Customize the footer | Try `/statusline set Branch {branch}`. On a tool-capable profile with `tools = true`, ask “Show my branch and pull request number in the footer.” The setting persists across restarts. PR lookup uses the GitHub CLI. |
+| Check token usage | The header estimates context use. Extensions can show live host values, including provider-reported token counts when available. Ctrl+F focuses an open extension rail. |
+
+The screenshots show a running TurnQ session with a scripted local provider. The Prompt Style extension displays the same context estimate as the header. [Command palette](docs/media/turnq-palette.png) · [Footer settings](docs/media/turnq-statusline.png) · [Live extension rail](docs/media/turnq-thinking.png)
+
+[Image paste and keyboard shortcuts](docs/usage.md#paste-an-image) · [Statusline configuration](docs/usage.md#configure-the-statusline) · [Extension fields](docs/extensions.md#action-presentations) · [Compaction plugin contract](docs/protocol.md#conversation-compaction)
 
 Managed profiles can select a compatible LoRA per turn using configured rules, a default, or an optional model decision. [Automatic LoRA routing](docs/lora.md) · [Live rule-based routing example](docs/media/turnq-lora.png)
 
@@ -72,7 +87,7 @@ turnq tool call --plugin examples/echo/turnq-plugin.toml echo '{"text":"Hello"}'
 
 ```sh
 cargo build --release --locked
-./target/release/turnq --version
+./target/release/turnq
 ```
 
-Build with Rust 1.85 or newer. On Windows the executable is `target\release\turnq.exe`. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)
+Build with Rust 1.85 or newer from the TurnQ checkout. The build and public tests run with the private `toolkit/` submodule uninitialized. On Windows the executable is `target\release\turnq.exe`. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)

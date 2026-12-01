@@ -22,8 +22,15 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | Command | Action |
 | --- | --- |
 | `/help` | Show session commands. |
+| `/new` | Start an empty conversation on the current profile. The model stays loaded. The terminal clears the transcript, panels and recalled prompts. |
+| `/restore` | Bring back the last failed or cancelled message with its image attachments for editing. |
+| `/save [NAME]` | Save the current conversation in this working directory. The default name is `latest`. |
+| `/resume [NAME]` | Restore a saved conversation or choose one from the current directory. |
+| `/clear` | Clear the transcript view and panels. The model retains conversation history for follow-up questions. In a pipe or dumb terminal, the command prints a separator notice. |
+| `/compact` | Compress earlier turns into a summary for the model. The transcript stays visible. |
 | `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
 | `/statusline [on\|off\|FIELD [on\|off\|toggle]]` | Choose the footer mode or configure a field. Fields are `model`, `provider`, `adapter`, `context`, and `duration`. |
+| `/statusline add TEMPLATE`, `remove TEMPLATE`, or `set TEMPLATE` | Append a custom segment, remove a matching one, or replace the line. |
 | `/model [MODEL]` | Choose a model from profiles at the current destination. |
 | `/provider [PROFILE [new]]` | Open the grouped provider picker or switch to a named profile. Add `new` to start with empty history. |
 | `/provider add local` or `/provider add cloud` | Open setup for the selected group and return to the conversation. |
@@ -41,15 +48,47 @@ Use Ctrl+C during generation to cancel the active turn and return to the prompt.
 
 Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linear interface. TurnQ also uses the linear interface with piped input or output, or when `TERM=dumb`.
 
+### Restore a failed message
+
+After a generation error or cancellation, use `/restore` to put the original message back in the composer, including images and any `/skill` invocation. Edit the text or remove an image, then press Enter when you want to send it. If the composer already contains a draft, choose which message to keep. In linear mode, `/restore` shows the failed input. Enter a replacement message or type `/send` to submit the displayed one.
+
+Each submission starts a new turn. If a tool started before the error, TurnQ tells you because another submission can repeat its actions. The recovery copy stays in memory until a successful turn, `/new`, or `/resume`. You can switch profiles, then restore and submit the recovered draft to the selected model.
+
+### Save and resume a conversation
+
+Use `/save review` before exiting TurnQ. Launch TurnQ again from the same directory and enter `/resume review`. TurnQ restores the saved profile, visible transcript and retained model context, including image data still in that context. Older visible messages survive context compaction. If you cleared the display before saving, the restored display also starts at that point.
+
+`/save` uses the name `latest`. Reusing a name updates that snapshot. Names support up to 64 ASCII letters, digits, underscores or hyphens. `/resume` restores the only snapshot or opens a picker when there are several. In the linear interface, the picker prints names for use with `/resume NAME`. A terminal asks before replacing an active conversation. When the saved remote profile points to a different destination or model, review the destination and confirm sending the saved history on the next turn. Piped input cannot confirm this transfer. When restoring the same saved remote destination from a pipe, start with `--profile NAME` for that destination.
+
+Snapshots are local JSON files, including the saved conversation content. TurnQ groups them by working directory in the user's state directory. On Linux and macOS this defaults to `~/.local/state/turnq/sessions` and follows `XDG_STATE_HOME`. On Windows TurnQ uses the local application data directory. Each saved session requires its original profile name in the active configuration.
+
+### Paste an image
+
+Copy an image, put the cursor where it belongs in the message, and press Ctrl+V in the full-screen composer. Cmd+V also works when the terminal forwards that shortcut or pastes an absolute image path. If your macOS terminal consumes Cmd+V without sending input for an image, use Ctrl+V or bind Cmd+V to send Ctrl+V (hex `16`). On Linux, native clipboard reads use `wl-paste` on Wayland or `xclip` on X11. Over SSH, the clipboard helper runs on the TurnQ host.
+
+Each paste inserts a marker such as `[Image#1]` at the cursor. To compare two screenshots, paste them where the markers appear in `Compare [Image#1] with [Image#2]`. A marker typed by hand is ordinary text. Use Backspace or Delete next to an attachment marker to remove its image. Each draft can contain four images of up to 5 MiB each. You can also paste a single absolute path to an existing PNG, JPEG, GIF, or WebP file. Image attachments go to the active model when you send the message. A text-only profile reports an error in the conversation.
+
+### Open a link or image in a reply
+
+TurnQ makes HTTP and HTTPS links and local image paths in terminal replies clickable, including Markdown links and images. Use your terminal’s open-link gesture (often Cmd+click on macOS or Ctrl+click on Linux and Windows). Relative image paths resolve from TurnQ’s working directory. Opening links requires a terminal with OSC 8 hyperlink support. The text and destination remain visible for copying.
+
 ### Context and turn time
 
 The header shows the model, provider, and context meter, for example `qwen3 · llama.cpp | |||||||||| 20%`. Each of the ten bars represents one tenth of the profile's `context_tokens`. Orange shows estimated use, rounded to the nearest bar. The remaining bars are muted. The percentage uses a UTF-8 byte-based count, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. In monochrome terminals, read the percentage for the fill level. `/status` gives the estimated token count and the configured capacity.
 
-Before a request, TurnQ reserves `max_output_tokens` for generation and can drop the oldest complete turns to fit the input budget. Configure both settings for the model and backend you use.
+Before each model request, TurnQ reserves `max_output_tokens` for generation. When history exceeds the estimated input budget, TurnQ asks the profile’s compaction plugin to compress older complete turns, keeping recent turns verbatim when space permits. The default plugin is `turnq/compact`. The bundled plugin makes local text excerpts without calling a model. After a successful turn, a notice shows the estimated history size before and after automatic compaction. If compaction removed earlier image attachments from model context, the notice lists how many. Attach the image again to ask about its pixels. The linear chat writes the notice to stderr. Use `/compact` to free space earlier. A failed compaction preserves history and displays an error. If the current prompt, instructions and tools alone exceed the budget, shorten the input or adjust the profile's context and output limits. [Compaction plugin configuration and protocol](protocol.md#conversation-compaction)
 
 A completed response shows the elapsed wall time at the right edge of its assistant heading. The time covers the turn, including any tool calls and subsequent model requests. Cancelled or failed responses have no completion time.
 
+### Configure the statusline
+
 The single footer row starts with composer keybindings. Open `/statusline` to select keybindings or the statusline and edit its fields. `/statusline on` displays the selected fields, which initially include the model and adapter. `/statusline off` restores keybindings and keeps your field choices. Enabling a field, for example with `/statusline duration on`, also displays the statusline. A field name alone toggles that field. Removing the last selected field restores keybindings.
+
+Build an ordered custom line with `/statusline set Branch {branch}`, then `/statusline add PR #{pr}`. Use `/statusline remove PR #{pr}` to remove that segment. Opening `/statusline` also lets you add and remove segments. On chat profiles with `tools = true` and a tool-capable model, ask “Add my Git branch and pull request number to my statusline”. The model can call the built-in `configure_statusline` tool. Changes take effect in the current chat and persist across restarts.
+
+Each segment is a single line of text with optional variables. Use `{model}`, `{provider}`, `{adapter}`, `{context.used}`, `{context.limit}`, `{context.percent}`, `{usage.input}`, `{usage.output}`, `{usage.total}`, `{duration}`, `{directory}`, `{branch}`, and `{pr}`. `{context.used}` estimates input tokens and `{context.percent}` expresses that estimate as a whole percentage of the profile’s `{context.limit}`. Add a literal percent sign to a template such as `Context {context.percent}%`. The usage fields use counts from the provider. `{duration}` shows the elapsed time for the last completed turn. Use `{rail.LABEL}` for a field published by the current extension rail, for example `Build {rail.Build status}`. Missing values display as `—`. Git fields refer to the current working directory. When displayed, they refresh in the background about every 30 seconds. Branch lookup uses Git. PR lookup also requires a configured GitHub CLI (`gh pr view`) and a PR for the current branch.
+
+Custom segments are saved as ordered strings, for example `segments = ["Branch {branch}", "PR #{pr}"]`. The built-in fields appear first when enabled. The `set` operation replaces them with the supplied segments. The model tool accepts `{"operation":"add","segments":["PR #{pr}"]}` and supports `set` and `remove` with the same argument shape.
 
 TurnQ saves the footer mode and fields in the top-level `[statusline]` table of the active configuration file. An older table with saved fields retains its statusline when at least one field is selected. Set `enabled = false` to start with keybindings. The header and per-response completion time remain visible in either mode.
 
@@ -69,7 +108,7 @@ For an OpenAI-compatible provider, configure `base_url` ending in the service's 
 
 The `/provider` picker groups configured profiles under **Local**, **Cloud** and, when present, **Other**. Choose **Add local provider…** or **Add cloud provider…** to open setup from the session. Exiting setup returns to your conversation. The cloud group offers Codex CLI, Claude Code, OpenAI and Claude API keys, and a custom OpenAI-compatible endpoint. See the [provider setup guide](setup.md).
 
-When switching to a new remote destination, TurnQ displays the profile and destination. Choose **New session** for empty history, **Carry** to send up to the displayed number of history messages with the next request, or **Cancel** to keep the current profile. In the linear terminal, enter `new`, `carry` or `cancel`. HTTP profiles of the same provider kind share a destination when their base URL and API-key variable match. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory for the session.
+When switching to a new remote destination, TurnQ displays the profile and destination. Choose **New session** for empty history, **Carry** to send up to the displayed number of history messages with the next request, or **Cancel** to keep the current profile. In the linear terminal, enter `new`, `carry` or `cancel`. HTTP profiles of the same provider kind share a destination when their base URL and API-key variable match. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory until you explicitly save a local snapshot with `/save`.
 
 For ChatGPT or Claude subscription authentication through the official executables, see the [Codex CLI and Claude Code provider guide](cloud-cli.md).
 
@@ -121,3 +160,7 @@ Add trusted `SKILL.md` files, skill directories or collections to a profile and 
 Trusted process extensions can register additional slash actions or transform the current prompt when explicitly enabled in the profile. See the [extension guide](extensions.md).
 
 A slash action can return a context rail or a modal. Wide terminals show the rail beside the conversation. Press Ctrl+F to focus it and Esc to return to the composer. Press Esc again from the composer to close the rail when the command palette is closed. Narrow terminals show the rail in an overlay. Esc closes it and Ctrl+F reopens it. Use the arrow keys or Page Up and Page Down to scroll a focused rail, overlay or modal. Esc closes a modal and restores the composer draft. Linear sessions print the same panel content as text.
+
+## Failed turns
+
+An interactive session prints the failure beside the conversation and stays open for the next command. In JSONL mode, a failed turn ends with a `turn.failed` record carrying a stable `code` and a short `message`. `insufficient_credits` means the provider reported exhausted credit or billing quota. Check billing or switch profiles. For `rate_limited`, wait for the quota window to reset. A provider-supplied retry delay appears when available. `endpoint_or_model`, `auth` and `provider_configuration` identify settings to check on the active profile. Unrecognized provider rejections show a generic diagnostic and the HTTP status when available.

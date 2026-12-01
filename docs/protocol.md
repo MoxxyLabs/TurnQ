@@ -50,6 +50,25 @@ A provider plugin uses the same manifest, process and JSON-RPC framing conventio
 
 An extension plugin declares `extension` in its manifest kinds and uses the same handshake. It can add custom commands and transform prompts when enabled for a profile. See the [slash action and prompt hook protocol](extensions.md).
 
+## Conversation compaction
+
+The profile plugin inventory (`turnq plugin list`) marks the built-in with `bundled: true` and a null manifest path. By default, profiles use the bundled offline extension `turnq/compact` for manual and automatic compaction. Select a replacement by setting `compaction_plugin = "plugins/my-compact/turnq-plugin.toml"` inside the profile table. Paths resolve from the configuration file. The selected extension receives earlier conversation content when the user runs `/compact` or when a request would overflow the profile budget.
+
+The host negotiates the ordinary `extension` handshake and invokes `context/compact` once. The request contains chronological excerpts of completed messages, with role and text. Tool calls contribute their names, and image blocks become text markers. For large inputs the host bounds each excerpt and retains the first and most recent messages (up to 512 total). A plugin returns a nonempty plain-text summary. Fit the summary within `max_summary_bytes`, measured as UTF-8 bytes after JSON string escaping, excluding the enclosing quotes. The host checks the size again against the actual model input budget.
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"context/compact","params":{"messages":[{"role":"user","text":"Use SQLite for the prototype."},{"role":"assistant","text":"I will use a local SQLite database."}],"max_summary_bytes":120}}
+{"jsonrpc":"2.0","id":2,"result":{"summary":"Use a local SQLite database for the prototype."}}
+```
+
+The host inserts the summary as user-level historical context, retains whole recent turns and sends the current turn intact. After a successful turn that shortened history, the host emits one `context.compacted` event immediately before `turn.completed`. The two estimates count retained conversation history immediately before and after compaction, excluding the current turn, system instructions, tool definitions and output reserve. `images_removed` counts image blocks from older turns replaced by the summary. Failed and cancelled turns keep their original history. Manual `/compact` reports its result directly in chat.
+
+```jsonl
+{"v":1,"turn_id":"t9","seq":5,"type":"context.compacted","before_estimated_tokens":6820,"after_estimated_tokens":3110,"images_removed":1}
+```
+
+The REPL reports a failed plugin invocation or invalid reply as `compaction_error`.
+
 ## Turn event format
 
 Clients consuming TurnQ's CLI JSON Lines format can validate these events separately from plugin RPC. Every event has `v`, `turn_id`, `seq` and `type`. For one turn, `seq` starts at zero and increases by one. `turn.started` opens the turn. Exactly one terminal event closes it, either `turn.completed`, `turn.cancelled` or `turn.failed`. Consumers should tolerate additional event types and optional fields.

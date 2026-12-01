@@ -768,6 +768,10 @@ pub(crate) fn update_statusline(
     ] {
         replace_value(statusline, name, value(enabled));
     }
+    if !prefs.segments.is_empty() || statusline.contains_key("segments") {
+        let segments: toml_edit::Array = prefs.segments.iter().map(String::as_str).collect();
+        replace_value(statusline, "segments", value(segments));
+    }
     let content = document.to_string();
     Config::from_toml(path.to_path_buf(), &content)?;
     write_config(path, Some(&original), &content).map_err(|error| error.message)?;
@@ -785,7 +789,7 @@ fn read_target(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-struct CleanupPath(PathBuf);
+pub(crate) struct CleanupPath(PathBuf);
 
 impl Drop for CleanupPath {
     fn drop(&mut self) {
@@ -793,7 +797,7 @@ impl Drop for CleanupPath {
     }
 }
 
-fn exclusive_file(path: PathBuf) -> io::Result<(File, CleanupPath)> {
+pub(crate) fn exclusive_file(path: PathBuf) -> io::Result<(File, CleanupPath)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

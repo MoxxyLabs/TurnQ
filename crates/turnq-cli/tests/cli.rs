@@ -234,8 +234,13 @@ fn the_model_can_read_a_skill_without_retaining_its_instructions() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, "Héllo\nHéllo\n".as_bytes());
     let requests = server.join().unwrap();
-    let function = &requests[0]["tools"][0]["function"];
-    assert_eq!(function["name"], "load_skill");
+    let function = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .find(|function| function["name"] == "load_skill")
+        .unwrap();
     assert_eq!(
         function["parameters"]["properties"]["name"]["enum"],
         json!(["release-notes"])
@@ -454,6 +459,35 @@ fn remote_stdin_requires_explicit_profile_when_default_selects_cloud() {
 }
 
 #[test]
+fn clear_keeps_model_history_and_new_starts_fresh_on_the_same_profile() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 3]);
+    let config = ConfigFile::new(&local_config(&url));
+    let output = run(
+        &config.path(),
+        &[],
+        Some("remember this\n/clear\nfollow up\n/new\nfresh question\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let console = String::from_utf8_lossy(&output.stderr);
+    assert!(console.contains("Conversation context kept"), "{console}");
+    assert!(console.contains("New conversation started"), "{console}");
+    assert!(!console.contains('\x1b'), "plain pipes must stay plain");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1]["messages"],
+        json!([
+            {"role":"user","content":"remember this"},
+            {"role":"assistant","content":"Héllo"},
+            {"role":"user","content":"follow up"},
+        ]),
+    );
+    assert_eq!(
+        requests[2]["messages"],
+        json!([{"role":"user","content":"fresh question"}])
+    );
+}
+
+#[test]
 fn piped_session_preserves_local_history_and_starts_remote_fresh() {
     let (local_url, local_server) = mocked_endpoint("200 OK", vec![STREAM, STREAM]);
     let (cloud_url, cloud_server) = mocked_endpoint("200 OK", vec![STREAM]);
@@ -484,6 +518,53 @@ fn piped_session_preserves_local_history_and_starts_remote_fresh() {
     assert_eq!(
         remote[0]["messages"],
         json!([{"role":"user","content":"new remote prompt"}])
+    );
+}
+
+#[test]
+fn restore_after_tool_failure_allows_edit_without_replaying_tools() {
+    let (url, server) = mocked_endpoint(
+        "200 OK",
+        vec![LOAD_SKILL_STREAM, "data: invalid\n\n", STREAM],
+    );
+    let config = skill_config(&url, &["skills"], true);
+    let output = run(
+        &config.path(),
+        &[],
+        Some("original task\n/restore\nrevised task\n/restore\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let ui = String::from_utf8_lossy(&output.stderr);
+    assert!(ui.contains("A tool already started"), "{ui}");
+    assert!(ui.contains("Restored message:\noriginal task"), "{ui}");
+    assert!(ui.contains("There is no failed message to restore"), "{ui}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    assert_eq!(
+        requests[2]["messages"],
+        json!([{"role":"user","content":"revised task"}])
+    );
+}
+
+#[test]
+fn switching_to_new_remote_preserves_a_failed_draft_until_explicit_send() {
+    let (local_url, local_server) = mocked_endpoint("429 Too Many Requests", vec!["{}"]);
+    let (remote_url, remote_server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = ConfigFile::new(&format!(
+        "{}\n[profiles.remote]\nprovider='openai-compatible'\nbase_url='{remote_url}'\nmodel='remote'\n",
+        local_config(&local_url)
+    ));
+    let output = run(
+        &config.path(),
+        &[],
+        Some("saved draft\n/provider remote new\n/restore\n/send\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Restored message:\nsaved draft"));
+    assert_eq!(local_server.join().unwrap().len(), 1);
+    assert_eq!(
+        remote_server.join().unwrap()[0]["messages"],
+        json!([{"role":"user","content":"saved draft"}])
     );
 }
 
@@ -532,4 +613,118 @@ fn ctrl_c_cancels_the_active_stream() {
         &transcript,
         &["turn.started", "text.delta", "turn.cancelled"],
     );
+}
+
+#[test]
+fn compact_plugin_runs_manually_and_before_an_overflowing_request() {
+    for manual in [true, false] {
+        let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 2]);
+        let config = ConfigFile::new(&format!(
+            "{}context_tokens = 430\nmax_output_tokens = 50\n",
+            local_config(&url)
+        ));
+        let first = format!("SQLite is required. {}", "A".repeat(165));
+        let next = format!("Continue the work. {}", "B".repeat(95));
+        let command = if manual { "/compact\n" } else { "" };
+        let output = run(
+            &config.path(),
+            &[],
+            Some(&format!("{first}\n{command}{next}\n/exit\n")),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let label = if manual {
+            "Compacted"
+        } else {
+            "Automatically compacted"
+        };
+        assert!(
+            stderr.contains(&format!("{label} conversation history from")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("from model context"), "{stderr}");
+        assert_eq!(output.stdout, "Héllo\nHéllo\n".as_bytes());
+        let requests = server.join().unwrap();
+        let messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        let summary = messages[0]["content"].as_str().unwrap();
+        assert!(summary.starts_with("Earlier conversation:"), "{summary}");
+        assert!(summary.contains("SQLite"), "{summary}");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["content"], next);
+        let estimate: usize = messages
+            .iter()
+            .map(|message| message.to_string().len() + 8)
+            .sum();
+        assert!(estimate + 8 + 50 <= 430);
+    }
+}
+
+#[test]
+fn replacement_compaction_plugin_preserves_history_on_failure_and_can_retry() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 3]);
+    let config = ConfigFile::new(&format!(
+        "{}compaction_plugin = 'compactor.toml'\n",
+        local_config(&url)
+    ));
+    fs::write(
+        config.root.join("compactor.toml"),
+        include_str!("fixtures/compactor/compactor.toml"),
+    )
+    .unwrap();
+    let script = config.root.join("compact.py");
+    fs::write(&script, include_str!("fixtures/compactor/compact.py")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = run(
+        &config.path(),
+        &[],
+        Some("keep my goal and project requirements intact during this conversation\n/compact\nfollow up\n/compact\ncheck again\n/exit\n"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("compaction_error"), "{stderr}");
+    assert!(stderr.contains("empty or invalid summary"), "{stderr}");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1]["messages"][0]["content"],
+        "keep my goal and project requirements intact during this conversation"
+    );
+    assert_eq!(requests[1]["messages"][1]["content"], "Héllo");
+    assert_eq!(
+        requests[2]["messages"][0]["content"],
+        "Earlier conversation:\nKeep goal"
+    );
+}
+
+#[test]
+fn an_agent_can_append_a_persistent_statusline_segment_from_chat() {
+    const EDIT_LINE: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"status1","type":"function","function":{"name":"configure_statusline","arguments":"{\"operation\":\"add\",\"segments\":[\"Branch {branch}\",\"PR #{pr}\"]}"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![EDIT_LINE, STREAM]);
+    let config = ConfigFile::new(&format!("{}tools = true\n", local_config(&url)));
+    let output = run(
+        &config.path(),
+        &[],
+        Some("Show my branch and PR in the footer\n/statusline\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.join().unwrap();
+    assert!(requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "configure_statusline"));
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "status1");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("PR #{pr}"));
+    let saved: toml::Value = fs::read_to_string(config.path()).unwrap().parse().unwrap();
+    assert_eq!(
+        saved["statusline"]["segments"][0].as_str(),
+        Some("Branch {branch}")
+    );
+    assert_eq!(saved["statusline"]["enabled"].as_bool(), Some(true));
 }

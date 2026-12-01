@@ -15,9 +15,6 @@ const MAX_FIELDS: usize = 24;
 const MAX_SECTIONS: usize = 12;
 const MAX_LABEL: usize = 160;
 const MAX_FIELD_VALUE: usize = 4 << 10;
-const BUILT_INS: &[&str] = &[
-    "help", "status", "model", "provider", "adapter", "tools", "mcp", "skills", "skill", "exit",
-];
 
 #[derive(Default)]
 pub(crate) struct Actions(BTreeMap<String, Action>);
@@ -58,10 +55,55 @@ pub(crate) struct Presentation {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WireField")]
 pub(crate) struct Field {
     pub label: String,
     pub value: String,
+    source: Option<Source>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WireField {
+    Literal { label: String, value: String },
+    Bound { label: String, source: Source },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Model,
+    Provider,
+    Adapter,
+    #[serde(rename = "context.used")]
+    ContextUsed,
+    #[serde(rename = "context.limit")]
+    ContextLimit,
+    #[serde(rename = "context.percent")]
+    ContextPercent,
+    #[serde(rename = "usage.input")]
+    UsageInput,
+    #[serde(rename = "usage.output")]
+    UsageOutput,
+    #[serde(rename = "usage.total")]
+    UsageTotal,
+}
+
+impl From<WireField> for Field {
+    fn from(field: WireField) -> Self {
+        match field {
+            WireField::Literal { label, value } => Self {
+                label,
+                value,
+                source: None,
+            },
+            WireField::Bound { label, source } => Self {
+                label,
+                value: String::new(),
+                source: Some(source),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -178,7 +220,8 @@ impl Presentation {
             || result.sections.len() > MAX_SECTIONS
             || result.text.as_deref().is_some_and(|text| !valid_body(text))
             || result.fields.iter().any(|field| {
-                !single_line(&field.label, MAX_LABEL) || !single_line(&field.value, MAX_FIELD_VALUE)
+                !single_line(&field.label, MAX_LABEL)
+                    || (field.source.is_none() && !single_line(&field.value, MAX_FIELD_VALUE))
             })
             || result.sections.iter().any(|section| {
                 !single_line(&section.title, MAX_LABEL)
@@ -195,6 +238,25 @@ impl Presentation {
             return Err(INVALID);
         }
         Ok(result)
+    }
+
+    pub(crate) fn refresh(&mut self, header: &crate::terminal::Header) {
+        for field in &mut self.fields {
+            let Some(source) = field.source else { continue };
+            let context = &header.context;
+            let tokens = |n: Option<u64>| n.map_or_else(|| "Unavailable".into(), |n| n.to_string());
+            field.value = match source {
+                Source::UsageInput => tokens(header.usage.input),
+                Source::UsageOutput => tokens(header.usage.output),
+                Source::UsageTotal => tokens(header.usage.total),
+                Source::Model => header.model.clone(),
+                Source::Provider => header.provider.clone(),
+                Source::Adapter => header.adapter.clone(),
+                Source::ContextUsed => context.used.to_string(),
+                Source::ContextLimit => context.limit.to_string(),
+                Source::ContextPercent => format!("{}%", context.percent()),
+            };
+        }
     }
 
     pub(crate) fn plain_text(&self) -> String {
@@ -245,7 +307,7 @@ pub(crate) fn actions(profile: &Profile, cancel: Option<&AtomicBool>) -> Result<
                     plugin.id()
                 ));
             }
-            if BUILT_INS.contains(&descriptor.name.as_str())
+            if crate::repl::is_builtin_command(&descriptor.name)
                 || actions.0.contains_key(&descriptor.name)
             {
                 return Err(format!(
@@ -371,6 +433,42 @@ mod tests {
                 "Résumé\nProject summary\nState: Ready\nNext steps\nReview\nPublish"
             );
         }
+    }
+
+    #[test]
+    fn bound_fields_refresh_in_place_and_reject_unknown_or_ambiguous_sources() {
+        let panel = |fields: Value| json!({"placement":"rail","title":"Usage","fields": fields});
+        let mut result = Presentation::parse(panel(json!([
+            {"label":"Context","source":"context.percent"}, {"label":"State","value":"Ready"},
+            {"label":"Total","source":"usage.total"}
+        ])))
+        .unwrap();
+        let mut header = crate::terminal::Header {
+            identity: "Demo".into(),
+            model: "test".into(),
+            provider: "demo".into(),
+            adapter: "off".into(),
+            usage: Default::default(),
+            context: crate::session::ContextUsage {
+                used: 5,
+                limit: 20,
+                is_estimate: true,
+            },
+        };
+        result.refresh(&header);
+        assert!(result.plain_text().contains("Context: 25%"));
+        assert!(result.plain_text().contains("Total: Unavailable"));
+        header.context.used = 10;
+        header.usage.total = Some(42);
+        result.refresh(&header);
+        assert!(result
+            .plain_text()
+            .contains("Context: 50%\nState: Ready\nTotal: 42"));
+        assert!(Presentation::parse(panel(json!([{"label":"X","source":"env.secret"}]))).is_err());
+        assert!(
+            Presentation::parse(panel(json!([{"label":"X","source":"model","value":"x"}])))
+                .is_err()
+        );
     }
 
     #[test]
