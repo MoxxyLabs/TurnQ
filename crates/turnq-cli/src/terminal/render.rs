@@ -15,7 +15,10 @@ use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+mod session_picker;
+pub(crate) use session_picker::matches_session_name;
 mod setup_view;
+mod tasklist;
 pub(crate) use setup_view::SetupView;
 
 const MAX_FRAME_WIDTH: usize = 108;
@@ -257,9 +260,16 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     };
     let layout = Layout::new(rows, visible_draft, overlay_height);
 
-    let title = "TurnQ";
+    let title = if chat.mode != crate::session::WorkMode::Build
+        || !chat.tasklist.is_empty()
+        || chat.tasklist.summary.is_some()
+    {
+        format!("TurnQ · {}", chat.mode.label())
+    } else {
+        "TurnQ".to_owned()
+    };
     let header_row = usize::from(rows >= 12);
-    frame.write(0, header_row, title, Tone::Accent, true, glyphs)?;
+    frame.write(0, header_row, &title, Tone::Accent, true, glyphs)?;
     let phase = match chat.phase {
         Phase::Ready => "",
         Phase::Working => "Working",
@@ -273,14 +283,14 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     } else {
         format!("{} · {phase}{}", chat.header.identity, glyphs.ellipsis)
     };
-    let room = frame.width.saturating_sub(width(title) + 2);
+    let room = frame.width.saturating_sub(width(&title) + 2);
     let state = if width(&status) <= room || phase.is_empty() {
         clip(&status, room, glyphs)
     } else {
         clip(phase, room, glyphs)
     };
     let state_width = width(&state);
-    if state_width + width(title) + 2 <= frame.width {
+    if state_width + width(&title) + 2 <= frame.width {
         frame.write(
             frame.width - state_width,
             header_row,
@@ -570,11 +580,18 @@ fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Re
         );
     }
     let content_width = transcript_width(chat);
+    let transcript_end = tasklist::draw(frame, chat, start, end, content_width)?;
     if chat.messages.is_empty() {
-        welcome(frame, content_width, start, end - start, &chat.glyphs)?;
+        welcome(
+            frame,
+            content_width,
+            start,
+            transcript_end - start,
+            &chat.glyphs,
+        )?;
     } else {
         let content = chat.transcript(content_width);
-        let height = end - start;
+        let height = transcript_end - start;
         let bottom = content
             .len()
             .saturating_sub(chat.scroll.min(content.len().saturating_sub(height)));

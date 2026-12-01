@@ -1,6 +1,7 @@
 """Exercise the Linux first-run terminal flow using a built TurnQ binary."""
 
 import base64
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -29,8 +30,9 @@ TIMEOUT = 8
 
 
 class Terminal:
-    def __init__(self, binary, root, *, cols=104, rows=30, color=False, plain=False):
+    def __init__(self, binary, root, *, args=(), cols=104, rows=30, color=False, plain=False):
         self.binary = str(binary)
+        self.args = args
         self.root = root
         self.size = (rows, cols)
         self.plain = plain
@@ -55,7 +57,7 @@ class Terminal:
             if self.color:
                 env.pop("NO_COLOR")
             self.process = subprocess.Popen(
-                [self.binary],
+                [self.binary, *self.args],
                 stdin=self.slave,
                 stdout=self.slave,
                 stderr=self.slave,
@@ -212,13 +214,32 @@ class TerminalTests(unittest.TestCase):
     def test_inline_image_paste_delete_and_text_only_error(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
         binary = Path(shutil.which(requested)).resolve()
-        with tempfile.TemporaryDirectory(prefix="turnq-images-") as temporary:
+        requests = []
+
+        class Capture(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"Image received"},'
+                                 b'"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        with tempfile.TemporaryDirectory(prefix="turnq-images-") as temporary, HTTPServer(
+            ("127.0.0.1", 0), Capture
+        ) as server:
+            server.timeout = TIMEOUT
             root = Path(temporary)
             config = root / "config/turnq/config.toml"
             config.parent.mkdir(parents=True)
             config.write_text(
                 'schema = 1\ndefault_profile = "demo"\n'
                 '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+                '[profiles.vision]\nprovider = "local-openai-compatible"\nmodel = "image-fixture"\n'
+                f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
             )
             image = root / "pixel.png"
             image.write_bytes(base64.b64decode(
@@ -241,19 +262,203 @@ class TerminalTests(unittest.TestCase):
                     terminal.send(b"\x1b[200~" + os.fsencode(image) + b"\x1b[201~")
                     terminal.expect("[Image#1]", "Enter send")
                     terminal.send(b"\r")
-                    terminal.expect("Use /restore", "Enter send")
-                    # Restoring retains image bytes after the source disappears.
+                    terminal.expect("does not support image input", "Message TurnQ", "Enter send")
+                    encoded = base64.b64encode(image.read_bytes()).decode()
                     image.unlink()
-                    terminal.send(b"/restore\r")
-                    terminal.expect("Message restored.", "[Image#1]", "Enter send")
+                    terminal.send(b"/provider vision new\r")
+                    terminal.expect("image-fixture", "Message TurnQ", "Enter send")
+                    terminal.send(b"\x1b[A")
+                    terminal.expect("[Image#1]Enter send")
+                    self.assertFalse(select.select([server], [], [], 0)[0],
+                                     "Recalling a failed draft sent a model request")
+                    request = threading.Thread(target=server.handle_request, daemon=True)
+                    request.start()
+                    terminal.send(b" describe it\r")
+                    terminal.expect("Image received", "Enter send")
+                    request.join(timeout=TIMEOUT)
+                    self.assertEqual(len(requests), 1)
+                    messages = requests[0]["messages"]
+                    self.assertNotIn("Look here", json.dumps(messages))
+                    expected_parts = [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
+                        {"type": "text", "text": " describe it"},
+                    ]
+                    self.assertEqual(
+                        [msg for msg in messages if msg["role"] != "system"],
+                        [{"role": "user", "content": expected_parts}],
+                    )
+                    terminal.send(b"/exit\r")
+                    self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_model_question_and_masked_secret_only_return_an_opaque_reference(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        secret = b"SYNTHETIC_pty_vault_9031"
+        incoming = []
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                incoming.append(request)
+                last = request["messages"][-1]
+                content = last["content"]
+                if content == "Ask and store":
+                    operation = ("question", "ask_user", {"question": "Which milestone?"})
+                elif last.get("tool_call_id") == "question" or content == "Headless probe":
+                    operation = ("credential", "request_secret", {
+                        "name": "TURNQ_QA_KEY", "reason": "Authorize the fixture"})
+                elif content == "Decline another credential":
+                    operation = ("decline", "request_secret", {
+                        "name": "TURNQ_DECLINED_KEY", "reason": "Test refusal"})
+                else:
+                    operation = None
+                if operation:
+                    call_id, name, args = operation
+                    delta = {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                             "function": {"name": name, "arguments": json.dumps(args)}}]}
+                    finish = "tool_calls"
+                else:
+                    delta = {"content": "Credential declined" if last.get("tool_call_id") == "decline"
+                             else "Receipt recorded"}
+                    finish = "stop"
+                chunk = json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]})
+                body = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory(prefix="turnq-secure-prompt-") as directory, HTTPServer(
+            ("127.0.0.1", 0), Model
+        ) as server:
+            root = Path(directory)
+            state = root / "state"
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema=1\ndefault_profile="qa"\n[profiles.qa]\n'
+                'provider="local-openai-compatible"\nmodel="fixture"\ntools=true\nvault=true\n'
+                f'base_url="http://127.0.0.1:{server.server_port}/v1"\n',
+                encoding="utf-8",
+            )
+            captured = bytearray()
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with patch.dict(os.environ, XDG_STATE_HOME=str(state)):
+                    with Terminal(binary, root) as terminal:
+                        def see(*markers):
+                            frame = terminal.expect(*markers)
+                            captured.extend(frame)
+                            return frame
+
+                        see("Message TurnQ")
+                        terminal.send(b"Ask and store\r")
+                        see("Which milestone?", "Enter submit")
+                        terminal.send(b"Milestone Alpha\r")
+                        see("TURNQ_QA_KEY", "Authorize the fixture", "Enter submit")
+                        terminal.send(b"\x1b[200~" + secret + b"\x1b[201~")
+                        see("********", "Enter submit")
+                        terminal.send(b"\r")
+                        see("Receipt recorded", "Enter send")
+                        self.assertEqual(len(incoming), 3)
+                        answer = json.loads(incoming[1]["messages"][-1]["content"])
+                        self.assertEqual(answer, {"answer": "Milestone Alpha"})
+                        receipt = json.loads(incoming[2]["messages"][-1]["content"])
+                        self.assertRegex(receipt["reference"], r"^vault://[0-9a-f]{32}$")
+                        terminal.send(b"Decline another credential\r")
+                        see("TURNQ_DECLINED_KEY", "Enter submit")
+                        terminal.send(b"\x1b[200~" + secret + b"\x1b[201~")
+                        see("********", "Enter submit")
+                        terminal.send(b"\x1b")
+                        see("Credential declined", "Enter send")
+                        decline = json.loads(incoming[-1]["messages"][-1]["content"])
+                        self.assertEqual(decline.get("status"), "declined")
+                        self.assertNotIn("reference", decline)
+                        terminal.send(b"/save receipt\r")
+                        see("Saved receipt", "Enter send")
+                        terminal.send(b"/clear\r")
+                        see("Conversation context kept.", "Enter send")
+                        terminal.send(b"/vault list\r")
+                        frame = see("TURNQ_QA_KEY", "Enter send")
+                        self.assertNotIn(b"TURNQ_DECLINED_KEY", frame.rsplit(b"\x1b[2J", 1)[-1])
+                        terminal.send(b"/exit\r")
+                        self.assertEqual(terminal.wait_for_exit(), 0)
+                    snapshots = list(state.rglob("receipt.json"))
+                    self.assertEqual(len(snapshots), 1)
+                    self.assertNotIn(secret, snapshots[0].read_bytes())
+                    piped = subprocess.run(
+                        [binary, "--config", config, "--profile", "qa", "run", "--jsonl", "Headless probe"],
+                        input=secret + b"\n", capture_output=True, timeout=TIMEOUT, cwd=root,
+                    )
+                    events = [json.loads(line) for line in piped.stdout.splitlines()]
+                    self.assertEqual(events[-1]["type"], "turn.failed")
+                    self.assertEqual(events[-1]["code"], "tool_unavailable")
+                    self.assertNotIn(secret, piped.stdout + piped.stderr)
+            finally:
+                server.shutdown()
+                worker.join(timeout=TIMEOUT)
+            self.assertNotIn(secret, captured)
+            self.assertNotIn(secret.decode(), json.dumps(incoming))
+
+    def test_search_saved_sessions_from_chat_and_startup(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-session-search-") as directory:
+            root = Path(directory)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n',
+                encoding="utf-8",
+            )
+            state = root / "state"
+            with patch.dict(os.environ, XDG_STATE_HOME=str(state)):
+                seeded = subprocess.run(
+                    [binary, "--config", config, "--profile", "demo"], cwd=root,
+                    input="Amber history marker\n/save amber-review\n/new\n"
+                          "Zircon history marker\n/save zircon-draft\n/exit\n",
+                    text=True, capture_output=True, timeout=TIMEOUT, check=True,
+                )
+                for name, minute in [("amber-review", 10), ("zircon-draft", 45)]:
+                    self.assertIn(f"Saved {name}", seeded.stderr)
+                    snapshot, = state.rglob(f"{name}.json")
+                    saved = datetime(2024, 3, 5, 15, minute, tzinfo=timezone.utc).timestamp()
+                    os.utime(snapshot, (saved, saved))
+
+                with Terminal(binary, root) as terminal:
+                    terminal.expect("Message TurnQ")
+                    terminal.send(b"Current thread marker\r")
+                    terminal.expect("You wrote: Current thread marker", "Enter send")
+                    terminal.send(b"unfinished draft")
+                    terminal.expect("unfinished draft", "Enter send")
+                    terminal.send(b"\x10resume\r")  # Ctrl+P keeps the composer draft.
+                    terminal.expect("Resume session", "Search", "Saved (UTC)",
+                                    "zircon-draft", "2024-03-05 15:45",
+                                    "amber-review", "2024-03-05 15:10")
+                    terminal.send(b"missing")
+                    terminal.expect("missing", "No matching sessions")
+                    terminal.send(b"\x1b")
+                    terminal.expect("You wrote: Current thread marker", "unfinished draft", "Enter send")
+                    terminal.send(b"\x03/exit\r")
+                    self.assertEqual(terminal.wait_for_exit(), 0)
+
+                with Terminal(binary, root, args=("resume",)) as terminal:
+                    terminal.expect("Resume session", "zircon-draft", "amber-review")
+                    terminal.send(b"\x1b[200~REVIEW\x1b[201~")
+                    frame = terminal.expect("1 / 2", "Search  REVIEW", "amber-review",
+                                            "2024-03-05 15:10", "Enter resume")
+                    self.assertNotIn(b"zircon-draft", frame.rsplit(b"\x1b[2J", 1)[-1])
                     terminal.send(b"\r")
-                    terminal.expect("does not support image input", "Enter send")
-                    terminal.send(b"/restore\r")
-                    terminal.expect("Message restored.", "[Image#1]", "Enter send")
-                    terminal.send(b"\x7frevised question\r")
-                    terminal.expect("You wrote: revised question", "Enter send")
-                    terminal.send(b"/restore\r")
-                    terminal.expect("There is no failed message to restore.", "Enter send")
+                    terminal.expect("You wrote: Amber history marker", "Resumed amber-review", "Enter send")
+                    terminal.send(b"Continue the saved thread\r")
+                    terminal.expect("You wrote: Continue the saved thread",
+                                    "You’ve sent 2 prompts in this session.", "Enter send")
                     terminal.send(b"/exit\r")
                     self.assertEqual(terminal.wait_for_exit(), 0)
 
@@ -346,13 +551,15 @@ class TerminalTests(unittest.TestCase):
                 thread.join(timeout=TIMEOUT)
 
             self.assertEqual(len(requests), 4)
-            self.assertEqual(requests[0][1][0]["content"], [
+            # Interactive transport instructions are specific to the first turn.
+            saved_user, = [msg for msg in requests[0][1] if msg["role"] != "system"]
+            self.assertEqual(saved_user["content"], [
                 {"type": "text", "text": "Before "},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
                 {"type": "text", "text": " after"},
             ])
             self.assertEqual(requests[1][1], [
-                requests[0][1][0], {"role": "assistant", "content": "Fixture reply"},
+                saved_user, {"role": "assistant", "content": "Fixture reply"},
                 {"role": "user", "content": "same project"},
             ])
             self.assertEqual(requests[2][1], [{"role": "user", "content": "another project"}])
@@ -450,6 +657,38 @@ class TerminalTests(unittest.TestCase):
                 mono = terminal.expect("offline-demo · demo | |||||||||| 0%", "Message TurnQ")
                 self.assertNotIn(b"\x1b[38;2;", mono)
                 self.assertNotIn(b"\x1b[48;2;", mono)
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_adding_profile_without_policy_keeps_managed_conversation(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-managed-add-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                "schema=1\ndefault_profile='main'\n[profiles.main]\n"
+                "provider='demo'\nmodel='original-model'\nmanaged_policy='policy.toml'\n"
+            )
+            (config.parent / "policy.toml").write_text("schema=1\ntools=[]\n")
+            with Terminal(binary, root) as terminal:
+                terminal.expect("Message TurnQ")
+                terminal.send(b"/managed\r")
+                terminal.expect("Mode: Managed", "Enter send")
+                terminal.send(b"Keep this conversation\r")
+                terminal.expect("You wrote: Keep this conversation", "Enter send")
+                terminal.send(b"/provider add local\r")
+                terminal.expect("Local connections", "Offline demo")
+                terminal.send(b"\x1b[B\x1b[B\r")
+                terminal.expect("Review setup")
+                terminal.send(b"\r")
+                terminal.expect('Cannot switch to profile "demo"', "Enter send")
+                self.assertIn("demo", tomllib.loads(config.read_text())["profiles"])
+                terminal.send(b"/mode\r")
+                terminal.expect("Mode: Managed", "Enter send")
+                terminal.send(b"Continue in the original profile\r")
+                terminal.expect("You’ve sent 2 prompts in this session.", "Enter send")
                 terminal.send(b"/exit\r")
                 self.assertEqual(terminal.wait_for_exit(), 0)
 

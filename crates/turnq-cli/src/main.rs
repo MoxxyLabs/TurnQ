@@ -1,8 +1,12 @@
+mod agent_jobs;
+mod agent_plugin;
 mod compaction;
 mod config;
 mod events;
 mod extensions;
 mod images;
+mod interaction;
+mod managed_policy;
 mod mcp;
 mod plugins;
 mod provider;
@@ -14,12 +18,16 @@ mod setup;
 mod skills;
 mod snapshots;
 mod statusline;
+mod tasklist;
 mod terminal;
+mod vault;
+mod vault_plugin;
+mod work_mode;
 
 use config::{AdapterSelection, Config};
 use events::{terminal_text, OutputMode, TurnOutput};
 use serde_json::Value;
-use session::{Selection, Session};
+use session::{Selection, Session, WorkMode};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -34,6 +42,7 @@ const HELP: &str = "\
 TurnQ | Terminal for local and cloud language models
 
 Usage: turnq [--config FILE] [--profile NAME]
+       turnq resume [NAME] [--config FILE] [--profile NAME]
        turnq setup [--config FILE] [--profile NAME]
        turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] [--skill NAME] PROMPT
        turnq skills list [--config FILE] [--profile NAME]
@@ -43,6 +52,7 @@ Usage: turnq [--config FILE] [--profile NAME]
 
 Start an interactive session with turnq. First use opens setup in a terminal.
 Choose a local connection, cloud CLI, or API. Use turnq setup to add a profile.
+Use turnq resume to search saved sessions in the current directory.
 Use /help during a session.
 Use - as PROMPT to read UTF-8 from stdin. Use -- before a prompt beginning with -.
 Use --profile NAME explicitly when sending stdin to a remote profile.
@@ -50,6 +60,7 @@ Use --profile NAME explicitly when sending stdin to a remote profile.
 Options
   --config FILE  Configuration path (or TURNQ_CONFIG)
   --profile NAME Select a profile (or TURNQ_PROFILE or default_profile)
+  --mode MODE    Start a chat or run in build, plan or managed mode
   --jsonl        Write one versioned event per line to stdout
   --adapter NAME Select a registered LoRA adapter for a single turn
   --scale N      Set the adapter scale to a number from 0 to 2 (default 1)
@@ -59,6 +70,7 @@ Options
 
 #[derive(Default)]
 struct Args {
+    mode: Option<WorkMode>,
     config: Option<PathBuf>,
     profile: Option<String>,
     jsonl: bool,
@@ -116,10 +128,14 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["-h" | "--help"] | ["setup" | "run" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
+        ["-h" | "--help"]
+        | ["setup" | "run" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
+        ["--stdio-tasklist"] => return tasklist::stdio().map_err(CliError::runtime),
+        ["--stdio-vault"] => return vault_plugin::stdio().map_err(CliError::runtime),
+        ["--stdio-subagents"] => return agent_plugin::stdio().map_err(CliError::runtime),
         ["--stdio-compactor"] => return compaction::serve().map_err(CliError::runtime),
         ["-V" | "--version"] => {
             println!("turnq {}", env!("CARGO_PKG_VERSION"));
@@ -128,6 +144,16 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         _ => {}
     }
     let args = parse_args(raw_args)?;
+    if args.mode.is_some()
+        && !matches!(
+            args.positionals.first().map(String::as_str),
+            None | Some("run")
+        )
+    {
+        return Err(CliError::usage(
+            "--mode is available when starting a chat or a run. Resume uses the saved mode.",
+        ));
+    }
     let run = args
         .positionals
         .first()
@@ -152,9 +178,20 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     }
     match args.positionals.as_slice() {
         [] => interactive(args),
+        [command, rest @ ..] if command == "resume" => {
+            if rest.len() > 1 {
+                return Err(CliError::usage("Use turnq resume [NAME]."));
+            }
+            let config = Config::load(args.config).map_err(CliError::usage)?;
+            repl::run(
+                config,
+                args.profile.as_deref(),
+                repl::Start::Resume(rest.first().map(String::as_str)),
+            )
+        }
         [command] if command == "setup" => {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            setup_and_chat(path, args.profile.as_deref())
+            setup_and_chat(path, args.profile.as_deref(), args.mode.unwrap_or_default())
         }
         [command, ..] if command == "run" => run_once(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
@@ -167,15 +204,19 @@ fn interactive(args: Args) -> Result<(), CliError> {
     if setup::has_terminal()
         && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        return setup_and_chat(path, args.profile.as_deref());
+        return setup_and_chat(path, args.profile.as_deref(), args.mode.unwrap_or_default());
     }
     let config = Config::load(Some(path)).map_err(CliError::usage)?;
-    repl::run(config, args.profile.as_deref())
+    repl::run(
+        config,
+        args.profile.as_deref(),
+        repl::Start::Chat(args.mode.unwrap_or_default()),
+    )
 }
 
-fn setup_and_chat(path: PathBuf, profile: Option<&str>) -> Result<(), CliError> {
+fn setup_and_chat(path: PathBuf, profile: Option<&str>, mode: WorkMode) -> Result<(), CliError> {
     if let Some((config, name)) = setup::run(path, profile)? {
-        repl::run(config, Some(&name))?;
+        repl::run(config, Some(&name), repl::Start::Chat(mode))?;
     }
     Ok(())
 }
@@ -208,6 +249,11 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
             let missing = |option: &str| CliError::usage(format!("{option} requires a value."));
             let mut value = |option: &str| raw.next().ok_or_else(|| missing(option));
             match arg.to_str() {
+                Some("--mode") if args.mode.is_none() => {
+                    let mode = utf8(value("--mode")?, "Mode")?;
+                    args.mode = Some(WorkMode::parse(&mode).map_err(CliError::usage)?);
+                    continue;
+                }
                 Some("--config") if args.config.is_none() => {
                     args.config = Some(value("--config")?.into());
                     continue;
@@ -266,8 +312,8 @@ fn plugin_command(args: Args) -> Result<(), CliError> {
     };
     let result = match args.positionals.as_slice() {
         [command, action] if command == "plugin" && action == "list" => {
-            let (paths, bundled_compactor) = match args.plugin {
-                Some(path) => (vec![path], false),
+            let (paths, bundled) = match args.plugin {
+                Some(path) => (vec![path], plugins::Bundled::default()),
                 None => {
                     let config = Config::load(args.config).map_err(CliError::usage)?;
                     let selected = config
@@ -276,11 +322,16 @@ fn plugin_command(args: Args) -> Result<(), CliError> {
                     let profile = &config.profiles[selected];
                     (
                         profile.plugin_manifests(),
-                        profile.compaction_plugin.is_none(),
+                        plugins::Bundled {
+                            compactor: profile.compaction_plugin.is_none(),
+                            subagents: profile.subagents && profile.subagent_plugin.is_none(),
+                            tasklist: profile.tasklist_plugin.is_none(),
+                            vault: profile.vault && profile.vault_plugin.is_none(),
+                        },
                     )
                 }
             };
-            plugins::list_manifests(&paths, bundled_compactor)
+            plugins::list_manifests(&paths, bundled)
         }
         [command, action] if command == "tool" && action == "list" => {
             plugins::list_tools(required()?)
@@ -323,7 +374,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
     if args.scale.is_some() && args.adapter.is_none() {
         return Err(CliError::usage("--scale requires --adapter NAME."));
     }
-    let config = Config::load(args.config).map_err(CliError::usage)?;
+    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
     let name = config
         .initial_profile(args.profile.as_deref())
         .map_err(CliError::usage)?;
@@ -348,6 +399,10 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
+    session.agent_config = Some(Arc::clone(&config));
+    session
+        .enter_mode(args.mode.unwrap_or_default(), selection.profile)
+        .map_err(CliError::usage)?;
     if let Some(adapter) = args.adapter {
         if adapter == "off" {
             if args.scale.is_some_and(|scale| scale != 0.0) {

@@ -1394,6 +1394,7 @@ dependencies = [
  "toml_edit",
  "unicode-segmentation",
  "unicode-width",
+ "zeroize",
 ]
 
 [[package]]

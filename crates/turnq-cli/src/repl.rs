@@ -1,9 +1,11 @@
+mod agents;
 mod checkpoints;
+mod controls;
 use crate::config::{Config, ConnectionGroup, Profile, ProviderKind, StatuslineConfig};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
 use crate::extensions::{self, Actions, Presentation};
 use crate::provider::Backend;
-use crate::session::{discover_tools, Selection, Session};
+use crate::session::{Selection, Session, WorkMode};
 use crate::setup;
 use crate::skills::{self, Skill};
 use crate::terminal::{self, Chat, ChatInput, Choice, Header, Role, SavedMessage};
@@ -12,8 +14,22 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, StderrLock, StdinLock, StdoutLock, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("/mode", "Show the current work mode"),
+    ("/plan", "Plan a task and track the steps"),
+    (
+        "/build",
+        "Carry out a task with the profile’s configured tools",
+    ),
+    ("/managed", "Work under the profile’s explicit allowlist"),
+    ("/tasks", "View or edit the conversation checklist"),
+    (
+        "/vault",
+        "Manage private references for the current profile",
+    ),
+    ("/agent", "Launch subagents and inspect their work"),
     ("/compact", "Compact earlier conversation into a summary"),
     ("/help", "Show commands and keyboard shortcuts"),
     ("/status", "Show the current connection and context"),
@@ -43,10 +59,6 @@ const COMMANDS: &[(&str, &str)] = &[
         "/resume",
         "Restore a session saved in this working directory",
     ),
-    (
-        "/restore",
-        "Restore the last failed or cancelled message for editing",
-    ),
     ("/new", "Start an empty conversation on the current profile"),
     (
         "/clear",
@@ -61,25 +73,60 @@ pub(crate) fn is_builtin_command(name: &str) -> bool {
         .any(|(command, _)| command.strip_prefix('/') == Some(name))
 }
 
-pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
+pub(crate) enum Start<'a> {
+    Chat(WorkMode),
+    Resume(Option<&'a str>),
+}
+
+pub(crate) fn run(
+    config: Config,
+    explicit_profile: Option<&str>,
+    start: Start<'_>,
+) -> Result<(), CliError> {
+    let mut config = Arc::new(config);
     let name = config
         .initial_profile(explicit_profile)
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
     let mut session = Session::chat(config.path());
+    session.agent_config = Some(Arc::clone(&config));
     let mut console = Console::open(&current, &session, config.statusline.clone())?;
-    if current.profile.remote()
-        && explicit_profile.is_none()
-        && !confirm_start(&current, &mut console)?
-    {
-        return Ok(());
+    match start {
+        Start::Chat(mode) => {
+            session
+                .enter_mode(mode, current.profile)
+                .map_err(CliError::usage)?;
+            console.update(&current, &session);
+            if current.profile.remote()
+                && explicit_profile.is_none()
+                && !confirm_start(&current, &mut console)?
+            {
+                return Ok(());
+            }
+        }
+        Start::Resume(name) => {
+            match checkpoints::resume(
+                &config,
+                &mut current,
+                &mut session,
+                &mut console,
+                name,
+                explicit_profile.is_none(),
+            )? {
+                checkpoints::ResumeOutcome::Resumed => {}
+                checkpoints::ResumeOutcome::Cancelled => return Ok(()),
+                checkpoints::ResumeOutcome::Unavailable(message) => {
+                    return Err(CliError::usage(message))
+                }
+            }
+        }
     }
     let cancel = cancel_token()?;
-    let mut catalog = Catalog::load(&current, &mut console, &cancel)?;
+    let mut catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
     console.palette(&config, &current, &catalog);
     loop {
         cancel.store(false, Ordering::Relaxed);
-        let Some(input) = console.read()? else {
+        let Some(input) = console.read(&mut session.agent_jobs)? else {
             return Ok(());
         };
         let line = input.text.as_str();
@@ -100,7 +147,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
             )? {
                 CommandResult::Exit => return Ok(()),
                 CommandResult::ProfileChanged => {
-                    catalog = Catalog::load(&current, &mut console, &cancel)?;
+                    catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
                     console.palette(&config, &current, &catalog);
                 }
                 CommandResult::Setup(group) => {
@@ -109,8 +156,9 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                     else {
                         continue;
                     };
-                    let (name, adapter, manual) = match Selection::new(&updated, &added) {
-                        Ok(next) => {
+                    let candidate = prepare_profile(&updated, &added, session.mode);
+                    let (name, adapter, manual) = match candidate {
+                        Ok((next, policy)) => {
                             let transfer = if next.profile.remote()
                                 && !next.profile.same_destination(current.profile)
                             {
@@ -119,10 +167,12 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                                 Some(false)
                             };
                             if let Some(new_session) = transfer {
-                                if new_session {
-                                    session.clear_history();
-                                    console.clear_for_profile_change()?;
-                                }
+                                apply_profile_policy(
+                                    &mut session,
+                                    &mut console,
+                                    new_session,
+                                    policy,
+                                )?;
                                 console.clear_panels();
                                 session.clear_applied_adapter();
                                 session.provider.stop();
@@ -146,7 +196,8 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                     };
                     let changed = name != current.name;
                     drop(current);
-                    config = updated;
+                    config = Arc::new(updated);
+                    session.agent_config = Some(Arc::clone(&config));
                     let profile = config
                         .profiles
                         .get_key_value(&name)
@@ -163,7 +214,7 @@ pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<
                     console.update(&current, &session);
                     if changed {
                         console.notice(&status(&current, &mut session))?;
-                        catalog = Catalog::load(&current, &mut console, &cancel)?;
+                        catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
                     }
                     console.palette(&config, &current, &catalog);
                 }
@@ -183,25 +234,25 @@ struct Catalog {
 impl Catalog {
     fn load(
         current: &Selection<'_>,
+        session: &Session,
         console: &mut Console,
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
-        let skills = match skills::inventory(current.profile) {
+        let profile = session
+            .project(current.profile)
+            .map_err(|e| io::Error::other(e.message))?;
+        let mut skills = match skills::inventory(&profile) {
             Ok(skills) => skills,
             Err(error) => {
                 console.notice(&error)?;
                 BTreeMap::new()
             }
         };
-        let actions = if current
-            .profile
-            .extensions
-            .iter()
-            .any(|extension| extension.actions)
-        {
-            match console.task(cancel, || {
-                extensions::actions(current.profile, Some(cancel))
-            })? {
+        if let Some(policy) = &session.policy {
+            skills.retain(|name, _| policy.permits_skill(name));
+        }
+        let actions = if profile.extensions.iter().any(|extension| extension.actions) {
+            match console.task(cancel, || extensions::actions(&profile, Some(cancel)))? {
                 Ok(actions) => actions,
                 Err(error) => {
                     console.notice(&error)?;
@@ -236,11 +287,31 @@ fn handle_command<'a>(
 ) -> io::Result<CommandResult> {
     let (name, arguments) = split_argument(command);
     let words: Vec<_> = arguments.split_whitespace().collect();
-    if !input.images.is_empty() && name != "skill" {
+    if !input.images.is_empty() && !matches!(name, "skill" | "plan" | "build" | "managed") {
         console.notice("Paste images into a chat message or a /skill prompt.")?;
         return Ok(CommandResult::Continue);
     }
     match (name, words.as_slice()) {
+        ("mode", []) => console.notice(&format!("Mode: {}", session.mode.label()))?,
+        ("plan" | "build" | "managed", _) => {
+            let mode = WorkMode::parse(name).expect("matched a supported mode");
+            if let Err(e) = session.enter_mode(mode, current.profile) {
+                if !console.tty() {
+                    return Err(io::Error::other(e));
+                }
+                console.notice(&format!("{e} Current mode: {}.", session.mode.label()))?;
+                return Ok(CommandResult::Continue);
+            }
+            console.update(current, session);
+            console.notice(&format!("Mode: {}", mode.label()))?;
+            if !arguments.is_empty() {
+                console.generate(session, current, arguments, input, None, cancel)?;
+            }
+            return Ok(CommandResult::ProfileChanged);
+        }
+        ("tasks", _) => controls::tasks(arguments, current, session, console, cancel)?,
+        ("vault", _) => controls::vault(&words, current, session, console, cancel)?,
+        ("agent", _) => agents::command(arguments, current, session, console, cancel)?,
         ("exit", []) => return Ok(CommandResult::Exit),
         ("save", [] | [_]) => checkpoints::save(
             current,
@@ -249,11 +320,26 @@ fn handle_command<'a>(
             words.first().copied().unwrap_or("latest"),
         )?,
         ("resume", [] | [_]) => {
-            return checkpoints::resume(config, current, session, console, words.first().copied())
+            match checkpoints::resume(
+                config,
+                current,
+                session,
+                console,
+                words.first().copied(),
+                false,
+            )? {
+                checkpoints::ResumeOutcome::Resumed => return Ok(CommandResult::ProfileChanged),
+                checkpoints::ResumeOutcome::Cancelled => console.notice("Resume cancelled.")?,
+                checkpoints::ResumeOutcome::Unavailable(message) => console.notice(&message)?,
+            }
         }
-        ("restore", []) => console.restore_input()?,
         ("new", []) => {
+            let policy = session.policy.clone();
             session.clear_history();
+            if let Some(policy) = policy {
+                session.mode = WorkMode::Managed;
+                session.policy = Some(policy);
+            }
             session.clear_applied_adapter();
             console.clear()?;
             console.update(current, session);
@@ -384,38 +470,52 @@ fn handle_command<'a>(
         ("adapter", [name] | [name, _]) => {
             set_adapter(current, session, name, words.get(1).copied(), console)?
         }
-        ("tools", []) => match console.task(cancel, || {
-            discover_tools(current.profile, Some(config.path()), Some(cancel)).map(|tools| {
-                tools
-                    .into_iter()
-                    .map(|(name, tool)| (name, tool.plugin_id().to_owned()))
-                    .collect::<BTreeMap<_, _>>()
-            })
-        })? {
-            Ok(tools) if tools.is_empty() => {
-                console.notice("No tools are available to the model in this profile.")?
+        ("tools", []) => {
+            let can_prompt = console.can_prompt();
+            match console.task(cancel, || {
+                session
+                    .discover_tools(current.profile, can_prompt, Some(cancel))
+                    .map(|tools| {
+                        tools
+                            .into_iter()
+                            .map(|(name, tool)| (name, tool.plugin_id().to_owned()))
+                            .collect::<BTreeMap<_, _>>()
+                    })
+            })? {
+                Ok(tools) if tools.is_empty() => {
+                    console.notice("No tools are available to the model in this profile.")?
+                }
+                Ok(tools) => {
+                    let tools = tools
+                        .iter()
+                        .map(|(name, plugin)| format!("{name}  {plugin}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    console.notice(&format!("Tools available to the model\n{tools}"))?;
+                }
+                Err(error) => console.notice(&format!("{} ({})", error.message, error.code))?,
             }
-            Ok(tools) => {
-                let tools = tools
-                    .iter()
-                    .map(|(name, plugin)| format!("{name}  {plugin}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                console.notice(&format!("Tools available to the model\n{tools}"))?;
-            }
-            Err(error) => console.notice(&format!("{} ({})", error.message, error.code))?,
-        },
+        }
         ("mcp", []) => {
-            if current.profile.mcp.is_empty() {
+            let profile = match session.project(current.profile) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    console.notice(&error.message)?;
+                    return Ok(CommandResult::Continue);
+                }
+            };
+            if session.mode == WorkMode::Plan {
+                console.notice("MCP tools are disabled in Plan mode.")?;
+            } else if profile.mcp.is_empty() {
                 console.notice("No MCP servers are configured for this profile.")?;
             } else {
                 let mut lines = vec!["MCP servers in this profile".to_owned()];
-                if !current.profile.tools {
+                if !profile.tools {
                     lines.push(
                         "Set tools = true in the profile to offer these tools to the model.".into(),
                     );
                 }
-                for (name, server) in &current.profile.mcp {
+                for (name, server) in &profile.mcp {
                     lines.push(name.to_owned());
                     for (tool, original) in server.allowed_tools() {
                         lines.push(format!("  {tool} → {original}"));
@@ -759,6 +859,35 @@ fn confirm_start(current: &Selection<'_>, console: &mut Console) -> Result<bool,
     }
 }
 
+fn prepare_profile<'a>(
+    config: &'a Config,
+    name: &'a str,
+    mode: WorkMode,
+) -> Result<(Selection<'a>, Option<Arc<crate::managed_policy::Policy>>), String> {
+    let next = Selection::new(config, name)?;
+    let policy = mode
+        .load_policy(next.profile)
+        .map_err(|error| format!("Cannot switch to profile {name:?}. {error}"))?;
+    Ok((next, policy))
+}
+
+fn apply_profile_policy(
+    session: &mut Session,
+    console: &mut Console,
+    new_session: bool,
+    policy: Option<Arc<crate::managed_policy::Policy>>,
+) -> io::Result<()> {
+    if new_session {
+        session.clear_history();
+        console.clear_for_profile_change()?;
+    }
+    if let Some(policy) = policy {
+        session.mode = WorkMode::Managed;
+        session.policy = Some(policy);
+    }
+    Ok(())
+}
+
 fn switch_profile<'a>(
     config: &'a Config,
     name: &'a str,
@@ -771,8 +900,8 @@ fn switch_profile<'a>(
         console.notice(&format!("Profile {name:?} is already active."))?;
         return Ok(false);
     }
-    let mut next = match Selection::new(config, name) {
-        Ok(next) => next,
+    let (mut next, policy) = match prepare_profile(config, name, session.mode) {
+        Ok(prepared) => prepared,
         Err(error) => {
             console.notice(&error)?;
             return Ok(false);
@@ -788,10 +917,7 @@ fn switch_profile<'a>(
     } else {
         false
     };
-    if new_session {
-        session.clear_history();
-        console.clear_for_profile_change()?;
-    }
+    apply_profile_policy(session, console, new_session, policy)?;
     session.clear_applied_adapter();
     if next.name == current.name {
         next.adapter = current.adapter.take();
@@ -924,7 +1050,6 @@ enum Console {
         out: StdoutLock<'static>,
         ui: StderrLock<'static>,
         failed_input: Option<ChatInput>,
-        editing_failed: bool,
         statusline: StatuslineConfig,
         transcript: std::collections::VecDeque<SavedMessage>,
     },
@@ -964,10 +1089,13 @@ impl Console {
             out: io::stdout().lock(),
             ui,
             failed_input: None,
-            editing_failed: false,
             transcript: Default::default(),
             statusline,
         })
+    }
+
+    fn can_prompt(&self) -> bool {
+        self.tty() && linear_key_input()
     }
 
     fn tty(&self) -> bool {
@@ -977,17 +1105,24 @@ impl Console {
         }
     }
 
-    fn read(&mut self) -> io::Result<Option<ChatInput>> {
+    fn read(&mut self, jobs: &mut crate::agent_jobs::AgentJobs) -> io::Result<Option<ChatInput>> {
+        for notice in jobs.take_notices() {
+            self.notice(&notice)?;
+        }
         match self {
-            Self::Screen(chat) => chat.read(),
+            Self::Screen(chat) => chat.read(jobs),
             Self::Plain {
                 tty,
                 input,
                 ui,
-                editing_failed,
                 failed_input,
                 ..
             } => {
+                if let Some(failed) = failed_input.as_ref() {
+                    if *tty && linear_key_input() {
+                        return terminal::recovery_line::read(failed, ui);
+                    }
+                }
                 if *tty {
                     write!(ui, "\nturnq > ")?;
                     ui.flush()?;
@@ -995,10 +1130,9 @@ impl Console {
                 let Some(line) = read_line(input)? else {
                     return Ok(None);
                 };
-                if *editing_failed && !line.trim().is_empty() {
-                    *editing_failed = false;
-                    if line == "/send" {
-                        return Ok(failed_input.clone());
+                if line == "/send" {
+                    if let Some(failed) = failed_input.as_ref() {
+                        return Ok(Some(failed.clone()));
                     }
                 }
                 Ok(Some(line.into()))
@@ -1009,6 +1143,8 @@ impl Console {
     fn update(&mut self, current: &Selection<'_>, session: &Session) {
         if let Self::Screen(chat) = self {
             chat.header(header(current, session, None));
+            chat.set_mode(session.mode);
+            chat.set_tasklist(&session.tasklist);
         }
     }
 
@@ -1020,7 +1156,7 @@ impl Console {
     }
 
     fn clear_for_profile_change(&mut self) -> io::Result<()> {
-        // The local recovery copy is only sent after /restore and explicit submission.
+        // The local recovery copy is only sent on explicit resubmission.
         let failed = self.failed_input().take();
         let cleared = self.clear();
         *self.failed_input() = failed;
@@ -1028,40 +1164,14 @@ impl Console {
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        if let Self::Plain {
-            failed_input,
-            editing_failed,
-            ..
-        } = self
-        {
+        if let Self::Plain { failed_input, .. } = self {
             *failed_input = None;
-            *editing_failed = false;
         }
         if let Self::Screen(chat) = self {
             chat.clear();
             Ok(())
         } else {
             self.clear_view()
-        }
-    }
-
-    fn restore_input(&mut self) -> io::Result<()> {
-        match self {
-            Self::Screen(chat) => chat.restore_input(),
-            Self::Plain {
-                failed_input,
-                editing_failed,
-                ui,
-                ..
-            } => {
-                if let Some(input) = failed_input {
-                    writeln!(ui, "Restored message:\n{}\nType a revised message, or /send to submit this message as a new turn.", terminal_text(&input.text))?;
-                    *editing_failed = true;
-                    Ok(())
-                } else {
-                    writeln!(ui, "There is no failed message to restore.")
-                }
-            }
         }
     }
 
@@ -1208,6 +1318,17 @@ impl Console {
                 }
             })
             .collect();
+        if current.profile.subagents {
+            for (syntax, hint) in [
+                ("spawn ", "Delegate a task (optional --name and --profile)"),
+                ("status ", "Show a subagent’s progress and output"),
+                ("wait ", "Wait for a subagent’s result"),
+                ("cancel ", "Stop a subagent"),
+            ] {
+                let cmd = format!("/agent {syntax}");
+                choices.push(Choice::new(cmd.trim_end(), hint).edit(cmd));
+            }
+        }
         for (name, description) in catalog.actions.iter() {
             choices.push(Choice::new(format!("/{name}"), description));
         }
@@ -1289,7 +1410,10 @@ impl Console {
                 (result, started)
             }
             Self::Plain {
-                out, transcript, ..
+                out,
+                tty,
+                transcript,
+                ..
             } => {
                 let user = skill.map_or_else(
                     || prompt.to_owned(),
@@ -1317,14 +1441,14 @@ impl Console {
                     writer.event(kind, data.clone())
                 };
                 let start = std::time::Instant::now();
-                let result = session.generate_with_images(
-                    current,
-                    prompt,
-                    images,
-                    skill,
-                    cancel,
-                    &mut TurnOutput::observe(number, &mut observe),
-                );
+                let mut input_handler =
+                    |request: &crate::interaction::Prompt| terminal::read_prompt(request);
+                let mut turn = TurnOutput::observe(number, &mut observe);
+                if *tty && linear_key_input() {
+                    turn = turn.with_input(&mut input_handler);
+                }
+                let result =
+                    session.generate_with_images(current, prompt, images, skill, cancel, &mut turn);
                 if result.is_ok() || !reply.is_empty() {
                     reply.elapsed = result.is_ok().then(|| start.elapsed());
                     checkpoints::push_message(transcript, reply);
@@ -1352,7 +1476,15 @@ impl Console {
                 if tools_started {
                     self.notice("A tool already started during this turn. Sending the message again can repeat its actions.")?;
                 }
-                self.notice("Use /restore to edit the message and its attachments.")?;
+                let hint = match self {
+                    Self::Plain { tty, .. } if !*tty || !linear_key_input() => {
+                        "Enter a revised message, or /send to retry the failed message."
+                    }
+                    _ => {
+                        "Press Up in an empty input to edit the failed message and its attachments."
+                    }
+                };
+                self.notice(hint)?;
             }
         }
         Ok(())
@@ -1364,6 +1496,10 @@ fn valid_alias(value: &str) -> bool {
         && !value
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn linear_key_input() -> bool {
+    io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
 fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {

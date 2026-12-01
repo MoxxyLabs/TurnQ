@@ -11,6 +11,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TURNS: usize = 16_384;
@@ -24,6 +25,12 @@ pub(crate) struct Snapshot<H = Vec<Vec<Value>>> {
     destination: String,
     pub profile: String,
     pub model: String,
+    #[serde(default)]
+    pub mode: crate::session::WorkMode,
+    #[serde(default)]
+    pub tasklist: crate::tasklist::State,
+    #[serde(default)]
+    pub tasklist_active: bool,
     pub history: H,
     pub transcript: Vec<SavedMessage>,
 }
@@ -36,7 +43,7 @@ impl Snapshot {
 
 // Hash the configured recipient, including the credential variable name and CLI
 // executable. No credential lookup or configuration serialization is involved.
-fn destination(current: &Selection<'_>) -> String {
+pub(crate) fn destination(current: &Selection<'_>) -> String {
     let mut hash = Sha256::new();
     let mut field = |value: &[u8]| {
         hash.update((value.len() as u64).to_le_bytes());
@@ -172,34 +179,95 @@ fn ensure_private(metadata: &fs::Metadata, app_directory: bool) -> Result<(), St
     Ok(())
 }
 
-pub(crate) fn list() -> Result<Vec<String>, String> {
-    let store = Store::open(false)?;
-    let entries = match fs::read_dir(store.path) {
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) saved: Option<SystemTime>,
+}
+
+impl Entry {
+    pub(crate) fn timestamp(&self) -> String {
+        self.saved
+            .and_then(utc_timestamp)
+            .unwrap_or_else(|| "Unknown time".into())
+    }
+}
+
+fn utc_timestamp(saved: SystemTime) -> Option<String> {
+    let seconds = match saved.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok()?,
+        Err(error) => {
+            let d = error.duration();
+            -i64::try_from(d.as_secs()).ok()? - i64::from(d.subsec_nanos() != 0)
+        }
+    };
+    let minutes = seconds.rem_euclid(86_400) / 60;
+
+    // Gregorian civil date from days since 1970-01-01. Shift to a March-based
+    // year so leap days are at the end of each cycle (Howard Hinnant's algorithm).
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    ))
+}
+
+pub(crate) fn list() -> Result<Vec<Entry>, String> {
+    inventory(&Store::open(false)?.path)
+}
+
+fn inventory(directory: &Path) -> Result<Vec<Entry>, String> {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
     };
-    let mut names = Vec::new();
+    let mut snapshots = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "json")
-            && entry.file_type().map_err(|e| e.to_string())?.is_file()
-        {
-            if let Some(name) = path
-                .file_stem()
-                .and_then(|v| v.to_str())
-                .filter(|s| valid_name(s))
-            {
-                if names.len() == MAX_NAMES {
-                    return Err("Too many saved conversations to list. Resume one by name.".into());
-                }
-                names.push(name.to_owned());
-            }
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
         }
+        let Some(name) = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .filter(|s| valid_name(s))
+        else {
+            continue;
+        };
+        // DirEntry::metadata does not follow symlinks. The JSON body may include
+        // images and is only needed after the user selects a conversation.
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if snapshots.len() == MAX_NAMES {
+            return Err("Too many saved conversations to list. Resume one by name.".into());
+        }
+        snapshots.push(Entry {
+            name: name.to_owned(),
+            saved: metadata.modified().ok(),
+        });
     }
-    names.sort();
-    Ok(names)
+    snapshots.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.name.cmp(&b.name)));
+    Ok(snapshots)
 }
 
 struct BoundedWriter<W> {
@@ -237,6 +305,9 @@ pub(crate) fn save(
         destination: destination(current),
         profile: current.name.to_owned(),
         model: current.profile.model.clone(),
+        mode: session.mode,
+        tasklist: session.tasklist.clone(),
+        tasklist_active: session.tasklist_active,
         history: session.retained_turns(),
         transcript,
     };
@@ -300,6 +371,7 @@ pub(crate) fn load(name: &str) -> Result<Snapshot, String> {
     {
         return Err("Invalid snapshot origin.".into());
     }
+    snapshot.tasklist.validate()?;
     validate(&snapshot.history, &snapshot.transcript)?;
     Ok(snapshot)
 }
@@ -345,7 +417,7 @@ fn valid_turn(turn: &[Value]) -> bool {
                         return false;
                     };
                     if calls.is_empty()
-                        || calls.len() > 8
+                        || calls.len() > 16
                         || !(msg["content"].is_string() || msg["content"].is_null())
                     {
                         return false;
@@ -490,6 +562,66 @@ mod tests {
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         write_atomic(&path, &"next", 64).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), r#""next""#);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn timestamps_show_utc_across_leap_days_and_the_unix_epoch() {
+        use std::time::Duration;
+        for (seconds, expected) in [
+            (0, "1970-01-01 00:00 UTC"),
+            (951_827_159, "2000-02-29 12:25 UTC"),
+            (4_107_542_400, "2100-03-01 00:00 UTC"),
+        ] {
+            assert_eq!(
+                utc_timestamp(UNIX_EPOCH + Duration::from_secs(seconds)).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            utc_timestamp(UNIX_EPOCH - Duration::from_millis(100)).as_deref(),
+            Some("1969-12-31 23:59 UTC")
+        );
+    }
+
+    #[test]
+    fn inventory_reads_mtimes_without_loading_snapshots_and_sorts_ties_by_name() {
+        use std::time::Duration;
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let directory = env::temp_dir().join(format!(
+            "turnq-inventory-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let new = old + Duration::from_secs(64);
+        for (name, time) in [
+            ("older.json", old),
+            ("zed.json", new),
+            ("alpha.json", new),
+            ("draft.tmp", new),
+        ] {
+            File::create(directory.join(name))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        fs::create_dir(directory.join("not-a-file.json")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            directory.join("older.json"),
+            directory.join("skip-link.json"),
+        )
+        .unwrap();
+
+        let entries = inventory(&directory).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["alpha", "zed", "older"]
+        );
+        assert_eq!(entries[0].saved, Some(new));
+        assert_eq!(entries[2].saved, Some(old));
         fs::remove_dir_all(directory).unwrap();
     }
 

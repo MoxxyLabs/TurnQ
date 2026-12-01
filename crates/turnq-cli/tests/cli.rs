@@ -522,7 +522,7 @@ fn piped_session_preserves_local_history_and_starts_remote_fresh() {
 }
 
 #[test]
-fn restore_after_tool_failure_allows_edit_without_replaying_tools() {
+fn revised_piped_prompt_after_failure_does_not_replay_tools() {
     let (url, server) = mocked_endpoint(
         "200 OK",
         vec![LOAD_SKILL_STREAM, "data: invalid\n\n", STREAM],
@@ -531,13 +531,12 @@ fn restore_after_tool_failure_allows_edit_without_replaying_tools() {
     let output = run(
         &config.path(),
         &[],
-        Some("original task\n/restore\nrevised task\n/restore\n/exit\n"),
+        Some("original task\nrevised task\n/exit\n"),
     );
     assert!(output.status.success(), "{output:?}");
     let ui = String::from_utf8_lossy(&output.stderr);
     assert!(ui.contains("A tool already started"), "{ui}");
-    assert!(ui.contains("Restored message:\noriginal task"), "{ui}");
-    assert!(ui.contains("There is no failed message to restore"), "{ui}");
+    assert!(ui.contains("/send to retry"), "{ui}");
     let requests = server.join().unwrap();
     assert_eq!(requests[1]["messages"][2]["role"], "tool");
     assert_eq!(
@@ -557,10 +556,10 @@ fn switching_to_new_remote_preserves_a_failed_draft_until_explicit_send() {
     let output = run(
         &config.path(),
         &[],
-        Some("saved draft\n/provider remote new\n/restore\n/send\n/exit\n"),
+        Some("saved draft\n/provider remote new\n/send\n/exit\n"),
     );
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Restored message:\nsaved draft"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("/send to retry"));
     assert_eq!(local_server.join().unwrap().len(), 1);
     assert_eq!(
         remote_server.join().unwrap()[0]["messages"],

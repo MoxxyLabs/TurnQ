@@ -404,3 +404,134 @@ fn rejects_redirects_before_forwarding_messages() {
 }
 
 mod native;
+
+#[test]
+#[cfg(unix)]
+fn managed_jobs_share_one_process_and_can_cancel_while_queued() {
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).unwrap();
+    let fixture = Fixture(
+        std::env::temp_dir().join(format!("turnq-shared-{:x}", u64::from_ne_bytes(random))),
+    );
+    fs::create_dir(&fixture.0).unwrap();
+    let engine = fixture.0.join("engine");
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/llama_routing.py"),
+        &engine,
+    )
+    .unwrap();
+    let model_file = fixture.0.join("base.gguf");
+    let adapter_file = fixture.0.join("style.gguf");
+    fs::write(&model_file, b"GGUF fixture").unwrap();
+    fs::write(&adapter_file, b"GGUF fixture").unwrap();
+    let backend = Backend::Llama {
+        engine,
+        model_file,
+        model_digest: None,
+        context_tokens: 1024,
+        adapters: vec![LocalAdapter {
+            alias: "style".into(),
+            path: adapter_file,
+            digest: None,
+            base_digest: None,
+        }],
+    };
+    let messages = [json!({"role":"user","content":"parent"})];
+    let child_messages = [json!({"role":"user","content":"child"})];
+    let mut parent = Provider::new();
+    let cancel = AtomicBool::new(false);
+    let mut request = test_request(&messages);
+    request.adapter = Some(("style", 0.6));
+    parent
+        .generate(&backend, "base", request, &cancel, |_| Ok(()))
+        .unwrap();
+    let endpoint = {
+        let connection = parent.worker.as_ref().unwrap().try_connection().unwrap();
+        connection
+            .managed
+            .as_ref()
+            .unwrap()
+            .endpoint()
+            .url
+            .socket_addrs(|| None)
+            .unwrap()[0]
+    };
+    let mut child = Provider::for_backend(&backend, "base");
+    let mut sibling = Provider::for_backend(&backend, "base");
+    thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let backend_ref = &backend;
+        let cancel_ref = &cancel;
+        scope.spawn(move || {
+            child
+                .generate(
+                    backend_ref,
+                    "base",
+                    test_request(&child_messages),
+                    cancel_ref,
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        finish_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        parent.stop(); // The live job still owns its server.
+        let queued_cancel = &AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(60));
+                queued_cancel.store(true, Ordering::Relaxed);
+            });
+            let start = Instant::now();
+            let error = sibling
+                .generate(
+                    &backend,
+                    "base",
+                    test_request(&messages),
+                    queued_cancel,
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "cancelled");
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+        finish_tx.send(()).unwrap();
+    });
+    sibling
+        .generate(&backend, "base", test_request(&messages), &cancel, |_| {
+            Ok(())
+        })
+        .unwrap();
+    let log = fs::read_to_string(fixture.0.join("requests.jsonl")).unwrap();
+    let requests: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 3); // The cancelled waiter never sent a request.
+    assert!(requests
+        .iter()
+        .all(|row| row["pid"] == requests[0]["pid"] && row["body"]["cache_prompt"] == false));
+    assert_eq!(requests[0]["body"]["lora"][0]["scale"], 0.6);
+    assert_eq!(requests[1]["body"]["lora"][0]["scale"], 0.0);
+    assert_eq!(
+        requests[1]["body"]["messages"],
+        json!([{"role":"user","content":"child"}])
+    );
+    drop(sibling);
+    assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(250)).is_err());
+}
+
+mod vault_auth;

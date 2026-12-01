@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -20,6 +21,84 @@ const ENGINE_PROBE_TIMEOUT: Duration = Duration::from_millis(225);
 const ENGINE_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 const ENGINE_PROBE_INTERVAL: Duration = Duration::from_millis(45);
 const MAX_ENGINE_METADATA_BYTES: usize = 1024 * 1024;
+
+/// Only live providers and accepted jobs keep a worker alive. The registry holds
+/// weak references, so the final release reaps the process and its recovery task.
+static WORKERS: Mutex<Vec<RegisteredWorker>> = Mutex::new(Vec::new());
+
+struct RegisteredWorker {
+    backend: Backend,
+    model: String,
+    connection: Weak<Mutex<super::Connection>>,
+}
+
+pub(super) struct Lease {
+    backend: Backend,
+    model: String,
+    connection: Arc<Mutex<super::Connection>>,
+}
+
+impl Lease {
+    pub(super) fn acquire(backend: &Backend, model: &str) -> Self {
+        let mut registry = WORKERS.lock().unwrap_or_else(|error| error.into_inner());
+        registry.retain(|entry| entry.connection.strong_count() > 0);
+        let connection = registry
+            .iter()
+            .find(|entry| &entry.backend == backend && entry.model == model)
+            .and_then(|entry| entry.connection.upgrade())
+            .unwrap_or_else(|| {
+                let connection = Arc::new(Mutex::new(super::Connection::default()));
+                registry.push(RegisteredWorker {
+                    backend: backend.clone(),
+                    model: model.to_owned(),
+                    connection: Arc::downgrade(&connection),
+                });
+                connection
+            });
+        Self {
+            backend: backend.clone(),
+            model: model.to_owned(),
+            connection,
+        }
+    }
+
+    pub(super) fn matches(&self, backend: &Backend, model: &str) -> bool {
+        &self.backend == backend && self.model == model
+    }
+
+    pub(super) fn try_connection(&self) -> Option<MutexGuard<'_, super::Connection>> {
+        match self.connection.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(poisoned)) => {
+                // A consumer callback can unwind halfway through a stream. Drop
+                // the interrupted engine before handing its only slot to a peer.
+                let mut guard = poisoned.into_inner();
+                *guard = super::Connection::default();
+                self.connection.clear_poison();
+                Some(guard)
+            }
+        }
+    }
+
+    pub(super) fn connection(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<MutexGuard<'_, super::Connection>, Error> {
+        loop {
+            check_cancel(cancel)?;
+            if let Some(connection) = self.try_connection() {
+                return Ok(connection);
+            }
+            std::thread::sleep(super::CANCEL_POLL);
+        }
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.try_connection()
+            .is_some_and(|mut connection| connection.is_ready())
+    }
+}
 
 pub(super) struct Managed {
     child: Child,

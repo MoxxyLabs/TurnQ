@@ -22,10 +22,13 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | Command | Action |
 | --- | --- |
 | `/help` | Show session commands. |
+| `/plan [PROMPT]`, `/build [PROMPT]`, `/mode` | Choose Plan or Build mode, optionally submit a prompt, or inspect the current mode. [Modes and tool access](tasklist.md) |
+| `/managed [PROMPT]` | Apply the active profile’s capability policy and optionally send a prompt. [Managed policy configuration](managed.md) |
+| `/tasks [ACTION]` | Show the checklist and summary, or update individual tasks. [Checklist commands](tasklist.md#work-with-the-checklist) |
+| `/vault set NAME`, `/vault list`, `/vault forget NAME` | Enter, inspect or remove a private credential in the active profile’s scope. [Clarifying questions and private credentials](interactive-input.md) |
 | `/new` | Start an empty conversation on the current profile. The model stays loaded. The terminal clears the transcript, panels and recalled prompts. |
-| `/restore` | Bring back the last failed or cancelled message with its image attachments for editing. |
 | `/save [NAME]` | Save the current conversation in this working directory. The default name is `latest`. |
-| `/resume [NAME]` | Restore a saved conversation or choose one from the current directory. |
+| `/resume [NAME]` | Open the named local save, or search this directory’s saved conversations by name. |
 | `/clear` | Clear the transcript view and panels. The model retains conversation history for follow-up questions. In a pipe or dumb terminal, the command prints a separator notice. |
 | `/compact` | Compress earlier turns into a summary for the model. The transcript stays visible. |
 | `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
@@ -48,17 +51,21 @@ Use Ctrl+C during generation to cancel the active turn and return to the prompt.
 
 Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linear interface. TurnQ also uses the linear interface with piped input or output, or when `TERM=dumb`.
 
-### Restore a failed message
+### Recall a failed message
 
-After a generation error or cancellation, use `/restore` to put the original message back in the composer, including images and any `/skill` invocation. Edit the text or remove an image, then press Enter when you want to send it. If the composer already contains a draft, choose which message to keep. In linear mode, `/restore` shows the failed input. Enter a replacement message or type `/send` to submit the displayed one.
+After a generation error or cancellation, press ↑ in an empty composer to recall the failed message. In the full-screen chat this brings back the original text, any `/skill` invocation and the attached images. Edit the text or remove an image, then press Enter to submit. ↑ also recalls the failed input at an empty prompt in an interactive linear terminal. With piped input, supply a replacement message or use `/send` to resubmit the failed input.
 
-Each submission starts a new turn. If a tool started before the error, TurnQ tells you because another submission can repeat its actions. The recovery copy stays in memory until a successful turn, `/new`, or `/resume`. You can switch profiles, then restore and submit the recovered draft to the selected model.
+Each submission starts a new turn. If a tool started before the error, TurnQ tells you because another submission can repeat its actions. You can switch profiles before recalling the draft. A successful turn, `/new` or resuming a saved conversation clears the recovery copy from memory.
 
 ### Save and resume a conversation
 
-Use `/save review` before exiting TurnQ. Launch TurnQ again from the same directory and enter `/resume review`. TurnQ restores the saved profile, visible transcript and retained model context, including image data still in that context. Older visible messages survive context compaction. If you cleared the display before saving, the restored display also starts at that point.
+Use `/save review` in chat. Later, from the same directory, run `turnq resume review` at the shell or enter `/resume review` in an open chat. TurnQ restores the saved profile, visible transcript and retained model context, including images still in that context. Older visible messages survive context compaction. If you cleared the display before saving, the restored display also starts at that point.
 
-`/save` uses the name `latest`. Reusing a name updates that snapshot. Names support up to 64 ASCII letters, digits, underscores or hyphens. `/resume` restores the only snapshot or opens a picker when there are several. In the linear interface, the picker prints names for use with `/resume NAME`. A terminal asks before replacing an active conversation. When the saved remote profile points to a different destination or model, review the destination and confirm sending the saved history on the next turn. Piped input cannot confirm this transfer. When restoring the same saved remote destination from a pipe, start with `--profile NAME` for that destination.
+To find a save, use `turnq resume` or `/resume` without a name. The picker shows names and UTC save times, newest first. Type part of a name to filter the list. Use ↑ and ↓ to choose a match, Enter to open it, Ctrl+U to clear the filter and Esc to cancel.
+
+In an interactive linear terminal, type part of a name and press Enter to filter. Enter a row number to open that match, or press Enter on an empty line to open the first match. Use `/find 12` to search names containing digits, `/all` to reset the filter, or `/cancel` to leave the picker. With piped input, an unnamed resume opens a sole save or lists the dated choices when several exist. Use a name in scripts to select a specific save.
+
+`/save` uses the name `latest`. Reusing a name updates that snapshot and its timestamp. Names support up to 64 ASCII letters, digits, underscores or hyphens. A terminal asks before replacing an active conversation. When the saved remote profile points to a different destination or model, review the destination and confirm sending the saved history on the next turn. Piped input cannot confirm this transfer. When restoring the same saved remote destination from a pipe, start with `--profile NAME` for that destination.
 
 Snapshots are local JSON files, including the saved conversation content. TurnQ groups them by working directory in the user's state directory. On Linux and macOS this defaults to `~/.local/state/turnq/sessions` and follows `XDG_STATE_HOME`. On Windows TurnQ uses the local application data directory. Each saved session requires its original profile name in the active configuration.
 

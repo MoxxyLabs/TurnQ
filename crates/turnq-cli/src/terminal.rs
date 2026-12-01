@@ -2,10 +2,13 @@
 
 mod clipboard;
 mod editor;
+mod interaction;
+pub(crate) use interaction::read_prompt;
 mod panel;
+pub(crate) mod recovery_line;
 mod render;
 mod transcript;
-pub(crate) use render::SetupView;
+pub(crate) use render::{matches_session_name, SetupView};
 
 use crate::config::StatuslineConfig;
 use crate::events::{terminal_text, TurnOutput};
@@ -260,6 +263,8 @@ pub(crate) struct Chat {
     pub(crate) failed_input: Option<ChatInput>,
     scroll: usize,
     phase: Phase,
+    mode: crate::session::WorkMode,
+    tasklist: crate::tasklist::State,
 }
 
 impl Chat {
@@ -294,6 +299,8 @@ impl Chat {
             failed_input: None,
             scroll: 0,
             phase: Phase::Ready,
+            mode: crate::session::WorkMode::Build,
+            tasklist: Default::default(),
         })
     }
 
@@ -310,6 +317,14 @@ impl Chat {
     pub(crate) fn statusline(&self) -> StatuslineConfig {
         self.statusline.clone()
     }
+    pub(crate) fn set_tasklist(&mut self, state: &crate::tasklist::State) {
+        self.tasklist.clone_from(state);
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: crate::session::WorkMode) {
+        self.mode = mode;
+    }
+
     pub(crate) fn set_statusline(&mut self, statusline: StatuslineConfig) {
         self.statusline = statusline;
     }
@@ -365,30 +380,6 @@ impl Chat {
             .find_map(|message| message.elapsed);
     }
 
-    pub(crate) fn restore_input(&mut self) -> io::Result<()> {
-        if self.failed_input.is_none() {
-            self.notice("There is no failed message to restore.");
-            return Ok(());
-        }
-        if !self.editor.text().is_empty() {
-            let choices = [
-                Choice::new("Keep current draft", "Continue editing the current message"),
-                Choice::new(
-                    "Replace with failed message",
-                    "Restore the message and its attachments",
-                ),
-            ];
-            if self.select("Restore failed message?", &choices, 0)? != Some(1) {
-                return Ok(());
-            }
-        }
-        self.editor
-            .replace(self.failed_input.as_ref().unwrap().clone());
-        self.refresh_palette();
-        self.notice("Message restored. Edit it and press Enter to send a new turn.");
-        Ok(())
-    }
-
     pub(crate) fn clear(&mut self) {
         self.clear_view();
         self.last_duration = None;
@@ -405,7 +396,10 @@ impl Chat {
         self.scroll = 0;
     }
 
-    pub(crate) fn read(&mut self) -> io::Result<Option<ChatInput>> {
+    pub(crate) fn read(
+        &mut self,
+        jobs: &mut crate::agent_jobs::AgentJobs,
+    ) -> io::Result<Option<ChatInput>> {
         if let Some(error) = self.paste_error.take() {
             self.notice(error);
         }
@@ -416,10 +410,20 @@ impl Chat {
                     return Ok(Some(line));
                 }
             }
-            if self.repository.refresh(&self.statusline) {
+            let notices = jobs.take_notices();
+            let redraw = !notices.is_empty();
+            for notice in notices {
+                self.notice(notice);
+            }
+            if self.repository.refresh(&self.statusline) || redraw {
                 render::draw(self)?;
             }
-            if let Some(timeout) = self.repository.poll_interval() {
+            let mut timeout = self.repository.poll_interval();
+            if jobs.has_pending_notices() {
+                let interval = Duration::from_millis(200);
+                timeout = Some(timeout.unwrap_or(interval).min(interval));
+            }
+            if let Some(timeout) = timeout {
                 if !event::poll(timeout)? {
                     continue;
                 }
@@ -514,7 +518,29 @@ impl Chat {
                 }
                 Ok(())
             };
-            let result = work(&mut TurnOutput::observe(number, &mut observer));
+            let mut input = |prompt: &crate::interaction::Prompt| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(crate::interaction::Reply::Declined);
+                }
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                sender
+                    .send(TurnChunk::Input(prompt.clone(), reply_tx))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                loop {
+                    match reply_rx.recv_timeout(FRAME_INTERVAL) {
+                        Ok(reply) => return Ok(reply),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Ok(crate::interaction::Reply::Unavailable)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => {
+                            return Ok(crate::interaction::Reply::Declined)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    }
+                }
+            };
+            let result =
+                work(&mut TurnOutput::observe(number, &mut observer).with_input(&mut input));
             (start.elapsed(), result)
         })
     }
@@ -569,6 +595,11 @@ impl Chat {
                     let mut changed = false;
                     for _ in 0..96 {
                         match receiver.try_recv() {
+                            Ok(TurnChunk::Input(prompt, responder)) => {
+                                let reply = interaction::read_prompt_until(&prompt, cancel)?;
+                                let _ = responder.send(reply);
+                                changed = true;
+                            }
                             Ok(chunk) => {
                                 self.delta(chunk);
                                 changed = true;
@@ -633,21 +664,31 @@ impl Chat {
     }
 
     fn delta(&mut self, chunk: TurnChunk) {
-        let is_text = matches!(&chunk, TurnChunk::Text(_));
-        if self.phase != Phase::Cancelling && (is_text || self.phase != Phase::Streaming) {
-            self.phase = if is_text {
-                Phase::Streaming
-            } else {
-                Phase::Reasoning
-            };
-        }
-        if let Some(message) = self.messages.back_mut() {
-            match chunk {
-                TurnChunk::Text(text) => message.append(&text),
-                TurnChunk::ReasoningStarted => {}
-                TurnChunk::Reasoning(text) => message.append_reasoning(&text, false),
-                TurnChunk::Summary(text) => message.append_reasoning(&text, true),
+        let message = self.messages.back_mut();
+        let phase = match (chunk, message) {
+            (TurnChunk::Tasklist(state), _) => {
+                self.tasklist = state;
+                return;
             }
+            (TurnChunk::Text(text), Some(reply)) => {
+                reply.append(&text);
+                Phase::Streaming
+            }
+            (TurnChunk::Reasoning(text), Some(reply)) => {
+                reply.append_reasoning(&text, false);
+                Phase::Reasoning
+            }
+            (TurnChunk::Summary(text), Some(reply)) => {
+                reply.append_reasoning(&text, true);
+                Phase::Reasoning
+            }
+            (TurnChunk::ReasoningStarted, _) => Phase::Reasoning,
+            _ => return,
+        };
+        if self.phase != Phase::Cancelling
+            && (phase == Phase::Streaming || self.phase != Phase::Streaming)
+        {
+            self.phase = phase;
         }
     }
 
@@ -821,6 +862,18 @@ impl Chat {
         if let Some(result) = self.panel_key(key) {
             return result;
         }
+        if !busy
+            && key.code == KeyCode::Up
+            && key.modifiers.is_empty()
+            && self.editor.text().is_empty()
+        {
+            if let Some(input) = &self.failed_input {
+                self.editor.replace(input.clone());
+                self.refresh_palette();
+                self.notice("Message restored. Edit it and press Enter to send a new turn.");
+                return KeyResult::Redraw;
+            }
+        }
         let control = control(key);
         let shifted = key
             .modifiers
@@ -947,8 +1000,12 @@ impl Chat {
     }
 }
 
-#[derive(Debug)]
 enum TurnChunk {
+    Input(
+        crate::interaction::Prompt,
+        SyncSender<crate::interaction::Reply>,
+    ),
+    Tasklist(crate::tasklist::State),
     Text(String),
     ReasoningStarted,
     Reasoning(String),
@@ -957,6 +1014,11 @@ enum TurnChunk {
 
 impl TurnChunk {
     fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
+        if kind == "tasklist.updated" {
+            return serde_json::from_value(fields.clone())
+                .ok()
+                .map(Self::Tasklist);
+        }
         if kind == "reasoning.started" {
             return Some(Self::ReasoningStarted);
         }
