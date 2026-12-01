@@ -54,8 +54,8 @@ Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to
 | To | In TurnQ |
 | --- | --- |
 | Start fresh or clear the screen | `/new` starts an empty conversation on the same profile. `/clear` clears the view and keeps the model's history. |
-| Plan work and track progress | Use `/plan PROMPT` to investigate and outline the work. Review `/tasks`, then use `/build` to proceed with the checklist. [Modes and checklist commands](docs/tasklist.md) |
-| Limit a session to approved resources | Select a policy on the profile and enter `/managed`. Its grants also apply to delegated workers. [Managed policies](docs/managed.md) |
+| Plan work and track progress | Use `/mode plan PROMPT` to investigate and outline the work. Review `/tasks`, then use `/mode build` to proceed. Enter `/mode` to see the active mode and available choices. [Modes and checklist commands](docs/tasklist.md) |
+| Limit a session to approved resources | Select a policy on the profile and enter `/mode managed`. Its grants also apply to delegated workers. [Managed policies](docs/managed.md) |
 | Answer a question or enter a credential | In Plan or Build mode the model can ask for clarification. Use the separate masked vault field to supply a credential for the active profile. [Interactive input and vault](docs/interactive-input.md) |
 | Return to a conversation later | Save with `/save review`. From the same directory, run `turnq resume review` to continue. Use `turnq resume` at the shell or `/resume` in chat to search saves by name and see when each was last saved. |
 | Edit a failed question | After a failed or cancelled turn, press ↑ in an empty composer to recall your question and its images. To retry on another model, switch profiles before recalling the question. Press Enter to submit your edit. |
@@ -67,7 +67,7 @@ Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to
 
 ![TurnQ switches from Plan to Build and updates a two-item checklist while drafting a release note.](docs/media/turnq-workflows.gif)
 
-The recording follows a release note from `/plan` through `/build`. A scripted local provider sends the checklist updates and the final text to the running terminal app. [Plan and checklist commands](docs/tasklist.md)
+The recording follows a release note from planning through drafting. Active tasks appear on the right in a wide terminal. The checklist closes when the work is done, and its completion summary stays in the conversation. A scripted local provider supplies the checklist updates and final text. [Plan and checklist commands](docs/tasklist.md)
 
 The screenshots show a running TurnQ session with a scripted local provider. The Prompt Style extension displays the same context estimate as the header. [Command palette](docs/media/turnq-palette.png) · [Footer settings](docs/media/turnq-statusline.png) · [Live extension rail](docs/media/turnq-thinking.png)
 
@@ -84,7 +84,7 @@ turnq run --jsonl - < prompt.txt
 
 For an explicit selection, add `--profile NAME`. TurnQ can use configured OpenAI-compatible endpoints and executable provider plugins. Profiles can expose approved tools from executable plugins and local MCP servers to models with tool-calling support. Prompt skills add reusable instructions to a turn. [Extensions](docs/extensions.md) · [MCP tools](docs/mcp.md) · [Prompt skills](docs/skills.md) · [Provider plugins](docs/provider-plugins.md)
 
-Enable subagents to delegate work to the active model or an allowed profile, check progress and collect results in chat. [Subagent configuration and commands](docs/subagents.md)
+Enable subagents to ask the main model to delegate research and synthesize the workers’ results. When you leave the choice open, the model can check capacity and reuse matching work already underway. [Subagent configuration and commands](docs/subagents.md)
 
 Try the read-only Echo tool from a source checkout with Python 3.11 or newer.
 
@@ -99,4 +99,4 @@ cargo build --release --locked
 ./target/release/turnq
 ```
 
-Build with Rust 1.85 or newer from the TurnQ checkout. The build and public tests run with the private `toolkit/` submodule uninitialized. On Windows the executable is `target\release\turnq.exe`. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)
+Build with Rust 1.85 or newer from the TurnQ checkout. On Windows the executable is `target\release\turnq.exe`. The public build and tests run independently of the private `toolkit/` submodule. With repository access, use `git submodule update --init toolkit` to check out its pinned revision. [MoxxyLabs/turnq-toolkit](https://github.com/MoxxyLabs/turnq-toolkit) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)

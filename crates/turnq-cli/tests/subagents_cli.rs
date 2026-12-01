@@ -56,6 +56,32 @@ fn advertises_subagent(request: &Value) -> bool {
     })
 }
 
+fn check_delegation_guidance(request: &Value) {
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    for rule in [
+        "call subagent to spawn real workers",
+        "Respect solo requests",
+        "independent research or verification",
+        "Wait for results",
+        "Cite each confirmed job ID with its finding or failure",
+    ] {
+        assert!(system.contains(rule), "missing {rule}: {system}");
+    }
+}
+
+fn subagent_result(request: &Value, native: bool) -> Value {
+    let message = last_message(request);
+    let text = message["content"].as_str().unwrap();
+    let data = if native {
+        assert_eq!(message["role"], "tool");
+        text
+    } else {
+        assert_eq!(message["role"], "user");
+        text.strip_prefix("TURNQ_SUBAGENT_RESULT\n").unwrap()
+    };
+    serde_json::from_str(data).unwrap()
+}
+
 #[test]
 fn slash_commands_run_isolated_tasks_and_report_failures() {
     let endpoint = Endpoint::new(|request| {
@@ -124,14 +150,21 @@ fn native_delegation_waits_for_the_named_child_without_sharing_parent_history() 
                 }),
             ),
             3 => Reply::Call("await", "subagent", json!({"op":"wait","id":"agent-1"})),
-            _ => "The parent completed the review".into(),
+            _ => {
+                let result = subagent_result(request, true);
+                Reply::Text(format!(
+                    "{}: {}",
+                    result["id"].as_str().unwrap(),
+                    result["output"].as_str().unwrap()
+                ))
+            }
         }
     });
     let config = configured(&endpoint.url, true, true);
     let (answer, ui) =
-        config.run("PRIVATE-PARENT-NOTE\nReview the assertion with a helper\n/exit\n");
+        config.run("PRIVATE-PARENT-NOTE\nUżyj subagentów do sprawdzenia tego twierdzenia. Podaj ich ustalenia.\n/exit\n");
     assert!(
-        answer.contains("The parent completed the review"),
+        answer.contains("agent-1") && answer.contains("A finding from the reviewer"),
         "{answer}\n{ui}"
     );
     let requests = endpoint.finish();
@@ -164,6 +197,7 @@ fn native_delegation_waits_for_the_named_child_without_sharing_parent_history() 
         .collect();
     assert_eq!(parents.len(), 4, "{requests:?}");
     assert!(advertises_subagent(parents[1]), "{}", parents[1]);
+    check_delegation_guidance(parents[1]);
     let spawned = last_message(parents[2]);
     assert_eq!(spawned["role"], "tool");
     assert_eq!(spawned["tool_call_id"], "launch");
@@ -213,13 +247,26 @@ fn tool_less_parent_requires_a_complete_text_frame() {
                     .into()
             }
             4 => "TURNQ_SUBAGENT\n{\"op\":\"wait\",\"id\":\"agent-1\"}".into(),
-            _ => "Finished the tool-less review".into(),
+            5 => {
+                let result = subagent_result(request, false);
+                Reply::Text(format!(
+                    "{}: {}",
+                    result["id"].as_str().unwrap(),
+                    result["output"].as_str().unwrap()
+                ))
+            }
+            _ => "End of the next turn".into(),
         }
     });
     let config = configured(&endpoint.url, false, true);
     let (answer, ui) = config
-        .run("Show an example\nShow incomplete JSON\nNow delegate\nOne more message\n/exit\n");
-    for expected in [FENCED, MALFORMED, "Finished the tool-less review"] {
+        .run("Show an example\nShow incomplete JSON\nUżyj subagentów do researchu i przytocz ich wyniki.\nOne more message\n/exit\n");
+    for expected in [
+        FENCED,
+        MALFORMED,
+        "agent-1",
+        "Only the genuine frame invoked me",
+    ] {
         assert!(answer.contains(expected), "{answer}\n{ui}");
     }
     let requests = endpoint.finish();
@@ -234,6 +281,7 @@ fn tool_less_parent_requires_a_complete_text_frame() {
         .filter(|r| r["model"] == "primary-model")
         .collect();
     assert_eq!(parents.len(), 6);
+    check_delegation_guidance(parents[2]);
     assert!(
         !parents[5]["messages"]
             .as_array()
@@ -275,6 +323,120 @@ fn disabled_subagents_do_not_act_on_commands_or_model_output() {
     let requests = endpoint.finish();
     assert_eq!(requests.len(), 1);
     assert!(!advertises_subagent(&requests[0]));
+}
+
+#[test]
+fn optional_assess_reports_capacity_and_solo_decisions_without_contacting_workers() {
+    for native in [true, false] {
+        let endpoint = Endpoint::new(move |request| {
+            let content = last_message(request)["content"].as_str().unwrap();
+            let intent = match content {
+                "Assess parallel research" => "auto",
+                "Keep this research solo" => "solo",
+                _ => return "Assessment received".into(),
+            };
+            let args = json!({"op":"assess","intent":intent,"tasks":[
+                {"task":"Review the release notes","independent":true},
+                {"task":"Verify the chronology","independent":true,"profile":"reviewer"}
+            ]});
+            if native {
+                Reply::Call("assess-split", "subagent", args)
+            } else {
+                Reply::Text(format!("TURNQ_SUBAGENT\n{args}"))
+            }
+        });
+        let config = configured(&endpoint.url, native, true);
+        let (answer, ui) = config.run("Assess parallel research\nKeep this research solo\n/exit\n");
+        assert_eq!(
+            answer.matches("Assessment received").count(),
+            2,
+            "{answer}\n{ui}"
+        );
+        let requests = endpoint.finish();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests
+            .iter()
+            .all(|request| request["model"] == "primary-model"));
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        if native {
+            let schema = requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "subagent")
+                .unwrap();
+            assert!(schema["function"]["parameters"]["properties"]["op"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("assess")));
+        } else {
+            assert!(
+                system.contains("assess advises without starting workers")
+                    && system.contains("TURNQ_SUBAGENT")
+            );
+        }
+        for (request, intent, action) in [
+            (&requests[1], "auto", "spawn"),
+            (&requests[3], "solo", "local"),
+        ] {
+            let report = subagent_result(request, native);
+            assert_eq!(report["intent"], intent, "{report}");
+            assert_eq!(report["available"], 4, "{report}");
+            let decisions = report["decisions"].as_array().unwrap();
+            assert_eq!(decisions.len(), 2, "{report}");
+            assert!(
+                decisions
+                    .iter()
+                    .all(|decision| decision["action"] == action),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_chat_can_collect_a_short_local_job_with_a_4096_token_window() {
+    let endpoint = Endpoint::new(|request| {
+        let last = last_message(request);
+        if last["content"] == "Check the date" {
+            return "The date is June 8".into();
+        }
+        if last["role"] == "tool" {
+            let result = subagent_result(request, true);
+            return if let Some(output) = result["output"].as_str() {
+                Reply::Text(format!("{}: {output}", result["id"].as_str().unwrap()))
+            } else {
+                Reply::Call("wait", "subagent", json!({"op":"wait","id":result["id"]}))
+            };
+        }
+        Reply::Call(
+            "launch",
+            "subagent",
+            json!({"op":"spawn","task":"Check the date"}),
+        )
+    });
+    let config = Harness::new(&format!(
+        r#"
+schema = 1
+default_profile = "main"
+[profiles.main]
+provider = "local-openai-compatible"
+model = "local"
+base_url = "{}"
+tools = true
+subagents = true
+context_tokens = 4096
+"#,
+        endpoint.url
+    ));
+    let (answer, ui) = config.run("Użyj subagenta, aby sprawdzić datę.\n/exit\n");
+    assert!(
+        answer.contains("agent-1: The date is June 8"),
+        "{answer}\n{ui}"
+    );
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(requests.iter().all(|request| request["model"] == "local"));
 }
 
 #[test]

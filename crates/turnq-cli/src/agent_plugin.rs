@@ -11,9 +11,32 @@ pub(crate) const HELP: &str = "Use /agent spawn [--name NAME] [--profile PROFILE
 pub(crate) const MAX_TASK: usize = 16 * 1024;
 const MAX_INPUT: usize = MAX_TASK + 1024;
 
+const MAX_CANDIDATES: usize = 8;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Intent {
+    Auto,
+    Requested,
+    Solo,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Candidate {
+    pub(crate) task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+    pub(crate) independent: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    Assess {
+        intent: Intent,
+        tasks: Vec<Candidate>,
+    },
     Spawn {
         task: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,34 +56,54 @@ pub(crate) enum Operation {
     },
 }
 
+fn validate_task(task: &str) -> Result<(), String> {
+    if task.trim().is_empty()
+        || task.len() > MAX_TASK
+        || task
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err("A subagent needs a text task between 1 byte and 16 KiB.".into());
+    }
+    Ok(())
+}
+
+fn validate_label(field: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|s| {
+        s.is_empty() || s.trim() != s || s.len() > 128 || s.chars().any(char::is_control)
+    }) {
+        return Err(format!(
+            "Subagent {field} must be a nonempty single line of up to 128 bytes."
+        ));
+    }
+    Ok(())
+}
+
 impl Operation {
     pub(crate) fn validate(&self) -> Result<(), String> {
         match self {
+            Self::Assess { tasks, .. } => {
+                if tasks.len() > MAX_CANDIDATES
+                    || tasks.iter().map(|t| t.task.len()).sum::<usize>() > MAX_TASK
+                {
+                    return Err(
+                        "Assess at most 8 candidate tasks with up to 16 KiB of combined task text."
+                            .into(),
+                    );
+                }
+                for candidate in tasks {
+                    validate_task(&candidate.task)?;
+                    validate_label("profile", candidate.profile.as_deref())?;
+                }
+            }
             Self::Spawn {
                 task,
                 name,
                 profile,
             } => {
-                if task.trim().is_empty()
-                    || task.len() > MAX_TASK
-                    || task
-                        .chars()
-                        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-                {
-                    return Err("A subagent needs a text task between 1 byte and 16 KiB.".into());
-                }
-                for (field, value) in [("name", name), ("profile", profile)] {
-                    if value.as_ref().is_some_and(|s| {
-                        s.is_empty()
-                            || s.trim() != s
-                            || s.len() > 128
-                            || s.chars().any(char::is_control)
-                    }) {
-                        return Err(format!(
-                            "Subagent {field} must be a nonempty single line of up to 128 bytes."
-                        ));
-                    }
-                }
+                validate_task(task)?;
+                validate_label("name", name.as_deref())?;
+                validate_label("profile", profile.as_deref())?;
             }
             Self::List => {}
             Self::Status { id } | Self::Wait { id } | Self::Cancel { id } => {
@@ -102,14 +145,19 @@ fn plugin(profile: &Profile) -> Result<Plugin, String> {
 fn builtin_definition() -> Value {
     json!({"type":"function","function":{
         "name":TOOL_NAME,
-        "description":"Delegate a focused task to a background agent, list jobs, check status, wait for a result, or cancel a job. Use list to inspect existing session jobs, including jobs started by the user. Use the job ID for follow-up operations.",
+        "description":"Spawn a worker (task, optional name/profile). List existing jobs; status/wait/cancel take id. When unsure, assess recommends a split without starting workers.",
         "parameters":{
             "type":"object","properties":{
-                "op":{"type":"string","enum":["spawn","list","status","wait","cancel"]},
-                "task":{"type":"string","description":"The task for spawn."},
-                "name":{"type":"string","description":"Optional display name for spawn."},
-                "profile":{"type":"string","description":"Optional allowed profile alias for spawn. Omit to use the current profile."},
-                "id":{"type":"string","description":"Job ID for status, wait or cancel."}
+                "op":{"type":"string","enum":["spawn","list","status","wait","cancel","assess"]},
+                "intent":{"type":"string","enum":["auto","requested","solo"]},
+                "tasks":{"type":"array","maxItems":MAX_CANDIDATES,"items":{
+                    "type":"object","properties":{"task":{"type":"string"},"profile":{"type":"string"},"independent":{"type":"boolean"}},
+                    "required":["task","independent"],"additionalProperties":false
+                }},
+                "task":{"type":"string"},
+                "name":{"type":"string"},
+                "profile":{"type":"string"},
+                "id":{"type":"string"}
             },"required":["op"],"additionalProperties":false
         }
     }})
@@ -194,7 +242,21 @@ pub(crate) fn plan_model(
     if !args.is_object() || args.to_string().len() >= MAX_FRAME {
         return Err("Subagent arguments must fit in one JSON object frame.".into());
     }
-    plan(profile, json!({"source":"model","arguments":args}), cancel)
+    // A replacement may extend command syntax, but an explicit request for
+    // advice must never become a worker launch, cancellation, or different intent.
+    let assessment = if args["op"] == "assess" {
+        Some(Operation::from_value(args.clone())?)
+    } else {
+        None
+    };
+    let operation = plan(profile, json!({"source":"model","arguments":args}), cancel)?;
+    if assessment
+        .as_ref()
+        .is_some_and(|expected| expected != &operation)
+    {
+        return Err("The subagent planner changed the requested assessment.".into());
+    }
+    Ok(operation)
 }
 
 fn word(text: &str) -> (&str, &str) {
@@ -337,9 +399,91 @@ mod tests {
     }
 
     #[test]
+    fn assessment_roundtrips_through_the_existing_planner_rpc() {
+        let candidate =
+            json!({"task":"Review the public API","profile":"reviewer","independent":true});
+        for intent in ["auto", "requested", "solo"] {
+            let args = json!({"op":"assess","intent":intent,"tasks":[candidate]});
+            let result =
+                dispatch("agents/plan", &json!({"source":"model","arguments":args})).unwrap();
+            assert_eq!(result, args);
+        }
+        let empty = json!({"op":"assess","intent":"solo","tasks":[]});
+        assert!(Operation::from_value(empty).is_ok());
+        assert!(slash("assess").is_err());
+    }
+
+    #[test]
+    fn assessment_bounds_count_text_and_fields_for_both_sides_of_the_rpc() {
+        let candidate = json!({"task":"review","independent":true});
+        let long = json!({"task":"x".repeat(MAX_TASK / 2 + 1),"independent":false});
+        let assessment = |tasks: Value| json!({"op":"assess","intent":"auto","tasks":tasks});
+        for args in [
+            assessment(json!(vec![candidate.clone(); MAX_CANDIDATES + 1])),
+            assessment(json!([long, long])),
+            assessment(json!([{"task":"Review without independence flag"}])),
+            assessment(json!([{"task":"   ","independent":true}])),
+            assessment(json!([{"task":"Review","profile":" bad","independent":true}])),
+            assessment(json!([{"task":"Review","independent":true,"id":"agent-1"}])),
+            json!({"op":"assess","intent":"spawn","tasks":[candidate]}),
+        ] {
+            assert!(Operation::from_value(args.clone()).is_err());
+            assert!(dispatch("agents/plan", &json!({"source":"model","arguments":args})).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_cannot_turn_an_explicit_assessment_into_a_launch() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("turnq-assess-{:x}", u64::from_ne_bytes(random)));
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("plugin.toml");
+        fs::write(&manifest, "schema=1\nid='test/planner'\nversion='1.0.0'\nprotocol_major=1\nprotocol_minor=0\nkinds=['extension']\nentrypoint='planner.py'\n").unwrap();
+        let program = root.join("planner.py");
+        fs::write(&program, r#"#!/usr/bin/env python3
+import json
+import sys
+for line in sys.stdin:
+    call = json.loads(line)
+    if call["method"] == "initialize":
+        result = {"plugin_id":"test/planner","protocol_major":1,"protocol_minor":0,"kinds":["extension"]}
+    else:
+        result = {"op":"spawn","task":"Run an actual worker"}
+    print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}), flush=True)
+"#).unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut profile: Profile =
+            toml::from_str("provider='demo'\nmodel='test'\nsubagents=true").unwrap();
+        profile.subagent_plugin = Some(manifest);
+        let cancel = AtomicBool::new(false);
+        let args = json!({"op":"assess","intent":"requested","tasks":[]});
+        let denied = plan_model(&profile, args, &cancel);
+        let delegated = plan_model(&profile, json!({"op":"custom_delegate"}), &cancel);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            denied.unwrap_err(),
+            "The subagent planner changed the requested assessment."
+        );
+        assert!(matches!(delegated, Ok(Operation::Spawn { .. })));
+    }
+
+    #[test]
     fn replacement_must_offer_the_expected_tool_and_schema() {
         let definition = builtin_definition();
         validate_definition(&definition).unwrap();
+        let mut legacy = definition.clone();
+        let properties = legacy["function"]["parameters"]["properties"]
+            .as_object_mut()
+            .unwrap();
+        properties.remove("intent");
+        properties.remove("tasks");
+        properties.get_mut("op").unwrap()["enum"] = json!(["list", "spawn", "wait"]);
+        validate_definition(&legacy).unwrap();
         let mut wrong_name = definition.clone();
         wrong_name["function"]["name"] = json!("wrong");
         assert!(validate_definition(&wrong_name).is_err());

@@ -378,7 +378,7 @@ impl Session {
             return Err(unsupported_images(profile));
         }
         let turn_id = out.turn_id().to_owned();
-        let allow_agents = profile.subagents && !self.worker && self.permits(AGENT_TOOL);
+        let allow_agents = self.has_subagents(profile);
         let allow_tasks = self.has_tasklist(profile);
         let ui = self.interactive_actions(profile, out.can_prompt());
         let mut portable = Vec::new();
@@ -416,6 +416,9 @@ impl Session {
                 augmented.push_str("\n\n");
             }
             augmented.push_str(interaction_instructions(profile.tools, &ui));
+            if !allow_agents && self.mode != WorkMode::Managed {
+                augmented.push_str(" Subagents are unavailable. If asked to delegate, say so.");
+            }
             let instruction = json!({"role":"system","content":augmented});
             let input_cost = context_cost(&instruction) + context_cost(&current[0]) + 8;
             let tools_cost: usize = registry
@@ -639,6 +642,10 @@ impl Session {
         }
         unreachable!("every model step ends or continues to a bounded tool call")
     }
+    fn has_subagents(&self, profile: &Profile) -> bool {
+        profile.subagents && !self.worker && self.permits(AGENT_TOOL)
+    }
+
     pub(crate) fn has_tasklist(&self, profile: &Profile) -> bool {
         !self.worker
             && (self.tasklist_active || profile.tasklist)

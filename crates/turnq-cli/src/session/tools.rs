@@ -185,7 +185,7 @@ impl Session {
                 },
             );
         }
-        if profile.subagents && !self.worker && self.permits(AGENT_TOOL) {
+        if self.has_subagents(profile) {
             if tools.contains_key(AGENT_TOOL) {
                 return Err(Failure::new(
                     "configuration",
