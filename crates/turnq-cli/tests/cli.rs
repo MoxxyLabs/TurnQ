@@ -257,6 +257,49 @@ fn provider_failure_closes_jsonl_once() {
 }
 
 #[test]
+fn model_can_invoke_the_public_echo_tool_and_continue_its_turn() {
+    const TOOL_CALL: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{\"text\":"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"tool input\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![TOOL_CALL, STREAM]);
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/echo/turnq-plugin.toml");
+    let manifest = serde_json::to_string(manifest.to_str().expect("UTF-8 manifest path")).unwrap();
+    let config = ConfigFile::new(&format!(
+        "{}tools = true\nplugins = [{manifest}]\n",
+        local_config(&url)
+    ));
+    let result = run(&config.path(), &["run", "--jsonl", "Try echo"], None);
+    assert!(result.status.success(), "{result:?}");
+    assert_event_order(
+        &events(&result),
+        &[
+            "turn.started",
+            "tool.started",
+            "tool.completed",
+            "text.delta",
+            "text.delta",
+            "turn.completed",
+        ],
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["tools"][0]["function"]["name"], "echo");
+    let continuation = &requests[1]["messages"];
+    assert_eq!(continuation[1]["tool_calls"][0]["id"], "call_echo");
+    assert_eq!(continuation[2]["role"], "tool");
+    assert_eq!(continuation[2]["tool_call_id"], "call_echo");
+    let echo_result: Value =
+        serde_json::from_str(continuation[2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        echo_result,
+        json!({"content":[{"type":"text","text":"tool input"}]})
+    );
+}
+
+#[test]
 fn remote_stdin_requires_explicit_profile_when_default_selects_cloud() {
     let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
     let config = ConfigFile::new(&format!("schema = 1\ndefault_profile = 'cloud'\n[profiles.cloud]\nprovider = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'remote-fixture'\n"));

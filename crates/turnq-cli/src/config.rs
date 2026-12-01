@@ -308,7 +308,9 @@ impl Profile {
                             .map(|url| url.trim_end_matches('/'))
                         && self.api_key_env == other.api_key_env
                 }
-                ProviderKind::Plugin => self.manifest == other.manifest,
+                ProviderKind::Plugin => {
+                    self.manifest == other.manifest && self.model == other.model
+                }
             }
     }
 

@@ -185,7 +185,6 @@ impl Provider {
         mut emit: impl FnMut(&str) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
-        validate_backend(backend)?;
         if let Some((alias, scale)) = request.adapter {
             if !scale.is_finite() || !(0.0..=2.0).contains(&scale) {
                 return Err(Error::new(
@@ -201,13 +200,15 @@ impl Provider {
                 ));
             }
         }
+        if let Backend::Plugin { manifest } = backend {
+            self.stop();
+            return external::generate(manifest, model, request, cancel, &mut emit);
+        }
+        validate_backend(backend)?;
         if matches!(backend, Backend::Llama { .. }) {
             self.finish_recovery(cancel)?;
         } else {
             self.stop();
-        }
-        if let Backend::Plugin { manifest } = backend {
-            return external::generate(manifest, model, request, cancel, &mut emit);
         }
         if self.transport.is_none() {
             self.transport = Some(Transport::new()?);

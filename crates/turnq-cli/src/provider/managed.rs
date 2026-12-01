@@ -119,13 +119,26 @@ impl Managed {
                 command.arg("--lora").arg(path);
             }
         }
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("LLAMA_ARG_")
-            {
-                command.env_remove(name);
+        command.env_clear();
+        for name in [
+            "PATH",
+            "HOME",
+            "SystemRoot",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "GGML_VK_VISIBLE_DEVICES",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
             }
         }
         command
@@ -592,5 +605,90 @@ impl FileStamp {
             modified: metadata.modified().ok(),
             identity,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("turnq-artifacts-{}", engine_key().unwrap()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn file(&self, name: &str, data: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, data).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn verifies_configured_digests_and_detects_a_changed_open_artifact() {
+        let fixture = Fixture::new();
+        let base = fixture.file("base.gguf", b"GGUF base fixture");
+        let adapter_contents = b"GGUF adapter fixture";
+        let adapter = LocalAdapter {
+            alias: "test".into(),
+            path: fixture.file("adapter.gguf", adapter_contents),
+            digest: Some(format!("{:x}", Sha256::digest(adapter_contents))),
+            base_digest: Some(format!("{:x}", Sha256::digest(b"GGUF wrong base"))),
+        };
+        assert_eq!(
+            validate_adapter(&base, None, &adapter).unwrap_err().code,
+            "adapter_incompatible",
+        );
+        let (original, digest) =
+            Artifact::load(&base, None, true, "model", &AtomicBool::new(false)).unwrap();
+        let adapter = LocalAdapter {
+            base_digest: digest,
+            ..adapter
+        };
+        validate_adapter(&base, None, &adapter).unwrap();
+
+        fs::write(&base, b"GGUF a different base fixture").unwrap();
+        assert_eq!(
+            original.check_unchanged().unwrap_err().code,
+            "artifact_changed"
+        );
+    }
+
+    #[test]
+    fn maps_loaded_paths_to_runtime_ids_and_rejects_repeated_ids() {
+        let fixture = Fixture::new();
+        let frontend = fixture.file("frontend.gguf", b"GGUF frontend");
+        let backend = fixture.file("backend.gguf", b"GGUF backend");
+        let files = BTreeMap::from([
+            ("frontend".to_owned(), frontend.canonicalize().unwrap()),
+            ("backend".to_owned(), backend.canonicalize().unwrap()),
+        ]);
+        let entries = json!([
+            { "id": 5, "path": frontend },
+            { "id": 9, "path": backend }
+        ]);
+        let mapping = map_adapters(&entries, &files).unwrap();
+        assert_eq!(mapping["frontend"], 5);
+        assert_eq!(mapping["backend"], 9);
+
+        let mut repeated_id = entries;
+        repeated_id[1]["id"] = json!(5);
+        assert_eq!(
+            map_adapters(&repeated_id, &files).unwrap_err().code,
+            "adapter_incompatible",
+        );
     }
 }

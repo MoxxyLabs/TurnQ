@@ -8,9 +8,10 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const PROTOCOL_MAJOR: u64 = 1;
 pub(crate) const PROTOCOL_MINOR: u64 = 0;
@@ -18,6 +19,7 @@ pub(crate) const MAX_FRAME: usize = 1 << 20;
 const MAX_MANIFEST: usize = 64 << 10;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -135,22 +137,37 @@ impl Plugin {
     }
 
     pub(crate) fn tools(&self) -> Result<Value> {
-        self.connect()?.tools()
+        self.connect(None)?.tools()
+    }
+
+    pub(crate) fn tools_with_cancel(&self, cancel: &AtomicBool) -> Result<Value> {
+        self.connect(Some(cancel))?.tools()
     }
 
     pub(crate) fn call(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_with_policy(name, arguments, false)
+        self.call_with_policy(name, arguments, false, None)
     }
 
-    pub(crate) fn call_read_only(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_with_policy(name, arguments, true)
+    pub(crate) fn call_read_only_with_cancel(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancel: &AtomicBool,
+    ) -> Result<Value> {
+        self.call_with_policy(name, arguments, true, Some(cancel))
     }
 
-    fn call_with_policy(&self, name: &str, arguments: Value, read_only: bool) -> Result<Value> {
+    fn call_with_policy(
+        &self,
+        name: &str,
+        arguments: Value,
+        read_only: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value> {
         if !arguments.is_object() {
             return Err("tool arguments must be a JSON object".into());
         }
-        let mut session = self.connect()?;
+        let mut session = self.connect(cancel)?;
         let tools = session.tools()?;
         let descriptor = tools["tools"]
             .as_array()
@@ -169,8 +186,8 @@ impl Plugin {
         session.call(name, arguments)
     }
 
-    fn connect(&self) -> Result<Session> {
-        let mut session = Session::start(self)?;
+    fn connect<'a>(&self, cancel: Option<&'a AtomicBool>) -> Result<Session<'a>> {
+        let mut session = Session::start(self, cancel)?;
         let result = session.rpc(
             "initialize",
             json!({"protocol_major": PROTOCOL_MAJOR, "protocol_minor": PROTOCOL_MINOR}),
@@ -302,11 +319,12 @@ impl Drop for PluginChild {
     }
 }
 
-struct Session {
+struct Session<'a> {
     _child: PluginChild,
     requests: SyncSender<Request>,
     plugin_id: String,
     next_id: u64,
+    cancel: Option<&'a AtomicBool>,
 }
 
 struct Request {
@@ -418,8 +436,9 @@ fn windows_python(search_path: &[PathBuf], package: &Path) -> Option<PathBuf> {
     None
 }
 
-impl Session {
-    fn start(plugin: &Plugin) -> Result<Self> {
+impl<'a> Session<'a> {
+    fn start(plugin: &Plugin, cancel: Option<&'a AtomicBool>) -> Result<Self> {
+        check_cancel(cancel)?;
         let (child, input, output) = plugin.spawn()?;
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -431,10 +450,12 @@ impl Session {
             requests: sender,
             plugin_id: plugin.id().into(),
             next_id: 1,
+            cancel,
         })
     }
 
     fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        check_cancel(self.cancel)?;
         let id = self.next_id;
         self.next_id += 1;
         let mut frame = serde_json::to_vec(
@@ -453,13 +474,25 @@ impl Session {
         self.requests
             .send(Request { frame, reply })
             .map_err(|_| format!("{} I/O stopped", context()))?;
-        let mut response = match result.recv_timeout(timeout) {
-            Ok(response) => response.map_err(|error| format!("{}: {error}", context()))?,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(format!("plugin_timeout: {} timed out", context()));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(format!("{} I/O stopped", context()))
+        let deadline = Instant::now() + timeout;
+        let mut response = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = self
+                .cancel
+                .map_or(remaining, |_| remaining.min(CANCEL_POLL));
+            let received = result.recv_timeout(wait);
+            check_cancel(self.cancel)?;
+            match received {
+                Ok(response) => {
+                    break response.map_err(|error| format!("{}: {error}", context()))?
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if wait == remaining => {
+                    return Err(format!("plugin_timeout: {} timed out", context()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("{} I/O stopped", context()));
+                }
             }
         };
         if response["jsonrpc"].as_str() != Some("2.0") || response["id"].as_u64() != Some(id) {
@@ -531,6 +564,13 @@ impl Session {
         }
         Ok(result)
     }
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("cancelled: plugin invocation cancelled".into());
+    }
+    Ok(())
 }
 
 fn transport(mut input: ChildStdin, output: ChildStdout, requests: Receiver<Request>) {
@@ -653,7 +693,10 @@ mod tests {
             "echo"
         );
         let plugin = Plugin::load(&fixture.path()).unwrap();
-        let result = plugin.call_read_only("echo", json!({})).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = plugin
+            .call_read_only_with_cancel("echo", json!({}), &cancel)
+            .unwrap();
         assert_eq!(result["content"][0]["text"], "ok");
 
         let side_effects = LIST.replace("true", "false");
@@ -665,7 +708,7 @@ mod tests {
         ));
         let plugin = Plugin::load(&fixture.path()).unwrap();
         assert!(plugin
-            .call_read_only("echo", json!({}))
+            .call_read_only_with_cancel("echo", json!({}), &cancel)
             .unwrap_err()
             .contains("read-only"));
         assert!(call_tool(&fixture.path(), "echo", json!({})).is_ok());
@@ -745,7 +788,7 @@ mod tests {
     fn a_stalled_process_does_not_block_the_host() {
         let fixture = Fixture::new("IFS= read -r request\nsleep 30");
         let plugin = Plugin::load(&fixture.path()).unwrap();
-        let mut session = Session::start(&plugin).unwrap();
+        let mut session = Session::start(&plugin, None).unwrap();
         assert!(session
             .rpc("initialize", json!({}), Duration::from_millis(100))
             .unwrap_err()
@@ -753,5 +796,22 @@ mod tests {
         drop(session);
         let good = Fixture::new(&format!("{}{}", reply(INITIALIZE), reply(LIST)));
         assert!(list_tools(&good.path()).is_ok());
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_plugin() {
+        let fixture = Fixture::new("IFS= read -r request\nsleep 30");
+        let plugin = Plugin::load(&fixture.path()).unwrap();
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert!(plugin
+                .tools_with_cancel(&cancel)
+                .unwrap_err()
+                .starts_with("cancelled:"));
+        });
     }
 }

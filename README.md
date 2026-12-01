@@ -5,9 +5,15 @@
 
 # TurnQ
 
-TurnQ is a command-line harness for language models on your machine. Run an interactive session with llama.cpp, send one-shot prompts, and use executable tool plugins. The CLI can also stream machine-readable JSON Lines and connect to configured OpenAI-compatible providers.
+TurnQ is a command-line harness for language models on your machine. Run interactive or scripted prompts with llama.cpp, apply compatible GGUF LoRA adapters, and call executable tool plugins. TurnQ can stream JSON Lines for automation and connect to configured OpenAI-compatible providers.
 
 [![Public checks](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml)
+
+## Local session
+
+![Terminal recording of TurnQ selecting a LoRA adapter and streaming a response from a local model](docs/media/turnq-demo.gif)
+
+In this CPU-only session, TurnQ selects the Shakespeare LoRA adapter, streams a response from the Stories15M_MOE GGUF model through llama.cpp, and switches back to the base model. [View the static screenshot](docs/media/turnq-terminal.png).
 
 ## Install
 
@@ -45,7 +51,7 @@ turnq --config ./config.toml run --profile local "Hello"
 turnq --config ./config.toml --profile local
 ```
 
-In a session, use `/help` for commands, `/model` for model choices, and `/exit` to leave. Tab completes a unique slash command. Select menu items with the arrow keys and Enter, or return to the prompt with Esc. See the [usage guide](docs/usage.md) for provider configuration, scripted turns, and session controls.
+In a session, use `/help` for commands, `/model` for model choices, and `/exit` to leave. Tab completes a slash command or inserts a highlighted suggestion, including recent prompts. Select menu items with the arrow keys and Enter, or return to the prompt with Esc. See the [usage guide](docs/usage.md) for provider configuration, scripted turns, and session controls.
 
 ## Tool plugins
 

@@ -150,7 +150,7 @@ impl Session {
         check_cancel(cancel)?;
         let profile = selection.profile;
         let turn_id = out.turn_id().to_owned();
-        let registry = discover_tools(profile)?;
+        let registry = discover_tools(profile, Some(cancel))?;
         let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
@@ -271,19 +271,20 @@ fn context_messages(
 }
 
 pub struct RegisteredTool {
-    plugin: String,
-    original_name: String,
     definition: Value,
     host: std::rc::Rc<Plugin>,
 }
 
 impl RegisteredTool {
     pub fn plugin_id(&self) -> &str {
-        &self.plugin
+        self.host.id()
     }
 }
 
-pub fn discover_tools(profile: &Profile) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
+pub fn discover_tools(
+    profile: &Profile,
+    cancel: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
     let mut tools = BTreeMap::new();
     if !profile.tools {
         return Ok(tools);
@@ -297,7 +298,11 @@ pub fn discover_tools(profile: &Profile) -> Result<BTreeMap<String, RegisteredTo
                 format!("Duplicate plugin {}.", host.id()),
             ));
         }
-        let listed = host.tools().map_err(plugin_error)?;
+        let listed = match cancel {
+            Some(cancel) => host.tools_with_cancel(cancel),
+            None => host.tools(),
+        }
+        .map_err(plugin_error)?;
         if let Some(descriptors) = listed["tools"].as_array() {
             for tool in descriptors {
                 if tool["read_only"].as_bool() != Some(true) {
@@ -316,8 +321,6 @@ pub fn discover_tools(profile: &Profile) -> Result<BTreeMap<String, RegisteredTo
                 tools.insert(
                     name.to_owned(),
                     RegisteredTool {
-                        plugin: host.id().to_owned(),
-                        original_name: name.to_owned(),
                         definition,
                         host: host.clone(),
                     },
@@ -329,6 +332,9 @@ pub fn discover_tools(profile: &Profile) -> Result<BTreeMap<String, RegisteredTo
 }
 
 fn plugin_error(message: String) -> Failure {
+    if message.starts_with("cancelled:") {
+        return Failure::cancelled();
+    }
     let code = if message.starts_with("plugin_timeout") {
         "plugin_timeout"
     } else {
@@ -376,7 +382,7 @@ fn run_tool(
     out.event("tool.started", json!({"name": name}))?;
     let result = tool
         .host
-        .call_read_only(&tool.original_name, arguments)
+        .call_read_only_with_cancel(name, arguments, cancel)
         .map_err(plugin_error)?;
     check_cancel(cancel)?;
     out.event("tool.completed", json!({"name": name}))?;

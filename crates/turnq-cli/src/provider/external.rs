@@ -496,7 +496,7 @@ IFS= read -r request
         fn generate(
             &self,
             cancel: &AtomicBool,
-            emit: impl FnMut(&str) -> io::Result<()>,
+            mut emit: impl FnMut(&str) -> io::Result<()>,
         ) -> Result<Completion, Error> {
             let messages = [json!({"role": "user", "content": "fixture input"})];
             generate(
@@ -513,7 +513,7 @@ IFS= read -r request
                     include_usage: false,
                 },
                 cancel,
-                &mut { emit },
+                &mut emit,
             )
         }
     }
@@ -529,9 +529,18 @@ IFS= read -r request
         let wrong_turn = DELTA.replace("t7", "t8");
         let wrong_seq = DELTA.replace("\"seq\":0", "\"seq\":1");
         for (body, expected_message) in [
-            (format!("printf '%s\\n' '{DELTA}' '{ACK}'"), "correlated reply"),
-            (format!("printf '%s\\n' '{ACK}' '{wrong_turn}'"), "turn ID or sequence"),
-            (format!("printf '%s\\n' '{ACK}' '{wrong_seq}'"), "turn ID or sequence"),
+            (
+                format!("printf '%s\\n' '{DELTA}' '{ACK}'"),
+                "correlated reply",
+            ),
+            (
+                format!("printf '%s\\n' '{ACK}' '{wrong_turn}'"),
+                "turn ID or sequence",
+            ),
+            (
+                format!("printf '%s\\n' '{ACK}' '{wrong_seq}'"),
+                "turn ID or sequence",
+            ),
             (format!("printf '%s\\n' '{ACK}'"), "closed stdout"),
         ] {
             let fixture = Fixture::new(&body);
