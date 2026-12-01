@@ -1,6 +1,14 @@
 # Echo tool plugin
 
-Use Python 3.11 or newer. From the repository root, start the example and send three requests in the same process:
+Install Python 3.11 or newer and add it to `PATH`. Run these commands from the repository root.
+
+```sh
+turnq plugin list --plugin examples/echo/turnq-plugin.toml
+turnq tool list --plugin examples/echo/turnq-plugin.toml
+turnq tool call --plugin examples/echo/turnq-plugin.toml echo '{"text":"Hello from TurnQ"}'
+```
+
+Echo returns the string it is given and performs no file writes or network requests. To exercise the protocol directly on any platform with Python, start the example and send these three requests in the same process.
 
 ```sh
 python3 examples/echo/echo.py <<'JSONL'
@@ -10,7 +18,7 @@ python3 examples/echo/echo.py <<'JSONL'
 JSONL
 ```
 
-The third reply contains `{"content":[{"type":"text","text":"Hello from TurnQ"}]}` in its `result` field. On POSIX, the executable `./examples/echo/echo.py` works directly. The starter CLI does not launch plugins yet.
+The third reply contains `{"content":[{"type":"text","text":"Hello from TurnQ"}]}` in its `result` field.
 
 To run the example's protocol tests:
 

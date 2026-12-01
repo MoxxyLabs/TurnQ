@@ -1,0 +1,6 @@
+schema = 1
+
+[profiles.echo]
+provider = "plugin"
+manifest = "./turnq-plugin.toml"
+model = "echo"

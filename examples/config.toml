@@ -1,0 +1,34 @@
+schema = 1
+default_profile = "local"
+
+[profiles.local]
+provider = "llama.cpp"
+engine = "llama-server"
+model = "local-model"
+context_tokens = 4096
+max_output_tokens = 512
+
+[models.local-model]
+file = "./model.gguf"
+# sha256 = "<64 hex digits for the model file>"
+
+# To attach a compatible GGUF LoRA adapter, add adapters = ["frontend"]
+# to [profiles.local], then set the file and digests here.
+# [adapters.frontend]
+# file = "./frontend.gguf"
+# base = "local-model"
+# sha256 = "<64 hex digits for the adapter file>"
+# base_sha256 = "<64 hex digits for the exact base model>"
+
+# An existing llama-server instance on the same machine is also supported.
+# [profiles.loopback]
+# provider = "llama.cpp"
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "local-model"
+
+# Optional remote profile. Set OPENAI_API_KEY in your environment.
+# [profiles.cloud]
+# provider = "openai-compatible"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# model = "your-model-id"

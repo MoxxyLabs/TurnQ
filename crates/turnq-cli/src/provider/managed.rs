@@ -1,0 +1,596 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::{File, Metadata};
+use std::io::{BufReader, Read};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use reqwest::Url;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::{check_cancel, wait_or_cancel, Backend, Endpoint, Error, LocalAdapter, Transport};
+
+const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(180);
+const ENGINE_PROBE_TIMEOUT: Duration = Duration::from_millis(225);
+const ENGINE_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+const ENGINE_PROBE_INTERVAL: Duration = Duration::from_millis(45);
+const MAX_ENGINE_METADATA_BYTES: usize = 1024 * 1024;
+
+pub(super) struct Managed {
+    child: Child,
+    config: Backend,
+    model: String,
+    endpoint: Endpoint,
+    origin: Url,
+    key: String,
+    artifacts: Vec<Artifact>,
+    adapters: BTreeMap<String, u64>,
+}
+
+impl Managed {
+    pub(super) fn start(
+        config: &Backend,
+        model: &str,
+        transport: &Transport,
+        cancel: &AtomicBool,
+    ) -> Result<Self, Error> {
+        let Backend::Llama {
+            engine,
+            model_file,
+            model_digest,
+            context_tokens,
+            adapters,
+        } = config
+        else {
+            unreachable!("called managed provider with an endpoint backend");
+        };
+        let calculate_base_digest =
+            model_digest.is_some() || adapters.iter().any(|entry| entry.base_digest.is_some());
+        let (base, base_digest) = Artifact::load(
+            model_file,
+            model_digest.as_deref(),
+            calculate_base_digest,
+            "model",
+            cancel,
+        )?;
+        let mut adapter_files = BTreeMap::new();
+        let mut paths = BTreeSet::new();
+        let mut artifacts = vec![base];
+        for adapter in adapters {
+            check_base_digest(adapter, base_digest.as_deref())?;
+            let (artifact, _) = Artifact::load(
+                &adapter.path,
+                adapter.digest.as_deref(),
+                adapter.digest.is_some(),
+                "adapter",
+                cancel,
+            )?;
+            if !paths.insert(artifact.path.clone()) || adapter_files.contains_key(&adapter.alias) {
+                return Err(Error::new(
+                    "configuration",
+                    "Managed adapters require distinct aliases and GGUF files.",
+                ));
+            }
+            adapter_files.insert(adapter.alias.clone(), artifact.path.clone());
+            artifacts.push(artifact);
+        }
+        check_cancel(cancel)?;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| Error::new("engine_start", "Could not reserve a loopback port."))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| {
+                Error::new(
+                    "engine_start",
+                    "Could not inspect the reserved loopback port.",
+                )
+            })?
+            .port();
+        let origin = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL");
+        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), true)?;
+        let key = engine_key()?;
+        let mut command = Command::new(engine);
+        command
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--model")
+            .arg(&artifacts[0].path)
+            .arg("--alias")
+            .arg(model)
+            .arg("--ctx-size")
+            .arg(context_tokens.to_string())
+            .args([
+                "--parallel",
+                "1",
+                "--offline",
+                "--no-webui",
+                "--no-cache-prompt",
+            ]);
+        if !adapter_files.is_empty() {
+            command.arg("--lora-init-without-apply");
+            for path in adapter_files.values() {
+                command.arg("--lora").arg(path);
+            }
+        }
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("LLAMA_ARG_")
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .env("LLAMA_API_KEY", &key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        isolate_engine_signals(&mut command);
+        drop(listener);
+        let child = command.spawn().map_err(|error| {
+            Error::new(
+                "engine_start",
+                format!(
+                    "Could not start llama-server at '{}': {error}.",
+                    engine.display()
+                ),
+            )
+        })?;
+        let mut managed = Self {
+            child,
+            config: config.clone(),
+            model: model.to_owned(),
+            endpoint,
+            origin,
+            key,
+            artifacts,
+            adapters: BTreeMap::new(),
+        };
+        let client = transport.client(&managed.endpoint);
+        let mapping = transport.runtime.block_on(wait_or_cancel(
+            managed.wait_for_ready(client, &adapter_files),
+            cancel,
+        ))?;
+        managed.adapters = mapping;
+        managed.check_files()?;
+        Ok(managed)
+    }
+
+    async fn wait_for_ready(
+        &mut self,
+        client: &reqwest::Client,
+        adapter_files: &BTreeMap<String, PathBuf>,
+    ) -> Result<BTreeMap<String, u64>, Error> {
+        let deadline = Instant::now() + ENGINE_START_TIMEOUT;
+        let health_url = self.origin.join("health").expect("valid health URL");
+        loop {
+            self.check_running()?;
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    "engine_not_ready",
+                    "llama-server did not become ready within three minutes.",
+                ));
+            }
+            let response = client
+                .get(health_url.clone())
+                .timeout(ENGINE_PROBE_TIMEOUT)
+                .send()
+                .await;
+            if response.is_ok_and(|response| response.status().is_success()) {
+                self.check_running()?;
+                break;
+            }
+            tokio::time::sleep(ENGINE_PROBE_INTERVAL).await;
+        }
+        let slots = self.slot_url();
+        let unauthenticated = client
+            .get(slots.clone())
+            .timeout(ENGINE_PROBE_TIMEOUT)
+            .send()
+            .await;
+        let authenticated = client
+            .get(slots)
+            .bearer_auth(&self.key)
+            .timeout(ENGINE_PROBE_TIMEOUT)
+            .send()
+            .await;
+        if !unauthenticated.is_ok_and(|response| {
+            matches!(
+                response.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            )
+        }) || !authenticated.is_ok_and(|response| response.status().is_success())
+        {
+            return Err(Error::new(
+                "engine_start",
+                "llama-server did not provide an authenticated slot endpoint.",
+            ));
+        }
+        if adapter_files.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let url = self
+            .origin
+            .join("lora-adapters")
+            .expect("valid adapter URL");
+        let response = client
+            .get(url)
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "adapter_incompatible",
+                    "Could not read the loaded LoRA adapters.",
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(Error::new(
+                "adapter_incompatible",
+                "llama-server rejected the loaded adapter query.",
+            ));
+        }
+        let entries = engine_json(response).await?;
+        map_adapters(&entries, adapter_files)
+    }
+
+    fn check_running(&mut self) -> Result<(), Error> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(Error::new(
+                "engine_start",
+                format!("llama-server exited during startup ({status}). Check the engine build and GGUF artifacts."),
+            )),
+            Err(_) => Err(Error::new("engine_start", "Could not inspect the llama-server process.")),
+        }
+    }
+
+    pub(super) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn matches(&self, config: &Backend) -> bool {
+        &self.config == config
+    }
+
+    pub(super) fn has_model(&self, model: &str) -> bool {
+        self.model == model
+    }
+
+    pub(super) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(super) fn check_files(&self) -> Result<(), Error> {
+        for artifact in &self.artifacts {
+            artifact.check_unchanged()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn scales(&self, selection: Option<(&str, f64)>) -> Option<Value> {
+        if self.adapters.is_empty() {
+            return None;
+        }
+        let scales = self
+            .adapters
+            .iter()
+            .map(|(alias, id)| {
+                let scale = selection
+                    .filter(|(selected, _)| *selected == alias)
+                    .map_or(0.0, |(_, scale)| scale);
+                json!({ "id": id, "scale": scale })
+            })
+            .collect();
+        Some(Value::Array(scales))
+    }
+
+    fn slot_url(&self) -> Url {
+        self.origin
+            .join("slots?fail_on_no_slot=1")
+            .expect("valid slots URL")
+    }
+
+    pub(super) async fn wait_for_idle(&self, client: &reqwest::Client) -> bool {
+        let url = self.slot_url();
+        tokio::time::timeout(ENGINE_CANCEL_TIMEOUT, async {
+            let mut idle = false;
+            loop {
+                let response = client
+                    .get(url.clone())
+                    .bearer_auth(&self.key)
+                    .timeout(ENGINE_PROBE_TIMEOUT)
+                    .send()
+                    .await;
+                let available = response.is_ok_and(|response| response.status().is_success());
+                // Allow a just-disconnected request time to leave the engine queue.
+                if idle && available {
+                    break;
+                }
+                idle = available;
+                tokio::time::sleep(ENGINE_PROBE_INTERVAL).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn isolate_engine_signals(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+fn engine_key() -> Result<String, Error> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret)
+        .map_err(|_| Error::new("engine_start", "Could not create a local engine API key."))?;
+    let mut key = String::new();
+    for byte in secret {
+        write!(key, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    Ok(key)
+}
+
+async fn engine_json(mut response: reqwest::Response) -> Result<Value, Error> {
+    let mut data = Vec::new();
+    while let Some(bytes) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::protocol("Could not read llama-server adapter metadata."))?
+    {
+        if data.len() + bytes.len() > MAX_ENGINE_METADATA_BYTES {
+            return Err(Error::protocol(
+                "llama-server adapter metadata exceeded 1 MiB.",
+            ));
+        }
+        data.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&data)
+        .map_err(|_| Error::protocol("llama-server adapter metadata was not valid JSON."))
+}
+
+fn map_adapters(
+    entries: &Value,
+    adapter_files: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeMap<String, u64>, Error> {
+    let mismatch = || {
+        Error::new(
+            "adapter_incompatible",
+            "llama-server loaded adapters do not match the configured LoRA files.",
+        )
+    };
+    let entries = entries.as_array().ok_or_else(mismatch)?;
+    if entries.len() != adapter_files.len() {
+        return Err(mismatch());
+    }
+    let mut mapped = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| ids.insert(id))
+            .ok_or_else(mismatch)?;
+        let path = entry["path"].as_str().ok_or_else(mismatch)?;
+        let path = Path::new(path).canonicalize().map_err(|_| mismatch())?;
+        let (alias, _) = adapter_files
+            .iter()
+            .find(|(_, configured)| **configured == path)
+            .ok_or_else(mismatch)?;
+        if mapped.insert(alias.clone(), id).is_some() {
+            return Err(mismatch());
+        }
+    }
+    Ok(mapped)
+}
+
+pub(super) fn validate_adapter(
+    model_file: &Path,
+    model_digest: Option<&str>,
+    adapter: &LocalAdapter,
+) -> Result<(), Error> {
+    let cancel = AtomicBool::new(false);
+    let (_, base_digest) = Artifact::load(
+        model_file,
+        model_digest,
+        model_digest.is_some() || adapter.base_digest.is_some(),
+        "model",
+        &cancel,
+    )?;
+    check_base_digest(adapter, base_digest.as_deref())?;
+    Artifact::load(
+        &adapter.path,
+        adapter.digest.as_deref(),
+        adapter.digest.is_some(),
+        "adapter",
+        &cancel,
+    )?;
+    Ok(())
+}
+
+fn check_base_digest(adapter: &LocalAdapter, model_digest: Option<&str>) -> Result<(), Error> {
+    if let Some(expected) = &adapter.base_digest {
+        if !model_digest.is_some_and(|actual| digest_matches(expected, actual)) {
+            return Err(Error::new(
+                "adapter_incompatible",
+                format!(
+                    "Adapter '{}' declares a different base model digest.",
+                    adapter.alias
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Artifact {
+    configured: PathBuf,
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+impl Artifact {
+    fn load(
+        configured: &Path,
+        expected_digest: Option<&str>,
+        calculate_digest: bool,
+        kind: &'static str,
+        cancel: &AtomicBool,
+    ) -> Result<(Self, Option<String>), Error> {
+        let artifact_error = |details: &str| {
+            let code = if kind == "adapter" {
+                "adapter_incompatible"
+            } else {
+                "artifact_invalid"
+            };
+            Error::new(
+                code,
+                format!("Invalid {kind} GGUF '{}': {details}.", configured.display()),
+            )
+        };
+        check_cancel(cancel)?;
+        let path = configured
+            .canonicalize()
+            .map_err(|_| artifact_error("could not resolve file"))?;
+        let metadata = path
+            .metadata()
+            .map_err(|_| artifact_error("could not read metadata"))?;
+        if !metadata.is_file() {
+            return Err(artifact_error("requires a regular file"));
+        }
+        let file = File::open(&path).map_err(|_| artifact_error("could not open file"))?;
+        let stamp = FileStamp::new(&metadata);
+        let opened_stamp = file
+            .metadata()
+            .map_err(|_| artifact_error("could not read open file metadata"))?;
+        if FileStamp::new(&opened_stamp) != stamp {
+            return Err(artifact_error("file changed while opening"));
+        }
+        let mut reader = BufReader::new(file);
+        let mut header = [0; 4];
+        if reader.read_exact(&mut header).is_err() || &header != b"GGUF" {
+            return Err(artifact_error("missing GGUF signature"));
+        }
+        let digest = if calculate_digest {
+            let mut hasher = Sha256::new();
+            hasher.update(header);
+            let mut buffer = vec![0; 128 * 1024];
+            loop {
+                check_cancel(cancel)?;
+                let count = reader
+                    .read(&mut buffer)
+                    .map_err(|_| artifact_error("could not read file for SHA-256 verification"))?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            let actual = format!("{:x}", hasher.finalize());
+            if expected_digest.is_some_and(|expected| !digest_matches(expected, &actual)) {
+                return Err(artifact_error(
+                    "SHA-256 does not match the configured digest",
+                ));
+            }
+            Some(actual)
+        } else {
+            None
+        };
+        let artifact = Self {
+            configured: configured.to_owned(),
+            path,
+            stamp,
+        };
+        artifact.check_unchanged()?;
+        Ok((artifact, digest))
+    }
+
+    fn check_unchanged(&self) -> Result<(), Error> {
+        if self
+            .configured
+            .metadata()
+            .is_ok_and(|metadata| self.stamp == FileStamp::new(&metadata))
+        {
+            return Ok(());
+        }
+        Err(Error::new(
+            "artifact_changed",
+            format!(
+                "GGUF file changed or became unavailable: '{}'.",
+                self.configured.display()
+            ),
+        ))
+    }
+}
+
+fn digest_matches(expected: &str, actual: &str) -> bool {
+    expected
+        .strip_prefix("sha256:")
+        .unwrap_or(expected)
+        .eq_ignore_ascii_case(actual)
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn new(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::fs::MetadataExt;
+            (metadata.creation_time(), metadata.last_write_time(), 0, 0)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let identity = (0, 0, 0, 0);
+        Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            identity,
+        }
+    }
+}

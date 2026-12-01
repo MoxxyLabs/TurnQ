@@ -9,6 +9,7 @@ MAX_FRAME = 1_048_576
 TOOL = {
     "name": "echo",
     "description": "Return the supplied text.",
+    "read_only": True,
     "input_schema": {
         "type": "object",
         "properties": {"text": {"type": "string"}},

@@ -6,6 +6,7 @@ Run the public checks from a fresh checkout. They require Rust 1.85 or newer wit
 
 ```sh
 cargo fmt --all -- --check
+cargo fetch --locked
 cargo check --workspace --all-targets --locked --offline
 cargo test --workspace --locked --offline
 cargo build --workspace --release --locked --offline

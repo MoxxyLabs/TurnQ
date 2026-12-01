@@ -1,6 +1,6 @@
 # Public plugin protocol 1.0
 
-A tool plugin is an executable with a UTF-8 TOML manifest. Authors can use any language. The [standalone example](../examples/echo/README.md) implements this protocol. The starter CLI currently ships the example separately from the executable.
+A tool plugin is an executable with a UTF-8 TOML manifest. Authors can use any language. The [Echo example](../examples/echo/README.md) implements this protocol.
 
 ## Manifest
 
@@ -16,11 +16,13 @@ entrypoint = "./echo.py"
 kinds = ["tool"]
 ```
 
-Use a publisher/name identifier, a semantic package version and a relative entry point within the package directory. The optional `args` field is an array of literal argument strings. A host invokes the executable directly and sets the process working directory to the package directory.
+Use a lowercase `publisher/name` identifier with letters, digits, dots and dashes. Each segment starts and ends with a letter or digit. Supply a semantic package version and a relative entry point within the package directory. The optional `args` field is an array of literal argument strings. TurnQ resolves the entry point within the package and sets the process working directory to the package directory. Manifests may be up to 64 KiB. On macOS and Linux, TurnQ invokes the executable directly. On Windows, TurnQ supports native `.exe` files and uses Python 3 from trusted absolute `PATH` entries for `.py` files.
+
+Select a trusted manifest explicitly to list or call its tools. Loading a manifest for `turnq plugin list` verifies the manifest without starting its executable. Each tool command opens its own process. Plugins run with the operating-system permissions of the TurnQ user. TurnQ passes the absolute entries from `PATH` and, on Windows, `SystemRoot`. The plugin can access files and the network with the user's permissions.
 
 ## Transport
 
-Read stdin and write protocol messages to stdout. Flush each reply. Send human-readable logs to stderr. Each line contains one UTF-8 JSON-RPC 2.0 object followed by LF. Escape embedded newlines inside strings. A call has a string or integer `id`; the response echoes it. A response carries one of `result` or `error`. Unknown notifications can be ignored without a reply. This profile does not use batch requests. The example accepts frames up to 1 MiB before the trailing LF. Process EOF closes the session.
+Read stdin and write protocol messages to stdout. Flush each reply. Send human-readable logs to stderr when testing a plugin directly. Each line contains one UTF-8 JSON-RPC 2.0 object followed by LF. Escape embedded newlines inside strings. A call has a string or integer `id`, which the response echoes. A response carries one of `result` or `error`. Unknown notifications can be ignored without a reply. This profile does not use batch requests. TurnQ accepts frames up to 1 MiB before the trailing LF and discards plugin stderr. Initialization has a 5-second deadline. Listing tools and calling a tool each have a 30-second deadline. TurnQ closes the process when the command finishes or the invocation fails. Process EOF closes the session.
 
 ## Tool calls
 
@@ -29,10 +31,10 @@ The host first negotiates a common major version. The plugin returns the highest
 | Method | Request `params` | Success `result` |
 | --- | --- | --- |
 | `initialize` | `{"protocol_major":1,"protocol_minor":0}` | `{"protocol_major":1,"protocol_minor":0,"plugin_id":"turnq/echo","kinds":["tool"]}` |
-| `tools/list` | `{}` | `{"tools":[{"name":"echo","description":"Return the supplied text.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}]}` |
+| `tools/list` | `{}` | `{"tools":[{"name":"echo","description":"Return the supplied text.","read_only":true,"input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}]}` |
 | `tools/call` | `{"name":"echo","arguments":{"text":"hello"}}` | `{"content":[{"type":"text","text":"hello"}]}` |
 
-A plugin validates arguments before execution. Example error reply:
+Set the optional `read_only` field to `true` for a tool that performs no writes or other side effects. TurnQ offers read-only tools from explicitly enabled plugins to models that support tool calls. Other tools can be called explicitly with `turnq tool call`. The plugin validates the arguments before execution. An invalid argument response can look like this.
 
 ```json
 {"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Expected arguments with one text string"}}
@@ -40,9 +42,13 @@ A plugin validates arguments before execution. Example error reply:
 
 The example uses `-32700` for parse errors, `-32600` for invalid requests, `-32601` for unknown methods and `-32602` for invalid parameters. Its application errors are `-32000` for missing initialization, `-32001` for an incompatible protocol, `-32002` for a repeated handshake and `-32003` for an oversized result. A failed initialization may be retried on the same connection.
 
+## Provider plugins
+
+A provider plugin uses the same manifest, process and JSON-RPC framing conventions with `kinds = ["provider"]`. The provider API also streams notifications. See the [provider plugin protocol](provider-plugins.md) for methods, event order and configuration.
+
 ## Turn event format
 
-Clients consuming TurnQ's specified CLI JSON Lines format can validate these events separately from plugin RPC. The starter binary does not emit turn events yet. Every event has `v`, `turn_id`, `seq` and `type`. For one turn, `seq` starts at zero and increases by one. A `turn.started` event precedes text. Exactly one terminal event closes the turn: `turn.completed`, `turn.cancelled` or `turn.failed`. Consumers should recognize new optional fields.
+Clients consuming TurnQ's CLI JSON Lines format can validate these events separately from plugin RPC. Every event has `v`, `turn_id`, `seq` and `type`. For one turn, `seq` starts at zero and increases by one. A `turn.started` event precedes text. Exactly one terminal event closes the turn, either `turn.completed`, `turn.cancelled` or `turn.failed`. Consumers should recognize new optional fields.
 
 ```jsonl
 {"v":1,"turn_id":"t1","seq":0,"type":"turn.started"}
