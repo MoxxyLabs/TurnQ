@@ -458,8 +458,10 @@ fn session_submits_pasted_image_and_keeps_text_only_profiles_off_the_network() {
         reply(&mut stream, "200 OK", "Content-Type: text/event-stream\r\n",
             b"data: {\"choices\":[{\"delta\":{\"content\":\"A screenshot.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
     });
-    let profile: Profile =
-        toml::from_str("provider='local-openai-compatible'\nmodel='test'").unwrap();
+    let profile: Profile = toml::from_str(&format!(
+        "provider='llama.cpp'\nbase_url='{url}'\nmodel='test'"
+    ))
+    .unwrap();
     let mut selection = Selection {
         name: "test",
         profile: &profile,

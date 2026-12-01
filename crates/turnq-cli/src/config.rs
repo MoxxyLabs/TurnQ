@@ -594,16 +594,17 @@ impl Profile {
     }
 
     pub(crate) fn accepts_images(&self) -> bool {
-        self.image_input != Some(false)
-            && matches!(
-                self.provider,
-                ProviderKind::OpenAi
-                    | ProviderKind::OpenAiResponses
-                    | ProviderKind::Anthropic
-                    | ProviderKind::LocalCompatible
-                    | ProviderKind::Codex
-                    | ProviderKind::ClaudeCode
-            )
+        let transport_supports_images = match self.provider {
+            ProviderKind::Llama => self.base_url.is_some(),
+            ProviderKind::Demo | ProviderKind::Plugin => false,
+            ProviderKind::OpenAi
+            | ProviderKind::OpenAiResponses
+            | ProviderKind::Anthropic
+            | ProviderKind::LocalCompatible
+            | ProviderKind::Codex
+            | ProviderKind::ClaudeCode => true,
+        };
+        transport_supports_images && self.image_input != Some(false)
     }
 
     pub fn context_tokens(&self) -> u32 {

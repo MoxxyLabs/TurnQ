@@ -42,7 +42,7 @@ Paste an image into the full-screen chat and type your question before or after 
 | --- | --- |
 | OpenAI Responses | Native `input_image` blocks |
 | Anthropic Messages | Base64 `image` blocks |
-| Local and remote OpenAI-compatible servers | Chat Completions `image_url` blocks with inline data URLs |
+| Local and remote OpenAI-compatible servers, including an existing llama.cpp server configured with `base_url` | Chat Completions `image_url` blocks with inline data URLs |
 | Codex and Claude Code | Native CLI attachments when the selected model accepts images |
 | Demo, managed GGUF, protocol 1.0 process providers | Text only |
 
