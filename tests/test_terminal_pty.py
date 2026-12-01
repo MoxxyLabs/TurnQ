@@ -75,6 +75,18 @@ class Terminal:
             os.close(self.master)
             os.close(self.slave)
 
+    def wait_for_exit(self):
+        # A terminal keeps reading during shutdown. Otherwise the renderer can
+        # fill the PTY buffer before it processes the last input event.
+        deadline = time.monotonic() + TIMEOUT
+        while self.process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("TurnQ did not exit after its final input")
+            if select.select([self.master], [], [], min(0.05, remaining))[0]:
+                os.read(self.master, 65536)
+        return self.process.returncode
+
     def send(self, keys):
         os.write(self.master, keys)
 
@@ -160,7 +172,7 @@ class TerminalTests(unittest.TestCase):
                     terminal.expect(b"\x1b]8;;" + web + b"\x1b\\",
                                     b"\x1b]8;;" + local + b"\x1b\\", raw=True)
                     terminal.send(b"/exit\r")
-                    self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                    self.assertEqual(terminal.wait_for_exit(), 0)
             for options in [[], ["--jsonl"]]:
                 result = subprocess.run(
                     [binary, "--config", config, "run", *options, prompt.decode()],
@@ -208,7 +220,7 @@ class TerminalTests(unittest.TestCase):
                     terminal.send(b"\r")
                     terminal.expect("does not support image input", "Enter send")
                     terminal.send(b"/exit\r")
-                    self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                    self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_footer_switches_modes_on_one_row_at_wide_and_narrow_widths(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
@@ -232,7 +244,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"\x1b")
                 terminal.expect_footer("Model offline-demo", "Enter send")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
             with Terminal(Path(binary).resolve(), root, cols=40, rows=21) as terminal:
                 terminal.expect_footer("Model offline-demo", "Enter send")
                 terminal.send(b"/statusline off\r")
@@ -242,7 +254,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"/statusline duration off\r")
                 terminal.expect_footer("Enter send", "No completed turn")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_custom_statusline_shows_branch_and_pull_request_in_the_working_tree(self):
         binary = Path(os.environ.get("TURNQ_BIN", ROOT / "target/release/turnq")).resolve()
@@ -264,7 +276,7 @@ class TerminalTests(unittest.TestCase):
             with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), Terminal(binary, root) as terminal:
                 terminal.expect_footer("Branch feature/footer  ·  PR #73", "Enter send")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_chat_context_meter_keeps_ten_contiguous_colored_cells_at_narrow_and_wide_sizes(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
@@ -295,13 +307,13 @@ class TerminalTests(unittest.TestCase):
                     self.assertIn("offline-demo · demo | |||||||||| 20%".encode(), CSI.sub(b"", active))
                     terminal.expect("You wrote:", "Enter send")
                     terminal.send(b"/exit\r")
-                    self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                    self.assertEqual(terminal.wait_for_exit(), 0)
             with Terminal(Path(binary).resolve(), root, cols=40) as terminal:
                 mono = terminal.expect("offline-demo · demo | |||||||||| 0%", "Message TurnQ")
                 self.assertNotIn(b"\x1b[38;2;", mono)
                 self.assertNotIn(b"\x1b[48;2;", mono)
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_cloud_presets_offer_official_and_api_connections_in_order(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
@@ -315,7 +327,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect("Cloud connections", "Claude Code", "Codex", "ChatGPT / OpenAI", "Claude · API key", "Custom remote")
                 terminal.send(b"\x03")
                 terminal.expect("Setup cancelled")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
                 self.assertFalse((root / "config/turnq/config.toml").exists())
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
 
@@ -370,7 +382,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect(b"\x1b[2J", b"/exit", b"Enter send", b"\x1b[?25h", raw=True)
                 terminal.send(b"\r")
                 terminal.expect(b"\x1b[?2004l", b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
 
     def test_custom_segment_can_bind_to_an_extension_rail_field(self):
@@ -382,7 +394,7 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"/style-panel\r")
                 terminal.expect_footer("Pinned 0%", "Enter send")
                 terminal.send(b"/exit\r")
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_extension_rail_and_modal_return_to_the_wide_composer(self):
         with tempfile.TemporaryDirectory(prefix="turnq-extension-wide-") as temporary:
@@ -406,7 +418,7 @@ class TerminalTests(unittest.TestCase):
 
                 terminal.send(b"/exit\r")
                 terminal.expect(b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def test_extension_rail_opens_a_dismissible_narrow_overlay(self):
         with tempfile.TemporaryDirectory(prefix="turnq-extension-narrow-") as temporary:
@@ -421,7 +433,7 @@ class TerminalTests(unittest.TestCase):
 
                 terminal.send(b"/exit\r")
                 terminal.expect(b"\x1b[?1049l", raw=True)
-                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertEqual(terminal.wait_for_exit(), 0)
 
     def extension_terminal(self, root, *, cols):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
