@@ -1,5 +1,7 @@
 # Use TurnQ
 
+Run `turnq` in a terminal to start chat. On first launch, setup offers local and cloud connections and an offline demo. See the [setup guide](setup.md) for provider and authentication options.
+
 ## First local session
 
 1. Install TurnQ and put `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b12870) on your `PATH`. TurnQ's managed backend was exercised with build `b12870`.
@@ -20,28 +22,52 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | Command | Action |
 | --- | --- |
 | `/help` | Show session commands. |
-| `/status` | Show the profile, model, source, adapter, context setting and message count. |
+| `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
+| `/statusline [FIELD [on\|off\|toggle]]` | Choose which fields appear below the composer. `FIELD` is `model`, `provider`, `adapter`, `context`, or `duration`. |
 | `/model [MODEL]` | Choose a model from profiles at the current destination. |
-| `/provider [PROFILE]` | Choose a profile. Use `/provider PROFILE new` to switch and start with empty history. |
-| `/adapter [NAME [SCALE]\|off]` | Choose a registered LoRA adapter or switch to base weights. |
+| `/provider [PROFILE [new]]` | Open the grouped provider picker or switch to a named profile. Add `new` to start with empty history. |
+| `/provider add local` or `/provider add cloud` | Open setup for the selected group and return to the conversation. |
+| `/adapter [NAME [SCALE]\|off\|auto]` | Pin a registered LoRA adapter, pin the base weights, or resume automatic routing on a profile that configures it. |
 | `/tools` | Show tools available for model calls. |
+| `/mcp` | List configured MCP servers and allowed tools. |
 | `/skills` | List the skills configured for the current profile. |
 | `/skill NAME PROMPT` | Run one turn with a selected skill. |
+| `/reasoning` or Ctrl+R | Expand or collapse provider reasoning for a response. Choose a response when several contain reasoning. |
 | `/exit` | End the session and close the managed engine. |
 
-Use the arrow keys to navigate a picker, Enter to confirm and Escape to close it. At the prompt, Tab completes commands and aliases. Use Ctrl+C during generation to cancel the active turn and return to the prompt. TurnQ drops incomplete turns from conversation history. The context estimate uses UTF-8 bytes and reserves `max_output_tokens` for generation. When history exceeds the estimate, TurnQ drops the oldest complete turns before its next request. Configure `context_tokens` to fit the model and backend. Ctrl+C closes a remote stream on the client. The remote service controls its own cancellation and billing behavior.
+Type `/` or press Ctrl+P to open the command palette. Use the arrow keys to navigate, Tab to complete commands and aliases, Enter to confirm, and Esc to dismiss. In the composer, Enter sends the message, Alt+Enter inserts a newline, and the up arrow recalls recent prompts. Use Page Up and Page Down to scroll the transcript. Ctrl+D exits from an empty composer.
+
+Use Ctrl+C during generation to cancel the active turn and return to the prompt. TurnQ leaves incomplete turns out of conversation history. Ctrl+C closes a remote stream on the client. The remote service controls its own cancellation and billing behavior.
+
+Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linear interface. TurnQ also uses the linear interface with piped input or output, or when `TERM=dumb`.
+
+### Context and turn time
+
+The header shows the model, provider and estimated context use as a percentage of the profile's `context_tokens`. The `~` marks a UTF-8 byte-based estimate, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. Before a request, TurnQ reserves `max_output_tokens` for generation and can drop the oldest complete turns to fit the input budget. Configure both settings for the model and backend you use.
+
+A completed response shows the elapsed wall time at the right edge of its assistant heading. The time covers the turn, including any tool calls and subsequent model requests. Cancelled or failed responses have no completion time.
+
+The footer shows the model and adapter by default. Provider, context and last completed turn duration are off by default. Toggle fields in `/statusline`, or use a direct command such as `/statusline duration on`. A field name alone toggles the field. TurnQ saves the choices in the top-level `[statusline]` table of the active configuration file. The header, composer shortcuts and per-response completion time stay visible independently of these settings.
+
+### Provider reasoning
+
+When a provider reports reasoning activity, the terminal shows **Thinking**. Reasoning text or summaries, when supplied, start collapsed. Use `/reasoning` or Ctrl+R to view or hide them for a particular response. Some providers report activity without readable reasoning. See [native API settings](native-apis.md), the [CLI provider guide](cloud-cli.md), and the [reasoning event reference](protocol.md#reasoning-events).
 
 ## LoRA
 
 Register each compatible adapter under `[adapters.ALIAS]` with its `file` and the base model alias in `base`. Add the alias to `adapters` in the managed profile. If you have published or otherwise trusted hashes, set `sha256` for the file and `base_sha256` for the exact base weights. TurnQ checks provided hashes and the engine checks the loaded GGUF artifacts. Register adapters built for the same base weights and revision.
 
-Use `/adapter frontend 0.8` in a session, then send a new prompt. `/adapter off` returns to the base model. The adapter scale defaults to `1` and accepts finite values from `0` to `2`. Select an adapter for one scripted turn with `--adapter frontend --scale 0.8`. TurnQ disables prompt-cache reuse for managed requests to keep generations isolated when an adapter or its scale changes.
+Use `/adapter frontend 0.8` in a session, then send a new prompt. `/adapter off` pins the base weights. `/adapter auto` releases the manual pin on a profile with [automatic routing](lora.md). The adapter scale defaults to `1` and accepts finite values from `0` to `2`. Select an adapter for one scripted turn with `--adapter frontend --scale 0.8`. TurnQ disables prompt-cache reuse for managed requests to keep generations isolated when an adapter or its scale changes.
 
 ## Remote profiles and history
 
 For an OpenAI-compatible provider, configure `base_url` ending in the service's API prefix, typically `/v1`, and set `model` to the exact deployment ID. If authentication is required, set `api_key_env` to the name of an environment variable that contains the key. Remote endpoints use HTTPS. HTTP is accepted for loopback testing. TurnQ never switches to a remote profile automatically.
 
-When switching to a new remote destination from a session, TurnQ displays the profile and destination. Choose `new` for an empty session, `carry` to take the displayed conversation history to that destination with the next request, or `cancel` to keep the current profile. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. A profile with the same base URL and key variable shares the destination. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory for the session.
+The `/provider` picker groups configured profiles under **Local**, **Cloud** and, when present, **Other**. Choose **Add local provider…** or **Add cloud provider…** to open setup from the session. Exiting setup returns to your conversation. The cloud group offers Codex CLI, Claude Code, OpenAI and Claude API keys, and a custom OpenAI-compatible endpoint. See the [provider setup guide](setup.md).
+
+When switching to a new remote destination, TurnQ displays the profile and destination. Choose **New session** for empty history, **Carry** to send up to the displayed number of history messages with the next request, or **Cancel** to keep the current profile. In the linear terminal, enter `new`, `carry` or `cancel`. HTTP profiles of the same provider kind share a destination when their base URL and API-key variable match. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory for the session.
+
+For ChatGPT or Claude subscription authentication through the official executables, see the [Codex CLI and Claude Code provider guide](cloud-cli.md).
 
 ## Scripted turns
 
@@ -50,7 +76,7 @@ turnq run --profile local "Explain this code"
 turnq run --profile local --jsonl - < prompt.txt
 ```
 
-Plain output contains the streamed response text. Errors go to stderr. With `--jsonl`, stdout contains one event per line. A turn starts at sequence `0` with `turn.started` and ends with `turn.completed`, `turn.cancelled`, or `turn.failed`. `text.delta` carries response chunks. `tool.started` and `tool.completed` record model-requested tool activity. `turn.failed` includes a `code` and `message`. When requested with `include_usage = true` and returned by the provider, `turn.completed` includes a `usage` object. See the [event format](protocol.md#turn-event-format) for an example.
+Plain output contains the streamed answer text. Errors go to stderr. With `--jsonl`, stdout contains one event per line. A turn starts at sequence `0` with `turn.started` and ends with `turn.completed`, `turn.cancelled`, or `turn.failed`. Read `text.delta` for answer chunks and the optional `reasoning.*` events for separate provider reasoning. `tool.started` and `tool.completed` record model-requested tool activity. `turn.failed` includes a `code` and `message`. When requested with `include_usage = true` and returned by the provider, `turn.completed` includes a `usage` object. See the [event format](protocol.md#turn-event-format) for examples.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -89,3 +115,5 @@ Use `turnq run --profile external "Hello"` or choose the profile interactively. 
 Add trusted `SKILL.md` files, skill directories or collections to a profile and use `/skill NAME PROMPT` or `turnq run --skill NAME PROMPT`. Tool-capable profiles can let the model load a configured skill on demand. See the [skills guide](skills.md).
 
 Trusted process extensions can register additional slash actions or transform the current prompt when explicitly enabled in the profile. See the [extension guide](extensions.md).
+
+A slash action can return a context rail or a modal. Wide terminals show the rail beside the conversation. Press Ctrl+F to focus it and Esc to return to the composer. Press Esc again from the composer to close the rail when the command palette is closed. Narrow terminals show the rail in an overlay. Esc closes it and Ctrl+F reopens it. Use the arrow keys or Page Up and Page Down to scroll a focused rail, overlay or modal. Esc closes a modal and restores the composer draft. Linear sessions print the same panel content as text.

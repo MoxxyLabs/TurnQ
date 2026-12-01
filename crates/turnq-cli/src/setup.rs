@@ -1,4 +1,7 @@
-use crate::config::Config;
+use crate::config::{
+    loopback_url, Config, ConnectionGroup, Preset, ProviderKind, StatuslineConfig, CLOUD_PRESETS,
+    LOCAL_PRESETS,
+};
 use crate::events::terminal_text;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
@@ -8,51 +11,59 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike};
 
-const PROVIDERS: &[&str] = &[
-    "Local GGUF · run on this machine",
-    "Cloud or local endpoint · OpenAI-compatible",
-    "Offline demo · ready immediately",
+const GROUPS: &[&str] = &[
+    "Local · models, existing servers, and offline demo",
+    "Cloud · official CLIs, APIs, and custom endpoints",
     "Cancel setup",
 ];
 
-#[derive(Clone, Copy, Default)]
-enum Provider {
-    #[default]
-    Local,
-    Endpoint,
-    Demo,
-}
-
-impl Provider {
-    fn profile(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Endpoint => "endpoint",
-            Self::Demo => "demo",
-        }
-    }
-}
-
 enum Step {
-    ChooseProvider,
+    Group,
+    Presets,
     Engine,
     Gguf,
     Adapter,
     Endpoint,
     Model,
     KeyVariable,
+    Reasoning,
     Review,
 }
 
-#[derive(Default)]
 struct Answers {
-    provider: Provider,
+    preset: Preset,
     engine: String,
     gguf: String,
     adapter: String,
     base_url: String,
     model: String,
     key_variable: String,
+    include_reasoning: bool,
+}
+
+impl Answers {
+    fn for_preset(preset: Preset) -> Self {
+        Self {
+            preset,
+            engine: preset
+                .kind
+                .cli()
+                .map_or_else(|| "llama-server".to_owned(), |(name, _)| name.to_owned()),
+            gguf: String::new(),
+            adapter: String::new(),
+            base_url: preset.endpoint.to_owned(),
+            model: preset.model.to_owned(),
+            key_variable: preset.api_key_env.to_owned(),
+            include_reasoning: matches!(
+                preset.kind,
+                ProviderKind::Llama
+                    | ProviderKind::LocalCompatible
+                    | ProviderKind::OpenAi
+                    | ProviderKind::Codex
+                    | ProviderKind::ClaudeCode
+            ),
+        }
+    }
 }
 
 pub(crate) fn has_terminal() -> bool {
@@ -62,6 +73,21 @@ pub(crate) fn has_terminal() -> bool {
 pub(crate) fn run(
     path: PathBuf,
     requested: Option<&str>,
+) -> Result<Option<(Config, String)>, CliError> {
+    run_wizard(path, requested, None)
+}
+
+pub(crate) fn run_group(
+    path: PathBuf,
+    group: ConnectionGroup,
+) -> Result<Option<(Config, String)>, CliError> {
+    run_wizard(path, None, Some(group))
+}
+
+fn run_wizard(
+    path: PathBuf,
+    requested: Option<&str>,
+    group: Option<ConnectionGroup>,
 ) -> Result<Option<(Config, String)>, CliError> {
     if !has_terminal() {
         return Err(CliError::usage("turnq setup requires an interactive terminal. See docs/setup.md for manual configuration."));
@@ -110,7 +136,7 @@ pub(crate) fn run(
         eprintln!("Enter :back to go back or :cancel to leave setup.");
         None
     };
-    let guidance = guide(view.as_ref(), &path, &document, requested);
+    let guidance = guide(view.as_ref(), &path, &document, requested, group);
     drop(view);
     let answers = match guidance {
         Ok(Some(answers)) => answers,
@@ -138,43 +164,96 @@ fn guide(
     path: &Path,
     document: &DocumentMut,
     requested: Option<&str>,
+    initial_group: Option<ConnectionGroup>,
 ) -> io::Result<Option<Answers>> {
-    let mut answers = Answers {
-        engine: "llama-server".to_owned(),
-        ..Answers::default()
+    let mut answers = Answers::for_preset(LOCAL_PRESETS[0]);
+    let mut group = initial_group.unwrap_or(ConnectionGroup::Local);
+    let mut step = if initial_group.is_some() {
+        Step::Presets
+    } else {
+        Step::Group
     };
-    let mut step = Step::ChooseProvider;
     loop {
         step = match step {
-            Step::ChooseProvider => match choose(view, "1 · Choose a provider", "Connect a model or explore TurnQ in an offline session.", &[], PROVIDERS)? {
-                Some(0) => {
-                    answers.provider = Provider::Local;
-                    Step::Engine
+            Step::Group => {
+                group = match choose(
+                    view,
+                    "1 · Choose a connection",
+                    "Choose where TurnQ will run your prompts.",
+                    &[],
+                    GROUPS,
+                )? {
+                    Some(0) => ConnectionGroup::Local,
+                    Some(1) => ConnectionGroup::Cloud,
+                    _ => return Ok(None),
+                };
+                Step::Presets
+            }
+            Step::Presets => {
+                let (title, hint, presets) = if group == ConnectionGroup::Cloud {
+                    ("Cloud connections", "Choose an official CLI or an API connection. Your provider handles plan usage or API charges.", CLOUD_PRESETS)
+                } else {
+                    (
+                        "Local connections",
+                        "Choose a local engine, a running server, or the offline demo.",
+                        LOCAL_PRESETS,
+                    )
+                };
+                let choices: Vec<_> = presets
+                    .iter()
+                    .map(|preset| preset.label)
+                    .chain(["Back"])
+                    .collect();
+                let picked = choose(view, title, hint, &[], &choices)?;
+                if let Some(preset) = picked.and_then(|index| presets.get(index)) {
+                    if answers.preset.kind != preset.kind {
+                        answers = Answers::for_preset(*preset);
+                    }
+                    match preset.kind {
+                        ProviderKind::Llama | ProviderKind::ClaudeCode | ProviderKind::Codex => {
+                            Step::Engine
+                        }
+                        ProviderKind::LocalCompatible | ProviderKind::OpenAi => Step::Endpoint,
+                        ProviderKind::Demo => Step::Review,
+                        ProviderKind::OpenAiResponses | ProviderKind::Anthropic => Step::Model,
+                        ProviderKind::Plugin => {
+                            unreachable!("plugin profiles are configured separately")
+                        }
+                    }
+                } else if initial_group.is_some() {
+                    return Ok(None);
+                } else {
+                    Step::Group
                 }
-                Some(1) => {
-                    answers.provider = Provider::Endpoint;
-                    Step::Endpoint
+            }
+            Step::Engine => {
+                let kind = answers.preset.kind;
+                let (label, hint) = match kind.cli() {
+                    Some((_, login)) => ("2 · Official CLI path or command", login),
+                    None => (
+                        "2 · llama-server path or command",
+                        "Use an executable path or press Enter for llama-server on PATH.",
+                    ),
+                };
+                match field(view, label, hint, &answers.engine, engine_path)? {
+                    Some(engine) => {
+                        answers.engine = engine;
+                        if kind.cli().is_some() {
+                            Step::Model
+                        } else {
+                            Step::Gguf
+                        }
+                    }
+                    None => Step::Presets,
                 }
-                Some(2) => {
-                    answers.provider = Provider::Demo;
-                    Step::Review
-                }
-                _ => return Ok(None),
-            },
-            Step::Engine => match field(
+            }
+            Step::Gguf => match field(
                 view,
-                "2 · llama-server path or command",
-                "Enter the executable path or press Enter to use llama-server on PATH.",
-                &answers.engine,
-                engine_path,
+                "3 · GGUF model path",
+                "Choose an existing GGUF chat model file.",
+                &answers.gguf,
+                gguf_path,
             )? {
-                Some(engine) => {
-                    answers.engine = engine;
-                    Step::Gguf
-                }
-                None => Step::ChooseProvider,
-            },
-            Step::Gguf => match field(view, "3 · GGUF model path", "Choose an existing GGUF chat model file.", &answers.gguf, gguf_path)? {
                 Some(gguf) => {
                     answers.gguf = gguf;
                     Step::Adapter
@@ -208,76 +287,173 @@ fn guide(
             Step::Endpoint => match field(
                 view,
                 "2 · API base URL",
-                "Use a local URL like http://127.0.0.1:1234/v1 or an HTTPS cloud URL.",
+                if group == ConnectionGroup::Local {
+                    "Use a loopback URL such as http://127.0.0.1:1234/v1."
+                } else {
+                    "Use the provider's HTTPS API base URL."
+                },
                 &answers.base_url,
-                validate_url,
+                |url| {
+                    let url = validate_url(url)?;
+                    if group == ConnectionGroup::Local && !loopback_url(&url) {
+                        return Err("The local server URL must use loopback, such as localhost or 127.0.0.1.".into());
+                    }
+                    if group == ConnectionGroup::Cloud
+                        && reqwest::Url::parse(&url).is_ok_and(|url| url.scheme() != "https")
+                    {
+                        return Err("Use an HTTPS URL for Cloud connections.".into());
+                    }
+                    Ok(url)
+                },
             )? {
                 Some(url) => {
                     answers.base_url = url;
                     Step::Model
                 }
-                None => Step::ChooseProvider,
+                None => Step::Presets,
             },
-            Step::Model => match field(view, "3 · Model or deployment ID", "Use the exact model ID reported by the endpoint.", &answers.model, nonempty)? {
+            Step::Model => match field(
+                view,
+                "3 · Model or deployment ID",
+                if answers.preset.kind.cli().is_some() {
+                    "Press Enter to let the official CLI choose its default model."
+                } else {
+                    "Enter a model ID available to your API account."
+                },
+                &answers.model,
+                nonempty,
+            )? {
                 Some(model) => {
                     answers.model = model;
-                    Step::KeyVariable
+                    if answers.preset.kind.cli().is_some() {
+                        Step::Review
+                    } else {
+                        Step::KeyVariable
+                    }
                 }
+                None if answers.preset.kind.cli().is_some() => Step::Engine,
+                None if !answers.preset.endpoint.is_empty() => Step::Presets,
                 None => Step::Endpoint,
             },
             Step::KeyVariable => match field(
                 view,
                 "4 · API key variable name",
-                "Enter an environment variable name such as OPENAI_API_KEY. Leave blank for no key.",
+                if answers.preset.api_key_env.is_empty() {
+                    "Enter a set environment variable name, or leave blank for no key."
+                } else {
+                    "Enter the name of the environment variable holding the API key."
+                },
                 &answers.key_variable,
-                key_variable,
+                |name| {
+                    let name = key_variable(name)?;
+                    if name.is_empty() && !answers.preset.api_key_env.is_empty() {
+                        return Err("Set the API key in your shell and enter its environment variable name.".into());
+                    }
+                    Ok(name)
+                },
             )? {
                 Some(variable) => {
                     answers.key_variable = variable;
-                    Step::Review
+                    if answers.preset.api_key_env.is_empty() {
+                        Step::Review
+                    } else {
+                        Step::Reasoning
+                    }
                 }
                 None => Step::Model,
             },
+            Step::Reasoning => match choose(
+                view,
+                "5 · Provider reasoning summaries",
+                "Requesting a summary may use more billable output tokens.",
+                &[],
+                &[
+                    "Use standard provider settings",
+                    "Request reasoning summaries",
+                    "Back",
+                ],
+            )? {
+                Some(0) => {
+                    answers.include_reasoning = false;
+                    Step::Review
+                }
+                Some(1) => {
+                    answers.include_reasoning = true;
+                    Step::Review
+                }
+                _ => Step::KeyVariable,
+            },
             Step::Review => {
-                let name = profile_name(document, requested, answers.provider);
+                let name = profile_name(document, requested, answers.preset);
                 let mut details = vec![
-                    format!("Configuration: {}", terminal_text(&path.display().to_string())),
+                    format!(
+                        "Configuration: {}",
+                        terminal_text(&path.display().to_string())
+                    ),
                     format!("Default profile: {name}"),
                 ];
-                match answers.provider {
-                    Provider::Local => {
+                match answers.preset.kind {
+                    ProviderKind::Llama => {
                         details.push("Provider: Local GGUF (llama.cpp)".into());
                         details.push(format!("Model: {}", terminal_text(&answers.gguf)));
                         if !answers.adapter.is_empty() {
-                            details.push(format!("Automatic LoRA: {}", terminal_text(&answers.adapter)));
+                            details.push(format!(
+                                "Automatic LoRA: {}",
+                                terminal_text(&answers.adapter)
+                            ));
                         }
                     }
-                    Provider::Endpoint => {
-                        details.push("Provider: OpenAI-compatible endpoint".into());
+                    ProviderKind::Codex | ProviderKind::ClaudeCode => {
+                        let kind = answers.preset.kind;
+                        details.push(format!("Provider: {} (official CLI)", kind.label()));
+                        details.push(format!("Model: {}", terminal_text(&answers.model)));
+                        details.push(format!("Executable: {}", terminal_text(&answers.engine)));
+                        if kind == ProviderKind::Codex {
+                            details.push("Codex runs in an isolated directory and a read-only sandbox. Native read-only abilities may remain.".into());
+                        }
+                        details.push(kind.cli().expect("official CLI profile").1.into());
+                    }
+                    ProviderKind::Demo => {
+                        details.push("Provider: Offline demo".into());
+                        details.push("Model: Built-in deterministic replies".into());
+                    }
+                    kind => {
+                        details.push(format!("Provider: {}", kind.label()));
                         details.push(format!("Endpoint: {}", terminal_text(&answers.base_url)));
                         details.push(format!("Model: {}", terminal_text(&answers.model)));
                         if !answers.key_variable.is_empty() {
                             details.push(format!("Key variable: {}", answers.key_variable));
                         }
                     }
-                    Provider::Demo => {
-                        details.push("Provider: Offline demo".into());
-                        details.push("Model: Built-in deterministic replies".into());
-                    }
+                }
+                if answers.include_reasoning {
+                    details.push(if answers.preset.kind == ProviderKind::ClaudeCode {
+                        "Reasoning: show provider activity".into()
+                    } else if answers.preset.api_key_env.is_empty() {
+                        "Reasoning: show provider-supplied summaries".into()
+                    } else {
+                        "Reasoning: request provider summaries".into()
+                    });
                 }
                 match choose(
                     view,
                     "Review setup",
-                    "Save this profile to open a chat.",
+                    if group == ConnectionGroup::Cloud {
+                        "Prompts will go to this provider. Your plan or API account covers usage."
+                    } else {
+                        "Save this profile to open a chat."
+                    },
                     &details,
                     &["Save and start chat", "Back", "Cancel setup"],
                 )? {
                     Some(0) => return Ok(Some(answers)),
                     Some(2) => return Ok(None),
-                    _ => match answers.provider {
-                        Provider::Local => Step::Adapter,
-                        Provider::Endpoint => Step::KeyVariable,
-                        Provider::Demo => Step::ChooseProvider,
+                    _ => match answers.preset.kind {
+                        ProviderKind::Llama => Step::Adapter,
+                        ProviderKind::Codex | ProviderKind::ClaudeCode => Step::Model,
+                        ProviderKind::Demo => Step::Presets,
+                        ProviderKind::OpenAiResponses | ProviderKind::Anthropic => Step::Reasoning,
+                        _ => Step::KeyVariable,
                     },
                 }
             }
@@ -428,7 +604,7 @@ fn engine_path(value: &str) -> Result<String, String> {
             return canonical_text(&candidate.with_extension("exe"));
         }
     }
-    Err("Choose an executable llama-server file or install llama-server on PATH.".into())
+    Err("Choose an executable file or install the required command on PATH.".into())
 }
 
 fn executable(path: &Path) -> bool {
@@ -474,11 +650,11 @@ fn canonical_text(path: &Path) -> Result<String, String> {
         .map_err(|_| "Choose a path that can be stored as UTF-8.".into())
 }
 
-fn profile_name(document: &DocumentMut, explicit: Option<&str>, provider: Provider) -> String {
+fn profile_name(document: &DocumentMut, explicit: Option<&str>, preset: Preset) -> String {
     explicit.map(str::to_owned).unwrap_or_else(|| {
         free_name(
             document.get("profiles").and_then(Item::as_table_like),
-            provider.profile(),
+            preset.name,
         )
     })
 }
@@ -507,16 +683,20 @@ fn add_profile(
     requested: Option<&str>,
     answers: Answers,
 ) -> Result<String, String> {
-    let name = profile_name(document, requested, answers.provider);
+    let name = profile_name(document, requested, answers.preset);
+    let kind = answers.preset.kind;
     let mut profile = Table::new();
-    match answers.provider {
-        Provider::Local => {
+    profile.insert("provider", value(kind.config_id()));
+    if answers.include_reasoning {
+        profile.insert("include_reasoning", value(true));
+    }
+    match kind {
+        ProviderKind::Llama => {
             let models = table(document, "models")?;
             let alias = free_name(Some(models), &format!("{name}-model"));
             let mut model = Table::new();
             model.insert("file", value(answers.gguf));
             models.insert(&alias, Item::Table(model));
-            profile.insert("provider", value("llama.cpp"));
             profile.insert("model", value(&alias));
             profile.insert("engine", value(answers.engine));
             if !answers.adapter.is_empty() {
@@ -534,17 +714,19 @@ fn add_profile(
                 profile.insert("lora_routing", Item::Table(routing));
             }
         }
-        Provider::Endpoint => {
-            profile.insert("provider", value("openai-compatible"));
+        ProviderKind::Codex | ProviderKind::ClaudeCode => {
+            profile.insert("engine", value(answers.engine));
+            profile.insert("model", value(answers.model));
+        }
+        ProviderKind::Demo => {
+            profile.insert("model", value(answers.model));
+        }
+        _ => {
             profile.insert("model", value(answers.model));
             profile.insert("base_url", value(answers.base_url));
             if !answers.key_variable.is_empty() {
                 profile.insert("api_key_env", value(answers.key_variable));
             }
-        }
-        Provider::Demo => {
-            profile.insert("provider", value("demo"));
-            profile.insert("model", value("offline-demo"));
         }
     }
     let profiles = table(document, "profiles")?;
@@ -552,12 +734,37 @@ fn add_profile(
         return Err(format!("Profile {name:?} already exists."));
     }
     profiles.insert(&name, Item::Table(profile));
-    let mut default = value(&name);
-    if let Some(previous) = document.get("default_profile").and_then(Item::as_value) {
-        *default.as_value_mut().expect("profile value").decor_mut() = previous.decor().clone();
-    }
-    document["default_profile"] = default;
+    replace_value(document.as_table_mut(), "default_profile", value(&name));
     Ok(name)
+}
+
+fn replace_value(table: &mut dyn TableLike, key: &str, mut item: Item) {
+    if let Some(previous) = table.get(key).and_then(Item::as_value) {
+        *item.as_value_mut().expect("TOML value").decor_mut() = previous.decor().clone();
+    }
+    table.insert(key, item);
+}
+
+pub(crate) fn set_statusline(path: &Path, prefs: StatuslineConfig) -> Result<(), String> {
+    let original = read_target(path)
+        .map_err(|error| error.to_string())?
+        .ok_or("The configuration file is missing.")?;
+    let mut document = original
+        .parse::<DocumentMut>()
+        .map_err(|_| "Fix the configuration TOML before updating the statusline.")?;
+    let statusline = table(&mut document, "statusline")?;
+    for (name, enabled) in [
+        ("provider", prefs.provider),
+        ("model", prefs.model),
+        ("adapter", prefs.adapter),
+        ("context", prefs.context),
+        ("duration", prefs.duration),
+    ] {
+        replace_value(statusline, name, value(enabled));
+    }
+    let content = document.to_string();
+    Config::from_toml(path.to_path_buf(), &content)?;
+    write_config(path, Some(&original), &content).map_err(|error| error.message)
 }
 
 fn read_target(path: &Path) -> io::Result<Option<String>> {
@@ -597,6 +804,16 @@ fn save(
     document: &DocumentMut,
     name: &str,
 ) -> Result<Config, CliError> {
+    let content = document.to_string();
+    let config = Config::from_toml(path.to_path_buf(), &content).map_err(CliError::usage)?;
+    config
+        .backend(&config.profiles[name])
+        .map_err(CliError::usage)?;
+    write_config(path, original, &content)?;
+    Ok(config)
+}
+
+fn write_config(path: &Path, original: Option<&str>, content: &str) -> Result<(), CliError> {
     let directory = path
         .parent()
         .ok_or_else(|| CliError::usage("Choose a configuration file path."))?;
@@ -615,19 +832,14 @@ fn save(
         u64::from_ne_bytes(random)
     ));
     let (mut file, temporary) = exclusive_file(temporary_path)?;
-    file.write_all(document.to_string().as_bytes())?;
+    file.write_all(content.as_bytes())?;
     file.sync_all()?;
     drop(file);
-
-    let config = Config::load(Some(temporary.0.clone())).map_err(CliError::usage)?;
-    config
-        .backend(&config.profiles[name])
-        .map_err(CliError::usage)?;
 
     let lock_path = directory.join(lock_name);
     let (lock_file, _lock) = exclusive_file(lock_path.clone()).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
-            CliError::runtime(format!("Another setup may be writing this configuration. If it ended, remove {} and retry.", lock_path.display()))
+            CliError::runtime(format!("Another TurnQ process may be writing this configuration. If it ended, remove {} and retry.", lock_path.display()))
         } else {
             error.into()
         }
@@ -635,7 +847,7 @@ fn save(
     drop(lock_file);
     if read_target(path)?.as_deref() != original {
         return Err(CliError::runtime(
-            "The configuration changed during setup. Run turnq setup again.",
+            "The configuration changed during the update. Retry the configuration change.",
         ));
     }
     if original.is_some() {
@@ -644,7 +856,7 @@ fn save(
     } else {
         fs::hard_link(&temporary.0, path)?;
     }
-    Ok(config)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,10 +866,7 @@ mod tests {
     const ORIGINAL: &str = "# Keep this note.\nschema = 1\ndefault_profile = \"demo\" # active\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n";
 
     fn demo() -> Answers {
-        Answers {
-            provider: Provider::Demo,
-            ..Answers::default()
-        }
+        Answers::for_preset(LOCAL_PRESETS[2])
     }
 
     #[test]
@@ -693,7 +902,7 @@ mod tests {
                 engine: "llama-server".into(),
                 gguf: "base.gguf".into(),
                 adapter: "adapter.gguf".into(),
-                ..Answers::default()
+                ..Answers::for_preset(LOCAL_PRESETS[0])
             },
         )
         .unwrap();
@@ -705,6 +914,66 @@ mod tests {
             document["profiles"]["studio"]["lora_routing"]["default"].as_str(),
             Some("studio-adapter")
         );
+    }
+
+    #[test]
+    fn new_connection_presets_only_automatically_enable_display_only_reasoning() {
+        for (preset, enabled) in [
+            (LOCAL_PRESETS[0], true),
+            (LOCAL_PRESETS[1], true),
+            (LOCAL_PRESETS[2], false),
+            (CLOUD_PRESETS[0], true),
+            (CLOUD_PRESETS[1], true),
+            (CLOUD_PRESETS[2], false),
+            (CLOUD_PRESETS[3], false),
+            (CLOUD_PRESETS[4], true),
+        ] {
+            assert_eq!(
+                Answers::for_preset(preset).include_reasoning,
+                enabled,
+                "{}",
+                preset.name
+            );
+        }
+        let mut document = "schema = 1\n".parse().unwrap();
+        let mut answers = Answers::for_preset(CLOUD_PRESETS[1]);
+        answers.key_variable = "not-stored".into();
+        add_profile(&mut document, None, answers).unwrap();
+        let text = document.to_string();
+        assert!(text.contains("provider = \"codex\""));
+        assert!(text.contains("model = \"default\""));
+        assert!(!text.contains("api_key_env") && !text.contains("not-stored"));
+    }
+
+    #[test]
+    fn older_loopback_profiles_keep_remote_consent_while_local_preset_requires_loopback() {
+        let path = env::temp_dir().join("turnq-config-test.toml");
+        let source = |kind, endpoint| {
+            format!("schema=1\n[profiles.test]\nprovider=\"{kind}\"\nmodel=\"model\"\nbase_url=\"{endpoint}\"\n")
+        };
+        let old = Config::from_toml(
+            path.clone(),
+            &source("openai-compatible", "http://127.0.0.1:8080/v1"),
+        )
+        .unwrap();
+        assert!(old.profiles["test"].remote());
+        assert_eq!(
+            old.profiles["test"].connection_group(),
+            ConnectionGroup::Local
+        );
+        let local = Config::from_toml(
+            path.clone(),
+            &source("local-openai-compatible", "http://127.0.0.1:8080/v1"),
+        )
+        .unwrap();
+        assert!(!local.profiles["test"].remote());
+        assert!(local.backend(&local.profiles["test"]).is_ok());
+        let outside = Config::from_toml(
+            path,
+            &source("local-openai-compatible", "https://example.net/v1"),
+        )
+        .unwrap();
+        assert!(outside.backend(&outside.profiles["test"]).is_err());
     }
 
     #[test]
@@ -724,6 +993,18 @@ mod tests {
         assert!(save(&path, Some(ORIGINAL), &document, &name).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), changed);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let current = Config::load(Some(path.clone())).unwrap();
+        assert_eq!(current.path(), path);
+        let prefs = StatuslineConfig {
+            context: true,
+            model: false,
+            ..StatuslineConfig::default()
+        };
+        current.set_statusline(prefs).unwrap();
+        assert_eq!(Config::load(Some(path.clone())).unwrap().statusline, prefs);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("# Changed while setup was open."));
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -4,11 +4,19 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+
+const OPENAI_API: &str = "https://api.openai.com/v1";
+const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
+const OPENAI_KEY: &str = "OPENAI_API_KEY";
+const ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    path: PathBuf,
     schema: u32,
     pub default_profile: Option<String>,
     #[serde(default)]
@@ -17,6 +25,47 @@ pub struct Config {
     models: BTreeMap<String, ModelConfig>,
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfig>,
+    #[serde(default)]
+    pub statusline: StatuslineConfig,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatuslineConfig {
+    pub provider: bool,
+    pub model: bool,
+    pub adapter: bool,
+    pub context: bool,
+    pub duration: bool,
+}
+
+impl Default for StatuslineConfig {
+    fn default() -> Self {
+        Self {
+            provider: false,
+            model: true,
+            adapter: true,
+            context: false,
+            duration: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionGroup {
+    Local,
+    Cloud,
+    Other,
+}
+
+impl ConnectionGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Cloud => "Cloud",
+            Self::Other => "Other",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -25,6 +74,16 @@ pub enum ProviderKind {
     Llama,
     #[serde(rename = "openai-compatible")]
     OpenAi,
+    #[serde(rename = "local-openai-compatible")]
+    LocalCompatible,
+    #[serde(rename = "openai")]
+    OpenAiResponses,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
     #[serde(rename = "plugin")]
     Plugin,
     #[serde(rename = "demo")]
@@ -32,15 +91,122 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn config_id(self) -> &'static str {
         match self {
             Self::Llama => "llama.cpp",
             Self::OpenAi => "openai-compatible",
+            Self::LocalCompatible => "local-openai-compatible",
+            Self::OpenAiResponses => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
             Self::Plugin => "plugin",
             Self::Demo => "demo",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Llama => "llama.cpp",
+            Self::OpenAi => "openai-compatible",
+            Self::LocalCompatible => "openai-compatible (local)",
+            Self::OpenAiResponses => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::Plugin => "plugin",
+            Self::Demo => "demo",
+        }
+    }
+
+    pub(crate) fn cli(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Codex => Some(("codex", "Run codex login or codex login --device-auth in your shell.")),
+            Self::ClaudeCode => Some(("claude", "Run claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN in your shell before starting TurnQ.")),
+            _ => None,
+        }
+    }
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Preset {
+    pub kind: ProviderKind,
+    pub label: &'static str,
+    pub name: &'static str,
+    pub model: &'static str,
+    pub endpoint: &'static str,
+    pub api_key_env: &'static str,
+}
+
+pub(crate) const LOCAL_PRESETS: &[Preset] = &[
+    Preset {
+        kind: ProviderKind::Llama,
+        label: "Managed GGUF · llama.cpp",
+        name: "local",
+        model: "",
+        endpoint: "",
+        api_key_env: "",
+    },
+    Preset {
+        kind: ProviderKind::LocalCompatible,
+        label: "Existing local server · Ollama, LM Studio, or compatible",
+        name: "local-server",
+        model: "",
+        endpoint: "",
+        api_key_env: "",
+    },
+    Preset {
+        kind: ProviderKind::Demo,
+        label: "Offline demo · ready immediately",
+        name: "demo",
+        model: "offline-demo",
+        endpoint: "",
+        api_key_env: "",
+    },
+];
+
+pub(crate) const CLOUD_PRESETS: &[Preset] = &[
+    Preset {
+        kind: ProviderKind::ClaudeCode,
+        label: "Claude Code · official CLI token or login",
+        name: "claude-code",
+        model: "default",
+        endpoint: "",
+        api_key_env: "",
+    },
+    Preset {
+        kind: ProviderKind::Codex,
+        label: "Codex · official CLI OAuth",
+        name: "codex",
+        model: "default",
+        endpoint: "",
+        api_key_env: "",
+    },
+    Preset {
+        kind: ProviderKind::OpenAiResponses,
+        label: "ChatGPT / OpenAI · API key",
+        name: "openai",
+        model: "gpt-6-luna",
+        endpoint: OPENAI_API,
+        api_key_env: OPENAI_KEY,
+    },
+    Preset {
+        kind: ProviderKind::Anthropic,
+        label: "Claude · API key",
+        name: "claude",
+        model: "claude-haiku-5-5",
+        endpoint: ANTHROPIC_API,
+        api_key_env: ANTHROPIC_KEY,
+    },
+    Preset {
+        kind: ProviderKind::OpenAi,
+        label: "Custom remote · OpenAI-compatible",
+        name: "endpoint",
+        model: "",
+        endpoint: "",
+        api_key_env: "",
+    },
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +238,8 @@ pub struct Profile {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub include_usage: bool,
+    #[serde(default)]
+    pub include_reasoning: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,14 +280,18 @@ impl Config {
         let content = fs::read_to_string(&path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 format!(
-                    "Configuration not found at {}. Run turnq setup or see the setup guide at https://github.com/MoxxyLabs/TurnQ/blob/main/docs/usage.md",
+                    "Configuration not found at {}. Run turnq setup or see the setup guide at https://github.com/MoxxyLabs/TurnQ/blob/main/docs/setup.md",
                     path.display()
                 )
             } else {
                 format!("Cannot read configuration at {} ({error}).", path.display())
             }
         })?;
-        let mut config: Self = toml::from_str(&content).map_err(|error: toml::de::Error| {
+        Self::from_toml(path, &content)
+    }
+
+    pub(crate) fn from_toml(path: PathBuf, content: &str) -> Result<Self, String> {
+        let mut config: Self = toml::from_str(content).map_err(|error: toml::de::Error| {
             // TOML diagnostics may include configuration values. Report the
             // parser's message and location without echoing the source line.
             let line = error.span().map(|span| {
@@ -174,7 +346,16 @@ impl Config {
         for adapter in config.adapters.values_mut() {
             adapter.file = directory.join(&adapter.file);
         }
+        config.path = path;
         Ok(config)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn set_statusline(&self, statusline: StatuslineConfig) -> Result<(), String> {
+        crate::setup::set_statusline(&self.path, statusline)
     }
 
     pub fn initial_profile(&self, explicit: Option<&str>) -> Result<&str, String> {
@@ -200,14 +381,46 @@ impl Config {
                 (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
             },
-            ProviderKind::OpenAi => {
+            ProviderKind::OpenAi | ProviderKind::LocalCompatible => {
                 if profile.engine.is_some() || !profile.adapters.is_empty() {
                     return Err("OpenAI-compatible profiles support base_url and api_key_env. Local engines and LoRA require a llama.cpp profile.".into());
                 }
+                let base_url = profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?;
+                if profile.provider == ProviderKind::LocalCompatible && !loopback_url(&base_url) {
+                    return Err("The local OpenAI-compatible profile requires a loopback URL.".into());
+                }
                 Backend::OpenAi {
-                    base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
+                    base_url,
                     api_key_env: profile.api_key_env.clone(),
                 }
+            }
+            ProviderKind::OpenAiResponses | ProviderKind::Anthropic => {
+                if profile.engine.is_some() || !profile.adapters.is_empty() {
+                    return Err("API profiles support base_url and api_key_env. Managed engines and LoRA require a llama.cpp profile.".into());
+                }
+                if profile.seed.is_some() || profile.temperature.is_some() && (profile.provider == ProviderKind::Anthropic || profile.include_reasoning) {
+                    return Err("The selected API does not support these temperature or seed settings.".into());
+                }
+                let (base_url, api_key_env) = profile.endpoint();
+                let base_url = base_url.expect("native API base URL");
+                let default_endpoint = if profile.provider == ProviderKind::Anthropic { ANTHROPIC_API } else { OPENAI_API };
+                if base_url.trim_end_matches('/') != default_endpoint && profile.api_key_env.is_none() {
+                    return Err("Set api_key_env explicitly when overriding a native API's base URL.".into());
+                }
+                let base_url = base_url.to_owned();
+                let api_key_env = api_key_env.expect("native API environment variable").to_owned();
+                if profile.provider == ProviderKind::Anthropic {
+                    Backend::Anthropic { base_url, api_key_env }
+                } else {
+                    Backend::OpenAiResponses { base_url, api_key_env }
+                }
+            }
+            ProviderKind::ClaudeCode | ProviderKind::Codex => {
+                if profile.base_url.is_some() || profile.api_key_env.is_some() || !profile.adapters.is_empty() || profile.tools || !profile.mcp.is_empty() || profile.temperature.is_some() || profile.seed.is_some() {
+                    return Err("Official CLI profiles use their own authentication and generation settings. Choose an API or managed profile for TurnQ endpoints, LoRA, model-callable tools, temperature, or seed.".into());
+                }
+                let flavor = if profile.provider == ProviderKind::Codex { provider::CloudFlavor::Codex } else { provider::CloudFlavor::ClaudeCode };
+                Backend::CloudCli { flavor, executable: profile.cli_executable().expect("official CLI profile").to_path_buf() }
             }
             ProviderKind::Plugin => {
                 if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some() || !profile.adapters.is_empty() || profile.tools {
@@ -320,7 +533,7 @@ impl Profile {
     pub fn context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(match self.provider {
             ProviderKind::Llama | ProviderKind::Demo => 4096,
-            ProviderKind::OpenAi | ProviderKind::Plugin => 32768,
+            _ => 32768,
         })
     }
 
@@ -330,22 +543,58 @@ impl Profile {
     }
 
     pub fn remote(&self) -> bool {
-        matches!(self.provider, ProviderKind::OpenAi | ProviderKind::Plugin)
+        !matches!(
+            self.provider,
+            ProviderKind::Llama | ProviderKind::LocalCompatible | ProviderKind::Demo
+        )
+    }
+
+    pub fn connection_group(&self) -> ConnectionGroup {
+        match self.provider {
+            ProviderKind::Llama | ProviderKind::LocalCompatible | ProviderKind::Demo => {
+                ConnectionGroup::Local
+            }
+            ProviderKind::Plugin => ConnectionGroup::Other,
+            ProviderKind::OpenAi if self.base_url.as_deref().is_some_and(loopback_url) => {
+                ConnectionGroup::Local
+            }
+            _ => ConnectionGroup::Cloud,
+        }
+    }
+
+    fn endpoint(&self) -> (Option<&str>, Option<&str>) {
+        let defaults = match self.provider {
+            ProviderKind::OpenAiResponses => (Some(OPENAI_API), Some(OPENAI_KEY)),
+            ProviderKind::Anthropic => (Some(ANTHROPIC_API), Some(ANTHROPIC_KEY)),
+            _ => (None, None),
+        };
+        (
+            self.base_url.as_deref().or(defaults.0),
+            self.api_key_env.as_deref().or(defaults.1),
+        )
+    }
+
+    fn cli_executable(&self) -> Option<&Path> {
+        let (command, _) = self.provider.cli()?;
+        Some(self.engine.as_deref().unwrap_or_else(|| Path::new(command)))
     }
 
     pub fn same_destination(&self, other: &Self) -> bool {
         self.provider == other.provider
             && match self.provider {
                 ProviderKind::Llama | ProviderKind::Demo => true,
-                ProviderKind::OpenAi => {
-                    self.base_url
-                        .as_deref()
-                        .map(|url| url.trim_end_matches('/'))
-                        == other
-                            .base_url
-                            .as_deref()
-                            .map(|url| url.trim_end_matches('/'))
-                        && self.api_key_env == other.api_key_env
+                ProviderKind::OpenAi
+                | ProviderKind::LocalCompatible
+                | ProviderKind::OpenAiResponses
+                | ProviderKind::Anthropic => {
+                    let (current, key) = self.endpoint();
+                    let (next, next_key) = other.endpoint();
+                    current.map(|url| url.trim_end_matches('/'))
+                        == next.map(|url| url.trim_end_matches('/'))
+                        && key == next_key
+                }
+                ProviderKind::Codex | ProviderKind::ClaudeCode => {
+                    self.cli_executable() == other.cli_executable()
                 }
                 ProviderKind::Plugin => {
                     self.manifest == other.manifest && self.model == other.model
@@ -360,9 +609,12 @@ impl Profile {
         if let Some(manifest) = &self.manifest {
             return format!("plugin {}", manifest.display());
         }
+        if self.provider.cli().is_some() {
+            return format!("official {} CLI", self.provider.label());
+        }
         if let Some(url) = self
-            .base_url
-            .as_deref()
+            .endpoint()
+            .0
             .and_then(|url| reqwest::Url::parse(url).ok())
         {
             let host = url.host_str().unwrap_or("unknown host");
@@ -375,6 +627,18 @@ impl Profile {
             "managed local process".into()
         }
     }
+}
+
+pub(crate) fn loopback_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
+    })
 }
 
 pub fn resolve_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {

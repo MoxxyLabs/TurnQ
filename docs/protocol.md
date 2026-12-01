@@ -52,10 +52,32 @@ An extension plugin declares `extension` in its manifest kinds and uses the same
 
 ## Turn event format
 
-Clients consuming TurnQ's CLI JSON Lines format can validate these events separately from plugin RPC. Every event has `v`, `turn_id`, `seq` and `type`. For one turn, `seq` starts at zero and increases by one. A `turn.started` event precedes text. Exactly one terminal event closes the turn, either `turn.completed`, `turn.cancelled` or `turn.failed`. Consumers should recognize new optional fields.
+Clients consuming TurnQ's CLI JSON Lines format can validate these events separately from plugin RPC. Every event has `v`, `turn_id`, `seq` and `type`. For one turn, `seq` starts at zero and increases by one. `turn.started` opens the turn. Exactly one terminal event closes it, either `turn.completed`, `turn.cancelled` or `turn.failed`. Consumers should tolerate additional event types and optional fields.
 
 ```jsonl
 {"v":1,"turn_id":"t1","seq":0,"type":"turn.started"}
 {"v":1,"turn_id":"t1","seq":1,"type":"text.delta","text":"Hello"}
 {"v":1,"turn_id":"t1","seq":2,"type":"turn.completed"}
 ```
+
+### Reasoning events
+
+When a profile enables `include_reasoning` and the provider supplies reasoning, TurnQ can emit these optional events in the same sequence as the rest of the turn.
+
+| Event | Additional fields | Meaning |
+| --- | --- | --- |
+| `reasoning.started` | None | The provider reported a reasoning phase. A phase can have no readable text. |
+| `reasoning.delta` | `text` string | A chunk from a structured, readable reasoning field on a compatible backend. |
+| `reasoning.summary` | `text` string | A chunk of the provider's published reasoning summary or summarized thinking. |
+
+Managed llama.cpp and generic OpenAI-compatible endpoints can expose structured `reasoning_content` or `reasoning` text as `reasoning.delta`. This can arrive without a `reasoning.started` event. OpenAI Responses and the Claude API can emit a reasoning phase and summary chunks on supported models. Codex CLI can emit a phase and a published summary. Claude Code reports reasoning activity only. Demo and process provider plugins currently stream without reasoning events. Availability depends on the configured provider and model. See [native API settings](native-apis.md) and the [CLI provider guide](cloud-cli.md).
+
+```jsonl
+{"v":1,"turn_id":"t1","seq":0,"type":"turn.started"}
+{"v":1,"turn_id":"t1","seq":1,"type":"reasoning.started"}
+{"v":1,"turn_id":"t1","seq":2,"type":"reasoning.summary","text":"I compared both options."}
+{"v":1,"turn_id":"t1","seq":3,"type":"text.delta","text":"Use the first option."}
+{"v":1,"turn_id":"t1","seq":4,"type":"turn.completed"}
+```
+
+Build the answer by concatenating `text.delta` chunks in sequence. Render `reasoning.delta` and `reasoning.summary` in their own view. Plain output contains the answer, and terminal chat keeps reasoning collapsed until opened. TurnQ leaves these reasoning events out of ordinary conversation history.

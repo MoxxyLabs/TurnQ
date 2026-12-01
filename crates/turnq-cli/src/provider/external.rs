@@ -511,6 +511,7 @@ IFS= read -r request
                     temperature: None,
                     seed: None,
                     include_usage: false,
+                    include_reasoning: false,
                 },
                 cancel,
                 &mut emit,

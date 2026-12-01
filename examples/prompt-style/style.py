@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TurnQ extension example with a slash action and a prompt hook."""
+"""TurnQ extension example with slash actions, panels, and a prompt hook."""
 
 import json
 import sys
@@ -7,12 +7,42 @@ import sys
 
 MAX_FRAME = 1 << 20
 PREFIX = "Answer concisely."
+ACTIONS = [
+    {"name": "style", "description": "Show the concise style and preview text."},
+    {"name": "style-panel", "description": "Pin the concise style in the plugin context rail."},
+    {"name": "style-details", "description": "Open a modal with the style details."},
+]
 
 
 class Rejected(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+def action_result(name, text):
+    if not isinstance(text, str):
+        raise Rejected(-32602, "Expected a text string")
+    if name == "style":
+        return {"text": f"{PREFIX} Preview: {text}" if text else PREFIX}
+    if name == "style-panel":
+        return {
+            "placement": "rail",
+            "title": "Prompt style",
+            "text": text if text.strip() else "Preview the prefix used by the concise style.",
+            "fields": [{"label": "Prefix", "value": PREFIX}],
+        }
+    if name == "style-details":
+        return {
+            "placement": "modal",
+            "title": "Prompt style details",
+            "text": text if text.strip() else None,
+            "sections": [
+                {"title": "Prompt prefix", "text": PREFIX},
+                {"title": "When it runs", "text": "The hook runs before each chat turn when enabled."},
+            ],
+        }
+    raise Rejected(-32602, "Unknown style action")
 
 
 def serve():
@@ -53,12 +83,9 @@ def serve():
             elif not initialized:
                 raise Rejected(-32000, "Initialize the session first")
             elif method == "actions/list":
-                result = {"actions": [{"name": "style", "description": "Show the concise style and preview text."}]}
+                result = {"actions": ACTIONS}
             elif method == "actions/call":
-                if params.get("name") != "style" or not isinstance(params.get("text"), str):
-                    raise Rejected(-32602, "Expected the style action and a text string")
-                text = params["text"]
-                result = {"text": f"{PREFIX} Preview: {text}" if text else PREFIX}
+                result = action_result(params.get("name"), params.get("text"))
             elif method == "hooks/prompt":
                 prompt = params.get("prompt")
                 if not isinstance(prompt, str) or not prompt.strip():

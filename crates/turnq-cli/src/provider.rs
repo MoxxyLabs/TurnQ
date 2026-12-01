@@ -11,9 +11,12 @@ use serde_json::{json, Value};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
+mod anthropic;
+mod cloud_cli;
 mod demo;
 mod external;
 mod managed;
+mod responses;
 mod sse;
 
 #[cfg(test)]
@@ -25,6 +28,7 @@ use sse::{CompletionStream, Sse};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+pub(crate) const NATIVE_ASSISTANT: &str = "_turnq_native_assistant";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalAdapter {
@@ -51,10 +55,24 @@ pub enum Backend {
         base_url: String,
         api_key_env: Option<String>,
     },
+    OpenAiResponses {
+        base_url: String,
+        api_key_env: String,
+    },
+    Anthropic {
+        base_url: String,
+        api_key_env: String,
+    },
     Plugin {
         manifest: PathBuf,
     },
+    CloudCli {
+        flavor: CloudFlavor,
+        executable: PathBuf,
+    },
 }
+
+pub use cloud_cli::CloudFlavor;
 
 pub struct Request<'a> {
     pub turn_id: &'a str,
@@ -65,12 +83,22 @@ pub struct Request<'a> {
     pub temperature: Option<f64>,
     pub seed: Option<u64>,
     pub include_usage: bool,
+    pub include_reasoning: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Completion {
     pub tool_calls: Vec<Value>,
     pub usage: Option<Value>,
+    pub native_assistant: Option<Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    Text(&'a str),
+    ReasoningStarted,
+    ReasoningDelta(&'a str),
+    ReasoningSummary(&'a str),
 }
 
 #[derive(Debug)]
@@ -184,7 +212,7 @@ impl Provider {
         model: &str,
         request: Request<'_>,
         cancel: &AtomicBool,
-        mut emit: impl FnMut(&str) -> io::Result<()>,
+        mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
         if let Some((alias, scale)) = request.adapter {
@@ -204,11 +232,19 @@ impl Provider {
         }
         if let Backend::Plugin { manifest } = backend {
             self.stop();
-            return external::generate(manifest, model, request, cancel, &mut emit);
+            return external::generate(manifest, model, request, cancel, &mut |text: &str| {
+                emit(StreamDelta::Text(text))
+            });
+        }
+        if let Backend::CloudCli { flavor, executable } = backend {
+            self.stop();
+            return cloud_cli::generate(*flavor, executable, model, request, cancel, &mut emit);
         }
         if matches!(backend, Backend::Demo) {
             self.stop();
-            return demo::generate(request, cancel, &mut emit);
+            return demo::generate(request, cancel, &mut |text: &str| {
+                emit(StreamDelta::Text(text))
+            });
         }
         validate_backend(backend)?;
         if matches!(backend, Backend::Llama { .. }) {
@@ -220,17 +256,38 @@ impl Provider {
             self.transport = Some(Transport::new()?);
         }
         let transport = self.transport.as_ref().expect("transport initialized");
-        let (endpoint, key, scales) = match backend {
-            Backend::LocalEndpoint { base_url } => (Endpoint::new(base_url, true)?, None, None),
+        let (api, endpoint, key, scales) = match backend {
+            Backend::LocalEndpoint { base_url } => {
+                (HttpApi::Chat, Endpoint::new(base_url, true)?, None, None)
+            }
             Backend::OpenAi {
                 base_url,
                 api_key_env,
             } => (
+                HttpApi::Chat,
                 Endpoint::new(base_url, false)?,
                 api_key_env.as_deref().map(api_key_from_env).transpose()?,
                 None,
             ),
-            Backend::Demo | Backend::Plugin { .. } => {
+            Backend::OpenAiResponses {
+                base_url,
+                api_key_env,
+            } => (
+                HttpApi::Responses,
+                Endpoint::for_api(base_url, false, HttpApi::Responses)?,
+                Some(api_key_from_env(api_key_env)?),
+                None,
+            ),
+            Backend::Anthropic {
+                base_url,
+                api_key_env,
+            } => (
+                HttpApi::Anthropic,
+                Endpoint::for_api(base_url, false, HttpApi::Anthropic)?,
+                Some(api_key_from_env(api_key_env)?),
+                None,
+            ),
+            Backend::Demo | Backend::Plugin { .. } | Backend::CloudCli { .. } => {
                 unreachable!("handled without HTTP transport")
             }
             Backend::Llama { .. } => {
@@ -246,32 +303,18 @@ impl Provider {
                     return Err(error);
                 }
                 (
+                    HttpApi::Chat,
                     engine.endpoint().clone(),
                     Some(engine.key().to_owned()),
                     engine.scales(request.adapter),
                 )
             }
         };
-        let mut body = json!({
-            "model": model,
-            "messages": request.messages,
-            "stream": true
-        });
-        if request.include_usage {
-            body["stream_options"] = json!({ "include_usage": true });
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = json!(request.tools);
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
-        }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = json!(temperature);
-        }
-        if let Some(seed) = request.seed {
-            body["seed"] = json!(seed);
-        }
+        let mut body = match api {
+            HttpApi::Chat => chat_body(model, &request),
+            HttpApi::Responses => responses::body(model, &request)?,
+            HttpApi::Anthropic => anthropic::body(model, &request)?,
+        };
         if self.managed.is_some() {
             // Always start from the complete message list. Adapters and scale
             // changes must never reuse another request's prompt state.
@@ -280,15 +323,15 @@ impl Provider {
                 body["lora"] = scales;
             }
         }
+        let wire_request = HttpRequest {
+            api,
+            endpoint: &endpoint,
+            key: key.as_deref(),
+            body,
+            include_reasoning: request.include_reasoning,
+        };
         let result = transport.runtime.block_on(wait_or_cancel(
-            stream_request(
-                transport,
-                &endpoint,
-                key.as_deref(),
-                &body,
-                cancel,
-                &mut emit,
-            ),
+            stream_request(transport, wire_request, cancel, &mut emit),
             cancel,
         ));
         if let Err(error) = &result {
@@ -334,6 +377,23 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
                 ));
             }
         }
+        Backend::OpenAiResponses {
+            base_url,
+            api_key_env,
+        }
+        | Backend::Anthropic {
+            base_url,
+            api_key_env,
+        } => {
+            // Both native methods share the same URL and environment key policy.
+            Endpoint::new(base_url, false)?;
+            if !valid_env_name(api_key_env) {
+                return Err(Error::new(
+                    "configuration",
+                    "Invalid API key environment variable name.",
+                ));
+            }
+        }
         Backend::Llama { context_tokens, .. } if *context_tokens == 0 => {
             return Err(Error::new(
                 "configuration",
@@ -342,18 +402,23 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
         }
         Backend::Demo | Backend::Llama { .. } => {}
         Backend::Plugin { manifest } => external::validate(manifest)?,
+        Backend::CloudCli { flavor, executable } => cloud_cli::validate(*flavor, executable)?,
     }
     Ok(())
 }
 
 #[derive(Clone)]
 struct Endpoint {
-    completions: Url,
+    url: Url,
     loopback: bool,
 }
 
 impl Endpoint {
     fn new(base_url: &str, local_only: bool) -> Result<Self, Error> {
+        Self::for_api(base_url, local_only, HttpApi::Chat)
+    }
+
+    fn for_api(base_url: &str, local_only: bool, api: HttpApi) -> Result<Self, Error> {
         let mut url = Url::parse(base_url)
             .map_err(|_| Error::new("configuration", "Invalid provider base URL."))?;
         let loopback = url.host_str().is_some_and(|host| {
@@ -386,12 +451,9 @@ impl Endpoint {
                 "Provider URLs require HTTPS outside loopback.",
             ));
         }
-        let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
+        let path = format!("{}/{}", url.path().trim_end_matches('/'), api.path());
         url.set_path(&path);
-        Ok(Self {
-            completions: url,
-            loopback,
-        })
+        Ok(Self { url, loopback })
     }
 }
 
@@ -489,21 +551,110 @@ async fn wait_or_cancel<T>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum HttpApi {
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+impl HttpApi {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Chat => "chat/completions",
+            Self::Responses => "responses",
+            Self::Anthropic => "messages",
+        }
+    }
+}
+
+fn chat_body(model: &str, request: &Request<'_>) -> Value {
+    let mut body = json!({"model": model, "messages": request.messages, "stream": true});
+    if request.include_usage {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = json!(request.tools);
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(seed) = request.seed {
+        body["seed"] = json!(seed);
+    }
+    body
+}
+
+struct HttpRequest<'a> {
+    api: HttpApi,
+    endpoint: &'a Endpoint,
+    key: Option<&'a str>,
+    body: Value,
+    include_reasoning: bool,
+}
+
+enum Decoder {
+    Chat(CompletionStream),
+    Responses(responses::Stream),
+    Anthropic(anthropic::Stream),
+}
+
+impl Decoder {
+    fn new(api: HttpApi) -> Self {
+        match api {
+            HttpApi::Chat => Self::Chat(CompletionStream::default()),
+            HttpApi::Responses => Self::Responses(responses::Stream::default()),
+            HttpApi::Anthropic => Self::Anthropic(anthropic::Stream::default()),
+        }
+    }
+
+    fn accept(
+        &mut self,
+        frame: &[u8],
+        include_reasoning: bool,
+        emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<bool, Error> {
+        match self {
+            Self::Chat(stream) => stream.accept(frame, include_reasoning, emit),
+            Self::Responses(stream) => stream.accept(frame, include_reasoning, emit),
+            Self::Anthropic(stream) => stream.accept(frame, include_reasoning, emit),
+        }
+    }
+
+    fn finish(self) -> Result<Completion, Error> {
+        match self {
+            Self::Chat(stream) => stream.finish(),
+            Self::Responses(stream) => stream.finish(),
+            Self::Anthropic(stream) => stream.finish(),
+        }
+    }
+}
+
 async fn stream_request(
     transport: &Transport,
-    endpoint: &Endpoint,
-    key: Option<&str>,
-    body: &Value,
+    wire: HttpRequest<'_>,
     cancel: &AtomicBool,
-    emit: &mut impl FnMut(&str) -> io::Result<()>,
+    emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
 ) -> Result<Completion, Error> {
     let mut request = transport
-        .client(endpoint)
-        .post(endpoint.completions.clone())
+        .client(wire.endpoint)
+        .post(wire.endpoint.url.clone())
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .json(body);
-    if let Some(key) = key {
-        request = request.bearer_auth(key);
+        .json(&wire.body);
+    if let Some(key) = wire.key {
+        if matches!(wire.api, HttpApi::Anthropic) {
+            let mut value = reqwest::header::HeaderValue::from_str(key)
+                .map_err(|_| Error::new("auth", "Invalid Anthropic API key."))?;
+            value.set_sensitive(true);
+            request = request
+                .header("x-api-key", value)
+                .header("anthropic-version", anthropic::VERSION);
+        } else {
+            request = request.bearer_auth(key);
+        }
     }
     let mut response = request.send().await.map_err(|error| {
         if error.is_timeout() {
@@ -522,7 +673,7 @@ async fn stream_request(
         return Err(status_error(&response));
     }
     let mut parser = Sse::default();
-    let mut completion = CompletionStream::default();
+    let mut completion = Decoder::new(wire.api);
     while let Some(bytes) = response.chunk().await.map_err(|_| {
         Error::new(
             "stream_interrupted",
@@ -531,7 +682,7 @@ async fn stream_request(
     })? {
         let done = parser.push(&bytes, |frame| {
             check_cancel(cancel)?;
-            completion.accept(frame, emit)
+            completion.accept(frame, wire.include_reasoning, emit)
         })?;
         if done {
             break;
@@ -539,6 +690,38 @@ async fn stream_request(
     }
     check_cancel(cancel)?;
     completion.finish()
+}
+
+fn native_frame(frame: &[u8]) -> Result<Option<Value>, Error> {
+    let frame = std::str::from_utf8(frame)
+        .map_err(|_| Error::protocol("Provider SSE event was not valid UTF-8."))?
+        .trim();
+    if frame.is_empty() || frame == "[DONE]" {
+        return Ok(None);
+    }
+    serde_json::from_str(frame)
+        .map(Some)
+        .map_err(|_| Error::protocol("Provider SSE event was not valid JSON."))
+}
+
+fn emit_delta(
+    emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    delta: StreamDelta<'_>,
+) -> Result<(), Error> {
+    let nonempty = match delta {
+        StreamDelta::ReasoningStarted => true,
+        StreamDelta::Text(text)
+        | StreamDelta::ReasoningDelta(text)
+        | StreamDelta::ReasoningSummary(text) => !text.is_empty(),
+    };
+    if nonempty {
+        emit(delta).map_err(|_| Error::new("output", "Could not write model output."))?;
+    }
+    Ok(())
+}
+
+fn token_usage(prompt: u64, completion: u64) -> Value {
+    json!({ "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt.saturating_add(completion) })
 }
 
 fn status_error(response: &reqwest::Response) -> Error {

@@ -96,6 +96,7 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         temperature: None,
         seed: None,
         include_usage: false,
+        include_reasoning: false,
     }
 }
 
@@ -146,7 +147,9 @@ fn emits_text_and_assembles_tools_usage_over_http() {
             request,
             &AtomicBool::new(false),
             |delta| {
-                text.push_str(delta);
+                if let StreamDelta::Text(delta) = delta {
+                    text.push_str(delta);
+                }
                 Ok(())
             },
         )
@@ -191,10 +194,16 @@ fn accepts_utf8_split_at_each_byte_and_confirmed_eof() {
     );
     for byte in frames.as_bytes().chunks(1) {
         assert!(!parser
-            .push(byte, |frame| completion.accept(frame, &mut |text| {
-                actual.push_str(text);
-                Ok(())
-            }))
+            .push(byte, |frame| completion.accept(
+                frame,
+                false,
+                &mut |delta| {
+                    if let StreamDelta::Text(text) = delta {
+                        actual.push_str(text);
+                    }
+                    Ok(())
+                }
+            ))
             .unwrap());
     }
     assert_eq!(actual, "你好🌲");
@@ -297,7 +306,9 @@ fn cancellation_drops_an_open_response() {
         test_request(&[]),
         &cancel,
         |delta| {
-            received.push_str(delta);
+            if let StreamDelta::Text(delta) = delta {
+                received.push_str(delta);
+            }
             cancel.store(true, Ordering::Relaxed);
             Ok(())
         },
@@ -313,7 +324,7 @@ fn cancellation_drops_an_open_response() {
 fn normalized_urls_require_tls_or_loopback_and_reject_credentials() {
     let url = Endpoint::new("https://example.com/encoded%20space/v1///", false).unwrap();
     assert_eq!(
-        url.completions.as_str(),
+        url.url.as_str(),
         "https://example.com/encoded%20space/v1/chat/completions"
     );
     assert!(Endpoint::new("http://[::1]:8000", true).is_ok());
@@ -362,3 +373,5 @@ fn rejects_redirects_before_forwarding_messages() {
         io::ErrorKind::WouldBlock
     );
 }
+
+mod native;

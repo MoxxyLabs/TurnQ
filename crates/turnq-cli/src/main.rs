@@ -37,7 +37,8 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq tool call --plugin MANIFEST TOOL JSON_ARGS
 
 Start an interactive session with turnq. First use opens setup in a terminal.
-Use turnq setup to add a profile, and /help during a session.
+Choose a local connection, cloud CLI, or API. Use turnq setup to add a profile.
+Use /help during a session.
 Use - as PROMPT to read UTF-8 from stdin. Use -- before a prompt beginning with -.
 Use --profile NAME explicitly when sending stdin to a remote profile.
 

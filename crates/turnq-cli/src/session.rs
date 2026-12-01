@@ -3,7 +3,7 @@ use crate::events::TurnOutput;
 use crate::extensions;
 use crate::mcp::{self, RegisteredMcpTool};
 use crate::plugins::Plugin;
-use crate::provider::{self, Backend, Provider, Request};
+use crate::provider::{self, Backend, Provider, Request, StreamDelta};
 use crate::routing;
 use crate::skills;
 use serde_json::{json, Value};
@@ -44,6 +44,13 @@ pub struct Session {
     history: Vec<Vec<Value>>,
     next_turn: u64,
     applied_adapter: Option<routing::Decision>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub used: usize,
+    pub limit: usize,
+    pub is_estimate: bool,
 }
 
 #[derive(Debug)]
@@ -107,6 +114,30 @@ impl Session {
 
     pub fn history_count(&self) -> usize {
         self.history.iter().map(Vec::len).sum()
+    }
+
+    pub fn context_usage(&self, selection: &Selection<'_>, draft: Option<&str>) -> ContextUsage {
+        let draft = draft.filter(|text| !text.trim().is_empty());
+        let mut used = self
+            .history
+            .iter()
+            .flatten()
+            .map(context_cost)
+            .fold(0, usize::saturating_add);
+        if used != 0 || draft.is_some() {
+            if let Some(system) = &selection.profile.system_prompt {
+                used =
+                    used.saturating_add(context_cost(&json!({"role":"system", "content":system})));
+            }
+        }
+        if let Some(draft) = draft {
+            used = used.saturating_add(context_cost(&json!({"role":"user", "content":draft})));
+        }
+        ContextUsage {
+            used,
+            limit: selection.profile.context_tokens() as usize,
+            is_estimate: true,
+        }
     }
 
     pub fn clear_history(&mut self) {
@@ -199,6 +230,7 @@ impl Session {
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
+        let mut native_history_start = None;
 
         for step in 0..MAX_MODEL_STEPS {
             check_cancel(cancel)?;
@@ -212,6 +244,7 @@ impl Session {
                 &current,
                 system.as_ref(),
                 &definitions,
+                native_history_start,
             )?;
             if let Some(decision) = routing.as_mut().and_then(routing::Turn::pending_decision) {
                 out.event("adapter.selected", decision.fields())?;
@@ -233,11 +266,21 @@ impl Session {
                     temperature: profile.temperature,
                     seed: profile.seed,
                     include_usage: profile.include_usage,
+                    include_reasoning: profile.include_reasoning,
                 },
                 cancel,
-                |delta| {
-                    text.push_str(delta);
-                    out.text(delta)
+                |delta| match delta {
+                    StreamDelta::Text(delta) => {
+                        text.push_str(delta);
+                        out.text(delta)
+                    }
+                    StreamDelta::ReasoningStarted => out.event("reasoning.started", Value::Null),
+                    StreamDelta::ReasoningDelta(delta) => {
+                        out.event("reasoning.delta", json!({"text": delta}))
+                    }
+                    StreamDelta::ReasoningSummary(delta) => {
+                        out.event("reasoning.summary", json!({"text": delta}))
+                    }
                 },
             )?;
             check_cancel(cancel)?;
@@ -251,6 +294,11 @@ impl Session {
                 if let Some(routing) = &routing {
                     routing.remove_control_messages(&mut current);
                 }
+                for message in &mut current {
+                    if let Some(fields) = message.as_object_mut() {
+                        fields.remove(provider::NATIVE_ASSISTANT);
+                    }
+                }
                 self.history.drain(..first_turn);
                 self.history.push(current);
                 return Ok(usage);
@@ -263,7 +311,13 @@ impl Session {
                     "This turn reached its model step or tool call limit.",
                 ));
             }
-            current.push(json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }, "tool_calls": completion.tool_calls}));
+            let mut assistant = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }, "tool_calls": completion.tool_calls});
+            if let Some(native_assistant) = completion.native_assistant {
+                // Preserve signed or encrypted provider continuation only until this turn ends.
+                native_history_start.get_or_insert(first_turn);
+                assistant[provider::NATIVE_ASSISTANT] = native_assistant;
+            }
+            current.push(assistant);
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
                 if has_skill_tool && call["function"]["name"].as_str() == Some(skills::TOOL_NAME) {
@@ -313,25 +367,34 @@ fn context_messages(
     current: &[Value],
     system: Option<&Value>,
     definitions: &[Value],
+    native_history_start: Option<usize>,
 ) -> Result<(Vec<Value>, usize), Failure> {
     // Models use different tokenizers. Count conservatively by UTF-8 bytes
     // and fixed message overhead, preserving complete turn/tool groups.
-    let estimate = |value: &Value| value.to_string().len().saturating_add(8);
     let budget = (profile.context_tokens() - profile.max_output_tokens()) as usize;
     let required = current
         .iter()
         .chain(system)
         .chain(definitions)
-        .map(estimate)
+        .map(context_cost)
         .fold(8, usize::saturating_add);
     if required > budget {
         return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the configured context estimate."));
     }
     let mut remaining = budget - required;
     let mut first_turn = history.len();
-    for turn in history.iter().rev() {
-        let tokens = turn.iter().map(estimate).fold(0, usize::saturating_add);
+    for (index, turn) in history.iter().enumerate().rev() {
+        if native_history_start.is_some_and(|first| index < first) {
+            break;
+        }
+        let tokens = turn.iter().map(context_cost).fold(0, usize::saturating_add);
         if tokens > remaining {
+            if native_history_start.is_some() {
+                return Err(Failure::new(
+                    "context_limit",
+                    "This tool turn's provider context cannot fit with its original history.",
+                ));
+            }
             break;
         }
         remaining -= tokens;
@@ -346,6 +409,18 @@ fn context_messages(
             .collect(),
         first_turn,
     ))
+}
+
+fn context_cost(value: &Value) -> usize {
+    let bytes = if value.get(provider::NATIVE_ASSISTANT).is_some() {
+        // The extra field carries opaque wire data, not another transcript message.
+        json!({"role":value["role"], "content":value["content"], "tool_calls":value["tool_calls"]})
+            .to_string()
+            .len()
+    } else {
+        value.to_string().len()
+    };
+    bytes.saturating_add(8)
 }
 
 pub struct RegisteredTool {
@@ -559,4 +634,48 @@ fn run_tool(
     check_cancel(cancel)?;
     out.event("tool.completed", json!({"name": name}))?;
     Ok(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_meter_uses_profile_capacity_and_counts_only_a_live_conversation() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "llama.cpp"
+model = "fixture"
+context_tokens = 4096
+max_output_tokens = 256
+system_prompt = "Instructions"
+"#,
+        )
+        .unwrap();
+        let selection = Selection {
+            name: "fixture",
+            profile: &profile,
+            backend: Backend::LocalEndpoint {
+                base_url: "http://127.0.0.1:8080/v1".into(),
+            },
+            adapter: None,
+            manual_adapter: false,
+        };
+        let mut session = Session::new();
+        assert_eq!(
+            session.context_usage(&selection, None),
+            ContextUsage {
+                used: 0,
+                limit: 4096,
+                is_estimate: true
+            },
+        );
+        let drafting = session.context_usage(&selection, Some("A draft"));
+        assert!(drafting.used > 0);
+        session
+            .history
+            .push(vec![json!({"role":"user","content":"A retained prompt"})]);
+        assert!(session.context_usage(&selection, Some("A draft")).used > drafting.used);
+        session.clear_history();
+        assert_eq!(session.context_usage(&selection, Some(" ")).used, 0);
+    }
 }

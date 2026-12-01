@@ -1,10 +1,15 @@
 //! Interactive input and display for a real terminal.
 
 mod editor;
+mod panel;
 mod render;
+mod transcript;
 pub(crate) use render::SetupView;
 
-use crate::events::terminal_text;
+use crate::config::StatuslineConfig;
+use crate::events::{terminal_text, TurnOutput};
+use crate::extensions::{Placement, Presentation};
+use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -14,36 +19,35 @@ use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use editor::Editor;
+use panel::Panel;
 use std::collections::VecDeque;
 use std::env;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use transcript::{Line, Message, Role};
 
 const MAX_MESSAGES: usize = 160;
-const MAX_DISPLAY_BYTES: usize = 120 * 1024;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 
 pub(crate) const OPENING_MARK: &[&str] = &[
-    "              o o",
-    "            o",
-    "          o o @ >",
-    "          o o",
-    "        o o O o",
-    "      o o o O O",
-    "    o o o O O O",
-    "  o o o O O O O",
-    "o o O O O O O",
-    "      o   o",
+    "    o o o o o o o o",
+    "  o                 o",
+    "o     >   O           o",
+    "o                     o",
+    "o               * *   o",
+    "  o o o o o o o o o o",
+    "        o     o",
+    "    o o o o o o o",
 ];
 pub(crate) const OPENING_MARK_COMPACT: &[&str] = &[
-    "        o o",
-    "      o @ >",
-    "    o o O",
-    "  o O O O",
-    "      o o",
+    "  o o o o o",
+    "o   > O     o",
+    "o       *   o",
+    "  o o o o o",
+    "    o o o",
 ];
 
 pub(crate) fn enabled() -> bool {
@@ -131,6 +135,7 @@ pub(crate) struct Choice {
     detail: String,
     value: String,
     edit_only: bool,
+    group: Option<String>,
 }
 
 impl Choice {
@@ -141,6 +146,7 @@ impl Choice {
             label: display_line(&label),
             detail: display_line(&detail.into()),
             edit_only: false,
+            group: None,
         }
     }
 
@@ -148,6 +154,15 @@ impl Choice {
         self.value = value.into();
         self.edit_only = true;
         self
+    }
+
+    pub(crate) fn grouped(mut self, name: &str) -> Self {
+        self.group = Some(display_line(name));
+        self
+    }
+
+    pub(crate) fn group(&self) -> Option<&str> {
+        self.group.as_deref()
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -167,6 +182,7 @@ pub(crate) struct Header {
     pub(crate) model: String,
     pub(crate) provider: String,
     pub(crate) adapter: String,
+    pub(crate) context: ContextUsage,
 }
 
 impl Header {
@@ -176,15 +192,9 @@ impl Header {
             model: display_line(&self.model),
             provider: display_line(&self.provider),
             adapter: display_line(&self.adapter),
+            context: self.context,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
-    User,
-    Assistant,
-    Notice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,14 +202,9 @@ enum Phase {
     Ready,
     Working,
     Thinking,
+    Reasoning,
     Streaming,
     Cancelling,
-}
-
-struct Message {
-    role: Role,
-    text: String,
-    truncated: bool,
 }
 
 struct Menu {
@@ -217,11 +222,16 @@ struct Overlay<'a> {
 }
 
 pub(crate) struct Chat {
-    _terminal: RawTerminal,
+    terminal: Option<RawTerminal>,
     dimensions: (usize, usize),
     color: bool,
     glyphs: Glyphs,
     header: Header,
+    statusline: StatuslineConfig,
+    last_duration: Option<Duration>,
+    rail: Option<Panel>,
+    rail_focused: bool,
+    modal: Option<Panel>,
     messages: VecDeque<Message>,
     editor: Editor,
     overlay: Option<Menu>,
@@ -229,20 +239,26 @@ pub(crate) struct Chat {
     palette_index: usize,
     dismissed: bool,
     saved_draft: Option<String>,
+    pending_input: Option<String>,
     scroll: usize,
     phase: Phase,
 }
 
 impl Chat {
-    pub(crate) fn open(header: Header) -> io::Result<Self> {
+    pub(crate) fn open(header: Header, statusline: StatuslineConfig) -> io::Result<Self> {
         let dimensions = terminal_size();
         let raw = RawTerminal::open(true)?;
         Ok(Self {
-            _terminal: raw,
+            terminal: Some(raw),
             dimensions,
             color: color_enabled(),
             glyphs: Glyphs::current(),
             header: header.cleaned(),
+            statusline,
+            last_duration: None,
+            rail: None,
+            rail_focused: false,
+            modal: None,
             messages: VecDeque::new(),
             editor: Editor::default(),
             overlay: None,
@@ -250,9 +266,44 @@ impl Chat {
             palette_index: 0,
             dismissed: false,
             saved_draft: None,
+            pending_input: None,
             scroll: 0,
             phase: Phase::Ready,
         })
+    }
+
+    pub(crate) fn suspend(&mut self) {
+        self.terminal.take();
+    }
+
+    pub(crate) fn resume(&mut self) -> io::Result<()> {
+        self.terminal = Some(RawTerminal::open(true)?);
+        self.dimensions = terminal_size();
+        Ok(())
+    }
+
+    pub(crate) fn statusline(&self) -> StatuslineConfig {
+        self.statusline
+    }
+    pub(crate) fn set_statusline(&mut self, statusline: StatuslineConfig) {
+        self.statusline = statusline;
+    }
+
+    pub(crate) fn clear_panels(&mut self) {
+        self.rail = None;
+        self.rail_focused = false;
+        self.modal = None;
+    }
+
+    pub(crate) fn present(&mut self, content: Presentation) {
+        match content.placement {
+            Placement::Inline => self.notice(content.plain_text()),
+            Placement::Rail => {
+                self.rail = Some(Panel::new(content));
+                self.rail_focused = !render::rail_is_wide(self.dimensions.0);
+            }
+            Placement::Modal => self.modal = Some(Panel::new(content)),
+        }
     }
 
     pub(crate) fn header(&mut self, header: Header) {
@@ -275,17 +326,25 @@ impl Chat {
 
     pub(crate) fn clear(&mut self) {
         self.messages.clear();
+        self.last_duration = None;
+        self.clear_panels();
         self.editor.clear_history();
         self.saved_draft = None;
+        self.pending_input = None;
         self.scroll = 0;
     }
 
     pub(crate) fn read(&mut self) -> io::Result<Option<String>> {
         render::draw(self)?;
         loop {
+            if !self.panel_focused() {
+                if let Some(line) = self.pending_input.take() {
+                    return Ok(Some(line));
+                }
+            }
             match event::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
-                Event::Paste(text) => {
+                Event::Paste(text) if !self.panel_focused() => {
                     self.editor.paste(&text);
                     self.refresh_palette();
                 }
@@ -294,6 +353,7 @@ impl Chat {
                     KeyResult::Submit(line) => return Ok(Some(line)),
                     KeyResult::Ignore => continue,
                     KeyResult::Redraw => {}
+                    KeyResult::Reasoning => self.toggle_reasoning()?,
                 },
                 _ => continue,
             }
@@ -361,10 +421,36 @@ impl Chat {
 
     pub(crate) fn stream<T: Send>(
         &mut self,
+        number: u64,
         cancel: &AtomicBool,
-        work: impl FnOnce(&mut dyn Write) -> T + Send,
-    ) -> io::Result<T> {
-        self.run_worker(cancel, true, work)
+        work: impl FnOnce(&mut TurnOutput<'_>) -> T + Send,
+    ) -> io::Result<(Duration, T)> {
+        self.run_worker(cancel, true, |sender| {
+            let start = Instant::now();
+            let mut observer = |kind: &str, fields: &serde_json::Value| {
+                if let Some(chunk) = TurnChunk::read(kind, fields) {
+                    sender.send(chunk).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                }
+                Ok(())
+            };
+            let result = work(&mut TurnOutput::observe(number, &mut observer));
+            (start.elapsed(), result)
+        })
+    }
+
+    pub(crate) fn finish_response(&mut self, elapsed: Option<Duration>) {
+        if let Some(message) = self
+            .messages
+            .back_mut()
+            .filter(|message| message.role == Role::Assistant)
+        {
+            message.elapsed = elapsed;
+            if let Some(elapsed) = elapsed {
+                self.last_duration = Some(elapsed);
+            } else if message.is_empty() {
+                self.messages.pop_back();
+            }
+        }
     }
 
     pub(crate) fn task<T: Send>(
@@ -372,14 +458,18 @@ impl Chat {
         cancel: &AtomicBool,
         work: impl FnOnce() -> T + Send,
     ) -> io::Result<T> {
-        self.run_worker(cancel, false, |_| work())
+        self.run_worker(cancel, false, |sender| {
+            let result = work();
+            drop(sender);
+            result
+        })
     }
 
     fn run_worker<T: Send>(
         &mut self,
         cancel: &AtomicBool,
         response: bool,
-        work: impl FnOnce(&mut dyn Write) -> T + Send,
+        work: impl FnOnce(SyncSender<TurnChunk>) -> T + Send,
     ) -> io::Result<T> {
         if response {
             self.push(Role::Assistant, "");
@@ -391,15 +481,15 @@ impl Chat {
         };
         let (sender, receiver) = mpsc::sync_channel(32);
         let result = thread::scope(|scope| {
-            let worker = scope.spawn(move || work(&mut StreamWriter(sender)));
+            let worker = scope.spawn(move || work(sender));
             let display: io::Result<()> = (|| {
                 render::draw(self)?;
                 loop {
                     let mut changed = false;
                     for _ in 0..96 {
                         match receiver.try_recv() {
-                            Ok(text) => {
-                                self.delta(&text);
+                            Ok(chunk) => {
+                                self.delta(chunk);
                                 changed = true;
                             }
                             Err(TryRecvError::Disconnected) => return Ok(()),
@@ -416,7 +506,7 @@ impl Chat {
                     if event::poll(FRAME_INTERVAL)? {
                         match event::read()? {
                             Event::Resize(cols, rows) => self.resize(cols, rows),
-                            Event::Paste(text) => {
+                            Event::Paste(text) if !self.panel_focused() => {
                                 self.editor.paste(&text);
                                 self.refresh_palette();
                             }
@@ -424,6 +514,14 @@ impl Chat {
                                 if key.code == KeyCode::Char('c') && control(key) {
                                     cancel.store(true, Ordering::Relaxed);
                                     self.phase = Phase::Cancelling;
+                                    if let Some(line) = self
+                                        .pending_input
+                                        .take()
+                                        .filter(|_| self.editor.text().is_empty())
+                                    {
+                                        self.editor.replace(line);
+                                        self.refresh_palette();
+                                    }
                                 } else {
                                     self.key(key, true);
                                 }
@@ -443,39 +541,126 @@ impl Chat {
             completed.map_err(|_| io::Error::other("Model worker stopped unexpectedly."))
         });
         self.phase = Phase::Ready;
-        if response
-            && self
-                .messages
-                .back()
-                .is_some_and(|message| message.role == Role::Assistant && message.text.is_empty())
-        {
-            self.messages.pop_back();
-        }
-        render::draw(self)?;
         result
     }
 
     fn push(&mut self, role: Role, text: &str) {
-        let mut message = Message {
-            role,
-            text: String::new(),
-            truncated: false,
-        };
-        append(&mut message, text);
-        self.messages.push_back(message);
+        self.messages.push_back(Message::new(role, text));
         if self.messages.len() > MAX_MESSAGES {
             self.messages.pop_front();
         }
         self.scroll = 0;
     }
 
-    fn delta(&mut self, text: &str) {
-        if self.phase != Phase::Cancelling {
-            self.phase = Phase::Streaming;
+    fn delta(&mut self, chunk: TurnChunk) {
+        let is_text = matches!(&chunk, TurnChunk::Text(_));
+        if self.phase != Phase::Cancelling && (is_text || self.phase != Phase::Streaming) {
+            self.phase = if is_text {
+                Phase::Streaming
+            } else {
+                Phase::Reasoning
+            };
         }
         if let Some(message) = self.messages.back_mut() {
-            append(message, text);
+            match chunk {
+                TurnChunk::Text(text) => message.append(&text),
+                TurnChunk::ReasoningStarted => {}
+                TurnChunk::Reasoning(text) => message.append_reasoning(&text, false),
+                TurnChunk::Summary(text) => message.append_reasoning(&text, true),
+            }
         }
+    }
+
+    pub(crate) fn toggle_reasoning(&mut self) -> io::Result<()> {
+        let responses: Vec<_> = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| message.has_reasoning())
+            .map(|(index, message)| {
+                (
+                    index,
+                    Choice::new(
+                        message.preview(),
+                        if message.expanded {
+                            "Hide reasoning"
+                        } else {
+                            "View reasoning"
+                        },
+                    ),
+                )
+            })
+            .collect();
+        let index = match responses.as_slice() {
+            [] => {
+                self.notice("No provider reasoning is available in this conversation.");
+                return Ok(());
+            }
+            [(index, _)] => *index,
+            _ => {
+                let choices: Vec<_> = responses.iter().map(|(_, choice)| choice.clone()).collect();
+                let Some(selected) = self.select("Response reasoning", &choices, 0)? else {
+                    return Ok(());
+                };
+                responses[selected].0
+            }
+        };
+        self.messages[index].expanded = !self.messages[index].expanded;
+        let width = render::transcript_width(self);
+        self.scroll = self
+            .messages
+            .iter()
+            .skip(index + 1)
+            .map(|message| message.lines(width).len() + 1)
+            .sum();
+        Ok(())
+    }
+
+    fn panel_focused(&self) -> bool {
+        self.modal.is_some() || self.rail_focused
+    }
+
+    fn panel_key(&mut self, key: KeyEvent) -> Option<KeyResult> {
+        let focus_key = key.code == KeyCode::Char('f') && control(key);
+        if self.panel_focused() {
+            if key.code == KeyCode::Esc || focus_key {
+                if self.modal.take().is_none() {
+                    self.rail_focused = false;
+                }
+                return Some(KeyResult::Redraw);
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) {
+                let (width, height) = render::panel_space(self, self.modal.is_some());
+                if let Some(panel) = self.modal.as_mut().or(self.rail.as_mut()) {
+                    panel.key(key.code, width, height);
+                }
+                return Some(KeyResult::Redraw);
+            }
+            return Some(KeyResult::Ignore);
+        }
+        if self.rail.is_some() {
+            if focus_key {
+                self.rail_focused = true;
+                return Some(KeyResult::Redraw);
+            }
+            if key.code == KeyCode::Esc
+                && self.current_overlay().is_none()
+                && self.saved_draft.is_none()
+            {
+                self.rail = None;
+                return Some(KeyResult::Redraw);
+            }
+        }
+        None
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -533,11 +718,15 @@ impl Chat {
     }
 
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
+        if let Some(result) = self.panel_key(key) {
+            return result;
+        }
         let control = control(key);
         let shifted = key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
             KeyCode::Char('d') if control && !busy && self.editor.text().is_empty() => {
                 return KeyResult::Exit
             }
@@ -573,32 +762,19 @@ impl Chat {
                     .saturating_sub(self.dimensions.1.saturating_sub(10).max(3))
             }
             KeyCode::End if self.scroll > 0 && self.editor.text().is_empty() => self.scroll = 0,
-            KeyCode::Enter if !shifted && busy => return KeyResult::Ignore,
-            KeyCode::Enter if !shifted => {
-                if let Some(choice) = self.selected_choice() {
-                    if choice.edit_only {
-                        self.editor.replace(choice.value);
-                        self.refresh_palette();
-                        return KeyResult::Redraw;
-                    }
-                    let line = choice.value;
-                    self.editor.take(false);
-                    if let Some(draft) = self.saved_draft.take() {
-                        self.editor.replace(draft);
-                    }
-                    self.refresh_palette();
-                    return KeyResult::Submit(line);
-                }
-                if self.editor.text().trim().is_empty() {
+            KeyCode::Enter if !shifted && busy => {
+                if self.phase != Phase::Working || self.pending_input.is_some() {
                     return KeyResult::Ignore;
                 }
-                let line = self.editor.take(true);
-                if let Some(draft) = self.saved_draft.take() {
-                    self.editor.replace(draft);
-                }
-                self.refresh_palette();
-                return KeyResult::Submit(line);
+                return match self.submit_input() {
+                    KeyResult::Submit(line) => {
+                        self.pending_input = Some(line);
+                        KeyResult::Redraw
+                    }
+                    result => result,
+                };
             }
+            KeyCode::Enter if !shifted => return self.submit_input(),
             KeyCode::Tab if self.selected_choice().is_some() => {
                 let choice = self.selected_choice().expect("choice exists");
                 self.editor.replace(choice.value);
@@ -618,16 +794,37 @@ impl Chat {
         KeyResult::Redraw
     }
 
+    fn submit_input(&mut self) -> KeyResult {
+        let line = if let Some(choice) = self.selected_choice() {
+            if choice.edit_only {
+                self.editor.replace(choice.value);
+                self.refresh_palette();
+                return KeyResult::Redraw;
+            }
+            self.editor.take(false);
+            choice.value
+        } else {
+            if self.editor.text().trim().is_empty() {
+                return KeyResult::Ignore;
+            }
+            self.editor.take(true)
+        };
+        if let Some(draft) = self.saved_draft.take() {
+            self.editor.replace(draft);
+        }
+        self.refresh_palette();
+        KeyResult::Submit(line)
+    }
+
     fn selected_choice(&self) -> Option<Choice> {
         self.palette_items()
             .get(self.palette_index)
             .map(|&choice| choice.clone())
     }
 
-    fn transcript(&self, width: usize) -> Vec<(Role, String, bool)> {
+    fn transcript(&self, width: usize) -> Vec<Line> {
         let mut lines = Vec::new();
-        // Wrapping a very long old transcript on every keystroke wastes time.
-        // Keep enough recent rows for the viewport and current scroll offset.
+        // Wrap enough recent rows for the viewport and current scroll offset.
         let count = self
             .dimensions
             .1
@@ -635,18 +832,9 @@ impl Chat {
             .saturating_add(4);
         for message in self.messages.iter().rev() {
             if !lines.is_empty() {
-                lines.push((Role::Notice, String::new(), false));
+                lines.push(Line::blank());
             }
-            let role = message.role;
-            let label = match role {
-                Role::User => "YOU",
-                Role::Assistant => "TURNQ",
-                Role::Notice => "SESSION",
-            };
-            for line in render::wrap(&message.text, width).into_iter().rev() {
-                lines.push((role, line, false));
-            }
-            lines.push((role, label.into(), true));
+            lines.extend(message.lines(width).into_iter().rev());
             if lines.len() >= count {
                 break;
             }
@@ -656,42 +844,34 @@ impl Chat {
     }
 }
 
-fn append(message: &mut Message, text: &str) {
-    if message.truncated {
-        return;
-    }
-    let clean = terminal_text(text);
-    let remaining = MAX_DISPLAY_BYTES.saturating_sub(message.text.len());
-    if clean.len() <= remaining {
-        message.text.push_str(&clean);
-    } else {
-        let mut limit = remaining;
-        while !clean.is_char_boundary(limit) {
-            limit -= 1;
-        }
-        message.text.push_str(&clean[..limit]);
-        message.text.push_str("\n[Display limit reached]");
-        message.truncated = true;
-    }
+#[derive(Debug)]
+enum TurnChunk {
+    Text(String),
+    ReasoningStarted,
+    Reasoning(String),
+    Summary(String),
 }
 
-struct StreamWriter(SyncSender<String>);
-
-impl Write for StreamWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let text = std::str::from_utf8(buf)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        self.0
-            .send(text.to_owned())
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+impl TurnChunk {
+    fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
+        if kind == "reasoning.started" {
+            return Some(Self::ReasoningStarted);
+        }
+        let text = fields
+            .get("text")?
+            .as_str()
+            .filter(|text| !text.is_empty())?;
+        match kind {
+            "text.delta" => Some(Self::Text(text.into())),
+            "reasoning.delta" => Some(Self::Reasoning(text.into())),
+            "reasoning.summary" => Some(Self::Summary(text.into())),
+            _ => None,
+        }
     }
 }
 
 enum KeyResult {
+    Reasoning,
     Ignore,
     Redraw,
     Submit(String),

@@ -1,5 +1,6 @@
 """Exercise the Linux first-run terminal flow using a built TurnQ binary."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -23,14 +24,15 @@ TIMEOUT = 8
 
 
 class Terminal:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, cols=104, rows=30):
         self.binary = str(binary)
         self.root = root
+        self.size = (rows, cols)
 
     def __enter__(self):
         self.master, self.slave = pty.openpty()
         try:
-            termios.tcsetwinsize(self.slave, (30, 104))
+            termios.tcsetwinsize(self.slave, self.size)
             self.original_modes = termios.tcgetattr(self.slave)
             env = {
                 key: value for key, value in os.environ.items() if not key.startswith("TURNQ_")
@@ -96,6 +98,22 @@ class Terminal:
 
 @unittest.skipUnless(sys.platform == "linux", "Linux PTY regression")
 class TerminalTests(unittest.TestCase):
+    def test_cloud_presets_offer_official_and_api_connections_in_order(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = shutil.which(requested)
+        self.assertIsNotNone(binary, "Build TurnQ or set TURNQ_BIN to an installed executable.")
+        with tempfile.TemporaryDirectory(prefix="turnq-terminal-") as temporary:
+            root = Path(temporary)
+            with Terminal(Path(binary).resolve(), root) as terminal:
+                terminal.expect("Choose a connection")
+                terminal.send(b"\x1b[B\r")
+                terminal.expect("Cloud connections", "Claude Code", "Codex", "ChatGPT / OpenAI", "Claude · API key", "Custom remote")
+                terminal.send(b"\x03")
+                terminal.expect("Setup cancelled")
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+                self.assertFalse((root / "config/turnq/config.toml").exists())
+                self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
+
     def test_first_run_demo_can_chat_and_exit_by_slash_completion(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
         binary = shutil.which(requested)
@@ -103,7 +121,9 @@ class TerminalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="turnq-terminal-") as temporary:
             root = Path(temporary)
             with Terminal(Path(binary).resolve(), root) as terminal:
-                terminal.expect("Choose a provider", "Offline demo")
+                terminal.expect("Choose a connection")
+                terminal.send(b"\r")
+                terminal.expect("Local connections", "Offline demo")
                 terminal.send(b"\x1b[B\x1b[B\r")
                 terminal.expect("Review setup", "Save and start chat")
                 terminal.send(b"\r")
@@ -131,3 +151,58 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect(b"\x1b[?2004l", b"\x1b[?1049l", raw=True)
                 self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
+
+    def test_extension_rail_and_modal_return_to_the_wide_composer(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-extension-wide-") as temporary:
+            with self.extension_terminal(Path(temporary), cols=128) as terminal:
+                terminal.expect("Message TurnQ", "Enter send")
+                terminal.send(b"/style-panel Rail context\r")
+                terminal.expect("Plugin context", "Prompt style", "Rail context")
+                terminal.send(b"\x06")  # Ctrl+F focuses the rail.
+                terminal.expect("Plugin context", "Rail context", "Esc back")
+                terminal.send(b"\x1b")
+                terminal.expect("Message TurnQ", "Enter send")
+
+                terminal.send(b"Draft survives")
+                terminal.expect("Draft survives")
+                terminal.send(b"\x10style-details Modal context\r")  # Ctrl+P preserves the draft.
+                terminal.expect("Prompt style details", "Modal context", "Prompt prefix", "Esc back")
+                terminal.send(b"\x1b")
+                terminal.expect("Draft survives", "Enter send")
+                terminal.send(b"\r")
+                terminal.expect("You wrote: Draft survives")
+
+                terminal.send(b"/exit\r")
+                terminal.expect(b"\x1b[?1049l", raw=True)
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+
+    def test_extension_rail_opens_a_dismissible_narrow_overlay(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-extension-narrow-") as temporary:
+            with self.extension_terminal(Path(temporary), cols=55) as terminal:
+                terminal.expect("Message TurnQ", "Enter send")
+                terminal.send(b"/style-panel Narrow context\r")
+                terminal.expect("Prompt style", "Narrow context", "Prefix")
+                terminal.send(b"\x1b")
+                terminal.expect("Message TurnQ", "Enter send")
+                terminal.send(b"After dismissing rail\r")
+                terminal.expect("You wrote: After dismissing rail")
+
+                terminal.send(b"/exit\r")
+                terminal.expect(b"\x1b[?1049l", raw=True)
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+
+    def extension_terminal(self, root, *, cols):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = shutil.which(requested)
+        self.assertIsNotNone(binary, "Build TurnQ or set TURNQ_BIN to an installed executable.")
+        config = root / "config/turnq/config.toml"
+        config.parent.mkdir(parents=True)
+        manifest = ROOT / "examples/prompt-style/turnq-plugin.toml"
+        config.write_text(
+            'schema = 1\ndefault_profile = "demo"\n'
+            '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+            '[[profiles.demo.extensions]]\n'
+            f'manifest = {json.dumps(str(manifest))}\nactions = true\n',
+            encoding="utf-8",
+        )
+        return Terminal(Path(binary).resolve(), root, cols=cols)

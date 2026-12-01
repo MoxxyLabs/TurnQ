@@ -7,7 +7,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -315,6 +315,12 @@ pub(crate) struct PluginChild {
 }
 
 impl PluginChild {
+    pub(crate) fn try_exit_status(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.process.try_wait()?;
+        self.reaped |= status.is_some();
+        Ok(status)
+    }
+
     pub(crate) fn graceful_stop(&mut self, grace: Duration) {
         if self.wait_for_exit(grace) {
             return;
@@ -329,11 +335,8 @@ impl PluginChild {
     fn wait_for_exit(&mut self, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
         loop {
-            match self.process.try_wait() {
-                Ok(Some(_)) => {
-                    self.reaped = true;
-                    return true;
-                }
+            match self.try_exit_status() {
+                Ok(Some(_)) => return true,
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                 _ => return false,
             }
@@ -365,10 +368,32 @@ impl Drop for PluginChild {
 pub(crate) fn spawn_stdio(
     command: &mut Command,
 ) -> std::io::Result<(PluginChild, ChildStdin, ChildStdout)> {
+    spawn_piped(command, Stdio::null())
+}
+
+pub(crate) fn spawn_stdio_with_stderr(
+    command: &mut Command,
+) -> std::io::Result<(PluginChild, ChildStdin, ChildStdout, ChildStderr)> {
+    let (mut child, input, output) = spawn_piped(command, Stdio::piped())?;
+    let diagnostic = child.process.stderr.take().expect("piped stdio diagnostic");
+    Ok((child, input, output, diagnostic))
+}
+
+fn spawn_piped(
+    command: &mut Command,
+    stderr: Stdio,
+) -> std::io::Result<(PluginChild, ChildStdin, ChildStdout)> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(stderr);
+    let mut child = spawn_child(command)?;
+    let input = child.process.stdin.take().expect("piped stdio input");
+    let output = child.process.stdout.take().expect("piped stdio output");
+    Ok((child, input, output))
+}
+
+fn spawn_child(command: &mut Command) -> std::io::Result<PluginChild> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -380,13 +405,10 @@ pub(crate) fn spawn_stdio(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
-    let mut child = PluginChild {
+    Ok(PluginChild {
         process: command.spawn()?,
         reaped: false,
-    };
-    let input = child.process.stdin.take().expect("piped stdio input");
-    let output = child.process.stdout.take().expect("piped stdio output");
-    Ok((child, input, output))
+    })
 }
 
 struct Session<'a> {

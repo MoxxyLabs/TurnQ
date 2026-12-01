@@ -1,19 +1,28 @@
-use crate::config::{Config, Profile, ProviderKind};
+use crate::config::{Config, ConnectionGroup, Profile, ProviderKind, StatuslineConfig};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
-use crate::extensions::{self, Actions};
+use crate::extensions::{self, Actions, Presentation};
 use crate::provider::Backend;
 use crate::session::{discover_tools, Selection, Session};
+use crate::setup;
 use crate::skills::{self, Skill};
 use crate::terminal::{self, Chat, Choice, Header};
 use crate::{adapter_scale, cancel_token, select_adapter, CliError};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, StderrLock, StdinLock, StdoutLock, Write};
-use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and keyboard shortcuts"),
-    ("/status", "Show the active model, provider and adapter"),
+    ("/status", "Show the current connection and context"),
+    (
+        "/statusline",
+        "Choose which fields appear below the composer",
+    ),
+    (
+        "/reasoning",
+        "View or hide provider reasoning for a response",
+    ),
     ("/model", "Choose a model at the current destination"),
     ("/provider", "Choose a local or cloud profile"),
     (
@@ -27,13 +36,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "Close this session"),
 ];
 
-pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
+pub(crate) fn run(mut config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
     let name = config
         .initial_profile(explicit_profile)
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
     let mut session = Session::new();
-    let mut console = Console::open(&current, &session)?;
+    let mut console = Console::open(&current, &session, config.statusline)?;
     if current.profile.remote()
         && explicit_profile.is_none()
         && !confirm_start(&current, &mut console)?
@@ -66,6 +75,70 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
                 CommandResult::Exit => return Ok(()),
                 CommandResult::ProfileChanged => {
                     catalog = Catalog::load(&current, &mut console, &cancel)?;
+                    console.palette(&config, &current, &catalog);
+                }
+                CommandResult::Setup(group) => {
+                    let Some((updated, added)) =
+                        console.add_provider(config.path().to_path_buf(), group)?
+                    else {
+                        continue;
+                    };
+                    let (name, adapter, manual) = match Selection::new(&updated, &added) {
+                        Ok(next) => {
+                            let transfer = if next.profile.remote()
+                                && !next.profile.same_destination(current.profile)
+                            {
+                                confirm_switch(&next, &session, &mut console)?
+                            } else {
+                                Some(false)
+                            };
+                            if let Some(new_session) = transfer {
+                                if new_session {
+                                    session.clear_history();
+                                    console.clear();
+                                }
+                                console.clear_panels();
+                                session.clear_applied_adapter();
+                                session.provider.stop();
+                                (added, None, false)
+                            } else {
+                                (
+                                    current.name.to_owned(),
+                                    current.adapter.take(),
+                                    current.manual_adapter,
+                                )
+                            }
+                        }
+                        Err(error) => {
+                            console.notice(&error)?;
+                            (
+                                current.name.to_owned(),
+                                current.adapter.take(),
+                                current.manual_adapter,
+                            )
+                        }
+                    };
+                    let changed = name != current.name;
+                    drop(current);
+                    config = updated;
+                    let profile = config
+                        .profiles
+                        .get_key_value(&name)
+                        .map(|(name, _)| name.as_str())
+                        .ok_or_else(|| {
+                            CliError::usage(format!(
+                                "Profile {name:?} is missing from the updated configuration."
+                            ))
+                        })?;
+                    current = Selection::new(&config, profile).map_err(CliError::usage)?;
+                    current.adapter = adapter;
+                    current.manual_adapter = manual;
+                    console.set_statusline(config.statusline);
+                    console.update(&current, &session);
+                    if changed {
+                        console.notice(&status(&current, &mut session))?;
+                        catalog = Catalog::load(&current, &mut console, &cancel)?;
+                    }
                     console.palette(&config, &current, &catalog);
                 }
                 CommandResult::Continue => {}
@@ -120,6 +193,7 @@ impl Catalog {
 enum CommandResult {
     Continue,
     ProfileChanged,
+    Setup(ConnectionGroup),
     Exit,
 }
 
@@ -142,9 +216,11 @@ fn handle_command<'a>(
                 .map(|(command, description)| format!("{command}  {description}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nPage Up and Page Down scroll."))?;
+            console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nCtrl+R opens provider reasoning. Ctrl+F focuses a plugin panel.\nPage Up and Page Down scroll."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
+        ("statusline", args) => set_statusline(config, console, args)?,
+        ("reasoning", []) => console.reasoning()?,
         ("model", []) => {
             let profiles: Vec<_> = config
                 .profiles
@@ -179,25 +255,28 @@ fn handle_command<'a>(
             }
         }
         ("provider", []) => {
-            let profiles: Vec<_> = config.profiles.iter().collect();
-            let choices: Vec<_> = profiles
-                .iter()
-                .map(|(name, profile)| {
-                    Choice::new(
-                        name.as_str(),
-                        format!("{} · {}", location(profile), profile.destination()),
-                    )
-                })
-                .collect();
-            if let Some(index) = console.select(
-                "Provider profile",
-                &choices,
-                current_index(current, &profiles),
-            )? {
-                if switch_profile(config, profiles[index].0, current, session, console, false)? {
-                    return Ok(CommandResult::ProfileChanged);
+            let (choices, targets) = provider_choices(config);
+            let initial = targets.iter().position(|target| matches!(target, ProviderTarget::Existing(name) if *name == current.name)).unwrap_or(0);
+            if let Some(index) = console.select("Provider profile", &choices, initial)? {
+                match targets[index] {
+                    ProviderTarget::Existing(name) => {
+                        if switch_profile(config, name, current, session, console, false)? {
+                            return Ok(CommandResult::ProfileChanged);
+                        }
+                    }
+                    ProviderTarget::Add(group) => return Ok(CommandResult::Setup(group)),
                 }
             }
+        }
+        ("provider", ["add", group @ ("local" | "cloud")]) => {
+            if console.tty() {
+                return Ok(CommandResult::Setup(if *group == "local" {
+                    ConnectionGroup::Local
+                } else {
+                    ConnectionGroup::Cloud
+                }));
+            }
+            console.notice("Adding a provider requires an interactive terminal. Use turnq setup or edit the configuration file.")?;
         }
         ("provider", [requested] | [requested, "new"]) => {
             if let Some((profile, _)) = config.profiles.get_key_value(*requested) {
@@ -313,7 +392,7 @@ fn handle_command<'a>(
         }
         _ if catalog.actions.iter().any(|(action, _)| action == name) => {
             match console.task(cancel, || catalog.actions.invoke(name, arguments, cancel))? {
-                Ok(Some(text)) => console.notice(&text)?,
+                Ok(Some(presentation)) => console.present(presentation)?,
                 Ok(None) => console.notice(
                     "Unrecognized command or arguments. Open the palette with / or use /help.",
                 )?,
@@ -324,6 +403,111 @@ fn handle_command<'a>(
             .notice("Unrecognized command or arguments. Open the palette with / or use /help.")?,
     }
     Ok(CommandResult::Continue)
+}
+
+#[derive(Clone, Copy)]
+enum ProviderTarget<'a> {
+    Existing(&'a str),
+    Add(ConnectionGroup),
+}
+
+fn provider_choices(config: &Config) -> (Vec<Choice>, Vec<ProviderTarget<'_>>) {
+    let mut choices = Vec::new();
+    let mut targets = Vec::new();
+    for group in [
+        ConnectionGroup::Local,
+        ConnectionGroup::Cloud,
+        ConnectionGroup::Other,
+    ] {
+        for (name, profile) in &config.profiles {
+            if profile.connection_group() == group {
+                choices.push(
+                    Choice::new(
+                        name,
+                        format!("{} · {}", profile.provider.label(), profile.destination()),
+                    )
+                    .grouped(group.label()),
+                );
+                targets.push(ProviderTarget::Existing(name));
+            }
+        }
+        let add = match group {
+            ConnectionGroup::Local => {
+                Some(("Add local provider…", "Managed GGUF, Ollama or LM Studio"))
+            }
+            ConnectionGroup::Cloud => Some((
+                "Add cloud provider…",
+                "Claude Code, Codex, OpenAI or Claude API",
+            )),
+            ConnectionGroup::Other => None,
+        };
+        if let Some((label, detail)) = add {
+            choices.push(Choice::new(label, detail).grouped(group.label()));
+            targets.push(ProviderTarget::Add(group));
+        }
+    }
+    (choices, targets)
+}
+
+const STATUS_FIELDS: &[(&str, &str, fn(&mut StatuslineConfig) -> &mut bool)] = &[
+    ("model", "Model", |settings| &mut settings.model),
+    ("provider", "Provider", |settings| &mut settings.provider),
+    ("adapter", "Adapter", |settings| &mut settings.adapter),
+    ("context", "Context", |settings| &mut settings.context),
+    ("duration", "Duration", |settings| &mut settings.duration),
+];
+
+fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::Result<()> {
+    let mut settings = console.statusline();
+    let (index, enabled) = match args {
+        [] => {
+            let choices: Vec<_> = STATUS_FIELDS
+                .iter()
+                .map(|(_, label, access)| {
+                    let active = *access(&mut settings);
+                    Choice::new(
+                        format!("{label}  [{}]", if active { "On" } else { "Off" }),
+                        if active {
+                            "Enter to hide"
+                        } else {
+                            "Enter to show"
+                        },
+                    )
+                })
+                .collect();
+            let Some(index) = console.select("Statusline fields", &choices, 0)? else {
+                return Ok(());
+            };
+            (index, None)
+        }
+        [name] | [name, _] => {
+            let Some(index) = STATUS_FIELDS.iter().position(|(field, _, _)| field == name) else {
+                return console.notice("Choose model, provider, adapter, context, or duration.");
+            };
+            let enabled = match args.get(1) {
+                None | Some(&"toggle") => None,
+                Some(&"on") => Some(true),
+                Some(&"off") => Some(false),
+                _ => return console.notice("Use /statusline FIELD on, off, or toggle."),
+            };
+            (index, enabled)
+        }
+        _ => return console.notice("Use /statusline or /statusline FIELD [on|off|toggle]."),
+    };
+    let (_, label, access) = STATUS_FIELDS[index];
+    let active = access(&mut settings);
+    *active = enabled.unwrap_or(!*active);
+    let active = *active;
+    match config.set_statusline(settings) {
+        Ok(()) => {
+            console.set_statusline(settings);
+            console.notice(&format!(
+                "Statusline {label}: {}.",
+                if active { "on" } else { "off" }
+            ))
+        }
+        Err(error) => console.notice(&error),
+    }
 }
 
 fn split_argument(text: &str) -> (&str, &str) {
@@ -456,6 +640,7 @@ fn switch_profile<'a>(
         session.provider.stop();
     }
     *current = next;
+    console.clear_panels();
     console.update(current, session);
     console.notice(&status(current, session))?;
     Ok(true)
@@ -523,7 +708,13 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         Backend::Llama { .. } => " · starts with the first turn",
         _ => "",
     };
-    format!("{place} · {} ({})\n  Model   {}\n  Source  {}{engine}\n  LoRA    {}\n  Context {} tokens · {} history messages", current.name, profile.provider.label(), profile.model, profile.destination(), adapter(current, session), profile.context_tokens(), session.history_count())
+    let context = session.context_usage(current, None);
+    let estimate = if context.is_estimate {
+        " (estimated)"
+    } else {
+        ""
+    };
+    format!("{place} · {} ({})\n  Model   {}\n  Source  {}{engine}\n  LoRA    {}\n  Context {}/{} tokens{estimate} · {} history messages", current.name, profile.provider.label(), profile.model, profile.destination(), adapter(current, session), context.used, context.limit, session.history_count())
 }
 
 fn adapter(current: &Selection<'_>, session: &Session) -> String {
@@ -547,36 +738,20 @@ fn adapter(current: &Selection<'_>, session: &Session) -> String {
 
 fn location(profile: &Profile) -> &'static str {
     match profile.provider {
-        ProviderKind::Llama => "Local",
         ProviderKind::Demo => "Offline demo",
         ProviderKind::Plugin => "Plugin",
-        ProviderKind::OpenAi => {
-            let local = reqwest::Url::parse(&profile.destination())
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .is_some_and(|host| {
-                    host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .trim_matches(['[', ']'])
-                            .parse::<IpAddr>()
-                            .is_ok_and(|address| address.is_loopback())
-                });
-            if local {
-                "Local"
-            } else {
-                "Cloud"
-            }
-        }
+        _ => profile.connection_group().label(),
     }
 }
 
-fn header(current: &Selection<'_>, session: &Session) -> Header {
+fn header(current: &Selection<'_>, session: &Session, draft: Option<&str>) -> Header {
     let identity = location(current.profile);
     Header {
         identity: format!("{identity} · {}", current.name),
         model: current.profile.model.clone(),
         provider: current.profile.provider.label().to_owned(),
         adapter: adapter(current, session),
+        context: session.context_usage(current, draft),
     }
 }
 
@@ -587,6 +762,7 @@ enum Console {
         input: StdinLock<'static>,
         out: StdoutLock<'static>,
         ui: StderrLock<'static>,
+        statusline: StatuslineConfig,
     },
 }
 
@@ -602,11 +778,16 @@ impl Console {
         }
     }
 
-    fn open(current: &Selection<'_>, session: &Session) -> io::Result<Self> {
+    fn open(
+        current: &Selection<'_>,
+        session: &Session,
+        statusline: StatuslineConfig,
+    ) -> io::Result<Self> {
         if terminal::enabled() {
-            return Ok(Self::Screen(Box::new(Chat::open(header(
-                current, session,
-            ))?)));
+            return Ok(Self::Screen(Box::new(Chat::open(
+                header(current, session, None),
+                statusline,
+            )?)));
         }
         let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut ui = io::stderr().lock();
@@ -618,6 +799,7 @@ impl Console {
             input: io::stdin().lock(),
             out: io::stdout().lock(),
             ui,
+            statusline,
         })
     }
 
@@ -643,13 +825,73 @@ impl Console {
 
     fn update(&mut self, current: &Selection<'_>, session: &Session) {
         if let Self::Screen(chat) = self {
-            chat.header(header(current, session));
+            chat.header(header(current, session, None));
         }
     }
 
     fn clear(&mut self) {
         if let Self::Screen(chat) = self {
             chat.clear();
+        }
+    }
+
+    fn clear_panels(&mut self) {
+        if let Self::Screen(chat) = self {
+            chat.clear_panels();
+        }
+    }
+
+    fn statusline(&self) -> StatuslineConfig {
+        match self {
+            Self::Screen(chat) => chat.statusline(),
+            Self::Plain { statusline, .. } => *statusline,
+        }
+    }
+
+    fn set_statusline(&mut self, settings: StatuslineConfig) {
+        match self {
+            Self::Screen(chat) => chat.set_statusline(settings),
+            Self::Plain { statusline, .. } => *statusline = settings,
+        }
+    }
+
+    fn reasoning(&mut self) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => chat.toggle_reasoning(),
+            _ => self.notice(
+                "Use the terminal chat or JSONL output to view reasoning returned by the provider.",
+            ),
+        }
+    }
+
+    fn present(&mut self, presentation: Presentation) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => {
+                chat.present(presentation);
+                Ok(())
+            }
+            _ => self.notice(&presentation.plain_text()),
+        }
+    }
+
+    fn add_provider(
+        &mut self,
+        path: PathBuf,
+        group: ConnectionGroup,
+    ) -> io::Result<Option<(Config, String)>> {
+        if let Self::Screen(chat) = self {
+            chat.suspend();
+        }
+        let setup = setup::run_group(path, group);
+        if let Self::Screen(chat) = self {
+            chat.resume()?;
+        }
+        match setup {
+            Ok(config) => Ok(config),
+            Err(error) => {
+                self.notice(&error.message)?;
+                Ok(None)
+            }
         }
     }
 
@@ -679,7 +921,12 @@ impl Console {
             Self::Screen(chat) => chat.select(title, choices, initial),
             Self::Plain { ui, .. } => {
                 writeln!(ui, "{title}")?;
+                let mut group = None;
                 for (index, choice) in choices.iter().enumerate() {
+                    if let Some(name) = choice.group().filter(|name| Some(*name) != group) {
+                        writeln!(ui, "{name}")?;
+                    }
+                    group = choice.group();
                     writeln!(
                         ui,
                         " {} {}  [{}]",
@@ -724,6 +971,18 @@ impl Console {
                 choices.push(Choice::new(format!("/model {}", profile.model), name));
             }
         }
+        for group in ["local", "cloud"] {
+            choices.push(Choice::new(
+                format!("/provider add {group}"),
+                "Open provider setup",
+            ));
+        }
+        for (name, _, _) in STATUS_FIELDS {
+            choices.push(Choice::new(
+                format!("/statusline {name}"),
+                "Toggle this statusline field",
+            ));
+        }
         if current.profile.lora_routing.is_some() {
             choices.push(Choice::new(
                 "/adapter auto",
@@ -753,10 +1012,12 @@ impl Console {
                 } else {
                     chat.user(prompt);
                 }
-                chat.stream(cancel, |out| {
-                    let mut events = TurnOutput::new(out, OutputMode::Plain, number);
-                    session.generate(current, prompt, skill, cancel, &mut events)
-                })?
+                chat.header(header(current, session, Some(prompt)));
+                let (elapsed, result) = chat.stream(number, cancel, |out| {
+                    session.generate(current, prompt, skill, cancel, out)
+                })?;
+                chat.finish_response(result.is_ok().then_some(elapsed));
+                result
             }
             Self::Plain { out, .. } => {
                 let mode = if io::stdout().is_terminal() {

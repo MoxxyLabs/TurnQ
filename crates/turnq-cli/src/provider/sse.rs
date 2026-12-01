@@ -3,7 +3,7 @@ use std::io;
 
 use serde_json::{json, Value};
 
-use super::{Completion, Error};
+use super::{emit_delta, Completion, Error, StreamDelta};
 
 const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 64;
@@ -102,7 +102,8 @@ impl CompletionStream {
     pub(super) fn accept(
         &mut self,
         frame: &[u8],
-        emit: &mut impl FnMut(&str) -> io::Result<()>,
+        include_reasoning: bool,
+        emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<bool, Error> {
         let data = std::str::from_utf8(frame)
             .map_err(|_| Error::protocol("Provider SSE event was not valid UTF-8."))?
@@ -147,6 +148,21 @@ impl CompletionStream {
                         "Provider returned an invalid completion delta.",
                     ));
                 }
+                if include_reasoning {
+                    // Compatible servers commonly publish one of these two string fields.
+                    let reasoning = match optional_string(delta, "reasoning_content")? {
+                        Some(text) => Some(text),
+                        None => optional_string(delta, "reasoning")?,
+                    };
+                    if let Some(text) = reasoning.filter(|text| !text.is_empty()) {
+                        if self.finished {
+                            return Err(Error::protocol(
+                                "Provider sent reasoning after the finish reason.",
+                            ));
+                        }
+                        emit_delta(emit, StreamDelta::ReasoningDelta(text))?;
+                    }
+                }
                 if let Some(text) = optional_string(delta, "content")? {
                     if !text.is_empty() {
                         if self.finished {
@@ -154,8 +170,7 @@ impl CompletionStream {
                                 "Provider sent text after the finish reason.",
                             ));
                         }
-                        emit(text)
-                            .map_err(|_| Error::new("output", "Could not write model output."))?;
+                        emit_delta(emit, StreamDelta::Text(text))?;
                     }
                 }
                 if let Some(calls) = delta.get("tool_calls").filter(|calls| !calls.is_null()) {
@@ -240,6 +255,7 @@ impl CompletionStream {
         Ok(Completion {
             tool_calls,
             usage: self.usage,
+            native_assistant: None,
         })
     }
 }

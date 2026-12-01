@@ -2,10 +2,16 @@ use serde_json::{json, Map, Value};
 use std::io::{self, Write};
 
 pub struct TurnOutput<'a> {
-    out: &'a mut dyn Write,
-    mode: OutputMode,
+    sink: Target<'a>,
     turn_id: String,
     seq: u64,
+}
+
+pub(crate) type EventSink<'a> = dyn FnMut(&str, &Value) -> io::Result<()> + 'a;
+
+enum Target<'a> {
+    Writer(&'a mut dyn Write, OutputMode),
+    Observer(&'a mut EventSink<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -17,9 +23,16 @@ pub enum OutputMode {
 
 impl<'a> TurnOutput<'a> {
     pub fn new(out: &'a mut dyn Write, mode: OutputMode, number: u64) -> Self {
+        Self::with_sink(Target::Writer(out, mode), number)
+    }
+
+    pub(crate) fn observe(number: u64, sink: &'a mut EventSink<'a>) -> Self {
+        Self::with_sink(Target::Observer(sink), number)
+    }
+
+    fn with_sink(sink: Target<'a>, number: u64) -> Self {
         Self {
-            out,
-            mode,
+            sink,
             turn_id: format!("t{number}"),
             seq: 0,
         }
@@ -30,27 +43,34 @@ impl<'a> TurnOutput<'a> {
     }
 
     pub fn event(&mut self, kind: &str, fields: Value) -> io::Result<()> {
-        if matches!(self.mode, OutputMode::Jsonl) {
+        if let Target::Writer(out, OutputMode::Jsonl) = &mut self.sink {
             let mut record = fields.as_object().cloned().unwrap_or_else(Map::new);
             record.insert("v".into(), json!(1));
             record.insert("turn_id".into(), json!(self.turn_id));
             record.insert("seq".into(), json!(self.seq));
             record.insert("type".into(), json!(kind));
-            serde_json::to_writer(&mut self.out, &record)?;
-            self.out.write_all(b"\n")?;
-            self.out.flush()?;
+            serde_json::to_writer(&mut **out, &record)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        } else if let Target::Observer(sink) = &mut self.sink {
+            sink(kind, &fields)?;
         }
         self.seq += 1;
         Ok(())
     }
 
     pub fn text(&mut self, text: &str) -> io::Result<()> {
-        match self.mode {
-            OutputMode::Plain => self.out.write_all(text.as_bytes())?,
-            OutputMode::Terminal => self.out.write_all(terminal_text(text).as_bytes())?,
-            OutputMode::Jsonl => return self.event("text.delta", json!({"text": text})),
+        match &mut self.sink {
+            Target::Writer(out, OutputMode::Plain) => {
+                out.write_all(text.as_bytes())?;
+                out.flush()
+            }
+            Target::Writer(out, OutputMode::Terminal) => {
+                out.write_all(terminal_text(text).as_bytes())?;
+                out.flush()
+            }
+            _ => self.event("text.delta", json!({"text": text})),
         }
-        self.out.flush()
     }
 }
 
