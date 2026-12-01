@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,12 @@ class Terminal:
     def send(self, keys):
         os.write(self.master, keys)
 
+    def resize(self, cols, rows):
+        self.size = (rows, cols)
+        termios.tcsetwinsize(self.slave, self.size)
+        # This test PTY has no foreground process group to notify automatically.
+        self.process.send_signal(signal.SIGWINCH)
+
     def expect(self, *markers, raw=False):
         """Wait for ordered output markers after the preceding input step."""
         expected = [marker if isinstance(marker, bytes) else marker.encode() for marker in markers]
@@ -120,37 +127,56 @@ class Terminal:
             f"Expected {markers!r}, exit code {self.process.poll()}, output tail {tail!r}"
         )
 
-    def expect_footer(self, expected, hidden):
-        """Check the two bottom rows of a complete composer frame."""
+    def layouts(self):
+        """Yield positioned text from complete, editable chat frames."""
         deadline = time.monotonic() + TIMEOUT
-        received = bytearray()
-        last_row = self.size[0]
+        pending = bytearray()
         while (remaining := deadline - time.monotonic()) > 0:
             if not select.select([self.master], [], [], remaining)[0]:
                 break
             data = os.read(self.master, 65536)
             if not data:
                 break
-            received.extend(data)
-            for frame in received.split(b"\x1b[2J")[1:]:
-                frame, shown, _ = frame.partition(b"\x1b[?25h")
-                if not shown:
+            pending.extend(data)
+            while b"\x1b[?25h" in pending:
+                complete, _, pending = pending.partition(b"\x1b[?25h")
+                _, cleared, frame = complete.rpartition(b"\x1b[2J")
+                if not cleared:
                     continue
                 positions = list(POSITION.finditer(frame))
-                bottom = {last_row - 1: [], last_row: []}
+                cells = []
                 for index, position in enumerate(positions):
-                    line = int(position[1])
-                    if line in bottom:
-                        stop = positions[index + 1].start() if index + 1 < len(positions) else len(frame)
-                        bottom[line].append(CSI.sub(b"", frame[position.end():stop]))
-                footer = b"".join(bottom[last_row]).decode("utf-8", errors="replace")
-                if expected in footer:
-                    adjacent = b"".join(bottom[last_row - 1]).decode("utf-8", errors="replace")
-                    if hidden in footer or hidden in adjacent:
-                        raise AssertionError(f"Both footer modes are visible: {adjacent!r}, {footer!r}")
-                    return
-        tail = CSI.sub(b"", received).decode("utf-8", errors="replace")[-1600:]
-        raise AssertionError(f"Expected footer {expected!r}, output tail {tail!r}")
+                    stop = positions[index + 1].start() if index + 1 < len(positions) else len(frame)
+                    content = CSI.sub(b"", frame[position.end():stop]).decode("utf-8", errors="replace")
+                    cells.append((int(position[1]), int(position[2]), content))
+                yield cells
+
+    def expect_footer(self, expected, hidden):
+        """Check the two bottom rows of a complete composer frame."""
+        last_row = self.size[0]
+        footer = ""
+        for cells in self.layouts():
+            footer = "".join(text for row, _, text in cells if row == last_row)
+            if expected in footer:
+                adjacent = "".join(text for row, _, text in cells if row == last_row - 1)
+                if hidden in footer or hidden in adjacent:
+                    raise AssertionError(f"Both footer modes are visible: {adjacent!r}, {footer!r}")
+                return
+        raise AssertionError(f"Expected footer {expected!r}, last footer {footer!r}")
+
+    def expect_regions(self, *, left=(), right=(), without_right=()):
+        """Match markers by starting column within one settled composer frame."""
+        last = []
+        for last in self.layouts():
+            if not any("Message TurnQ" in text for _, _, text in last):
+                continue
+            middle = self.size[1] // 2
+            if any(marker in text for marker in without_right for _, col, text in last if col > middle):
+                continue
+            if all(any(marker in text and ((col > middle) == on_right) for _, col, text in last)
+                   for markers, on_right in ((left, False), (right, True)) for marker in markers):
+                return last
+        raise AssertionError(f"Expected left={left!r}, right={right!r}, absent={without_right!r}, last frame={last!r}")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux PTY regression")
@@ -660,6 +686,33 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"/exit\r")
                 self.assertEqual(terminal.wait_for_exit(), 0)
 
+    def test_mode_palette_selects_plan_and_invalid_selection_keeps_it_active(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        with tempfile.TemporaryDirectory(prefix="turnq-mode-palette-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text("schema=1\ndefault_profile='demo'\n[profiles.demo]\nprovider='demo'\nmodel='test'\n")
+            with Terminal(binary, root) as terminal:
+                terminal.expect("Message TurnQ")
+                terminal.send(b"/mode ")
+                frame = terminal.expect("Commands", "/mode managed", "Tab complete")
+                for choice in (b"/mode plan", b"/mode build", b"/mode managed"):
+                    self.assertIn(choice, CSI.sub(b"", frame))
+                terminal.send(b"p")
+                terminal.expect("Commands", "/mode plan", "Tab complete")
+                terminal.send(b"\r")
+                terminal.expect("Mode: Plan", "Enter send")
+                terminal.send(b"/mode typo Ignore this prompt\r")
+                terminal.expect("Choose a mode", "Current mode: Plan", "Enter send")
+                terminal.send(b"/mode\r")
+                terminal.expect("Mode: Plan", "/mode plan|build|managed [PROMPT]", "Enter send")
+                terminal.send(b"First actual prompt\r")
+                terminal.expect("You wrote: First actual prompt", "1 prompt in this session.", "Enter send")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
     def test_adding_profile_without_policy_keeps_managed_conversation(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
         binary = Path(shutil.which(requested)).resolve()
@@ -674,7 +727,7 @@ class TerminalTests(unittest.TestCase):
             (config.parent / "policy.toml").write_text("schema=1\ntools=[]\n")
             with Terminal(binary, root) as terminal:
                 terminal.expect("Message TurnQ")
-                terminal.send(b"/managed\r")
+                terminal.send(b"/mode managed\r")
                 terminal.expect("Mode: Managed", "Enter send")
                 terminal.send(b"Keep this conversation\r")
                 terminal.expect("You wrote: Keep this conversation", "Enter send")
@@ -762,6 +815,78 @@ class TerminalTests(unittest.TestCase):
                 self.assertEqual(terminal.wait_for_exit(), 0)
                 self.assertEqual(termios.tcgetattr(terminal.slave), terminal.original_modes)
 
+    def test_active_task_rail_resizes_and_releases_transcript_width_on_completion_or_clear(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = Path(shutil.which(requested)).resolve()
+        # This answer wraps in the split view and fits on one line in the full transcript.
+        answer = "Reviewed the current project and recorded every finding for the next implementation pass."
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                message = request["messages"][-1]["content"]
+                updates = {
+                    "Begin the project": {"op": "create", "tasks": ["Read source", "Verify output"]},
+                    "Finish the project": {"op": "set", "ids": [1, 2], "status": "done"},
+                }
+                reply = "TURNQ_TASKLIST\n" + json.dumps(updates[message]) if message in updates else answer
+                chunk = json.dumps({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]})
+                payload = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with tempfile.TemporaryDirectory(prefix="turnq-task-rail-") as directory, HTTPServer(
+            ("127.0.0.1", 0), Model
+        ) as server:
+            root = Path(directory)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema=1\ndefault_profile="qa"\n[profiles.qa]\nprovider="local-openai-compatible"\n'
+                f'model="task-fixture"\ntasklist=true\nbase_url="http://127.0.0.1:{server.server_port}/v1"\n'
+            )
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with Terminal(binary, root, cols=108, rows=32) as terminal:
+                    terminal.expect("Message TurnQ")
+                    terminal.send(b"Begin the project\r")
+                    frame = terminal.expect_regions(
+                        left=("Reviewed the current project",), right=("Tasks", "0/2 done", "Read source")
+                    )
+                    self.assertFalse(any(answer in text for _, _, text in frame))
+                    terminal.send(b"/tasks start 2\r")
+                    terminal.expect_regions(right=("[~] 2. Verify output", "[ ] 1. Read source"))
+                    terminal.resize(60, 22)
+                    frame = terminal.expect_regions(left=("Tasks 0/2", "Verify output"))
+                    compact_row = next(row for row, _, text in frame if "Tasks 0/2" in text)
+                    compact = "".join(text for row, _, text in frame if row == compact_row)
+                    self.assertIn("[~] Verify output", compact)
+                    self.assertFalse(any("0/2 done" in text and col > 30 for _, col, text in frame))
+                    terminal.resize(108, 32)
+                    terminal.expect_regions(left=("Reviewed the current project",), right=("0/2 done", "Verify output"))
+
+                    terminal.send(b"Finish the project\r")
+                    frame = terminal.expect_regions(left=(answer, "Tasks · 2/2 done"), without_right=("Tasks",))
+                    self.assertEqual(sum("Tasks · 2/2 done" in text for _, _, text in frame), 1)
+                    terminal.send(b"/tasks\r")
+                    terminal.expect_regions(left=("[x] 1. Read source", "[x] 2. Verify output"))
+                    terminal.send(b"/tasks reopen 2\r")
+                    terminal.expect_regions(right=("1/2 done", "Verify output"))
+                    terminal.send(b"/tasks clear\r")
+                    terminal.expect_regions(left=(answer,), without_right=("Tasks",))
+                    terminal.send(b"/exit\r")
+                    self.assertEqual(terminal.wait_for_exit(), 0)
+            finally:
+                server.shutdown()
+                worker.join(timeout=TIMEOUT)
+
     def test_custom_segment_can_bind_to_an_extension_rail_field(self):
         with tempfile.TemporaryDirectory(prefix="turnq-extension-footer-") as temporary:
             with self.extension_terminal(Path(temporary), cols=128) as terminal:
@@ -779,10 +904,14 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect("Message TurnQ", "Enter send")
                 terminal.send(b"/style-panel Rail context\r")
                 terminal.expect("Plugin context", "Prompt style", "Rail context")
+                terminal.send(b"/tasks add Verify plugin\r")
+                terminal.expect_regions(right=("0/1 done", "Verify plugin", "Prompt style", "Rail context"))
                 terminal.send(b"\x06")  # Ctrl+F focuses the rail.
                 terminal.expect("Plugin context", "Rail context", "Esc back")
                 terminal.send(b"\x1b")
                 terminal.expect("Message TurnQ", "Enter send")
+                terminal.send(b"/tasks clear\r")
+                terminal.expect_regions(right=("Prompt style", "Rail context"), without_right=("Tasks",))
 
                 terminal.send(b"Draft survives")
                 terminal.expect("Draft survives")

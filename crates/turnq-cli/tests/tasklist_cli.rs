@@ -72,10 +72,10 @@ fn checklist_and_mode_survive_named_save_and_resume_and_clear_on_new() {
     });
     let config = configured(&endpoint.url, true, false);
     let (_, ui) = config.run(concat!(
-        "/plan\n/tasks add Verify editor\n/tasks add Check release\n",
+        "/mode plan\n/tasks add Verify editor\n/tasks add Check release\n",
         "/tasks start 1\n/tasks done 1\n/tasks start 2\n",
         "/tasks summary Editor verified\n/tasks\n/save milestones\n",
-        "/build\nread in build\n/new\nread after new\n",
+        "/mode build\nread in build\n/new\nread after new\n",
         "/resume milestones\nread restored plan\n",
         "/tasks reopen 1\n/tasks done 2\nread revised plan\n/exit\n"
     ));
@@ -183,7 +183,7 @@ fn text_model_can_update_tasks_and_delegate_in_the_same_turn() {
         }
     });
     let config = configured(&endpoint.url, false, false);
-    let (out, ui) = config.run("/plan\nOrganize the review\n/tasks\n/exit\n");
+    let (out, ui) = config.run("/mode plan\nOrganize the review\n/tasks\n/exit\n");
     assert!(
         out.contains("Report reviewed and checked off"),
         "{out}\n{ui}"
@@ -253,8 +253,8 @@ fn plan_filters_and_rejects_writes_in_the_parent_and_its_child_but_build_can_cal
     let config = configured(&endpoint.url, true, true);
     let original = fs::read(config.0.join("config.toml")).unwrap();
     let (out, ui) = config.run(concat!(
-        "/plan\nparent attempts MCP\nattempt persistent write\ndelegate planning\n",
-        "/build\nexecute approved MCP\n/exit\n"
+        "/mode plan\nparent attempts MCP\nattempt persistent write\ndelegate planning\n",
+        "/mode build\nexecute approved MCP\n/exit\n"
     ));
     assert!(
         out.contains("Worker result reviewed") && out.contains("Approved tool ran"),

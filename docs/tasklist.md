@@ -1,19 +1,19 @@
 # Plan, build and track a checklist
 
-Start with `/plan` when you want the model to investigate a request and propose steps. Use `/build` when you want it to carry out the work. New conversations start in Build mode. The user controls the mode, including when a checklist finishes. For a profile with an explicit capability policy, use `/managed`. [Managed mode](managed.md)
+Start with `/mode plan` when you want the model to investigate a request and propose steps. Use `/mode build` when you want it to carry out the work. New conversations start in Build mode. The user controls the mode, including when a checklist finishes. For a profile with an explicit capability policy, use `/mode managed`. [Managed mode](managed.md)
 
 ```text
-/plan Review the onboarding copy and propose three edits.
+/mode plan Review the onboarding copy and propose three edits.
 /tasks
-/build Apply the first approved edit.
+/mode build Apply the first approved edit.
 /mode
 ```
 
-You can enter `/plan` or `/build` on its own, then write the prompt separately. In Plan mode the model can read selected skills, call the profile’s native tools declared read-only and use enabled subagents, subject to the profile’s capabilities. TurnQ withholds MCP tools and the persistent statusline editing tool. Delegated workers inherit Plan mode. Build mode restores the configured tools and keeps the checklist. Configured plugins and hooks run as local processes with their usual operating system permissions.
+Enter `/mode` to see the active mode and available choices. Use `/mode plan` or `/mode build` on its own to switch before writing a prompt. In Plan mode the model can read selected skills, call the profile’s native tools declared read-only and use enabled subagents, subject to the profile’s capabilities. TurnQ withholds MCP tools and the persistent statusline editing tool. Delegated workers inherit Plan mode. Build mode restores the configured tools and keeps the checklist. Configured plugins and hooks run as local processes with their usual operating system permissions.
 
 ## Work with the checklist
 
-`/plan` enables checklist use for the conversation. To enable it when a conversation starts, add `tasklist = true` to the active profile in your configuration. You can also start a checklist by adding a task manually in Build mode. `/tasks` displays the full list and its summary.
+`/mode plan` enables checklist use for the conversation. To enable it when a conversation starts, add `tasklist = true` to the active profile in your configuration. You can also start a checklist by adding a task manually in Build mode. `/tasks` displays the full list and its summary.
 
 ```text
 /tasks add Review the first-run instructions
@@ -33,7 +33,11 @@ You can enter `/plan` or `/build` on its own, then write the prompt separately. 
 | `/tasks summary TEXT` | Update the short progress summary. |
 | `/tasks clear` | Clear the checklist. |
 
-The full-screen chat shows a count of completed tasks and a short list of items, prioritizing those in progress. Use `/tasks` to see items beyond the preview. The checklist and mode travel with a saved conversation. IDs remain stable as items change state or are removed. A list can hold 64 items, including completed ones. A title can contain up to 512 UTF-8 bytes and the summary up to 2048 bytes.
+While tasks remain pending or in progress, a wide terminal shows them in the right rail, with in-progress tasks first and a count of completed items. A pinned extension can share that column when space permits. On a narrow terminal, one progress line shows the count and current task.
+
+When the last active task is complete, the checklist releases its space automatically. If the model completes the list, a completion summary appears in the transcript. Use `/tasks` at any time to see the full list and task IDs, including completed items. Use `/tasks reopen ID` to return an item to the active list.
+
+A saved conversation retains the checklist and mode. IDs remain stable as items change state or are removed. A list can hold 64 items, including completed ones. A title can contain up to 512 UTF-8 bytes and the summary up to 2048 bytes.
 
 ## Model and plugin interfaces
 

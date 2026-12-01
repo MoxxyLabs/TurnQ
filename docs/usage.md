@@ -22,8 +22,9 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | Command | Action |
 | --- | --- |
 | `/help` | Show session commands. |
-| `/plan [PROMPT]`, `/build [PROMPT]`, `/mode` | Choose Plan or Build mode, optionally submit a prompt, or inspect the current mode. [Modes and tool access](tasklist.md) |
-| `/managed [PROMPT]` | Apply the active profile’s capability policy and optionally send a prompt. [Managed policy configuration](managed.md) |
+| `/mode` | Show the active mode and the available choices. |
+| `/mode plan [PROMPT]`, `/mode build [PROMPT]` | Choose Plan or Build mode and optionally submit a prompt. [Modes and tool access](tasklist.md) |
+| `/mode managed [PROMPT]` | Apply the active profile’s capability policy and optionally submit a prompt. [Managed policy configuration](managed.md) |
 | `/tasks [ACTION]` | Show the checklist and summary, or update individual tasks. [Checklist commands](tasklist.md#work-with-the-checklist) |
 | `/vault set NAME`, `/vault list`, `/vault forget NAME` | Enter, inspect or remove a private credential in the active profile’s scope. [Clarifying questions and private credentials](interactive-input.md) |
 | `/new` | Start an empty conversation on the current profile. The model stays loaded. The terminal clears the transcript, panels and recalled prompts. |

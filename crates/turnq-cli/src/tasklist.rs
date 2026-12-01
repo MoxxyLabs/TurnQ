@@ -90,6 +90,23 @@ impl State {
         self.tasks.is_empty()
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.tasks.iter().any(|task| task.status != Status::Done)
+    }
+
+    pub(crate) fn completion_notice(&self) -> Option<String> {
+        if self.is_empty() || self.is_active() {
+            return None;
+        }
+        let count = self.tasks.len();
+        let mut notice = format!("Tasks · {count}/{count} done");
+        if let Some(summary) = &self.summary {
+            notice.push('\n');
+            notice.push_str(summary);
+        }
+        Some(notice)
+    }
+
     pub(crate) fn progress(&self) -> (usize, usize) {
         (
             self.tasks

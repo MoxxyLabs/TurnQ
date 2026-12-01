@@ -16,6 +16,60 @@ fn names(request: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn mode_inspection_and_legacy_commands_are_local_and_only_inline_prompts_start_turns() {
+    let endpoint = Endpoint::new(|_| "Received the prompt".into());
+    let harness = Harness::new(&format!(
+        "schema=1\ndefault_profile='main'\n[profiles.main]\nprovider='local-openai-compatible'\nmodel='test'\nbase_url='{}'\ntools=true\nmanaged_policy='policy.toml'\n",
+        endpoint.url
+    ));
+    fs::write(harness.0.join("policy.toml"), "schema=1\ntools=[]\n").unwrap();
+    let (_, notices) = harness.run(concat!(
+        "/mode\n/plan Old plan prompt\n/mode\n",
+        "/mode plan   Keep   the  spacing\n",
+        "/build Old build prompt\n/managed Old managed prompt\n/mode\n",
+        "/mode managed\n/mode\n/mode build Carry  it out\n/mode\n/exit\n"
+    ));
+    let reported: Vec<_> = notices
+        .lines()
+        .filter_map(|line| line.strip_prefix("Mode: "))
+        .collect();
+    assert_eq!(
+        reported,
+        ["Build", "Build", "Plan", "Plan", "Managed", "Managed", "Build", "Build"],
+        "{notices}"
+    );
+    assert!(
+        notices.contains("/mode plan|build|managed [PROMPT]"),
+        "{notices}"
+    );
+    assert_eq!(
+        notices.matches("Unrecognized command").count(),
+        3,
+        "{notices}"
+    );
+
+    // A bad mode in a script must stop before either the inline or subsequent prompt runs.
+    let script = harness.0.join("invalid-mode.txt");
+    fs::write(&script, "/mode typo Omit this prompt\nDo not continue\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_turnq"))
+        .current_dir(&harness.0)
+        .args(["--config", "config.toml"])
+        .stdin(fs::File::open(script).unwrap())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Choose a mode"), "{error}");
+
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(last_message(&requests[0])["content"], "Keep   the  spacing");
+    assert_eq!(last_message(&requests[1])["content"], "Carry  it out");
+    assert!(!names(&requests[0]).contains(&"configure_statusline"));
+    assert!(names(&requests[1]).contains(&"configure_statusline"));
+}
+
+#[test]
 fn managed_checks_precede_process_and_skill_access_and_follow_allowed_workers() {
     let service = Endpoint::new(|request| {
         let message = last_message(request);
@@ -102,7 +156,7 @@ brief = "brief.md"
     .unwrap();
 
     let (answer, ui) = config.run(concat!(
-        "/managed Check the brief\n/mode\n/tools\n",
+        "/mode managed Check the brief\n/mode\n/tools\n",
         "/skill private-instructions Disallowed explicit skill\n",
         "Try the private document\nTry the configured external tool\n",
         "Delegate the brief\n/exit\n"

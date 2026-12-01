@@ -14,14 +14,14 @@ managed_policy = "managed-policy.toml"
 
 The example policy in this repository permits asking a question, tracking tasks, and reading one named file, the Echo plugin guide. On entry TurnQ reads the named files into memory. Each must be a regular UTF-8 file of up to 64 KiB inside the policy directory. A policy can name up to 32 files. Re-enter Managed mode after editing a resource to load its new content. Paths in `read_files` resolve from the policy file. To use the example elsewhere, place the policy and its referenced file together with the same relative layout. [Example policy](../examples/managed-policy.toml)
 
-Start an interactive session with `turnq --mode managed` or run a single prompt with `turnq run --mode managed "Summarize the guide"`. The same flag accepts `plan` and `build`. In an open chat, use `/managed` on its own or switch modes and send a prompt in one step.
+Start an interactive session with `turnq --mode managed` or run a single prompt with `turnq run --mode managed "Summarize the guide"`. The same flag accepts `plan` and `build`. In an open chat, use `/mode managed` on its own or switch modes and send a prompt in one step.
 
 ```text
-/managed Read the resource named guide and summarize how the Echo plugin is used.
+/mode managed Read the resource named guide and summarize how the Echo plugin is used.
 /mode
 ```
 
-TurnQ loads and validates the policy before accepting the mode change and optional prompt. A failed activation stops a piped chat before consuming subsequent commands. Re-enter `/managed` to reload an edited policy. Changing modes or reloading Managed mode cancels active workers and clears their job records. Use `/plan` or `/build` to leave Managed mode. The model cannot change modes. Resuming a conversation saved in Managed mode requires a valid policy. Missing or invalid policy stops the restore. Older snapshots that predate mode selection open in Build mode.
+TurnQ loads and validates the policy before accepting the mode change and optional prompt. A failed activation stops a piped chat before consuming subsequent commands. Re-enter `/mode managed` to reload an edited policy. Changing modes or reloading Managed mode cancels active workers and clears their job records. Use `/mode plan` or `/mode build` to leave Managed mode. The model cannot change modes. Resuming a conversation saved in Managed mode requires a valid policy. Missing or invalid policy stops the restore. Older snapshots that predate mode selection open in Build mode.
 
 Changing a policy applies to subsequent operations. Messages and tool results already in the conversation stay in context. Use `/new` in Managed mode to start with empty history under the active policy.
 

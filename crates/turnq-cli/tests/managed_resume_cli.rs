@@ -14,7 +14,7 @@ fn managed_resume_with_missing_or_invalid_policy_keeps_live_history() {
     ));
     let policy = harness.0.join("policy.toml");
     fs::write(&policy, "schema=1\ntools=[]\n").unwrap();
-    let (_, saved) = harness.run("/managed\nSaved managed marker\n/save restricted\n/exit\n");
+    let (_, saved) = harness.run("/mode managed\nSaved managed marker\n/save restricted\n/exit\n");
     assert!(saved.contains("Saved restricted"), "{saved}");
 
     // Establish that the same snapshot works while its policy is available.
@@ -80,7 +80,7 @@ prompt_hook = true
     }
     let first = "Retain the original goal. ".repeat(9);
     let (answer, notices) = harness.run(&format!(
-        "/managed\n/tasks add Verify managed mode\n/tasks\n/agent list\n{first}\n/compact\n/exit\n"
+        "/mode managed\n/tasks add Verify managed mode\n/tasks\n/agent list\n{first}\n/compact\n/exit\n"
     ));
     assert!(
         answer.contains("Retain the original goal"),
@@ -143,7 +143,7 @@ fn managed_profile_switch_preflights_policy_and_preserves_or_discards_history_as
         .unwrap();
     }
 
-    let (_, notices) = harness.run("/managed\nOriginal conversation\n/agent spawn Finish a child job\n/agent wait agent-1\n/provider unmanaged new\nStayed in the original conversation\n/model other\nCarried to other model\n/provider main new\n/agent list\nClean conversation\n/exit\n");
+    let (_, notices) = harness.run("/mode managed\nOriginal conversation\n/agent spawn Finish a child job\n/agent wait agent-1\n/provider unmanaged new\nStayed in the original conversation\n/model other\nCarried to other model\n/provider main new\n/agent list\nClean conversation\n/exit\n");
     assert!(
         notices.contains("Cannot switch to profile \"unmanaged\""),
         "{notices}"
