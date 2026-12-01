@@ -1,5 +1,6 @@
 //! Interactive input and display for a real terminal.
 
+mod clipboard;
 mod editor;
 mod panel;
 mod render;
@@ -178,6 +179,7 @@ pub(crate) struct Header {
     pub(crate) provider: String,
     pub(crate) adapter: String,
     pub(crate) context: ContextUsage,
+    pub(crate) usage: crate::session::ReportedUsage,
 }
 
 impl Header {
@@ -188,6 +190,7 @@ impl Header {
             provider: display_line(&self.provider),
             adapter: display_line(&self.adapter),
             context: self.context,
+            usage: self.usage,
         }
     }
 }
@@ -216,6 +219,21 @@ struct Overlay<'a> {
     selected: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct ChatInput {
+    pub(crate) text: String,
+    pub(crate) images: Vec<crate::images::ImageAttachment>,
+}
+
+impl From<String> for ChatInput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct Chat {
     terminal: Option<RawTerminal>,
     dimensions: (usize, usize),
@@ -223,6 +241,8 @@ pub(crate) struct Chat {
     glyphs: Glyphs,
     header: Header,
     statusline: StatuslineConfig,
+    repository: crate::statusline::RepositoryStatus,
+    directory: String,
     last_duration: Option<Duration>,
     rail: Option<Panel>,
     rail_focused: bool,
@@ -233,8 +253,9 @@ pub(crate) struct Chat {
     palette: Vec<Choice>,
     palette_index: usize,
     dismissed: bool,
-    saved_draft: Option<String>,
-    pending_input: Option<String>,
+    saved_draft: Option<ChatInput>,
+    pending_input: Option<ChatInput>,
+    paste_error: Option<String>,
     scroll: usize,
     phase: Phase,
 }
@@ -250,6 +271,11 @@ impl Chat {
             glyphs: Glyphs::current(),
             header: header.cleaned(),
             statusline,
+            repository: Default::default(),
+            directory: env::current_dir().ok().map_or_else(
+                || "—".into(),
+                |path| display_line(&path.display().to_string()),
+            ),
             last_duration: None,
             rail: None,
             rail_focused: false,
@@ -262,6 +288,7 @@ impl Chat {
             dismissed: false,
             saved_draft: None,
             pending_input: None,
+            paste_error: None,
             scroll: 0,
             phase: Phase::Ready,
         })
@@ -278,7 +305,7 @@ impl Chat {
     }
 
     pub(crate) fn statusline(&self) -> StatuslineConfig {
-        self.statusline
+        self.statusline.clone()
     }
     pub(crate) fn set_statusline(&mut self, statusline: StatuslineConfig) {
         self.statusline = statusline;
@@ -303,6 +330,9 @@ impl Chat {
 
     pub(crate) fn header(&mut self, header: Header) {
         self.header = header.cleaned();
+        for panel in self.rail.iter_mut().chain(self.modal.iter_mut()) {
+            panel.content.refresh(&self.header);
+        }
     }
     pub(crate) fn set_palette(&mut self, entries: Vec<Choice>) {
         self.palette = entries;
@@ -315,21 +345,29 @@ impl Chat {
     }
 
     pub(crate) fn prefill(&mut self, text: &str) {
-        self.editor.replace(text.to_owned());
+        self.editor.replace(text.to_owned().into());
         self.refresh_palette();
     }
 
     pub(crate) fn clear(&mut self) {
-        self.messages.clear();
+        self.clear_view();
         self.last_duration = None;
-        self.clear_panels();
-        self.editor.clear_history();
+        self.editor = Editor::default();
+        self.paste_error = None;
         self.saved_draft = None;
         self.pending_input = None;
+    }
+
+    pub(crate) fn clear_view(&mut self) {
+        self.messages.clear();
+        self.clear_panels();
         self.scroll = 0;
     }
 
-    pub(crate) fn read(&mut self) -> io::Result<Option<String>> {
+    pub(crate) fn read(&mut self) -> io::Result<Option<ChatInput>> {
+        if let Some(error) = self.paste_error.take() {
+            self.notice(error);
+        }
         render::draw(self)?;
         loop {
             if !self.panel_focused() {
@@ -337,11 +375,18 @@ impl Chat {
                     return Ok(Some(line));
                 }
             }
+            if self.repository.refresh(&self.statusline) {
+                render::draw(self)?;
+            }
+            if let Some(timeout) = self.repository.poll_interval() {
+                if !event::poll(timeout)? {
+                    continue;
+                }
+            }
             match event::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
                 Event::Paste(text) if !self.panel_focused() => {
-                    self.editor.paste(&text);
-                    self.refresh_palette();
+                    self.paste(&text);
                 }
                 Event::Key(key) if active(key) => match self.key(key, false) {
                     KeyResult::Exit => return Ok(None),
@@ -502,8 +547,7 @@ impl Chat {
                         match event::read()? {
                             Event::Resize(cols, rows) => self.resize(cols, rows),
                             Event::Paste(text) if !self.panel_focused() => {
-                                self.editor.paste(&text);
-                                self.refresh_palette();
+                                self.paste(&text);
                             }
                             Event::Key(key) if active(key) => {
                                 if key.code == KeyCode::Char('c') && control(key) {
@@ -712,6 +756,26 @@ impl Chat {
         self.palette_index = 0;
     }
 
+    fn paste(&mut self, text: &str) {
+        let image = if text.is_empty() {
+            Some(clipboard::read_image())
+        } else {
+            clipboard::pasted_image_file(text)
+        };
+        if let Some(result) = image {
+            if let Err(error) = result.and_then(|(mime, bytes)| self.editor.attach(mime, bytes)) {
+                if self.phase == Phase::Ready {
+                    self.notice(error);
+                } else {
+                    self.paste_error = Some(error);
+                }
+            }
+        } else {
+            self.editor.paste(text);
+        }
+        self.refresh_palette();
+    }
+
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
         if let Some(result) = self.panel_key(key) {
             return result;
@@ -721,6 +785,9 @@ impl Chat {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Char('v' | 'V') if control || key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.paste("");
+            }
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
             KeyCode::Char('d') if control && !busy && self.editor.text().is_empty() => {
                 return KeyResult::Exit
@@ -736,7 +803,7 @@ impl Chat {
             KeyCode::Char('p') if control => {
                 if !self.editor.text().starts_with('/') {
                     self.saved_draft = Some(self.editor.take(false));
-                    self.editor.replace("/".into());
+                    self.editor.replace("/".to_owned().into());
                 }
                 self.refresh_palette();
             }
@@ -772,7 +839,7 @@ impl Chat {
             KeyCode::Enter if !shifted => return self.submit_input(),
             KeyCode::Tab if self.selected_choice().is_some() => {
                 let choice = self.selected_choice().expect("choice exists");
-                self.editor.replace(choice.value);
+                self.editor.replace(choice.value.into());
                 self.refresh_palette();
             }
             KeyCode::Up | KeyCode::Down | KeyCode::BackTab if !self.palette_items().is_empty() => {
@@ -792,12 +859,12 @@ impl Chat {
     fn submit_input(&mut self) -> KeyResult {
         let line = if let Some(choice) = self.selected_choice() {
             if choice.edit_only {
-                self.editor.replace(choice.value);
+                self.editor.replace(choice.value.into());
                 self.refresh_palette();
                 return KeyResult::Redraw;
             }
             self.editor.take(false);
-            choice.value
+            choice.value.into()
         } else {
             if self.editor.text().trim().is_empty() {
                 return KeyResult::Ignore;
@@ -869,7 +936,7 @@ enum KeyResult {
     Reasoning,
     Ignore,
     Redraw,
-    Submit(String),
+    Submit(ChatInput),
     Exit,
 }
 

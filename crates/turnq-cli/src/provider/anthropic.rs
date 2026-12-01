@@ -20,9 +20,10 @@ pub(super) fn body(model: &str, request: &Request<'_>) -> Result<Value, Error> {
             }
             Some("user") => (
                 "user",
-                vec![json!({
-                    "type":"text", "text": required_string(message, "content")?
-                })],
+                super::vision::parts(&message["content"])?
+                    .iter()
+                    .map(super::vision::Part::anthropic)
+                    .collect(),
             ),
             Some("tool") => (
                 "user",
@@ -147,11 +148,11 @@ impl Stream {
         match kind {
             "ping" => return Ok(false),
             "error" => {
+                if let Some(error) = super::diagnostics::classify(&event["error"]) {
+                    return Err(error);
+                }
                 let kind = event["error"]["type"].as_str();
                 return Err(match kind {
-                    Some("rate_limit_error") => {
-                        Error::new("rate_limited", "Anthropic reported a rate limit.")
-                    }
                     Some("overloaded_error") => Error::new(
                         "server_error",
                         "Anthropic reported that the service is overloaded.",

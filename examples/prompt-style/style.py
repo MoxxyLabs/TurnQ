@@ -30,7 +30,10 @@ def action_result(name, text):
             "placement": "rail",
             "title": "Prompt style",
             "text": text if text.strip() else "Preview the prefix used by the concise style.",
-            "fields": [{"label": "Prefix", "value": PREFIX}],
+            "fields": [
+                {"label": "Prefix", "value": PREFIX},
+                {"label": "Context estimate", "source": "context.percent"},
+            ],
         }
     if name == "style-details":
         return {

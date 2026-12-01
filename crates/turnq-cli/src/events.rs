@@ -1,8 +1,10 @@
+use crate::reply_links::StreamingLinks;
 use serde_json::{json, Map, Value};
 use std::io::{self, Write};
 
 pub struct TurnOutput<'a> {
     sink: Target<'a>,
+    links: Option<StreamingLinks>,
     turn_id: String,
     seq: u64,
 }
@@ -31,8 +33,12 @@ impl<'a> TurnOutput<'a> {
     }
 
     fn with_sink(sink: Target<'a>, number: u64) -> Self {
+        let links = (matches!(sink, Target::Writer(_, OutputMode::Terminal))
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))
+        .then(StreamingLinks::new);
         Self {
             sink,
+            links,
             turn_id: format!("t{number}"),
             seq: 0,
         }
@@ -52,6 +58,13 @@ impl<'a> TurnOutput<'a> {
             serde_json::to_writer(&mut **out, &record)?;
             out.write_all(b"\n")?;
             out.flush()?;
+        } else if let Target::Writer(out, OutputMode::Terminal) = &mut self.sink {
+            if matches!(kind, "turn.completed" | "turn.failed" | "turn.cancelled") {
+                if let Some(links) = &mut self.links {
+                    links.finish(*out)?;
+                    out.flush()?;
+                }
+            }
         } else if let Target::Observer(sink) = &mut self.sink {
             sink(kind, &fields)?;
         }
@@ -66,7 +79,12 @@ impl<'a> TurnOutput<'a> {
                 out.flush()
             }
             Target::Writer(out, OutputMode::Terminal) => {
-                out.write_all(terminal_text(text).as_bytes())?;
+                let text = terminal_text(text);
+                if let Some(links) = &mut self.links {
+                    links.push(*out, &text)?;
+                } else {
+                    out.write_all(text.as_bytes())?;
+                }
                 out.flush()
             }
             _ => self.event("text.delta", json!({"text": text})),

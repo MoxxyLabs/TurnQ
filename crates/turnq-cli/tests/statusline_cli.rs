@@ -161,3 +161,28 @@ fn persisting_an_explicit_mode_preserves_intent_from_older_configurations() {
         );
     }
 }
+
+#[test]
+fn edits_custom_segments_preserving_order_and_rejects_bad_variables() {
+    let fixture = ConfigFixture::new("");
+    let output = fixture.chat("/statusline set On {branch}\n/statusline add PR #{pr}\n/statusline add Build {rail.Build status}\n/statusline add Bad {env.HOME}\n/exit\n");
+    assert!(output.contains("Unknown statusline variable"), "{output}");
+    let prefs = fixture.preferences();
+    let templates = prefs["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        templates,
+        ["On {branch}", "PR #{pr}", "Build {rail.Build status}"]
+    );
+    assert_eq!(prefs["model"].as_bool(), Some(false));
+    let menu = fixture.chat("/statusline\n/statusline remove On {branch}\n/exit\n");
+    assert!(menu.contains("PR #{pr}"), "{menu}");
+    assert_eq!(
+        fixture.preferences()["segments"].as_array().unwrap().len(),
+        2
+    );
+}

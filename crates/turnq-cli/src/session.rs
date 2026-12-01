@@ -1,6 +1,9 @@
+use crate::compaction;
+use crate::config::StatuslineConfig;
 use crate::config::{AdapterSelection, Config, Profile};
 use crate::events::TurnOutput;
 use crate::extensions;
+use crate::images::{self, ImageAttachment};
 use crate::mcp::{self, RegisteredMcpTool};
 use crate::plugins::Plugin;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
@@ -9,6 +12,7 @@ use crate::skills;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_MODEL_STEPS: usize = 4;
@@ -43,7 +47,39 @@ pub struct Session {
     pub provider: Provider,
     history: Vec<Vec<Value>>,
     next_turn: u64,
+    pub(crate) last_usage: ReportedUsage,
     applied_adapter: Option<routing::Decision>,
+    statusline_path: Option<PathBuf>,
+    pub(crate) updated_statusline: Option<StatuslineConfig>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReportedUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl ReportedUsage {
+    fn from_response(usage: Option<&Value>) -> Self {
+        let Some(usage) = usage else {
+            return Self::default();
+        };
+        let input = usage["prompt_tokens"]
+            .as_u64()
+            .or_else(|| usage["input_tokens"].as_u64());
+        let output = usage["completion_tokens"]
+            .as_u64()
+            .or_else(|| usage["output_tokens"].as_u64());
+        let total = usage["total_tokens"]
+            .as_u64()
+            .or_else(|| input?.checked_add(output?));
+        Self {
+            input,
+            output,
+            total,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +87,17 @@ pub struct ContextUsage {
     pub used: usize,
     pub limit: usize,
     pub is_estimate: bool,
+}
+
+impl ContextUsage {
+    pub(crate) fn percent(&self) -> usize {
+        self.rounded(100)
+    }
+
+    pub(crate) fn rounded(&self, steps: usize) -> usize {
+        let capacity = self.limit.max(1) as u128;
+        ((steps as u128 * self.used.min(self.limit) as u128 + capacity / 2) / capacity) as usize
+    }
 }
 
 #[derive(Debug)]
@@ -61,7 +108,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -107,6 +154,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn chat(config_path: &Path) -> Self {
+        Self {
+            statusline_path: Some(config_path.to_owned()),
+            ..Self::new()
+        }
+    }
+
     pub fn next_turn(&mut self) -> u64 {
         self.next_turn += 1;
         self.next_turn
@@ -140,8 +194,36 @@ impl Session {
         }
     }
 
+    pub fn compact(
+        &mut self,
+        selection: &Selection<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<String, Failure> {
+        if self.history.is_empty() {
+            return Ok("No conversation history to compact.".into());
+        }
+        let profile = selection.profile;
+        let system = profile
+            .system_prompt
+            .as_ref()
+            .map(|text| json!({"role":"system","content":text}));
+        let available = history_budget(profile, &[], system.as_ref(), &[])?;
+        let before = compaction::history_cost(&self.history);
+        let minimum = compaction::summary_overhead() + 16;
+        if before <= minimum {
+            return Ok("Conversation history is already compact.".into());
+        }
+        let target = available.min((before.saturating_mul(2) / 3).max(minimum).min(before - 1));
+        self.history = compaction::reduce(profile, &self.history, target, cancel)?;
+        Ok(format!(
+            "Compacted conversation history from {before} to {} estimated tokens.",
+            compaction::history_cost(&self.history)
+        ))
+    }
+
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.last_usage = ReportedUsage::default();
     }
 
     pub fn applied_adapter(&self) -> Option<&routing::Decision> {
@@ -160,10 +242,23 @@ impl Session {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Failure> {
+        self.generate_with_images(selection, prompt, &[], skill, cancel, out)
+    }
+
+    pub fn generate_with_images(
+        &mut self,
+        selection: &Selection<'_>,
+        prompt: &str,
+        images: &[ImageAttachment],
+        skill: Option<&str>,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<(), Failure> {
         self.clear_applied_adapter();
         out.event("turn.started", Value::Null)?;
-        match self.converse(selection, prompt, skill, cancel, out) {
+        match self.converse(selection, prompt, images, skill, cancel, out) {
             Ok(usage) => {
+                self.last_usage = ReportedUsage::from_response(usage.as_ref());
                 let fields = usage.map_or(Value::Null, |usage| json!({"usage": usage}));
                 out.event("turn.completed", fields)?;
                 Ok(())
@@ -187,6 +282,7 @@ impl Session {
         &mut self,
         selection: &Selection<'_>,
         prompt: &str,
+        images: &[ImageAttachment],
         skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
@@ -199,6 +295,9 @@ impl Session {
         }
         check_cancel(cancel)?;
         let profile = selection.profile;
+        if !images.is_empty() && !profile.accepts_images() {
+            return Err(unsupported_images(profile));
+        }
         let turn_id = out.turn_id().to_owned();
         let system_prompt = turn_instructions(profile, skill)?;
         let mut routing = profile.lora_routing.as_ref().map(|settings| {
@@ -213,7 +312,7 @@ impl Session {
         let transformed =
             extensions::transform_prompt(profile, prompt, cancel).map_err(plugin_error)?;
         let prompt = transformed.as_deref().unwrap_or(prompt);
-        let registry = discover_tools(profile, Some(cancel))?;
+        let registry = discover_tools(profile, self.statusline_path.as_deref(), Some(cancel))?;
         let has_skill_tool = registry
             .get(skills::TOOL_NAME)
             .is_some_and(RegisteredTool::turn_scoped);
@@ -225,12 +324,15 @@ impl Session {
             .map(|tool| tool.definition.clone())
             .collect();
         let system = system_prompt.map(|content| json!({"role": "system", "content": content}));
-        let mut current = vec![json!({"role": "user", "content": prompt})];
+        let content = images::content(prompt, images)
+            .map_err(|error| Failure::new("invalid_prompt", error))?;
+        let mut current = vec![json!({"role": "user", "content": content})];
         let mut skill_results: Vec<usize> = Vec::new();
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
-        let mut native_history_start = None;
+        let mut compacted_history: Option<Vec<Vec<Value>>> = None;
+        let mut native_continuation = false;
 
         for step in 0..MAX_MODEL_STEPS {
             check_cancel(cancel)?;
@@ -238,14 +340,29 @@ impl Session {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
             }
-            let (messages, first_turn) = context_messages(
-                profile,
-                &self.history,
-                &current,
-                system.as_ref(),
-                &definitions,
-                native_history_start,
-            )?;
+            let budget = history_budget(profile, &current, system.as_ref(), &definitions)?;
+            let history = compacted_history.as_deref().unwrap_or(&self.history);
+            if compaction::history_cost(history) > budget {
+                // Signed provider continuation must see the same history on every tool step.
+                if native_continuation {
+                    return Err(Failure::new(
+                        "context_limit",
+                        "This tool turn's provider context cannot fit with its original history.",
+                    ));
+                }
+                // Leave room for a tool reply or a follow-up before compacting again.
+                let target = (budget - budget / 4)
+                    .max(compaction::summary_overhead() + 32)
+                    .min(budget);
+                compacted_history = Some(compaction::reduce(profile, history, target, cancel)?);
+            }
+            let history = compacted_history.as_deref().unwrap_or(&self.history);
+            let messages: Vec<_> = system
+                .iter()
+                .chain(history.iter().flatten())
+                .chain(&current)
+                .cloned()
+                .collect();
             if let Some(decision) = routing.as_mut().and_then(routing::Turn::pending_decision) {
                 out.event("adapter.selected", decision.fields())?;
                 self.applied_adapter = Some(decision.clone());
@@ -253,6 +370,9 @@ impl Session {
             let adapter = routing
                 .as_ref()
                 .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
+            if !profile.accepts_images() && messages.iter().any(images::has_images) {
+                return Err(unsupported_images(profile));
+            }
             let mut text = String::new();
             let completion = self.provider.generate(
                 &selection.backend,
@@ -299,7 +419,9 @@ impl Session {
                         fields.remove(provider::NATIVE_ASSISTANT);
                     }
                 }
-                self.history.drain(..first_turn);
+                if let Some(history) = compacted_history {
+                    self.history = history;
+                }
                 self.history.push(current);
                 return Ok(usage);
             }
@@ -314,7 +436,7 @@ impl Session {
             let mut assistant = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }, "tool_calls": completion.tool_calls});
             if let Some(native_assistant) = completion.native_assistant {
                 // Preserve signed or encrypted provider continuation only until this turn ends.
-                native_history_start.get_or_insert(first_turn);
+                native_continuation = true;
                 assistant[provider::NATIVE_ASSISTANT] = native_assistant;
             }
             current.push(assistant);
@@ -328,6 +450,7 @@ impl Session {
                     &registry,
                     &mut ids,
                     routing.as_mut(),
+                    &mut self.updated_statusline,
                     cancel,
                     out,
                 )?);
@@ -335,6 +458,10 @@ impl Session {
         }
         unreachable!("every model step ends or continues to a bounded tool call")
     }
+}
+
+fn unsupported_images(profile: &Profile) -> Failure {
+    Failure::new("images_unsupported", format!("Model {} in this profile does not support image input. Choose an image-capable profile or start a text-only conversation with /new.", profile.model))
 }
 
 fn turn_instructions(profile: &Profile, skill: Option<&str>) -> Result<Option<String>, Failure> {
@@ -361,16 +488,12 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
     Ok(())
 }
 
-fn context_messages(
+fn history_budget(
     profile: &Profile,
-    history: &[Vec<Value>],
     current: &[Value],
     system: Option<&Value>,
     definitions: &[Value],
-    native_history_start: Option<usize>,
-) -> Result<(Vec<Value>, usize), Failure> {
-    // Models use different tokenizers. Count conservatively by UTF-8 bytes
-    // and fixed message overhead, preserving complete turn/tool groups.
+) -> Result<usize, Failure> {
     let budget = (profile.context_tokens() - profile.max_output_tokens()) as usize;
     let required = current
         .iter()
@@ -381,37 +504,23 @@ fn context_messages(
     if required > budget {
         return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the configured context estimate."));
     }
-    let mut remaining = budget - required;
-    let mut first_turn = history.len();
-    for (index, turn) in history.iter().enumerate().rev() {
-        if native_history_start.is_some_and(|first| index < first) {
-            break;
-        }
-        let tokens = turn.iter().map(context_cost).fold(0, usize::saturating_add);
-        if tokens > remaining {
-            if native_history_start.is_some() {
-                return Err(Failure::new(
-                    "context_limit",
-                    "This tool turn's provider context cannot fit with its original history.",
-                ));
-            }
-            break;
-        }
-        remaining -= tokens;
-        first_turn -= 1;
-    }
-    Ok((
-        system
-            .into_iter()
-            .chain(history[first_turn..].iter().flatten())
-            .chain(current)
-            .cloned()
-            .collect(),
-        first_turn,
-    ))
+    Ok(budget - required)
 }
 
-fn context_cost(value: &Value) -> usize {
+pub(crate) fn context_cost(value: &Value) -> usize {
+    if images::has_images(value) {
+        return value["content"]
+            .as_array()
+            .expect("checked above")
+            .iter()
+            .fold(32, |cost: usize, part| {
+                cost.saturating_add(if part["type"] == "image_url" {
+                    images::ESTIMATED_IMAGE_TOKENS
+                } else {
+                    part.to_string().len()
+                })
+            });
+    }
     let bytes = if value.get(provider::NATIVE_ASSISTANT).is_some() {
         // The extra field carries opaque wire data, not another transcript message.
         json!({"role":value["role"], "content":value["content"], "tool_calls":value["tool_calls"]})
@@ -432,6 +541,7 @@ enum RegisteredHost {
     Native(std::rc::Rc<Plugin>),
     Mcp(RegisteredMcpTool),
     Skill(BTreeMap<String, skills::Skill>),
+    Statusline(PathBuf),
     Adapter,
 }
 
@@ -441,6 +551,7 @@ impl RegisteredTool {
             RegisteredHost::Native(host) => host.id(),
             RegisteredHost::Mcp(tool) => tool.server_id(),
             RegisteredHost::Skill(_) => "TurnQ skills",
+            RegisteredHost::Statusline(_) => "TurnQ statusline",
             RegisteredHost::Adapter => "TurnQ LoRA routing",
         }
     }
@@ -452,6 +563,7 @@ impl RegisteredTool {
 
 pub fn discover_tools(
     profile: &Profile,
+    statusline_path: Option<&Path>,
     cancel: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
     let mut tools = BTreeMap::new();
@@ -548,6 +660,21 @@ pub fn discover_tools(
             },
         );
     }
+    if let Some(path) = statusline_path {
+        if tools.contains_key(crate::statusline::TOOL) {
+            return Err(Failure::new(
+                "configuration",
+                "The tool name configure_statusline is reserved in chat.",
+            ));
+        }
+        tools.insert(
+            crate::statusline::TOOL.into(),
+            RegisteredTool {
+                definition: crate::statusline::definition(),
+                host: RegisteredHost::Statusline(path.to_owned()),
+            },
+        );
+    }
     Ok(tools)
 }
 
@@ -572,6 +699,7 @@ fn run_tool(
     registry: &BTreeMap<String, RegisteredTool>,
     ids: &mut BTreeSet<String>,
     routing: Option<&mut routing::Turn<'_>>,
+    updated_statusline: &mut Option<StatuslineConfig>,
     cancel: &AtomicBool,
     out: &mut TurnOutput<'_>,
 ) -> Result<Value, Failure> {
@@ -618,6 +746,19 @@ fn run_tool(
             .call_read_only_with_cancel(name, arguments, cancel)
             .map_err(plugin_error)?,
         RegisteredHost::Mcp(tool) => tool.call(arguments, cancel).map_err(mcp_error)?,
+        RegisteredHost::Statusline(path) => {
+            let edit = serde_json::from_value(arguments).map_err(|_| {
+                Failure::new(
+                    "tool_arguments",
+                    "Invalid statusline operation or segments.",
+                )
+            })?;
+            let (prefs, notice) = crate::statusline::save(path, edit)
+                .map_err(|error| Failure::new("configuration", error))?;
+            let result = json!({"message":notice, "segments":prefs.segments});
+            *updated_statusline = Some(prefs);
+            result
+        }
         RegisteredHost::Adapter => routing
             .expect("routing availability checked")
             .select(id, &arguments)

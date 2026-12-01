@@ -43,6 +43,25 @@ pub(crate) struct Plugin {
 }
 
 impl Plugin {
+    pub(crate) fn bundled_compactor() -> Result<Self> {
+        let entrypoint = env::current_exe().map_err(|error| error.to_string())?;
+        let manifest = Manifest {
+            schema: 1,
+            id: crate::compaction::PLUGIN_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_major: PROTOCOL_MAJOR,
+            protocol_minor: PROTOCOL_MINOR,
+            kinds: vec!["extension".into()],
+            entrypoint: "turnq".into(),
+            args: vec!["--stdio-compactor".into()],
+        };
+        Ok(Self {
+            path: entrypoint.clone(),
+            entrypoint,
+            manifest,
+        })
+    }
+
     pub(crate) fn load(path: &Path) -> Result<Self> {
         Self::load_for_kind(path, "tool")
     }
@@ -229,7 +248,7 @@ impl Plugin {
     }
 }
 
-pub(crate) fn list_manifests(paths: &[PathBuf]) -> Result<Value> {
+pub(crate) fn list_manifests(paths: &[PathBuf], bundled_compactor: bool) -> Result<Value> {
     let mut plugins = BTreeMap::<String, Plugin>::new();
     for path in paths {
         let plugin = Plugin::load_manifest(path)?;
@@ -244,7 +263,10 @@ pub(crate) fn list_manifests(paths: &[PathBuf]) -> Result<Value> {
         }
         plugins.insert(plugin.id().into(), plugin);
     }
-    let plugins: Vec<_> = plugins
+    if bundled_compactor && plugins.contains_key(crate::compaction::PLUGIN_ID) {
+        return Err(format!("Plugin ID {:?} is also used by the bundled compactor. Select the replacement with compaction_plugin.", crate::compaction::PLUGIN_ID));
+    }
+    let mut plugins: Vec<_> = plugins
         .values()
         .map(|plugin| {
             json!({
@@ -257,6 +279,17 @@ pub(crate) fn list_manifests(paths: &[PathBuf]) -> Result<Value> {
             })
         })
         .collect();
+    if bundled_compactor {
+        plugins.push(json!({
+            "id": crate::compaction::PLUGIN_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_major": PROTOCOL_MAJOR,
+            "protocol_minor": PROTOCOL_MINOR,
+            "kinds": ["extension"],
+            "manifest": null,
+            "bundled": true,
+        }));
+    }
     Ok(json!({"plugins": plugins}))
 }
 
@@ -799,13 +832,13 @@ mod tests {
     fn registry_deduplicates_paths_and_rejects_conflicting_ids() {
         let one = Fixture::new("exit 1");
         let two = Fixture::new("exit 1");
-        let listing = list_manifests(&[one.path(), one.path()]).unwrap();
+        let listing = list_manifests(&[one.path(), one.path()], false).unwrap();
         assert_eq!(listing["plugins"].as_array().unwrap().len(), 1);
-        assert!(list_manifests(&[one.path(), two.path()])
+        assert!(list_manifests(&[one.path(), two.path()], false)
             .unwrap_err()
             .contains("registered more than once"));
         one.manifest("./fixture.sh", 2);
-        assert!(list_manifests(&[one.path()])
+        assert!(list_manifests(&[one.path()], false)
             .unwrap_err()
             .contains("protocol major"));
     }
@@ -814,12 +847,12 @@ mod tests {
     fn manifest_rejects_escape_by_path_or_symlink() {
         let fixture = Fixture::new("exit 1");
         fixture.manifest("../fixture.sh", 1);
-        assert!(list_manifests(&[fixture.path()])
+        assert!(list_manifests(&[fixture.path()], false)
             .unwrap_err()
             .contains("relative file"));
         symlink("/bin/sh", fixture.0.join("escape")).unwrap();
         fixture.manifest("escape", 1);
-        assert!(list_manifests(&[fixture.path()])
+        assert!(list_manifests(&[fixture.path()], false)
             .unwrap_err()
             .contains("inside the plugin package"));
     }

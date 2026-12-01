@@ -1,5 +1,5 @@
 use super::panel::{Panel, RAIL_MIN_WIDTH};
-use super::transcript::format_duration;
+use super::transcript::{format_duration, Link};
 use super::{
     Chat, Choice, Glyphs, Header, Overlay, Phase, Role, OPENING_MARK, OPENING_MARK_COMPACT,
 };
@@ -78,6 +78,18 @@ impl Frame {
         bold: bool,
         glyphs: &Glyphs,
     ) -> io::Result<()> {
+        self.write_parts((x, y), text, tone, bold, glyphs, &[])
+    }
+
+    fn write_parts(
+        &mut self,
+        (x, y): (usize, usize),
+        text: &str,
+        tone: Tone,
+        bold: bool,
+        glyphs: &Glyphs,
+        links: &[Link],
+    ) -> io::Result<()> {
         if x >= self.width || y >= self.rows || self.left + x >= self.cols || text.is_empty() {
             return Ok(());
         }
@@ -104,7 +116,21 @@ impl Frame {
         if bold {
             queue!(self.out, SetAttribute(Attribute::Bold))?;
         }
-        queue!(self.out, Print(text))
+        if links.is_empty() {
+            return queue!(self.out, Print(text));
+        }
+        let mut offset = 0;
+        for link in links {
+            // The one possible over-wide grapheme is replaced by the clipping
+            // marker. Its byte offsets no longer index the visible text.
+            let Some(label) = text.get(link.bytes.clone()) else {
+                break;
+            };
+            queue!(self.out, Print(&text[offset..link.bytes.start]))?;
+            crate::reply_links::write_link(&mut self.out, &link.target, label)?;
+            offset = link.bytes.end;
+        }
+        queue!(self.out, Print(&text[offset..]))
     }
 
     fn flush(mut self, caret: Option<(usize, usize)>) -> io::Result<()> {
@@ -561,13 +587,13 @@ fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Re
                 _ => Tone::Body,
             };
             let y = start + index;
-            frame.write(
-                0,
-                y,
+            frame.write_parts(
+                (0, y),
                 &clip(&line.left, content_width, &chat.glyphs),
                 tone,
                 line.heading,
                 &chat.glyphs,
+                &line.links,
             )?;
             if let Some(duration) = &line.right {
                 let duration = clip(duration, content_width, &chat.glyphs);
@@ -700,7 +726,7 @@ struct HeaderDetail {
 
 impl HeaderDetail {
     fn new(header: &Header, limit: usize, glyphs: &Glyphs) -> Self {
-        let percent = format!("{}%", rounded_context(&header.context, 100));
+        let percent = format!("{}%", header.context.percent());
         let meter_width = CONTEXT_CELLS.len() + 1 + width(&percent);
         let name_cells = limit.saturating_sub(meter_width + width(" ·  | "));
         let names = match name_cells {
@@ -720,26 +746,20 @@ impl HeaderDetail {
         Self {
             names,
             percent: clip(&percent, limit, glyphs),
-            filled: rounded_context(&header.context, CONTEXT_CELLS.len()),
+            filled: header.context.rounded(CONTEXT_CELLS.len()),
             show_meter: meter_width <= limit,
         }
     }
 }
 
-fn rounded_context(context: &ContextUsage, steps: usize) -> usize {
-    let capacity = context.limit.max(1) as u128;
-    let used = context.used.min(context.limit) as u128;
-    ((used * steps as u128 + capacity / 2) / capacity) as usize
-}
-
 fn context_label(context: &ContextUsage) -> String {
-    let percent = rounded_context(context, 100);
+    let percent = context.percent();
     let estimate = if context.is_estimate { "~" } else { "" };
     format!("Context {estimate}{percent}%")
 }
 
 fn statusline(chat: &Chat) -> String {
-    let preferences = chat.statusline;
+    let preferences = &chat.statusline;
     let mut fields = Vec::new();
     if preferences.model {
         fields.push(format!("Model {}", chat.header.model));
@@ -758,6 +778,56 @@ fn statusline(chat: &Chat) -> String {
             || "No completed turn".to_owned(),
             |duration| format!("Last completed {}", format_duration(duration)),
         ));
+    }
+    for segment in &preferences.segments {
+        if let Ok(rendered) = crate::statusline::expand(segment, |key| match key {
+            "directory" => chat.directory.clone(),
+            "model" => chat.header.model.clone(),
+            "provider" => chat.header.provider.clone(),
+            "adapter" => chat.header.adapter.clone(),
+            "context.used" => chat.header.context.used.to_string(),
+            "context.limit" => chat.header.context.limit.to_string(),
+            "context.percent" => chat.header.context.percent().to_string(),
+            "usage.input" | "usage.output" | "usage.total" => {
+                let usage = &chat.header.usage;
+                let tokens = match key {
+                    "usage.input" => usage.input,
+                    "usage.output" => usage.output,
+                    _ => usage.total,
+                };
+                tokens.map_or_else(|| "—".into(), |n| n.to_string())
+            }
+            "duration" => chat
+                .last_duration
+                .map(format_duration)
+                .unwrap_or_else(|| "—".into()),
+            "branch" => chat
+                .repository
+                .info
+                .branch
+                .clone()
+                .unwrap_or_else(|| "—".into()),
+            "pr" => chat
+                .repository
+                .info
+                .pr
+                .clone()
+                .unwrap_or_else(|| "—".into()),
+            rail => chat
+                .rail
+                .as_ref()
+                .and_then(|panel| {
+                    let label = rail.strip_prefix("rail.")?;
+                    panel
+                        .content
+                        .fields
+                        .iter()
+                        .find(|field| field.label == label)
+                })
+                .map_or_else(|| "—".into(), |field| field.value.clone()),
+        }) {
+            fields.push(rendered);
+        }
     }
     fields.join("  ·  ")
 }
@@ -888,39 +958,48 @@ pub(super) fn clip(text: &str, max_width: usize, glyphs: &Glyphs) -> String {
 }
 
 pub(super) fn wrap(text: &str, limit: usize) -> Vec<String> {
+    text.split('\n')
+        .flat_map(|line| {
+            let line = line.replace('\t', "    ");
+            wrapped_rows(&line, limit)
+                .into_iter()
+                .map(move |row| line[row].to_owned())
+        })
+        .collect()
+}
+
+// Byte ranges into a single, tab-expanded paragraph. Keeping offsets lets a
+// hyperlink retain its destination on every wrapped row.
+pub(super) fn wrapped_rows(line: &str, limit: usize) -> Vec<std::ops::Range<usize>> {
     let limit = limit.max(1);
-    let mut all = Vec::new();
-    for line in text.split('\n') {
-        let line = line.replace('\t', "    ");
-        if line.is_empty() {
-            all.push(String::new());
-            continue;
-        }
-        let mut rest = line.as_str();
-        while !rest.is_empty() {
-            let mut used = 0;
-            let mut boundary = rest.len();
-            let mut word_break = None;
-            for (index, grapheme) in rest.grapheme_indices(true) {
-                used += width(grapheme);
-                if used > limit && index > 0 {
-                    boundary = if grapheme == " " {
-                        index + 1
-                    } else {
-                        word_break.unwrap_or(index)
-                    };
-                    break;
-                }
-                if index > 0 && grapheme == " " && !rest[..index].trim().is_empty() {
-                    word_break = Some(index + 1);
-                }
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let rest = &line[offset..];
+        let mut used = 0;
+        let mut boundary = rest.len();
+        let mut word_break = None;
+        for (index, grapheme) in rest.grapheme_indices(true) {
+            used += width(grapheme);
+            if used > limit && index > 0 {
+                boundary = if grapheme == " " {
+                    index + 1
+                } else {
+                    word_break.unwrap_or(index)
+                };
+                break;
             }
-            let (line, tail) = rest.split_at(boundary);
-            all.push(line.trim_end_matches(' ').to_owned());
-            rest = tail;
+            if index > 0 && grapheme == " " && !rest[..index].trim().is_empty() {
+                word_break = Some(index + 1);
+            }
+        }
+        let visible = rest[..boundary].trim_end_matches(' ').len();
+        rows.push(offset..offset + visible);
+        offset += boundary;
+        if offset == line.len() {
+            return rows;
         }
     }
-    all
 }
 
 pub(super) fn composer(text: &str, cursor: usize, limit: usize) -> (Vec<String>, usize, usize) {
@@ -967,6 +1046,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assistant_links_survive_wrapping_and_close_before_other_cells() {
+        let message = super::super::transcript::Message::new(
+            Role::Assistant,
+            "See [chart](https://example.org/a.png).",
+        );
+        let mut frame = Frame::new((30, 20), false).unwrap();
+        let mut linked_rows = 0;
+        for (row, line) in message.lines(10).into_iter().enumerate() {
+            if !line.links.is_empty() {
+                linked_rows += 1;
+            }
+            frame
+                .write_parts(
+                    (0, row),
+                    &line.left,
+                    Tone::Body,
+                    false,
+                    &Glyphs::UNICODE,
+                    &line.links,
+                )
+                .unwrap();
+        }
+        let output = String::from_utf8(frame.out).unwrap();
+        assert!(linked_rows >= 3);
+        assert_eq!(
+            output
+                .matches("\x1b]8;;https://example.org/a.png\x1b\\")
+                .count(),
+            linked_rows
+        );
+        assert_eq!(output.matches("\x1b]8;;\x1b\\").count(), linked_rows);
+        let user = super::super::transcript::Message::new(Role::User, "https://example.org");
+        assert!(user.lines(20).iter().all(|line| line.links.is_empty()));
+    }
+
+    #[test]
     fn wraps_at_words_and_measures_graphemes_in_terminal_cells() {
         assert_eq!(
             wrap("short words wrap\n  indented code\n", 11),
@@ -992,6 +1107,7 @@ mod tests {
             model: model.into(),
             provider: provider.into(),
             adapter: "off".into(),
+            usage: Default::default(),
             context: ContextUsage {
                 used,
                 limit,

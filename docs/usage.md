@@ -22,8 +22,12 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | Command | Action |
 | --- | --- |
 | `/help` | Show session commands. |
+| `/new` | Start an empty conversation on the current profile. The model stays loaded. The terminal clears the transcript, panels and recalled prompts. |
+| `/clear` | Clear the transcript view and panels. The model retains conversation history for follow-up questions. In a pipe or dumb terminal, the command prints a separator notice. |
+| `/compact` | Compress earlier turns into a summary for the model. The transcript stays visible. |
 | `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
 | `/statusline [on\|off\|FIELD [on\|off\|toggle]]` | Choose the footer mode or configure a field. Fields are `model`, `provider`, `adapter`, `context`, and `duration`. |
+| `/statusline add TEMPLATE`, `remove TEMPLATE`, or `set TEMPLATE` | Append a custom segment, remove a matching one, or replace the line. |
 | `/model [MODEL]` | Choose a model from profiles at the current destination. |
 | `/provider [PROFILE [new]]` | Open the grouped provider picker or switch to a named profile. Add `new` to start with empty history. |
 | `/provider add local` or `/provider add cloud` | Open setup for the selected group and return to the conversation. |
@@ -41,15 +45,29 @@ Use Ctrl+C during generation to cancel the active turn and return to the prompt.
 
 Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linear interface. TurnQ also uses the linear interface with piped input or output, or when `TERM=dumb`.
 
+### Paste an image
+
+Copy an image, put the cursor where it belongs in the message, and press Ctrl+V in the full-screen composer. Cmd+V also works when the terminal forwards that shortcut or pastes an absolute image path. If your macOS terminal consumes Cmd+V without sending input for an image, use Ctrl+V or bind Cmd+V to send Ctrl+V (hex `16`). On Linux, native clipboard reads use `wl-paste` on Wayland or `xclip` on X11. Over SSH, the clipboard helper runs on the TurnQ host.
+
+TurnQ inserts a marker such as `Compare [Image#1] with [Image#2]`. Use Backspace or Delete next to a marker to remove the image. Each draft can contain four images of up to 5 MiB each. You can also paste a single absolute path to an existing PNG, JPEG, GIF, or WebP file. Image attachments go to the active model when you send the message. A text-only profile reports an error in the conversation.
+
+TurnQ makes web links and image paths in terminal replies clickable, including Markdown links and images. Use your terminal’s open-link gesture (often Cmd+click on macOS or Ctrl+click on Linux and Windows). Relative image paths resolve from TurnQ’s working directory. Opening links requires a terminal with OSC 8 hyperlink support. The text and destination remain visible for copying.
+
 ### Context and turn time
 
 The header shows the model, provider, and context meter, for example `qwen3 · llama.cpp | |||||||||| 20%`. Each of the ten bars represents one tenth of the profile's `context_tokens`. Orange shows estimated use, rounded to the nearest bar. The remaining bars are muted. The percentage uses a UTF-8 byte-based count, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. In monochrome terminals, read the percentage for the fill level. `/status` gives the estimated token count and the configured capacity.
 
-Before a request, TurnQ reserves `max_output_tokens` for generation and can drop the oldest complete turns to fit the input budget. Configure both settings for the model and backend you use.
+Before each model request, TurnQ reserves `max_output_tokens` for generation. When history exceeds the estimated input budget, TurnQ uses the bundled `turnq/compact` extension to compress older complete turns, keeping recent turns verbatim when space permits. The bundled plugin makes local text excerpts without calling a model. Use `/compact` to free space earlier. A failed compaction preserves history and displays an error. If the current prompt, instructions and tools alone exceed the budget, shorten the input or adjust the profile's context and output limits. [Compaction plugin configuration and protocol](protocol.md#conversation-compaction)
 
 A completed response shows the elapsed wall time at the right edge of its assistant heading. The time covers the turn, including any tool calls and subsequent model requests. Cancelled or failed responses have no completion time.
 
 The single footer row starts with composer keybindings. Open `/statusline` to select keybindings or the statusline and edit its fields. `/statusline on` displays the selected fields, which initially include the model and adapter. `/statusline off` restores keybindings and keeps your field choices. Enabling a field, for example with `/statusline duration on`, also displays the statusline. A field name alone toggles that field. Removing the last selected field restores keybindings.
+
+Build an ordered custom line with `/statusline set Branch {branch}`, then `/statusline add PR #{pr}`. Use `/statusline remove PR #{pr}` to remove that segment. Opening `/statusline` also lets you add and remove segments. On chat profiles with `tools = true` and a tool-capable model, ask “Add my Git branch and pull request number to my statusline”. The model can call the built-in `configure_statusline` tool. Changes take effect in the current chat and persist across restarts.
+
+Each segment is a single line of text with optional variables. Use `{model}`, `{provider}`, `{adapter}`, `{context.used}`, `{context.limit}`, `{context.percent}`, `{usage.input}`, `{usage.output}`, `{usage.total}`, `{duration}`, `{directory}`, `{branch}`, and `{pr}`. Context values are estimates, usage values are provider-reported token counts, and `{duration}` is the last completed turn. Use `{rail.LABEL}` for a field published by the current extension rail, for example `Build {rail.Build status}`. Missing values display as `—`. Git fields refer to the current working directory. When displayed, they refresh in the background about every 30 seconds. Branch lookup uses Git. PR lookup also requires a configured GitHub CLI (`gh pr view`) and a PR for the current branch.
+
+Custom segments are saved as ordered strings, for example `segments = ["Branch {branch}", "PR #{pr}"]`. The built-in fields appear first when enabled. The `set` operation replaces them with the supplied segments. The model tool accepts `{"operation":"add","segments":["PR #{pr}"]}` and supports `set` and `remove` with the same argument shape.
 
 TurnQ saves the footer mode and fields in the top-level `[statusline]` table of the active configuration file. An older table with saved fields retains its statusline when at least one field is selected. Set `enabled = false` to start with keybindings. The header and per-response completion time remain visible in either mode.
 
@@ -121,3 +139,7 @@ Add trusted `SKILL.md` files, skill directories or collections to a profile and 
 Trusted process extensions can register additional slash actions or transform the current prompt when explicitly enabled in the profile. See the [extension guide](extensions.md).
 
 A slash action can return a context rail or a modal. Wide terminals show the rail beside the conversation. Press Ctrl+F to focus it and Esc to return to the composer. Press Esc again from the composer to close the rail when the command palette is closed. Narrow terminals show the rail in an overlay. Esc closes it and Ctrl+F reopens it. Use the arrow keys or Page Up and Page Down to scroll a focused rail, overlay or modal. Esc closes a modal and restores the composer draft. Linear sessions print the same panel content as text.
+
+## Failed turns
+
+An interactive session prints the failure beside the conversation and stays open for the next command. In JSONL mode, a failed turn ends with a `turn.failed` record carrying a stable `code` and a short `message`. `insufficient_credits` means the provider reported exhausted credit or billing quota. Check billing or switch profiles. For `rate_limited`, wait for the quota window to reset. A provider-supplied retry delay appears when available. `endpoint_or_model`, `auth` and `provider_configuration` identify settings to check on the active profile. Unrecognized provider rejections show a generic diagnostic and the HTTP status when available.

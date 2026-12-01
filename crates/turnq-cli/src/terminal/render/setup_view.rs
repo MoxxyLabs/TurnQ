@@ -128,7 +128,7 @@ impl SetupView {
             match event::read()? {
                 Event::Paste(text) => editor.paste(&text.replace(['\n', '\r'], " ")),
                 Event::Key(key) if active(key) => match key.code {
-                    KeyCode::Enter => return Ok(Some(editor.take(false))),
+                    KeyCode::Enter => return Ok(Some(editor.take(false).text)),
                     KeyCode::Esc => return Ok(None),
                     KeyCode::Char('c') if control(key) => {
                         return Err(io::ErrorKind::Interrupted.into())

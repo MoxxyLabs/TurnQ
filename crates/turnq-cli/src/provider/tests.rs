@@ -86,7 +86,7 @@ fn server(
     (format!("http://{address}/v1/"), request, handle)
 }
 
-fn test_request(messages: &[Value]) -> Request<'_> {
+pub(super) fn test_request(messages: &[Value]) -> Request<'_> {
     Request {
         turn_id: "test",
         messages,
@@ -247,6 +247,7 @@ fn maps_status_codes_and_never_uses_provider_error_body() {
     for (status, code) in [
         ("401 Unauthorized", "auth"),
         ("403 Forbidden", "auth"),
+        ("402 Payment Required", "insufficient_credits"),
         ("404 Not Found", "endpoint_or_model"),
         ("429 Too Many Requests", "rate_limited"),
         ("502 Bad Gateway", "server_error"),
@@ -277,6 +278,34 @@ fn maps_status_codes_and_never_uses_provider_error_body() {
             assert_eq!(error.retry_after.as_deref(), Some("20"));
         }
     }
+}
+
+#[test]
+fn distinguishes_exhausted_credit_from_transient_throttling_without_echoing_details() {
+    let (url, _recorded, server) = server(|mut stream| {
+        reply(
+            &mut stream,
+            "429 Too Many Requests",
+            "Retry-After: 20\r\n",
+            br#"{"error":{"code":"insufficient_quota","message":"secret-account-id"}}"#,
+        );
+    });
+    let error = Provider::new()
+        .generate(
+            &Backend::OpenAi {
+                base_url: url,
+                api_key_env: None,
+            },
+            "remote",
+            test_request(&[]),
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code, "insufficient_credits");
+    assert!(error.retry_after.is_none());
+    assert!(!error.message.contains("secret-account-id"));
 }
 
 #[test]

@@ -8,6 +8,13 @@ pub(super) fn body(model: &str, request: &Request<'_>) -> Result<Value, Error> {
     let mut input = Vec::new();
     for message in request.messages {
         match message["role"].as_str() {
+            Some("user") if message["content"].is_array() => {
+                let content: Vec<_> = super::vision::parts(&message["content"])?
+                    .iter()
+                    .map(super::vision::Part::responses)
+                    .collect();
+                input.push(json!({"role":"user","content":content}));
+            }
             Some("system" | "user") => input.push(json!({
                 "role": message["role"], "content": required_string(message, "content")?
             })),
@@ -115,19 +122,10 @@ impl Stream {
                 return Ok(true);
             }
             Some("response.failed" | "error") => {
-                let code = event["response"]["error"]["code"]
-                    .as_str()
-                    .or_else(|| event["code"].as_str());
-                return Err(match code {
-                    Some("rate_limit_exceeded") => {
-                        Error::new("rate_limited", "OpenAI reported a rate limit.")
-                    }
-                    Some("context_length_exceeded") => Error::new(
-                        "context_limit",
-                        "OpenAI reported that the input exceeds the model context.",
-                    ),
-                    _ => Error::new("server_error", "OpenAI reported a stream error."),
-                });
+                let error = event["response"].get("error").unwrap_or(&event);
+                return Err(super::diagnostics::classify(error).unwrap_or_else(|| {
+                    Error::new("server_error", "OpenAI reported a stream error.")
+                }));
             }
             Some("response.incomplete") => {
                 let reason = event["response"]["incomplete_details"]["reason"].as_str();
