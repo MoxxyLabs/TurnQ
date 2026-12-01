@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TURNS: usize = 16_384;
@@ -241,7 +241,11 @@ pub(crate) fn save(
         transcript,
     };
     validate(snapshot.history, &snapshot.transcript)?;
-    match fs::symlink_metadata(&path) {
+    write_atomic(&path, &snapshot, MAX_BYTES)
+}
+
+fn write_atomic(path: &Path, snapshot: &impl Serialize, limit: usize) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => ensure_private(&meta, false)?,
         Ok(_) => return Err("Choose a regular snapshot file without symlinks.".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -249,17 +253,15 @@ pub(crate) fn save(
     }
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let temp_path = store
-        .path
-        .join(format!(".{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    let temp_path = path.with_file_name(format!(".{:032x}.tmp", u128::from_ne_bytes(nonce)));
     let (mut file, _cleanup) =
         crate::setup::exclusive_file(temp_path.clone()).map_err(|e| e.to_string())?;
     {
         let mut writer = BoundedWriter {
             inner: BufWriter::new(&mut file),
-            remaining: MAX_BYTES,
+            remaining: limit,
         };
-        serde_json::to_writer(&mut writer, &snapshot).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut writer, snapshot).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
     }
     file.sync_all().map_err(|e| e.to_string())?;
@@ -470,6 +472,25 @@ mod tests {
         let mut opaque = user;
         opaque["native"] = json!("sensitive provider continuation");
         assert!(!valid_turn(&[opaque]));
+    }
+
+    #[test]
+    fn oversized_update_preserves_previous_snapshot_and_leaves_no_temporary_file() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let directory = env::temp_dir().join(format!(
+            "turnq-snap-test-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("latest.json");
+        write_atomic(&path, &"first", 64).unwrap();
+        assert!(write_atomic(&path, &"too large", 3).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#""first""#);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        write_atomic(&path, &"next", 64).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), r#""next""#);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
