@@ -260,10 +260,7 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     };
     let layout = Layout::new(rows, visible_draft, overlay_height);
 
-    let title = if chat.mode != crate::session::WorkMode::Build
-        || !chat.tasklist.is_empty()
-        || chat.tasklist.summary.is_some()
-    {
+    let title = if chat.mode != crate::session::WorkMode::Build || chat.tasklist.is_active() {
         format!("TurnQ · {}", chat.mode.label())
     } else {
         "TurnQ".to_owned()
@@ -525,7 +522,7 @@ pub(super) fn rail_is_wide(cols: usize) -> bool {
 
 pub(super) fn transcript_width(chat: &Chat) -> usize {
     let width = frame_width(chat.dimensions.0);
-    if chat.rail.is_some() && rail_is_wide(chat.dimensions.0) {
+    if (chat.rail.is_some() || chat.tasklist.is_active()) && rail_is_wide(chat.dimensions.0) {
         width - rail_width(width) - 3
     } else {
         width
@@ -534,6 +531,22 @@ pub(super) fn transcript_width(chat: &Chat) -> usize {
 
 fn rail_width(width: usize) -> usize {
     (width / 3).clamp(24, 35)
+}
+
+/// Keep the extension's heading, content and keyboard controls usable when it
+/// shares the right column with live tasks. The task section comes first.
+fn task_rail_rows(chat: &Chat, height: usize) -> usize {
+    if !chat.tasklist.is_active() {
+        return 0;
+    }
+    if chat.rail.is_none() {
+        return height;
+    }
+    if height < 8 {
+        return usize::from(height > 1 && !chat.rail_focused);
+    }
+    let desired = 3 + chat.tasklist.tasks.len() * 2;
+    desired.min(height / 2).min(height - 5)
 }
 
 pub(super) fn panel_space(chat: &Chat, modal: bool) -> (usize, usize) {
@@ -552,8 +565,11 @@ pub(super) fn panel_space(chat: &Chat, modal: bool) -> (usize, usize) {
     );
     let visible_draft = draft.len().min(if rows >= 14 { 3 } else { 1 });
     let layout = Layout::new(rows, visible_draft, 0);
-    let height = layout.overlay.saturating_sub(layout.body + 4).max(1);
-    (width, height)
+    let mut rows = layout.overlay.saturating_sub(layout.body);
+    if !modal && rail_is_wide(chat.dimensions.0) {
+        rows -= task_rail_rows(chat, rows);
+    }
+    (width, rows.saturating_sub(4).max(1))
 }
 
 fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Result<()> {
@@ -580,7 +596,11 @@ fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Re
         );
     }
     let content_width = transcript_width(chat);
-    let transcript_end = tasklist::draw(frame, chat, start, end, content_width)?;
+    let transcript_end = if !rail_wide && chat.tasklist.is_active() {
+        tasklist::draw_compact(frame, chat, start, end, content_width)?
+    } else {
+        end
+    };
     if chat.messages.is_empty() {
         welcome(
             frame,
@@ -625,7 +645,7 @@ fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Re
             }
         }
     }
-    if let Some(panel) = chat.rail.as_ref().filter(|_| rail_wide) {
+    if rail_wide && (chat.rail.is_some() || chat.tasklist.is_active()) {
         let border = if chat.glyphs.line == "-" { "|" } else { "│" };
         for row in start..end {
             frame.write(
@@ -637,17 +657,26 @@ fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Re
                 &chat.glyphs,
             )?;
         }
-        draw_panel(
-            frame,
-            panel,
-            content_width + 3,
-            start,
-            end,
-            rail_width(frame.width),
-            "Plugin context",
-            chat.rail_focused,
-            &chat.glyphs,
-        )?;
+        let x = content_width + 3;
+        let width = rail_width(frame.width);
+        let task_rows = task_rail_rows(chat, end - start);
+        if task_rows > 0 {
+            let gap = usize::from(chat.rail.is_some() && task_rows > 3);
+            tasklist::draw_rail(frame, chat, x, start, width, task_rows - gap)?;
+        }
+        if let Some(panel) = &chat.rail {
+            draw_panel(
+                frame,
+                panel,
+                x,
+                start + task_rows,
+                end,
+                width,
+                "Plugin context",
+                chat.rail_focused,
+                &chat.glyphs,
+            )?;
+        }
     }
     Ok(())
 }

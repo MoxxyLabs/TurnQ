@@ -17,13 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("/mode", "Show the current work mode"),
-    ("/plan", "Plan a task and track the steps"),
     (
-        "/build",
-        "Carry out a task with the profile’s configured tools",
+        "/mode",
+        "Show the work mode or switch with /mode plan|build|managed [PROMPT]",
     ),
-    ("/managed", "Work under the profile’s explicit allowlist"),
     ("/tasks", "View or edit the conversation checklist"),
     (
         "/vault",
@@ -287,25 +284,30 @@ fn handle_command<'a>(
 ) -> io::Result<CommandResult> {
     let (name, arguments) = split_argument(command);
     let words: Vec<_> = arguments.split_whitespace().collect();
-    if !input.images.is_empty() && !matches!(name, "skill" | "plan" | "build" | "managed") {
-        console.notice("Paste images into a chat message or a /skill prompt.")?;
+    if !input.images.is_empty() && !matches!(name, "skill" | "mode") {
+        console.notice("Paste images into a chat message, /skill prompt or /mode prompt.")?;
         return Ok(CommandResult::Continue);
     }
     match (name, words.as_slice()) {
-        ("mode", []) => console.notice(&format!("Mode: {}", session.mode.label()))?,
-        ("plan" | "build" | "managed", _) => {
-            let mode = WorkMode::parse(name).expect("matched a supported mode");
-            if let Err(e) = session.enter_mode(mode, current.profile) {
+        ("mode", []) => console.notice(&format!(
+            "Mode: {}\nUse /mode plan|build|managed [PROMPT].",
+            session.mode.label()
+        ))?,
+        ("mode", _) => {
+            let (target, prompt) = split_argument(arguments);
+            let result =
+                WorkMode::parse(target).and_then(|mode| session.enter_mode(mode, current.profile));
+            if let Err(error) = result {
                 if !console.tty() {
-                    return Err(io::Error::other(e));
+                    return Err(io::Error::other(error));
                 }
-                console.notice(&format!("{e} Current mode: {}.", session.mode.label()))?;
+                console.notice(&format!("{error} Current mode: {}.", session.mode.label()))?;
                 return Ok(CommandResult::Continue);
             }
             console.update(current, session);
-            console.notice(&format!("Mode: {}", mode.label()))?;
-            if !arguments.is_empty() {
-                console.generate(session, current, arguments, input, None, cancel)?;
+            console.notice(&format!("Mode: {}", session.mode.label()))?;
+            if !prompt.is_empty() {
+                console.generate(session, current, prompt, input, None, cancel)?;
             }
             return Ok(CommandResult::ProfileChanged);
         }
@@ -1318,6 +1320,17 @@ impl Console {
                 }
             })
             .collect();
+        choices.extend([
+            Choice::new("/mode plan", "Plan a task and track the steps"),
+            Choice::new(
+                "/mode build",
+                "Carry out a task with the profile’s configured tools",
+            ),
+            Choice::new(
+                "/mode managed",
+                "Work under the profile’s explicit allowlist",
+            ),
+        ]);
         if current.profile.subagents {
             for (syntax, hint) in [
                 ("spawn ", "Delegate a task (optional --name and --profile)"),
@@ -1385,6 +1398,8 @@ impl Console {
         skill: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let completed_before = !session.tasklist.is_empty() && !session.tasklist.is_active();
+        let next_task_id = session.tasklist.next_id;
         let number = session.next_turn();
         let images = &input.images;
         let (result, tools_started) = match self {
@@ -1464,6 +1479,11 @@ impl Console {
             self.set_statusline(settings);
         }
         self.update(current, session);
+        if !completed_before || next_task_id != session.tasklist.next_id {
+            if let Some(notice) = session.tasklist.completion_notice() {
+                self.notice(&notice)?;
+            }
+        }
         match result {
             Ok(Some(report)) => self.notice(&report.notice(true))?,
             Ok(None) => {}

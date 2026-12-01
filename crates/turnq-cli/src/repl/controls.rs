@@ -37,7 +37,19 @@ pub(super) fn tasks(
             session.tasklist = state;
             session.tasklist_active = true;
             console.update(current, session);
-            console.notice(&tasklist::render(&session.tasklist))
+            match console {
+                Console::Plain { .. } => console.notice(&tasklist::render(&session.tasklist)),
+                Console::Screen(_) if session.tasklist.is_active() => Ok(()),
+                Console::Screen(_) => {
+                    console.notice(&session.tasklist.completion_notice().unwrap_or_else(|| {
+                        session
+                            .tasklist
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| "Tasks cleared.".into())
+                    }))
+                }
+            }
         }
         Err(e) => console.notice(&e),
     }

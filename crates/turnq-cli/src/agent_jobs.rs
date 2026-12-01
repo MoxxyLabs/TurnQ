@@ -1,12 +1,12 @@
 //! Isolated child conversations using the target profile's bounded tool loop.
-use crate::agent_plugin::Operation;
-use crate::config::Config;
+use crate::agent_plugin::{Candidate, Intent, Operation};
+use crate::config::{AdapterSelection, Config};
 use crate::events::TurnOutput;
 use crate::managed_policy::Policy;
-use crate::provider::Provider;
+use crate::provider::{Backend, Provider};
 use crate::session::{Selection, Session, WorkMode};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,6 +34,9 @@ struct Job {
     profile: String,
     model: String,
     provider: &'static str,
+    backend: Backend,
+    adapter: Option<AdapterSelection>,
+    manual_adapter: bool,
     mode: WorkMode,
     start: Instant,
     progress: Arc<Mutex<Progress>>,
@@ -186,6 +189,44 @@ impl Job {
     }
 }
 
+// Assessment and launch use the same permission and configuration checks. Resolving
+// a selection validates its configuration without creating a provider or worker.
+fn resolve_target<'a>(
+    current: &Selection<'_>,
+    config: &'a Config,
+    alias: &'a str,
+    mode: WorkMode,
+    policy: Option<&Policy>,
+) -> Result<Selection<'a>, String> {
+    if mode == WorkMode::Managed && !policy.is_some_and(|p| p.permits_profile(alias, current.name))
+    {
+        return Err(format!(
+            "The managed policy does not permit target profile {alias:?}."
+        ));
+    }
+    if alias != current.name
+        && !current
+            .profile
+            .subagent_profiles
+            .iter()
+            .any(|allowed| allowed == alias)
+    {
+        return Err(format!(
+            "Profile {alias:?} is not allowed for subagents from {:?}.",
+            current.name
+        ));
+    }
+    let mut target = Selection::new(config, alias)?;
+    if alias == current.name {
+        if target.profile.model != current.profile.model || target.backend != current.backend {
+            return Err("Subagent configuration changed. Select the profile again.".into());
+        }
+        target.adapter.clone_from(&current.adapter);
+        target.manual_adapter = current.manual_adapter;
+    }
+    Ok(target)
+}
+
 impl AgentJobs {
     pub fn execute(
         &mut self,
@@ -212,34 +253,16 @@ impl AgentJobs {
                 name,
                 profile,
             } => {
-                let alias = profile.as_deref().unwrap_or(current.name);
-                if mode == WorkMode::Managed
-                    && !policy.is_some_and(|p| p.permits_profile(alias, current.name))
-                {
-                    return Err(format!(
-                        "The managed policy does not permit target profile {alias:?}."
-                    ));
-                }
                 let targets = targets.ok_or("Subagent target configuration is unavailable.")?;
-                let target = match profile.as_deref() {
-                    Some(alias) if alias != current.name => {
-                        if !current
-                            .profile
-                            .subagent_profiles
-                            .iter()
-                            .any(|allowed| allowed == alias)
-                        {
-                            return Err(format!(
-                                "Profile {alias:?} is not allowed for subagents from {:?}.",
-                                current.name
-                            ));
-                        }
-                        Some(Selection::new(targets, alias)?)
-                    }
-                    _ => None,
-                };
+                let target = resolve_target(
+                    current,
+                    targets,
+                    profile.as_deref().unwrap_or(current.name),
+                    mode,
+                    policy.map(Arc::as_ref),
+                )?;
                 self.spawn(
-                    target.as_ref().unwrap_or(current),
+                    &target,
                     Arc::clone(targets),
                     task,
                     name,
@@ -247,6 +270,14 @@ impl AgentJobs {
                     policy.cloned(),
                 )
             }
+            Operation::Assess { intent, tasks } => Ok(self.assess(
+                current,
+                targets,
+                mode,
+                policy.map(Arc::as_ref),
+                intent,
+                &tasks,
+            )),
             Operation::List => {
                 Ok(json!({"jobs": self.jobs.iter().map(|j|j.status(false)).collect::<Vec<_>>() }))
             }
@@ -271,6 +302,95 @@ impl AgentJobs {
         }
     }
 
+    fn assess(
+        &self,
+        current: &Selection<'_>,
+        config: Option<&Arc<Config>>,
+        mode: WorkMode,
+        policy: Option<&Policy>,
+        intent: Intent,
+        tasks: &[Candidate],
+    ) -> Value {
+        // Read each phase once. A cancelling worker still occupies a slot.
+        let active: Vec<_> = self
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                let phase = lock(&job.progress).phase;
+                (!phase.finished()).then_some((job, phase))
+            })
+            .collect();
+        let available = ACTIVE_LIMIT.saturating_sub(active.len());
+        let mut decisions = Vec::with_capacity(tasks.len());
+
+        // Only independent candidates need a target: local work runs on the parent.
+        let targets: Vec<_> = tasks
+            .iter()
+            .map(|candidate| {
+                let alias = candidate.profile.as_deref().unwrap_or(current.name);
+                let resolved = (intent != Intent::Solo && candidate.independent).then(|| {
+                    let config = config.ok_or("Subagent target configuration is unavailable.")?;
+                    resolve_target(current, config, alias, mode, policy)
+                });
+                (alias, resolved)
+            })
+            .collect();
+        let eligible: HashSet<_> = tasks
+            .iter()
+            .zip(&targets)
+            .filter(|(_, (_, target))| matches!(target, Some(Ok(_))))
+            .map(|(candidate, (alias, _))| (candidate.task.as_str(), *alias))
+            .collect();
+        let mut slots = available;
+        let mut proposed = HashMap::new();
+        for (index, (candidate, (alias, target))) in tasks.iter().zip(targets).enumerate() {
+            let mut decision = match target {
+                None if intent == Intent::Solo => {
+                    json!({"action":"local","reason":"The user requested solo work."})
+                }
+                None => {
+                    json!({"action":"local","reason":"This task depends on other work or parent context."})
+                }
+                Some(Err(reason)) => json!({"action":"blocked","reason":reason}),
+                Some(Ok(target)) => {
+                    let running = active.iter().find(|(job, phase)| {
+                        *phase == Phase::Running
+                            && job.mode == mode
+                            && job.profile == alias
+                            && job.task == candidate.task
+                            && job.model == target.profile.model
+                            && job.backend == target.backend
+                            && job.adapter == target.adapter
+                            && job.manual_adapter == target.manual_adapter
+                    });
+                    if let Some((job, _)) = running {
+                        json!({"action":"reuse","id":job.id,"reason":"The same task is already running on this target."})
+                    } else if intent == Intent::Auto && eligible.len() < 2 {
+                        json!({"action":"local","reason":"There is no second independent task to run in parallel."})
+                    } else if let Some(first) = proposed.get(&(candidate.task.as_str(), alias)) {
+                        json!({"action":"wait","duplicate_of":first,"reason":"This candidate duplicates an earlier assignment."})
+                    } else {
+                        proposed.insert((candidate.task.as_str(), alias), index);
+                        if slots == 0 {
+                            json!({"action":"wait","reason":"All worker slots are occupied or assigned to earlier candidates."})
+                        } else {
+                            slots -= 1;
+                            json!({"action":"spawn","reason":if intent == Intent::Requested {
+                                "The user requested delegation and this assignment is self-contained."
+                            } else {
+                                "Independent work can run in parallel within the current capacity."
+                            }})
+                        }
+                    }
+                }
+            };
+            decision["index"] = json!(index);
+            decision["profile"] = json!(alias);
+            decisions.push(decision);
+        }
+        json!({"intent":intent,"active":active.len(),"limit":ACTIVE_LIMIT,"available":available,"decisions":decisions})
+    }
+
     fn job(&self, id: &str) -> Result<&Job, String> {
         self.jobs
             .iter()
@@ -288,13 +408,6 @@ impl AgentJobs {
         policy: Option<Arc<Policy>>,
     ) -> Result<Value, String> {
         let profile = selected.profile;
-        let origin = config
-            .profiles
-            .get(selected.name)
-            .ok_or("Unknown subagent profile.")?;
-        if origin.model != profile.model || !origin.same_destination(profile) {
-            return Err("Subagent configuration changed. Select the profile again.".into());
-        }
         let active = self
             .jobs
             .iter()
@@ -400,6 +513,9 @@ impl AgentJobs {
             profile: selected.name.to_owned(),
             model: profile.model.clone(),
             provider: profile.provider.config_id(),
+            backend: selected.backend.clone(),
+            adapter: selected.adapter.clone(),
+            manual_adapter: selected.manual_adapter,
             mode,
             start,
             progress,
@@ -507,22 +623,32 @@ mod tests {
         assert!(jobs.job("agent-1").is_err());
     }
 
-    #[test]
-    fn detailed_status_includes_partial_output_beyond_list_preview() {
-        let job = Job {
-            id: "agent-1".into(),
+    fn test_job(id: &str, task: &str, phase: Phase) -> Job {
+        Job {
+            id: id.into(),
             name: "Review".into(),
-            task: "review".into(),
+            task: task.into(),
             profile: "demo".into(),
             model: "offline".into(),
             provider: "demo",
+            backend: Backend::Demo,
+            adapter: None,
+            manual_adapter: false,
             mode: WorkMode::Plan,
             start: Instant::now(),
-            progress: Arc::default(),
+            progress: Arc::new(Mutex::new(Progress {
+                phase,
+                ..Progress::default()
+            })),
             stop: Arc::default(),
             worker: thread::spawn(|| {}),
             announced: false,
-        };
+        }
+    }
+
+    #[test]
+    fn detailed_status_includes_partial_output_beyond_list_preview() {
+        let job = test_job("agent-1", "review", Phase::Running);
         assert!(job.status(true).get("output").is_none());
         let partial = format!("{} late finding", "x".repeat(PREVIEW_LIMIT));
         lock(&job.progress).output = partial.clone();
@@ -581,6 +707,179 @@ mod tests {
         );
         let title = task_title(&"ż".repeat(50));
         assert_eq!(title, format!("{}…", "ż".repeat(24)));
+    }
+
+    fn assess(
+        jobs: &mut AgentJobs,
+        config: &Arc<Config>,
+        intent: Intent,
+        candidates: &[(&str, Option<&str>, bool)],
+    ) -> Value {
+        let selected = Selection::new(config, "demo").unwrap();
+        let tasks = candidates
+            .iter()
+            .map(|(task, profile, independent)| Candidate {
+                task: task.to_string(),
+                profile: profile.map(str::to_owned),
+                independent: *independent,
+            })
+            .collect();
+        jobs.execute(
+            &selected,
+            Some(config),
+            Operation::Assess { intent, tasks },
+            WorkMode::Plan,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    fn actions(result: &Value) -> Vec<&str> {
+        result["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["action"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn assessment_respects_intent_and_counts_only_distinct_eligible_parallel_tasks() {
+        let config = config();
+        let mut jobs = AgentJobs::default();
+        let research = ("research", None, true);
+        let same_target = ("research", Some("demo"), true);
+        let dependent = ("synthesize", None, false);
+        let denied = ("remote work", Some("unlisted"), true);
+        let candidates = [research, same_target, dependent, denied];
+        let automatic = assess(&mut jobs, &config, Intent::Auto, &candidates);
+        assert_eq!(actions(&automatic), ["local", "local", "local", "blocked"]);
+        let requested = assess(&mut jobs, &config, Intent::Requested, &candidates);
+        assert_eq!(actions(&requested), ["spawn", "wait", "local", "blocked"]);
+        assert_eq!(requested["decisions"][1]["duplicate_of"], 0);
+        let solo = assess(&mut jobs, &config, Intent::Solo, &candidates);
+        assert_eq!(actions(&solo), ["local"; 4]);
+        let parallel = assess(
+            &mut jobs,
+            &config,
+            Intent::Auto,
+            &[research, ("compare", None, true)],
+        );
+        assert_eq!(actions(&parallel), ["spawn", "spawn"]);
+        assert_eq!(parallel["active"], 0);
+        assert_eq!(parallel["available"], ACTIVE_LIMIT);
+        assert!(jobs.jobs.is_empty());
+        assert_eq!(jobs.next_id, 0);
+        assert!(!jobs.has_pending_notices());
+    }
+
+    #[test]
+    fn assessment_reuses_only_equivalent_running_work_and_does_not_overbook() {
+        let config = config();
+        let mut jobs = AgentJobs::default();
+        let other_mode = test_job("agent-3", "third", Phase::Running);
+        jobs.jobs.extend([
+            test_job("agent-1", "first", Phase::Running),
+            test_job("agent-2", "second", Phase::Cancelling),
+            Job {
+                mode: WorkMode::Build,
+                ..other_mode
+            },
+            test_job("agent-4", "private old task", Phase::Completed),
+        ]);
+        lock(&jobs.jobs[0].progress).output = "private worker output".into();
+        let result = assess(
+            &mut jobs,
+            &config,
+            Intent::Requested,
+            &[
+                ("first", None, true),
+                ("second", None, true),
+                ("third", None, true),
+                ("fourth", None, true),
+                ("fourth", None, true),
+            ],
+        );
+        assert_eq!(actions(&result), ["reuse", "spawn", "wait", "wait", "wait"]);
+        assert_eq!(result["decisions"][0]["id"], "agent-1");
+        assert!(result["decisions"][2].get("id").is_none());
+        assert_eq!(result["decisions"][4]["duplicate_of"], 3);
+        assert_eq!(result["active"], 3);
+        assert_eq!(result["available"], 1);
+        assert!(!result.to_string().contains("private"));
+        assert!(jobs.jobs.iter().all(|job| !job.announced));
+        assert_eq!(jobs.jobs.len(), 4);
+    }
+
+    #[test]
+    fn assessment_and_spawn_require_identical_managed_target_permissions() {
+        let mut config = Config::from_toml("settings.toml".into(), "schema=1\n[profiles.demo]\nprovider='demo'\nmodel='offline'\nsubagents=true\nsubagent_profiles=['review']\n[profiles.review]\nprovider='demo'\nmodel='offline'").unwrap();
+        let path =
+            std::env::temp_dir().join(format!("turnq-assessment-policy-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"schema=1\ntools=['subagent']\n").unwrap();
+        drop(file);
+        config.profiles.get_mut("demo").unwrap().managed_policy = Some(path.clone());
+        let policy = Arc::new(Policy::load(&config.profiles["demo"]).unwrap());
+        std::fs::remove_file(path).unwrap();
+        let config = Arc::new(config);
+        let selected = Selection::new(&config, "demo").unwrap();
+        let op = || Operation::Assess {
+            intent: Intent::Requested,
+            tasks: vec![Candidate {
+                task: "evaluate".into(),
+                profile: Some("review".into()),
+                independent: true,
+            }],
+        };
+        let mut jobs = AgentJobs::default();
+        let stop = AtomicBool::new(false);
+        let plan = jobs
+            .execute(&selected, Some(&config), op(), WorkMode::Plan, None, &stop)
+            .unwrap();
+        assert_eq!(actions(&plan), ["spawn"]);
+        let managed = jobs
+            .execute(
+                &selected,
+                Some(&config),
+                op(),
+                WorkMode::Managed,
+                Some(&policy),
+                &stop,
+            )
+            .unwrap();
+        assert_eq!(actions(&managed), ["blocked"]);
+        let denied = jobs
+            .execute(
+                &selected,
+                Some(&config),
+                Operation::Spawn {
+                    task: "evaluate".into(),
+                    name: None,
+                    profile: Some("review".into()),
+                },
+                WorkMode::Managed,
+                Some(&policy),
+                &stop,
+            )
+            .unwrap_err();
+        assert_eq!(managed["decisions"][0]["reason"], denied);
+        assert!(jobs
+            .execute(
+                &selected,
+                Some(&config),
+                op(),
+                WorkMode::Managed,
+                None,
+                &stop
+            )
+            .is_err());
+        assert!(jobs.jobs.is_empty());
     }
 
     #[test]

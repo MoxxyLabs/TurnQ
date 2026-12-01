@@ -44,7 +44,11 @@ Each chat allows four active workers and retains up to 32 job records. A task ma
 
 ## Model-initiated delegation
 
-With subagents enabled, you can ask the main model to delegate a task, inspect a named worker or incorporate a result in its answer. A profile with `tools = true` exposes the native function `subagent` to its parent model. Profiles with `tools = false` can request the same operations by returning the following two lines as their complete answer.
+With subagents enabled, you can ask for delegated research in ordinary language. For example, “Use subagents to compare one eight-hour migration window with four two-hour windows. Research customer disruption and rollback options separately.” The parent is instructed to spawn workers for concrete assignments, wait for their returned IDs and synthesize the findings it actually receives. If delegation fails, it should identify the missing result. You can follow each job with `/agent list`. You can also ask the model to work alone.
+
+When you leave the choice open, the main model considers whether a worker can complete a useful piece independently and whether the result justifies another generation. The optional `assess` operation checks proposed tasks against current jobs and capacity. With automatic selection, the built-in policy recommends new workers when at least two distinct, independent assignments are eligible to run in parallel. Explicitly requesting delegation can justify a worker for one independent assignment. Assessment runs locally. The parent’s next response can still use provider tokens, and only a separate `spawn` call starts a worker.
+
+A profile with `tools = true` exposes the native function `subagent` to its parent model. Profiles with `tools = false` can request the same operations by returning the following two lines as their complete answer.
 
 ```text
 TURNQ_SUBAGENT
@@ -65,5 +69,13 @@ The plugin uses the stdio extension manifest and protocol 1.0 handshake. It impl
 | --- | --- | --- |
 | `agents/definition` | `{}` | A function definition with `type: "function"`, name `subagent`, a description and parameter schema. |
 | `agents/plan` | `{"source":"slash","text":"list"}` or `{"source":"model","arguments":{"op":"list"}}` | A normalized operation such as `{"op":"list"}`. |
+
+The bundled planner also accepts the following model request. `independent` says whether the candidate can produce its answer without waiting for another task. An optional `profile` selects an allowed worker target.
+
+```json
+{"op":"assess","intent":"auto","tasks":[{"task":"Compare customer disruption for one eight-hour migration window and four two-hour windows.","independent":true}]}
+```
+
+Use `requested` for an explicit delegation request, `solo` for an explicit request to work alone, and `auto` when the parent decides. One assessment accepts up to eight candidates with a combined task-text limit of 16 KiB. Results include `active`, `limit`, `available` and an indexed `decisions` list. A recommendation can be `spawn`, `reuse`, `local`, `blocked` or `wait`. For `reuse`, use the returned worker ID to collect the existing assignment’s result. Assessment is optional for replacement planners. Existing replacements can continue advertising their supported operations.
 
 A spawn plan requires `op: "spawn"` and a string `task`, with optional `name` and `profile`. A status, wait or cancellation plan requires the respective operation and a worker `id`. [Plugin manifests and JSON-RPC framing](protocol.md)
