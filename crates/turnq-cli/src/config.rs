@@ -30,8 +30,9 @@ pub struct Config {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "StoredStatusline")]
 pub struct StatuslineConfig {
+    pub enabled: bool,
     pub provider: bool,
     pub model: bool,
     pub adapter: bool,
@@ -42,12 +43,53 @@ pub struct StatuslineConfig {
 impl Default for StatuslineConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             provider: false,
             model: true,
             adapter: true,
             context: false,
             duration: false,
         }
+    }
+}
+
+impl StatuslineConfig {
+    pub(crate) fn has_fields(&self) -> bool {
+        self.provider || self.model || self.adapter || self.context || self.duration
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredStatusline {
+    enabled: Option<bool>,
+    provider: Option<bool>,
+    model: Option<bool>,
+    adapter: Option<bool>,
+    context: Option<bool>,
+    duration: Option<bool>,
+}
+
+impl From<StoredStatusline> for StatuslineConfig {
+    fn from(saved: StoredStatusline) -> Self {
+        let mut settings = Self::default();
+        let has_saved_fields = [
+            saved.provider,
+            saved.model,
+            saved.adapter,
+            saved.context,
+            saved.duration,
+        ]
+        .iter()
+        .any(Option::is_some);
+        settings.provider = saved.provider.unwrap_or(settings.provider);
+        settings.model = saved.model.unwrap_or(settings.model);
+        settings.adapter = saved.adapter.unwrap_or(settings.adapter);
+        settings.context = saved.context.unwrap_or(settings.context);
+        settings.duration = saved.duration.unwrap_or(settings.duration);
+        // Alpha.3 saved fields without a mode. Keep their visible statusline.
+        settings.enabled = saved.enabled.unwrap_or(has_saved_fields) && settings.has_fields();
+        settings
     }
 }
 
@@ -354,8 +396,11 @@ impl Config {
         &self.path
     }
 
-    pub fn set_statusline(&self, statusline: StatuslineConfig) -> Result<(), String> {
-        crate::setup::set_statusline(&self.path, statusline)
+    pub fn update_statusline(
+        &self,
+        update: impl FnOnce(StatuslineConfig) -> Result<(StatuslineConfig, String), String>,
+    ) -> Result<(StatuslineConfig, String), String> {
+        crate::setup::update_statusline(&self.path, update)
     }
 
     pub fn initial_profile(&self, explicit: Option<&str>) -> Result<&str, String> {

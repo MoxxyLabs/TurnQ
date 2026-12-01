@@ -1,4 +1,4 @@
-use super::{clip, composer, selection_offset, wrap, Frame, Tone};
+use super::{clip, composer, draw_mark, selection_offset, wrap, Frame, Tone};
 use crate::terminal::{
     active, color_enabled, control, terminal_size, Editor, Glyphs, RawTerminal,
     OPENING_MARK_COMPACT,
@@ -147,9 +147,7 @@ impl SetupView {
         let glyphs = Glyphs::current();
         let footer = frame.rows.saturating_sub(1);
         let heading = if frame.rows >= 16 {
-            for (row, line) in OPENING_MARK_COMPACT.iter().enumerate() {
-                frame.write(0, row, line, Tone::Accent, true, &glyphs)?;
-            }
+            draw_mark(&mut frame, 0, OPENING_MARK_COMPACT, &glyphs)?;
             frame.write(14, 1, "TurnQ", Tone::Body, true, &glyphs)?;
             frame.write(14, 2, self.action, Tone::Soft, false, &glyphs)?;
             6

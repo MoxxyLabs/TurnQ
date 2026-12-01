@@ -33,22 +33,17 @@ const MAX_MESSAGES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 
 pub(crate) const OPENING_MARK: &[&str] = &[
-    "    o o o o o o o o",
-    "  o                 o",
-    "o     >   O           o",
-    "o                     o",
-    "o               * *   o",
-    "  o o o o o o o o o o",
-    "        o     o",
-    "    o o o o o o o",
+    "    o o o o o",
+    "  o           o",
+    "o               o",
+    "o               o",
+    "o               o",
+    "o",
+    "  o",
+    "    o o o o o     #",
 ];
-pub(crate) const OPENING_MARK_COMPACT: &[&str] = &[
-    "  o o o o o",
-    "o   > O     o",
-    "o       *   o",
-    "  o o o o o",
-    "    o o o",
-];
+pub(crate) const OPENING_MARK_COMPACT: &[&str] =
+    &["  o o o", "o       o", "o       o", "o", "  o o o   #"];
 
 pub(crate) fn enabled() -> bool {
     io::stdin().is_terminal()

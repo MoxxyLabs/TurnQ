@@ -23,7 +23,7 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | --- | --- |
 | `/help` | Show session commands. |
 | `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
-| `/statusline [FIELD [on\|off\|toggle]]` | Choose which fields appear below the composer. `FIELD` is `model`, `provider`, `adapter`, `context`, or `duration`. |
+| `/statusline [on\|off\|FIELD [on\|off\|toggle]]` | Choose the footer mode or configure a field. Fields are `model`, `provider`, `adapter`, `context`, and `duration`. |
 | `/model [MODEL]` | Choose a model from profiles at the current destination. |
 | `/provider [PROFILE [new]]` | Open the grouped provider picker or switch to a named profile. Add `new` to start with empty history. |
 | `/provider add local` or `/provider add cloud` | Open setup for the selected group and return to the conversation. |
@@ -43,11 +43,15 @@ Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linea
 
 ### Context and turn time
 
-The header shows the model, provider and estimated context use as a percentage of the profile's `context_tokens`. The `~` marks a UTF-8 byte-based estimate, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. Before a request, TurnQ reserves `max_output_tokens` for generation and can drop the oldest complete turns to fit the input budget. Configure both settings for the model and backend you use.
+The header shows the model, provider, and context meter, for example `qwen3 · llama.cpp | |||||||||| 20%`. Each of the ten bars represents one tenth of the profile's `context_tokens`. Orange shows estimated use, rounded to the nearest bar. The remaining bars are muted. The percentage uses a UTF-8 byte-based count, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. In monochrome terminals, read the percentage for the fill level. `/status` gives the estimated token count and the configured capacity.
+
+Before a request, TurnQ reserves `max_output_tokens` for generation and can drop the oldest complete turns to fit the input budget. Configure both settings for the model and backend you use.
 
 A completed response shows the elapsed wall time at the right edge of its assistant heading. The time covers the turn, including any tool calls and subsequent model requests. Cancelled or failed responses have no completion time.
 
-The footer shows the model and adapter by default. Provider, context and last completed turn duration are off by default. Toggle fields in `/statusline`, or use a direct command such as `/statusline duration on`. A field name alone toggles the field. TurnQ saves the choices in the top-level `[statusline]` table of the active configuration file. The header, composer shortcuts and per-response completion time stay visible independently of these settings.
+The single footer row starts with composer keybindings. Open `/statusline` to select keybindings or the statusline and edit its fields. `/statusline on` displays the selected fields, which initially include the model and adapter. `/statusline off` restores keybindings and keeps your field choices. Enabling a field, for example with `/statusline duration on`, also displays the statusline. A field name alone toggles that field. Removing the last selected field restores keybindings.
+
+TurnQ saves the footer mode and fields in the top-level `[statusline]` table of the active configuration file. An older table with saved fields retains its statusline when at least one field is selected. Set `enabled = false` to start with keybindings. The header and per-response completion time remain visible in either mode.
 
 ### Provider reasoning
 

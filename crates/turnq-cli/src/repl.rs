@@ -17,7 +17,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Show the current connection and context"),
     (
         "/statusline",
-        "Choose which fields appear below the composer",
+        "Choose the footer mode and statusline fields",
     ),
     (
         "/reasoning",
@@ -216,7 +216,7 @@ fn handle_command<'a>(
                 .map(|(command, description)| format!("{command}  {description}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nCtrl+R opens provider reasoning. Ctrl+F focuses a plugin panel.\nPage Up and Page Down scroll."))?;
+            console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nCtrl+R opens provider reasoning. Ctrl+F focuses a plugin panel.\nPage Up and Page Down scroll.\nThe context meter estimates use against the profile's token budget."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
         ("statusline", args) => set_statusline(config, console, args)?,
@@ -457,32 +457,63 @@ const STATUS_FIELDS: &[(&str, &str, fn(&mut StatuslineConfig) -> &mut bool)] = &
     ("duration", "Duration", |settings| &mut settings.duration),
 ];
 
+enum FooterChange {
+    Mode(bool),
+    Field(usize, Option<bool>),
+}
+
 fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::Result<()> {
     let mut settings = console.statusline();
-    let (index, enabled) = match args {
+    let change = match args {
         [] => {
-            let choices: Vec<_> = STATUS_FIELDS
-                .iter()
-                .map(|(_, label, access)| {
-                    let active = *access(&mut settings);
-                    Choice::new(
-                        format!("{label}  [{}]", if active { "On" } else { "Off" }),
-                        if active {
-                            "Enter to hide"
-                        } else {
-                            "Enter to show"
-                        },
-                    )
-                })
-                .collect();
-            let Some(index) = console.select("Statusline fields", &choices, 0)? else {
+            let mut choices = vec![
+                Choice::new(
+                    if settings.enabled {
+                        "Keybindings"
+                    } else {
+                        "Keybindings [Active]"
+                    },
+                    "Show composer shortcuts",
+                )
+                .grouped("Footer mode"),
+                Choice::new(
+                    if settings.enabled {
+                        "Statusline [Active]"
+                    } else {
+                        "Statusline"
+                    },
+                    "Show selected fields",
+                )
+                .grouped("Footer mode"),
+            ];
+            choices.extend(STATUS_FIELDS.iter().map(|(_, label, access)| {
+                let active = *access(&mut settings);
+                Choice::new(
+                    format!("{label}  [{}]", if active { "On" } else { "Off" }),
+                    if active {
+                        "Hide this field"
+                    } else {
+                        "Show this field"
+                    },
+                )
+                .grouped("Statusline fields")
+            }));
+            let Some(index) =
+                console.select("Footer display", &choices, usize::from(settings.enabled))?
+            else {
                 return Ok(());
             };
-            (index, None)
+            match index {
+                0 => FooterChange::Mode(false),
+                1 => FooterChange::Mode(true),
+                index => FooterChange::Field(index - 2, None),
+            }
         }
+        ["on"] => FooterChange::Mode(true),
+        ["off"] => FooterChange::Mode(false),
         [name] | [name, _] => {
             let Some(index) = STATUS_FIELDS.iter().position(|(field, _, _)| field == name) else {
-                return console.notice("Choose model, provider, adapter, context, or duration.");
+                return console.notice("Use /statusline on or off, or choose model, provider, adapter, context, or duration.");
             };
             let enabled = match args.get(1) {
                 None | Some(&"toggle") => None,
@@ -490,21 +521,47 @@ fn set_statusline(config: &Config, console: &mut Console, args: &[&str]) -> io::
                 Some(&"off") => Some(false),
                 _ => return console.notice("Use /statusline FIELD on, off, or toggle."),
             };
-            (index, enabled)
+            FooterChange::Field(index, enabled)
         }
-        _ => return console.notice("Use /statusline or /statusline FIELD [on|off|toggle]."),
+        _ => return console.notice("Use /statusline on, off, or FIELD [on|off|toggle]."),
     };
-    let (_, label, access) = STATUS_FIELDS[index];
-    let active = access(&mut settings);
-    *active = enabled.unwrap_or(!*active);
-    let active = *active;
-    match config.set_statusline(settings) {
-        Ok(()) => {
+    let updated = config.update_statusline(|mut settings| {
+        let notice = match change {
+            FooterChange::Mode(true) if !settings.has_fields() => {
+                return Err("Enable a statusline field first. Showing keybindings.".into());
+            }
+            FooterChange::Mode(enabled) => {
+                settings.enabled = enabled;
+                format!(
+                    "Footer: {}.",
+                    if enabled { "statusline" } else { "keybindings" }
+                )
+            }
+            FooterChange::Field(index, enabled) => {
+                let (_, label, access) = STATUS_FIELDS[index];
+                let field = access(&mut settings);
+                *field = enabled.unwrap_or(!*field);
+                let active = *field;
+                let mut notice =
+                    format!("Statusline {label}: {}.", if active { "on" } else { "off" });
+                if active {
+                    if !settings.enabled {
+                        notice.push_str(" Footer: statusline.");
+                    }
+                    settings.enabled = true;
+                } else if !settings.has_fields() {
+                    settings.enabled = false;
+                    notice.push_str(" No statusline fields remain. Showing keybindings.");
+                }
+                notice
+            }
+        };
+        Ok((settings, notice))
+    });
+    match updated {
+        Ok((settings, notice)) => {
             console.set_statusline(settings);
-            console.notice(&format!(
-                "Statusline {label}: {}.",
-                if active { "on" } else { "off" }
-            ))
+            console.notice(&notice)
         }
         Err(error) => console.notice(&error),
     }
@@ -977,6 +1034,11 @@ impl Console {
                 "Open provider setup",
             ));
         }
+        choices.push(Choice::new(
+            "/statusline on",
+            "Show the configured statusline",
+        ));
+        choices.push(Choice::new("/statusline off", "Show composer keybindings"));
         for (name, _, _) in STATUS_FIELDS {
             choices.push(Choice::new(
                 format!("/statusline {name}"),

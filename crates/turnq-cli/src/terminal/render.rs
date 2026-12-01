@@ -25,6 +25,7 @@ const SOFT: Color = rgb(190, 174, 158);
 const MUTED: Color = rgb(154, 138, 121);
 const TANGERINE: Color = rgb(255, 133, 71);
 const RULE: Color = rgb(73, 58, 48);
+const CONTEXT_CELLS: &str = "||||||||||";
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -124,6 +125,35 @@ impl Frame {
         stdout.write_all(&self.out)?;
         stdout.flush()
     }
+
+    fn write_metadata(&mut self, row: usize, header: &Header, glyphs: &Glyphs) -> io::Result<()> {
+        let detail = HeaderDetail::new(header, self.width, glyphs);
+        queue!(
+            self.out,
+            MoveTo(self.left as u16, row as u16),
+            SetAttribute(Attribute::Reset)
+        )?;
+        if self.color {
+            queue!(self.out, SetBackgroundColor(INK), SetForegroundColor(SOFT))?;
+        }
+        queue!(self.out, Print(detail.names))?;
+        if detail.show_meter {
+            if self.color {
+                let (used, remaining) = CONTEXT_CELLS.split_at(detail.filled);
+                if !used.is_empty() {
+                    queue!(self.out, SetForegroundColor(TANGERINE), Print(used))?;
+                }
+                if !remaining.is_empty() {
+                    queue!(self.out, SetForegroundColor(MUTED), Print(remaining))?;
+                }
+                queue!(self.out, SetForegroundColor(SOFT))?;
+            } else {
+                queue!(self.out, Print(CONTEXT_CELLS))?;
+            }
+            queue!(self.out, Print(' '))?;
+        }
+        queue!(self.out, Print(detail.percent))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,15 +163,13 @@ struct Layout {
     overlay: usize,
     input: usize,
     footer: usize,
-    status: Option<usize>,
 }
 
 impl Layout {
-    fn new(rows: usize, draft: usize, overlay: usize, has_status: bool) -> Self {
+    fn new(rows: usize, draft: usize, overlay: usize) -> Self {
         let separator = if rows >= 12 { 3 } else { 1 };
         let body = separator + usize::from(rows >= 12) + 1;
-        let status = (has_status && rows >= 10).then_some(rows.saturating_sub(1));
-        let footer = rows.saturating_sub(1 + usize::from(status.is_some()));
+        let footer = rows.saturating_sub(1);
         let input = footer.saturating_sub(draft.max(1));
         let overlay = input.saturating_sub(1 + overlay);
         Self {
@@ -150,7 +178,6 @@ impl Layout {
             overlay,
             input,
             footer,
-            status,
         }
     }
 }
@@ -178,10 +205,10 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         chat.current_overlay()
     };
     let picker_rows = palette.as_ref().map_or_else(Vec::new, picker_rows);
-    let statusline = statusline(chat);
-    let preliminary = Layout::new(rows, visible_draft, 0, !statusline.is_empty());
+    let preliminary = Layout::new(rows, visible_draft, 0);
     let overlay_room = preliminary.input.saturating_sub(preliminary.separator + 2);
-    let note_limit = overlay_room.saturating_sub(2).min(4);
+    let picker_controls = usize::from(overlay_room >= 3);
+    let note_limit = overlay_room.saturating_sub(2 + picker_controls).min(4);
     let note_lines = palette
         .as_ref()
         .and_then(|view| view.note)
@@ -192,13 +219,17 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     } else {
         (rows / 3)
             .clamp(1, 7)
-            .min(overlay_room.saturating_sub(1 + note_count))
+            .min(overlay_room.saturating_sub(1 + note_count + picker_controls))
     };
     let choices_shown = palette
         .as_ref()
         .map_or(0, |_| picker_rows.len().max(1).min(max_choices));
-    let overlay_height = choices_shown + note_count + usize::from(choices_shown > 0);
-    let layout = Layout::new(rows, visible_draft, overlay_height, !statusline.is_empty());
+    let overlay_height = if choices_shown == 0 {
+        0
+    } else {
+        choices_shown + note_count + 1 + picker_controls
+    };
+    let layout = Layout::new(rows, visible_draft, overlay_height);
 
     let title = "TurnQ";
     let header_row = usize::from(rows >= 12);
@@ -234,9 +265,8 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         )?;
     }
     if rows >= 7 {
-        let detail = header_detail(&chat.header, frame.width, glyphs);
         let row = if rows >= 12 { 2 } else { 1 };
-        frame.write(0, row, &detail, Tone::Soft, false, glyphs)?;
+        frame.write_metadata(row, &chat.header, glyphs)?;
     }
     let rule = glyphs.line.repeat(frame.width);
     if rows >= 12 && layout.separator < layout.input.saturating_sub(1) {
@@ -316,10 +346,49 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
                 }
             }
         }
+        if picker_controls != 0 {
+            let controls = if chat.overlay.is_some() {
+                if frame.width >= 43 {
+                    "↑/↓ choose   Enter select   Esc close"
+                } else {
+                    "Enter select · Esc close"
+                }
+            } else if frame.width >= 55 {
+                "↑/↓ choose   Enter run   Tab complete   Esc close"
+            } else if frame.width >= 31 {
+                "Enter run · Tab complete · Esc"
+            } else {
+                "Enter · Tab · Esc"
+            };
+            frame.write(
+                1,
+                option_row + choices_shown,
+                controls,
+                Tone::Muted,
+                false,
+                glyphs,
+            )?;
+        }
     }
 
+    let show_statusline = chat.statusline.enabled && chat.statusline.has_fields();
     if layout.input > 0 {
         frame.write(0, layout.input - 1, &rule, Tone::Rule, false, glyphs)?;
+        if show_statusline && chat.phase != Phase::Ready {
+            let cancel = if frame.width >= 16 {
+                " Ctrl+C cancel "
+            } else {
+                "^C cancel"
+            };
+            frame.write(
+                frame.width.saturating_sub(width(cancel)),
+                layout.input - 1,
+                cancel,
+                Tone::Muted,
+                false,
+                glyphs,
+            )?;
+        }
     }
     if composer_x > 0 {
         frame.write(0, layout.input, glyphs.chevron, Tone::Accent, true, glyphs)?;
@@ -350,30 +419,24 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             )?;
         }
     }
-    let hint = if chat.panel_focused() {
-        "↑/↓ scroll   PgUp/PgDn   Esc back"
-    } else if chat.overlay.is_some() {
-        if frame.width >= 43 {
-            "↑/↓ choose   Enter select   Esc close"
-        } else {
-            "Enter choose · Esc close"
-        }
-    } else if chat.phase != Phase::Ready {
-        "Ctrl+C cancel   PgUp/PgDn scroll"
-    } else if choices_shown > 0 {
-        "↑/↓ choose   Enter run   Tab complete   Esc close"
-    } else if chat.rail.is_some() {
-        "Enter send   / commands   Ctrl+F panel"
-    } else if chat.scroll > 0 {
-        "PgUp/PgDn scroll   End latest"
-    } else if frame.width >= 65 {
-        "Enter send   Alt+Enter newline   / commands   PgUp/PgDn scroll"
+    if show_statusline {
+        frame.write(
+            0,
+            layout.footer,
+            &statusline(chat),
+            Tone::Soft,
+            false,
+            glyphs,
+        )?;
     } else {
-        "Enter send   / commands   Ctrl+P palette"
-    };
-    frame.write(0, layout.footer, hint, Tone::Muted, false, glyphs)?;
-    if let Some(row) = layout.status {
-        frame.write(0, row, &statusline, Tone::Soft, false, glyphs)?;
+        frame.write(
+            0,
+            layout.footer,
+            keybindings(chat, frame.width),
+            Tone::Muted,
+            false,
+            glyphs,
+        )?;
     }
     let caret = if chat.overlay.is_some() || chat.panel_focused() {
         None
@@ -384,6 +447,30 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         ))
     };
     frame.flush(caret)
+}
+
+fn keybindings(chat: &Chat, width: usize) -> &'static str {
+    if chat.phase != Phase::Ready {
+        if width < 16 {
+            "^C cancel"
+        } else {
+            "Ctrl+C cancel   PgUp/PgDn scroll"
+        }
+    } else if width < 10 {
+        "Enter"
+    } else if chat.rail.is_some() && !chat.panel_focused() {
+        "Enter send   / commands   Ctrl+F panel"
+    } else if chat.scroll > 0 && !chat.panel_focused() {
+        "PgUp/PgDn scroll   End latest"
+    } else if width >= 65 {
+        "Enter send   Alt+Enter newline   / commands   PgUp/PgDn scroll"
+    } else if width >= 38 {
+        "Enter send  / commands  Ctrl+P palette"
+    } else if width >= 22 {
+        "Enter send  / commands"
+    } else {
+        "Enter send"
+    }
 }
 
 fn frame_width(cols: usize) -> usize {
@@ -428,8 +515,8 @@ pub(super) fn panel_space(chat: &Chat, modal: bool) -> (usize, usize) {
         frame_width.saturating_sub(composer_x + 1),
     );
     let visible_draft = draft.len().min(if rows >= 14 { 3 } else { 1 });
-    let layout = Layout::new(rows, visible_draft, 0, !statusline(chat).is_empty());
-    let height = layout.overlay.saturating_sub(layout.body + 3).max(1);
+    let layout = Layout::new(rows, visible_draft, 0);
+    let height = layout.overlay.saturating_sub(layout.body + 4).max(1);
     (width, height)
 }
 
@@ -569,8 +656,9 @@ fn draw_panel(
         true,
         glyphs,
     )?;
+    let has_controls = focused && end > start + 2;
     let body_start = start + 3;
-    let height = end.saturating_sub(body_start);
+    let height = end.saturating_sub(body_start + usize::from(has_controls));
     let lines = panel.lines(width);
     let first = panel.scroll.min(lines.len().saturating_sub(height));
     for (index, (text, heading)) in lines.iter().skip(first).take(height).enumerate() {
@@ -583,50 +671,71 @@ fn draw_panel(
             glyphs,
         )?;
     }
+    if has_controls {
+        let controls = if width >= 34 {
+            "↑/↓ scroll   PgUp/PgDn   Esc back"
+        } else if width >= 20 {
+            "↑/↓ scroll  Esc back"
+        } else {
+            "Esc back"
+        };
+        frame.write(
+            x,
+            end - 1,
+            &clip(controls, width, glyphs),
+            Tone::Muted,
+            false,
+            glyphs,
+        )?;
+    }
     Ok(())
 }
 
-fn header_detail(header: &Header, limit: usize, glyphs: &Glyphs) -> String {
-    let full = format!(
-        "Model {}  |  Provider {}  |  {}",
-        header.model,
-        header.provider,
-        context_label(&header.context, 10, true)
-    );
-    if width(&full) <= limit {
-        return full;
-    }
-    let context = context_label(&header.context, if limit >= 32 { 4 } else { 0 }, false);
-    let available = limit.saturating_sub(width(&context) + 6);
-    if available < 5 {
-        return context;
-    }
-    let provider = if header.provider == "openai-compatible" {
-        "OpenAI API"
-    } else {
-        &header.provider
-    };
-    let provider = clip(provider, available / 2, glyphs);
-    let model = clip(
-        &header.model,
-        available.saturating_sub(width(&provider)),
-        glyphs,
-    );
-    format!("{model} | {provider} | {context}")
+struct HeaderDetail {
+    names: String,
+    percent: String,
+    filled: usize,
+    show_meter: bool,
 }
 
-fn context_label(context: &ContextUsage, bars: usize, full: bool) -> String {
+impl HeaderDetail {
+    fn new(header: &Header, limit: usize, glyphs: &Glyphs) -> Self {
+        let percent = format!("{}%", rounded_context(&header.context, 100));
+        let meter_width = CONTEXT_CELLS.len() + 1 + width(&percent);
+        let name_cells = limit.saturating_sub(meter_width + width(" ·  | "));
+        let names = match name_cells {
+            0 | 1 => String::new(),
+            _ => {
+                let model_width = width(&header.model);
+                let provider_limit = if model_width <= name_cells / 2 {
+                    name_cells - model_width
+                } else {
+                    name_cells / 2
+                };
+                let provider = clip(&header.provider, provider_limit, glyphs);
+                let model = clip(&header.model, name_cells - width(&provider), glyphs);
+                format!("{model} · {provider} | ")
+            }
+        };
+        Self {
+            names,
+            percent: clip(&percent, limit, glyphs),
+            filled: rounded_context(&header.context, CONTEXT_CELLS.len()),
+            show_meter: meter_width <= limit,
+        }
+    }
+}
+
+fn rounded_context(context: &ContextUsage, steps: usize) -> usize {
     let capacity = context.limit.max(1) as u128;
     let used = context.used.min(context.limit) as u128;
-    let percent = (used * 100 + capacity / 2) / capacity;
+    ((used * steps as u128 + capacity / 2) / capacity) as usize
+}
+
+fn context_label(context: &ContextUsage) -> String {
+    let percent = rounded_context(context, 100);
     let estimate = if context.is_estimate { "~" } else { "" };
-    let label = if full { "Context" } else { "Ctx" };
-    if bars == 0 {
-        return format!("{label} {estimate}{percent}%");
-    }
-    let filled = ((used * bars as u128 + capacity / 2) / capacity) as usize;
-    let meter = format!("{}{}", "I".repeat(filled), ".".repeat(bars - filled));
-    format!("{label} [{meter}] {estimate}{percent}%")
+    format!("Context {estimate}{percent}%")
 }
 
 fn statusline(chat: &Chat) -> String {
@@ -642,10 +751,13 @@ fn statusline(chat: &Chat) -> String {
         fields.push(format!("LoRA {}", chat.header.adapter));
     }
     if preferences.context {
-        fields.push(context_label(&chat.header.context, 0, true));
+        fields.push(context_label(&chat.header.context));
     }
-    if let Some(duration) = chat.last_duration.filter(|_| preferences.duration) {
-        fields.push(format!("Last completed {}", format_duration(duration)));
+    if preferences.duration {
+        fields.push(chat.last_duration.map_or_else(
+            || "No completed turn".to_owned(),
+            |duration| format!("Last completed {}", format_duration(duration)),
+        ));
     }
     fields.join("  ·  ")
 }
@@ -684,26 +796,7 @@ fn welcome(
     };
     let art_width = art.iter().map(|row| width(row)).max().unwrap_or(0);
     let top = start + height.saturating_sub(art.len().max(3)) / 3;
-    for (offset, line) in art.iter().enumerate() {
-        for (x, cell) in line.char_indices() {
-            if cell == ' ' {
-                continue;
-            }
-            let tone = if matches!(cell, 'O' | '>' | '*') {
-                Tone::Accent
-            } else {
-                Tone::Soft
-            };
-            frame.write(
-                x,
-                top + offset,
-                cell.encode_utf8(&mut [0; 4]),
-                tone,
-                true,
-                glyphs,
-            )?;
-        }
-    }
+    draw_mark(frame, top, art, glyphs)?;
     let x = if art.is_empty() { 0 } else { art_width + 3 };
     let y = top + art.len().saturating_sub(3) / 2;
     frame.write(x, y, "Start a conversation", Tone::Body, true, glyphs)?;
@@ -729,6 +822,27 @@ fn welcome(
             if y + 2 < start + height {
                 frame.write(x, y + 2, "/provider to switch", Tone::Muted, false, glyphs)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn draw_mark(frame: &mut Frame, top: usize, artwork: &[&str], glyphs: &Glyphs) -> io::Result<()> {
+    for (offset, line) in artwork.iter().enumerate() {
+        for (x, cell) in line.char_indices().filter(|(_, cell)| *cell != ' ') {
+            let tone = if cell == '#' {
+                Tone::Accent
+            } else {
+                Tone::Body
+            };
+            frame.write(
+                x,
+                top + offset,
+                cell.encode_utf8(&mut [0; 4]),
+                tone,
+                true,
+                glyphs,
+            )?;
         }
     }
     Ok(())
@@ -866,34 +980,105 @@ mod tests {
 
     #[test]
     fn compact_layout_reserves_composer_and_scrolls_choices() {
-        let layout = Layout::new(8, 1, 3, false);
+        let layout = Layout::new(8, 1, 3);
         assert!(layout.overlay < layout.input && layout.input < layout.footer);
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
     }
 
+    fn test_header(model: &str, provider: &str, used: usize, limit: usize) -> Header {
+        Header {
+            identity: "Local".into(),
+            model: model.into(),
+            provider: provider.into(),
+            adapter: "off".into(),
+            context: ContextUsage {
+                used,
+                limit,
+                is_estimate: true,
+            },
+        }
+    }
+
+    fn visible_detail(detail: &HeaderDetail) -> String {
+        let meter = if detail.show_meter {
+            format!("{CONTEXT_CELLS} ")
+        } else {
+            String::new()
+        };
+        format!("{}{meter}{}", detail.names, detail.percent)
+    }
+
     #[test]
-    fn context_uses_actual_capacity_and_marks_estimates() {
-        let empty = ContextUsage {
-            used: 0,
-            limit: 4096,
-            is_estimate: true,
-        };
-        assert_eq!(context_label(&empty, 10, true), "Context [..........] ~0%");
-        let reported = ContextUsage {
-            used: 200,
-            limit: 1000,
-            is_estimate: false,
-        };
-        assert_eq!(
-            context_label(&reported, 10, true),
-            "Context [II........] 20%"
+    fn compact_metadata_uses_real_names_and_exactly_ten_segments() {
+        for (used, percent, cells) in [
+            (0, "0%", 0),
+            (200, "20%", 2),
+            (700, "70%", 7),
+            (1000, "100%", 10),
+            (2000, "100%", 10),
+        ] {
+            let header = test_header("qwen3", "llama.cpp", used, 1000);
+            let detail = HeaderDetail::new(&header, 80, &Glyphs::UNICODE);
+            assert_eq!(detail.filled, cells);
+            assert_eq!(
+                visible_detail(&detail),
+                format!("qwen3 · llama.cpp | |||||||||| {percent}")
+            );
+            assert_eq!(
+                context_label(&header.context),
+                format!("Context ~{percent}")
+            );
+        }
+    }
+
+    #[test]
+    fn context_rounds_the_percent_and_segments_independently() {
+        for (used, limit, percent, filled) in [
+            (49, 1000, "5%", 0),
+            (50, 1000, "5%", 1),
+            (949, 1000, "95%", 9),
+            (950, 1000, "95%", 10),
+            (1, 0, "0%", 0),
+            (usize::MAX, usize::MAX, "100%", 10),
+        ] {
+            let detail =
+                HeaderDetail::new(&test_header("m", "p", used, limit), 80, &Glyphs::UNICODE);
+            assert_eq!(detail.percent, percent);
+            assert_eq!(detail.filled, filled);
+        }
+    }
+
+    #[test]
+    fn metadata_elides_both_names_by_terminal_cells_at_narrow_width() {
+        let header = test_header(
+            "推理模型 👩‍💻 Extended model name",
+            "供應商 · OpenAI-compatible",
+            700,
+            1000,
         );
-        let overflow = ContextUsage {
-            used: 2000,
-            limit: 1000,
-            is_estimate: true,
-        };
-        assert_eq!(context_label(&overflow, 0, false), "Ctx ~100%");
+        let cells = frame_width(40);
+        let detail = HeaderDetail::new(&header, cells, &Glyphs::UNICODE);
+        let visible = visible_detail(&detail);
+        assert!(visible.starts_with("推理模"), "{visible}");
+        assert!(visible.contains(" · 供應商"), "{visible}");
+        assert!(visible.ends_with(" | |||||||||| 70%"), "{visible}");
+        assert!(width(&visible) <= cells, "{visible}");
+
+        let header = test_header("short", "openai-compatible", 1000, 1000);
+        let detail = HeaderDetail::new(&header, frame_width(40), &Glyphs::ASCII);
+        assert_eq!(detail.names, "short · openai-co... | ");
+        assert!(visible_detail(&detail).ends_with("|||||||||| 100%"));
+    }
+
+    #[test]
+    fn tiny_metadata_preserves_the_percentage_and_full_meter_when_it_fits() {
+        let header = test_header("model", "provider", 7, 10);
+        let meter = HeaderDetail::new(&header, 17, &Glyphs::UNICODE);
+        assert_eq!(visible_detail(&meter), "|||||||||| 70%");
+        let percentage = HeaderDetail::new(&header, 10, &Glyphs::UNICODE);
+        assert_eq!(visible_detail(&percentage), "70%");
+        let short = HeaderDetail::new(&test_header("m", "p", 2, 10), 25, &Glyphs::UNICODE);
+        assert_eq!(visible_detail(&short), "m · p | |||||||||| 20%");
     }
 }

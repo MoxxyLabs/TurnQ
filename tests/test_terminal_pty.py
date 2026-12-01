@@ -20,14 +20,16 @@ if sys.platform == "linux":
 
 ROOT = Path(__file__).resolve().parents[1]
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+POSITION = re.compile(rb"\x1b\[(\d+);(\d+)H")
 TIMEOUT = 8
 
 
 class Terminal:
-    def __init__(self, binary, root, *, cols=104, rows=30):
+    def __init__(self, binary, root, *, cols=104, rows=30, color=False):
         self.binary = str(binary)
         self.root = root
         self.size = (rows, cols)
+        self.color = color
 
     def __enter__(self):
         self.master, self.slave = pty.openpty()
@@ -43,6 +45,8 @@ class Terminal:
                 LC_ALL="C.UTF-8",
                 NO_COLOR="1",
             )
+            if self.color:
+                env.pop("NO_COLOR")
             self.process = subprocess.Popen(
                 [self.binary],
                 stdin=self.slave,
@@ -89,15 +93,118 @@ class Terminal:
                     break
                 offset = position + len(marker)
             else:
-                return
+                return bytes(received)
         tail = CSI.sub(b"", received).decode("utf-8", errors="replace")[-1600:]
         raise AssertionError(
             f"Expected {markers!r}, exit code {self.process.poll()}, output tail {tail!r}"
         )
 
+    def expect_footer(self, expected, hidden):
+        """Check the two bottom rows of a complete composer frame."""
+        deadline = time.monotonic() + TIMEOUT
+        received = bytearray()
+        last_row = self.size[0]
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([self.master], [], [], remaining)[0]:
+                break
+            data = os.read(self.master, 65536)
+            if not data:
+                break
+            received.extend(data)
+            for frame in received.split(b"\x1b[2J")[1:]:
+                frame, shown, _ = frame.partition(b"\x1b[?25h")
+                if not shown:
+                    continue
+                positions = list(POSITION.finditer(frame))
+                bottom = {last_row - 1: [], last_row: []}
+                for index, position in enumerate(positions):
+                    line = int(position[1])
+                    if line in bottom:
+                        stop = positions[index + 1].start() if index + 1 < len(positions) else len(frame)
+                        bottom[line].append(CSI.sub(b"", frame[position.end():stop]))
+                footer = b"".join(bottom[last_row]).decode("utf-8", errors="replace")
+                if expected in footer:
+                    adjacent = b"".join(bottom[last_row - 1]).decode("utf-8", errors="replace")
+                    if hidden in footer or hidden in adjacent:
+                        raise AssertionError(f"Both footer modes are visible: {adjacent!r}, {footer!r}")
+                    return
+        tail = CSI.sub(b"", received).decode("utf-8", errors="replace")[-1600:]
+        raise AssertionError(f"Expected footer {expected!r}, output tail {tail!r}")
+
 
 @unittest.skipUnless(sys.platform == "linux", "Linux PTY regression")
 class TerminalTests(unittest.TestCase):
+    def test_footer_switches_modes_on_one_row_at_wide_and_narrow_widths(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = shutil.which(requested)
+        self.assertIsNotNone(binary, "Build TurnQ or set TURNQ_BIN to an installed executable.")
+        with tempfile.TemporaryDirectory(prefix="turnq-footer-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n',
+                encoding="utf-8",
+            )
+            with Terminal(Path(binary).resolve(), root, cols=104, rows=28) as terminal:
+                terminal.expect_footer("Enter send", "Model offline-demo")
+                terminal.send(b"/statusline on\r")
+                terminal.expect_footer("Model offline-demo", "Enter send")
+                terminal.send(b"/statusline\r")
+                terminal.expect("Footer display", "Keybindings", "Statusline [Active]", "Model", "Enter select")
+                terminal.send(b"\x1b")
+                terminal.expect_footer("Model offline-demo", "Enter send")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+            with Terminal(Path(binary).resolve(), root, cols=40, rows=21) as terminal:
+                terminal.expect_footer("Model offline-demo", "Enter send")
+                terminal.send(b"/statusline off\r")
+                terminal.expect_footer("Enter send", "Model offline-demo")
+                terminal.send(b"/statusline model off\r/statusline adapter off\r/statusline duration on\r")
+                terminal.expect_footer("No completed turn", "Enter send")
+                terminal.send(b"/statusline duration off\r")
+                terminal.expect_footer("Enter send", "No completed turn")
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+
+    def test_chat_context_meter_keeps_ten_contiguous_colored_cells_at_narrow_and_wide_sizes(self):
+        requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
+        binary = shutil.which(requested)
+        self.assertIsNotNone(binary, "Build TurnQ or set TURNQ_BIN to an installed executable.")
+        muted = b"\x1b[38;2;154;138;121m"
+        orange = b"\x1b[38;2;255;133;71m"
+        soft = b"\x1b[38;2;190;174;158m"
+        with tempfile.TemporaryDirectory(prefix="turnq-context-meter-") as temporary:
+            root = Path(temporary)
+            config = root / "config/turnq/config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'schema = 1\ndefault_profile = "demo"\n'
+                '[profiles.demo]\nprovider = "demo"\nmodel = "offline-demo"\n'
+                'context_tokens = 500\nmax_output_tokens = 64\n',
+                encoding="utf-8",
+            )
+            # The estimator charges the serialized message bytes plus eight.
+            overhead = len(json.dumps({"role": "user", "content": ""}, separators=(",", ":"))) + 8
+            prompt = b"x" * (100 - overhead)
+            for cols in (104, 40):
+                with self.subTest(cols=cols), Terminal(Path(binary).resolve(), root, cols=cols, color=True) as terminal:
+                    empty = terminal.expect(muted + b"||||||||||" + soft + b" 0%", raw=True)
+                    self.assertIn("offline-demo · demo | |||||||||| 0%".encode(), CSI.sub(b"", empty))
+                    terminal.send(prompt + b"\r")
+                    active = terminal.expect(orange + b"||" + muted + b"||||||||" + soft + b" 20%", raw=True)
+                    self.assertIn("offline-demo · demo | |||||||||| 20%".encode(), CSI.sub(b"", active))
+                    terminal.expect("You wrote:", "Enter send")
+                    terminal.send(b"/exit\r")
+                    self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+            with Terminal(Path(binary).resolve(), root, cols=40) as terminal:
+                mono = terminal.expect("offline-demo · demo | |||||||||| 0%", "Message TurnQ")
+                self.assertNotIn(b"\x1b[38;2;", mono)
+                self.assertNotIn(b"\x1b[48;2;", mono)
+                terminal.send(b"/exit\r")
+                self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
+
     def test_cloud_presets_offer_official_and_api_connections_in_order(self):
         requested = os.environ.get("TURNQ_BIN", str(ROOT / "target/release/turnq"))
         binary = shutil.which(requested)

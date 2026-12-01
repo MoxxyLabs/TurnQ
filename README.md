@@ -13,7 +13,7 @@ TurnQ connects local and cloud language models from one terminal, using provider
 
 ![TurnQ opening the Local and Cloud setup groups, streaming a local reply, and opening the slash palette](docs/media/turnq-demo.gif)
 
-The recording shows both setup groups and a local setup, then a separate live chat with a configured Qwen3 0.6B profile on CPU. [Local connections](docs/media/turnq-local.png) · [Cloud connections](docs/media/turnq-cloud.png) · [Setup review](docs/media/turnq-review.png) · [Live conversation](docs/media/turnq-terminal.png) · [Slash palette](docs/media/turnq-palette.png)
+The recording shows both setup groups and a local setup, then a separate live chat with Qwen3 0.6B running on CPU. The final view has statusline mode enabled. [Local connections](docs/media/turnq-local.png) · [Cloud connections](docs/media/turnq-cloud.png) · [Setup review](docs/media/turnq-review.png) · [Slash palette](docs/media/turnq-palette.png)
 
 A scripted loopback provider supplies the response and reasoning in these captures. The bundled Prompt Style extension supplies the rail and modal. [Extension views](docs/extensions.md) · [Collapsed reasoning and plugin rail](docs/media/turnq-thinking.png) · [Plugin modal](docs/media/turnq-plugins.png)
 
@@ -24,7 +24,7 @@ The installers verify each archive against the checksums published with the rele
 **macOS and Linux**
 
 ```sh
-version=v0.1.0-alpha.3
+version=v0.1.0-alpha.4
 curl -q --proto '=https' --proto-redir '=https' -fL -o install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
 sh install.sh --version "$version"
 ```
@@ -32,7 +32,7 @@ sh install.sh --version "$version"
 **Windows PowerShell**
 
 ```powershell
-$version = 'v0.1.0-alpha.3'
+$version = 'v0.1.0-alpha.4'
 curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
@@ -49,7 +49,7 @@ turnq
 
 Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to open commands. Move with the arrow keys, use Tab to complete a command, and press Esc to close the palette. Use `/provider` to switch profiles, `/adapter` to choose a registered LoRA, and Ctrl+C to cancel a generation. Managed llama.cpp profiles keep their engine running across turns. [Usage guide](docs/usage.md)
 
-The header shows the active model, provider, and context usage. `~` marks TurnQ’s estimate for the current conversation and draft. Reported usage in JSONL describes the completed request. Completed replies show elapsed time. Open `/statusline` to choose footer fields, Ctrl+R to view available provider reasoning, or Ctrl+F to focus an open plugin rail. [Statusline picker](docs/media/turnq-statusline.png)
+The header shows the model and provider beside a ten-pipe context meter. The percentage shows how much of the context budget the conversation uses. A `~` in the statusline marks an estimate. Completed replies show elapsed time. The footer shows shortcut hints by default. Use `/statusline on` to show status fields, `/statusline off` to restore shortcuts, and `/statusline` to choose fields. Ctrl+R opens available provider reasoning, and Ctrl+F focuses an open plugin rail. [Keyboard hints](docs/media/turnq-terminal.png) · [Statusline on](docs/media/turnq-footer.png) · [Footer settings](docs/media/turnq-statusline.png)
 
 Managed profiles can select a compatible LoRA per turn using configured rules, a default, or an optional model decision. [Automatic LoRA routing](docs/lora.md) · [Live rule-based routing example](docs/media/turnq-lora.png)
 

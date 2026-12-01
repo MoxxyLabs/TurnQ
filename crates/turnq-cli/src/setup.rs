@@ -745,15 +745,21 @@ fn replace_value(table: &mut dyn TableLike, key: &str, mut item: Item) {
     table.insert(key, item);
 }
 
-pub(crate) fn set_statusline(path: &Path, prefs: StatuslineConfig) -> Result<(), String> {
+pub(crate) fn update_statusline(
+    path: &Path,
+    update: impl FnOnce(StatuslineConfig) -> Result<(StatuslineConfig, String), String>,
+) -> Result<(StatuslineConfig, String), String> {
     let original = read_target(path)
         .map_err(|error| error.to_string())?
         .ok_or("The configuration file is missing.")?;
     let mut document = original
         .parse::<DocumentMut>()
         .map_err(|_| "Fix the configuration TOML before updating the statusline.")?;
+    let current = Config::from_toml(path.to_path_buf(), &original)?.statusline;
+    let (prefs, notice) = update(current)?;
     let statusline = table(&mut document, "statusline")?;
     for (name, enabled) in [
+        ("enabled", prefs.enabled && prefs.has_fields()),
         ("provider", prefs.provider),
         ("model", prefs.model),
         ("adapter", prefs.adapter),
@@ -764,7 +770,8 @@ pub(crate) fn set_statusline(path: &Path, prefs: StatuslineConfig) -> Result<(),
     }
     let content = document.to_string();
     Config::from_toml(path.to_path_buf(), &content)?;
-    write_config(path, Some(&original), &content).map_err(|error| error.message)
+    write_config(path, Some(&original), &content).map_err(|error| error.message)?;
+    Ok((prefs, notice))
 }
 
 fn read_target(path: &Path) -> io::Result<Option<String>> {
@@ -1000,7 +1007,17 @@ mod tests {
             model: false,
             ..StatuslineConfig::default()
         };
-        current.set_statusline(prefs).unwrap();
+        current
+            .update_statusline(|_| Ok((prefs, String::new())))
+            .unwrap();
+        let (prefs, _) = current
+            .update_statusline(|mut saved| {
+                assert!(saved.context);
+                assert!(!saved.model);
+                saved.enabled = true;
+                Ok((saved, String::new()))
+            })
+            .unwrap();
         assert_eq!(Config::load(Some(path.clone())).unwrap().statusline, prefs);
         assert!(fs::read_to_string(&path)
             .unwrap()
