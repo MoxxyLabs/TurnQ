@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/turnq-cli"]
+exclude = ["dev/toolkit"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

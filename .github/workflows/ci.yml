@@ -1,0 +1,25 @@
+name: Public checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt
+      - run: cargo +1.85.1 fmt --all -- --check
+      - run: cargo +1.85.1 check --workspace --all-targets --locked --offline
+      - run: cargo +1.85.1 test --workspace --locked --offline
+      - run: cargo +1.85.1 build --workspace --release --locked --offline
+      - run: python3 -m unittest discover -s examples/echo -p 'test_*.py'
+      - run: target/release/turnq --version
