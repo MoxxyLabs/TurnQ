@@ -1,0 +1,79 @@
+from contextlib import nullcontext, redirect_stdout
+from hashlib import sha256
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/release.py"
+SPEC = importlib.util.spec_from_file_location("turnq_release", SCRIPT)
+release = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(release)
+
+
+class ReleasePublicationTests(unittest.TestCase):
+    def test_publishes_by_returned_id_when_draft_tag_listing_is_stale(self):
+        repo = "example/TurnQ"
+        tag = "v0.1.0-alpha.1"
+        commit = "1" * 40
+        release_id = 724
+        release_path = f"releases/{release_id}"
+        releases_path = "releases?per_page=100"
+        assets_path = f"{release_path}/assets?per_page=100"
+        upload_url = f"https://uploads.github.com/repos/{repo}/{release_path}/assets"
+        published_url = f"https://github.com/{repo}/releases/tag/{tag}"
+        draft = {
+            "id": release_id,
+            "tag_name": tag,
+            "draft": True,
+            "prerelease": True,
+            "body": f"<!-- TurnQ release commit: {commit} -->",
+            "upload_url": upload_url + "{?name,label}",
+        }
+        published = {**draft, "draft": False, "html_url": published_url}
+        payload = b"verified asset contents"
+        digest = sha256(payload).hexdigest()
+        asset = {"name": "SHA256SUMS", "state": "uploaded", "digest": f"sha256:{digest}"}
+        asset_reads = iter(([], [{**asset, "digest": None}], [asset]))
+
+        def fake_api(_repo, path, *args):
+            if path == releases_path:
+                return "[[]]"  # GitHub has not indexed the draft under its tag yet.
+            if path == "releases" and "POST" in args:
+                return json.dumps(draft)
+            if path == assets_path:
+                return json.dumps([next(asset_reads)])
+            if path == release_path and "PATCH" in args:
+                return json.dumps(published)
+            self.fail(f"Unexpected API request: {path} {args}")
+
+        with (
+            tempfile.TemporaryDirectory() as dist,
+            patch.dict(os.environ, GITHUB_REPOSITORY=repo, GH_TOKEN="test-token"),
+            patch.object(release, "DIST", Path(dist)),
+            patch.object(release, "verify_dist", return_value={asset["name"]: digest}),
+            patch.object(release, "remote_tag_commit", return_value=commit),
+            patch.object(release, "api", side_effect=fake_api) as api,
+            patch.object(release.subprocess, "run", side_effect=AssertionError("Unexpected command")),
+            patch.object(release, "urlopen", return_value=nullcontext(SimpleNamespace(status=201))) as upload,
+            patch.object(release.time, "sleep") as sleep,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            (Path(dist) / asset["name"]).write_bytes(payload)
+            release.publish(tag, commit, create_tag=False)
+
+        request = upload.call_args.args[0]
+        self.assertEqual(request.full_url, upload_url + "?name=SHA256SUMS")
+        self.assertEqual(request.data, payload)
+        self.assertEqual(
+            [call.args[1] for call in api.call_args_list],
+            [releases_path, "releases", assets_path, assets_path, assets_path, release_path],
+        )
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+        self.assertEqual(output.getvalue().strip(), published_url)

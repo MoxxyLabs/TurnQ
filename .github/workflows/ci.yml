@@ -36,6 +36,9 @@ jobs:
       - run: cargo +1.85.1 test --workspace --locked --offline
       - run: cargo +1.85.1 build --workspace --release --locked --offline
       - run: python -m unittest discover -s examples/echo -p 'test_*.py'
+      - name: Test release publication offline
+        if: runner.os == 'Linux'
+        run: python -m unittest discover -s tests -p test_release.py
       - if: runner.os != 'Windows'
         run: ./target/release/turnq --version
       - if: runner.os == 'Windows'

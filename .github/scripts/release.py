@@ -11,7 +11,11 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import time
 import tomllib
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 import zipfile
 
 
@@ -32,6 +36,7 @@ TAG_PATTERN = re.compile(
 )
 DIST = Path("dist")
 MANIFEST = "SHA256SUMS"
+PROPAGATION_DELAYS = (0, 1, 2, 4, 8)
 
 
 def require(condition, message):
@@ -228,6 +233,40 @@ def verify_remote_assets(assets, hashes):
         require(matches(assets[name], checksum), f"GitHub asset {name} has an unexpected digest or state")
 
 
+def upload_asset(repo, release, name):
+    endpoint = release["upload_url"].partition("{")[0]
+    expected_endpoint = f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets"
+    require(endpoint == expected_endpoint, "Unexpected GitHub release asset upload URL")
+    request = Request(
+        f"{endpoint}?{urlencode({'name': name})}",
+        data=(DIST / name).read_bytes(),
+        headers={"Accept": "application/vnd.github+json", "Content-Type": "application/octet-stream"},
+        method="POST",
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
+    for delay in PROPAGATION_DELAYS:
+        if delay:
+            time.sleep(delay)
+        try:
+            with urlopen(request, timeout=60) as response:
+                require(response.status == 201, f"Unexpected response uploading {name}")
+                return
+        except HTTPError as error:
+            if error.code != 404 or delay == PROPAGATION_DELAYS[-1]:
+                raise
+
+
+def wait_for_assets(repo, release, hashes):
+    for delay in PROPAGATION_DELAYS:
+        if delay:
+            time.sleep(delay)
+        assets = release_assets(repo, release)
+        require(assets.keys() <= hashes.keys(), "GitHub has unexpected release assets")
+        if assets.keys() == hashes.keys() and all(matches(assets[name], checksum) for name, checksum in hashes.items()):
+            return
+    verify_remote_assets(assets, hashes)
+
+
 def verify_existing_release(repo, tag, release, hashes):
     # A different runner image may rebuild different bytes. Check the original release against its own manifest.
     with tempfile.TemporaryDirectory() as directory:
@@ -258,16 +297,16 @@ def publish(tag, commit, create_tag):
         api(repo, "git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit}")
     require(remote_tag_commit(tag) == commit, f"Remote tag {tag} does not point to {commit}")
 
-    if release is None:
+    new_draft = release is None
+    if new_draft:
         notes = f"{marker}\n\nSee the [installation guide](https://github.com/{repo}/blob/{commit}/docs/install.md)."
-        subprocess.run([
-            "gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--latest=false",
-            f"--prerelease={str(prerelease).lower()}", "--title", f"TurnQ {tag}",
-            "--notes", notes, "--generate-notes",
-        ], check=True)
-        release = release_for_tag(repo, tag)
-        require(release is not None, f"Could not find draft release {tag}")
+        release = json.loads(api(repo, "releases", "--method", "POST", "-f", f"tag_name={tag}",
+                                 "-f", f"target_commitish={commit}", "-f", f"name=TurnQ {tag}",
+                                 "-f", f"body={notes}", "-F", "draft=true", "-f", "make_latest=false",
+                                 "-F", f"prerelease={str(prerelease).lower()}", "-F", "generate_release_notes=true"))
+        require(release["draft"], f"GitHub did not create a draft for {tag}")
 
+    require(release["tag_name"] == tag, f"GitHub returned an unexpected release for {tag}")
     require(release["prerelease"] == prerelease, f"Release {tag} has the wrong prerelease setting")
     require(marker in (release["body"] or ""), f"Release {tag} does not record {commit} as its source")
     if not release["draft"]:
@@ -275,13 +314,19 @@ def publish(tag, commit, create_tag):
         print(f"Release {tag} is already published: {release['html_url']}")
         return
 
-    uploaded = release_assets(repo, release)
+    uploaded = {} if new_draft else release_assets(repo, release)
     require(uploaded.keys() <= hashes.keys(), f"Draft {tag} contains unexpected assets")
-    pending = [str(DIST / name) for name, checksum in hashes.items()
-               if not matches(uploaded.get(name, {}), checksum)]
-    if pending:
-        subprocess.run(["gh", "release", "upload", tag, "--repo", repo, "--clobber", *pending], check=True)
-    verify_remote_assets(release_assets(repo, release), hashes)
+    for name, checksum in hashes.items():
+        asset = uploaded.get(name, {})
+        if matches(asset, checksum):
+            continue
+        if asset:
+            current = json.loads(api(repo, f"releases/{release['id']}"))
+            require(current["draft"] and current["tag_name"] == tag and marker in (current["body"] or ""),
+                    f"Draft {tag} changed before replacing {name}")
+            api(repo, f"releases/assets/{asset['id']}", "--method", "DELETE")
+        upload_asset(repo, release, name)
+    wait_for_assets(repo, release, hashes)
     require(remote_tag_commit(tag) == commit, f"Remote tag {tag} changed during upload")
 
     latest = "false" if prerelease else "legacy"  # GitHub considers the release date and higher SemVer.
