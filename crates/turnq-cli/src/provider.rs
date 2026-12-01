@@ -136,11 +136,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Independent client state for ordinary endpoints and a lease on the selected
+/// single-slot llama-server. Other callers may continue using it after stop().
 #[derive(Default)]
 pub struct Provider {
-    transport: Option<Transport>,
-    managed: Option<Managed>,
-    recovery: Option<JoinHandle<Option<Managed>>>,
+    direct: Connection,
+    worker: Option<managed::Lease>,
 }
 
 impl Provider {
@@ -148,6 +149,104 @@ impl Provider {
         Self::default()
     }
 
+    /// Retain the matching worker before a background job is handed to its thread.
+    /// The process and HTTP transport are still started lazily at the first request.
+    pub(crate) fn for_backend(backend: &Backend, model: &str) -> Self {
+        Self {
+            worker: matches!(backend, Backend::Llama { .. })
+                .then(|| managed::Lease::acquire(backend, model)),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_ready(&mut self) -> bool {
+        self.worker.as_ref().is_some_and(managed::Lease::is_ready)
+    }
+
+    pub fn stop(&mut self) {
+        self.worker = None;
+    }
+
+    pub fn validate_adapter(&self, backend: &Backend, alias: &str) -> Result<(), Error> {
+        if let Some(worker) = &self.worker {
+            if let Some(connection) = worker.try_connection() {
+                return connection.validate_adapter(backend, alias);
+            }
+        }
+        self.direct.validate_adapter(backend, alias)
+    }
+
+    pub(crate) fn generate_in_profile(
+        &mut self,
+        current: &crate::session::Selection<'_>,
+        vault: Option<&crate::vault::Vault>,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<Completion, Error> {
+        let Some(auth) = vault.and_then(|v| v.authorization(current)) else {
+            return self.generate(
+                &current.backend,
+                &current.profile.model,
+                request,
+                cancel,
+                emit,
+            );
+        };
+        // The authorization is borrowed for this single request. Connection pools
+        // retain sockets, never a vault entry or an authorization header.
+        self.stop();
+        let mut guard = auth.response_guard();
+        let completion = self.direct.generate(
+            &current.backend,
+            &current.profile.model,
+            request,
+            cancel,
+            Some(&auth),
+            |delta| guard.forward(delta, &mut emit),
+        );
+        guard.finish(completion, &mut emit)
+    }
+
+    pub fn generate(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<Completion, Error> {
+        check_cancel(cancel)?;
+        if !matches!(backend, Backend::Llama { .. }) {
+            self.stop();
+            return self
+                .direct
+                .generate(backend, model, request, cancel, None, emit);
+        }
+
+        if !self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.matches(backend, model))
+        {
+            self.worker = Some(managed::Lease::acquire(backend, model));
+        }
+        self.worker
+            .as_ref()
+            .expect("assigned managed lease")
+            .connection(cancel)?
+            .generate(backend, model, request, cancel, None, emit)
+    }
+}
+
+#[derive(Default)]
+struct Connection {
+    transport: Option<Transport>,
+    managed: Option<Managed>,
+    recovery: Option<JoinHandle<Option<Managed>>>,
+}
+
+impl Connection {
     pub fn is_ready(&mut self) -> bool {
         if self.recovery.as_ref().is_some_and(JoinHandle::is_finished) {
             let _ = self.finish_recovery(&AtomicBool::new(false));
@@ -214,6 +313,7 @@ impl Provider {
         model: &str,
         request: Request<'_>,
         cancel: &AtomicBool,
+        vault_auth: Option<&crate::vault::Authorization<'_>>,
         mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
@@ -258,6 +358,13 @@ impl Provider {
             self.transport = Some(Transport::new()?);
         }
         let transport = self.transport.as_ref().expect("transport initialized");
+        let load_key = |name: &str| {
+            if vault_auth.is_some() {
+                Ok(None)
+            } else {
+                api_key_from_env(name).map(Some)
+            }
+        };
         let (api, endpoint, key, scales) = match backend {
             Backend::LocalEndpoint { base_url } => {
                 (HttpApi::Chat, Endpoint::new(base_url, true)?, None, None)
@@ -268,7 +375,7 @@ impl Provider {
             } => (
                 HttpApi::Chat,
                 Endpoint::new(base_url, false)?,
-                api_key_env.as_deref().map(api_key_from_env).transpose()?,
+                api_key_env.as_deref().map(load_key).transpose()?.flatten(),
                 None,
             ),
             Backend::OpenAiResponses {
@@ -277,7 +384,7 @@ impl Provider {
             } => (
                 HttpApi::Responses,
                 Endpoint::for_api(base_url, false, HttpApi::Responses)?,
-                Some(api_key_from_env(api_key_env)?),
+                load_key(api_key_env)?,
                 None,
             ),
             Backend::Anthropic {
@@ -286,7 +393,7 @@ impl Provider {
             } => (
                 HttpApi::Anthropic,
                 Endpoint::for_api(base_url, false, HttpApi::Anthropic)?,
-                Some(api_key_from_env(api_key_env)?),
+                load_key(api_key_env)?,
                 None,
             ),
             Backend::Demo | Backend::Plugin { .. } | Backend::CloudCli { .. } => {
@@ -329,6 +436,7 @@ impl Provider {
             api,
             endpoint: &endpoint,
             key: key.as_deref(),
+            vault_auth,
             body,
             include_reasoning: request.include_reasoning,
         };
@@ -353,7 +461,7 @@ impl Provider {
     }
 }
 
-impl Drop for Provider {
+impl Drop for Connection {
     fn drop(&mut self) {
         self.stop();
     }
@@ -504,7 +612,7 @@ impl Transport {
     }
 }
 
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -594,6 +702,7 @@ struct HttpRequest<'a> {
     api: HttpApi,
     endpoint: &'a Endpoint,
     key: Option<&'a str>,
+    vault_auth: Option<&'a crate::vault::Authorization<'a>>,
     body: Value,
     include_reasoning: bool,
 }
@@ -646,14 +755,17 @@ async fn stream_request(
         .post(wire.endpoint.url.clone())
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .json(&wire.body);
-    if let Some(key) = wire.key {
+    if matches!(wire.api, HttpApi::Anthropic) {
+        request = request.header("anthropic-version", anthropic::VERSION);
+    }
+    if let Some(auth) = wire.vault_auth {
+        request = auth.apply(request)?;
+    } else if let Some(key) = wire.key {
         if matches!(wire.api, HttpApi::Anthropic) {
             let mut value = reqwest::header::HeaderValue::from_str(key)
                 .map_err(|_| Error::new("auth", "Invalid Anthropic API key."))?;
             value.set_sensitive(true);
-            request = request
-                .header("x-api-key", value)
-                .header("anthropic-version", anthropic::VERSION);
+            request = request.header("x-api-key", value);
         } else {
             request = request.bearer_auth(key);
         }

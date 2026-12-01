@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,16 +44,20 @@ pub(crate) struct Plugin {
 
 impl Plugin {
     pub(crate) fn bundled_compactor() -> Result<Self> {
+        Self::bundled_extension(crate::compaction::PLUGIN_ID, "--stdio-compactor")
+    }
+
+    pub(crate) fn bundled_extension(id: &str, flag: &str) -> Result<Self> {
         let entrypoint = env::current_exe().map_err(|error| error.to_string())?;
         let manifest = Manifest {
             schema: 1,
-            id: crate::compaction::PLUGIN_ID.into(),
+            id: id.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             kinds: vec!["extension".into()],
             entrypoint: "turnq".into(),
-            args: vec!["--stdio-compactor".into()],
+            args: vec![flag.into()],
         };
         Ok(Self {
             path: entrypoint.clone(),
@@ -248,7 +252,15 @@ impl Plugin {
     }
 }
 
-pub(crate) fn list_manifests(paths: &[PathBuf], bundled_compactor: bool) -> Result<Value> {
+#[derive(Default)]
+pub(crate) struct Bundled {
+    pub compactor: bool,
+    pub subagents: bool,
+    pub tasklist: bool,
+    pub vault: bool,
+}
+
+pub(crate) fn list_manifests(paths: &[PathBuf], enabled: Bundled) -> Result<Value> {
     let mut plugins = BTreeMap::<String, Plugin>::new();
     for path in paths {
         let plugin = Plugin::load_manifest(path)?;
@@ -263,8 +275,34 @@ pub(crate) fn list_manifests(paths: &[PathBuf], bundled_compactor: bool) -> Resu
         }
         plugins.insert(plugin.id().into(), plugin);
     }
-    if bundled_compactor && plugins.contains_key(crate::compaction::PLUGIN_ID) {
-        return Err(format!("Plugin ID {:?} is also used by the bundled compactor. Select the replacement with compaction_plugin.", crate::compaction::PLUGIN_ID));
+    let bundled = [
+        (
+            enabled.compactor,
+            crate::compaction::PLUGIN_ID,
+            "compaction_plugin",
+        ),
+        (
+            enabled.subagents,
+            crate::agent_plugin::PLUGIN_ID,
+            "subagent_plugin",
+        ),
+        (
+            enabled.tasklist,
+            crate::tasklist::PLUGIN_ID,
+            "tasklist_plugin",
+        ),
+        (
+            enabled.vault,
+            crate::vault_plugin::PLUGIN_ID,
+            "vault_plugin",
+        ),
+    ];
+    for (enabled, id, setting) in bundled {
+        if enabled && plugins.contains_key(id) {
+            return Err(format!(
+                "Plugin ID {id:?} is also bundled. Select the replacement with {setting}."
+            ));
+        }
     }
     let mut plugins: Vec<_> = plugins
         .values()
@@ -279,9 +317,12 @@ pub(crate) fn list_manifests(paths: &[PathBuf], bundled_compactor: bool) -> Resu
             })
         })
         .collect();
-    if bundled_compactor {
+    for (enabled, id, _) in bundled {
+        if !enabled {
+            continue;
+        }
         plugins.push(json!({
-            "id": crate::compaction::PLUGIN_ID,
+            "id": id,
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_major": PROTOCOL_MAJOR,
             "protocol_minor": PROTOCOL_MINOR,
@@ -717,6 +758,75 @@ fn read_response(output: &mut impl BufRead) -> Result<Value> {
     }
 }
 
+/// Serve a bundled extension through the same bounded stdio protocol as replacements.
+pub(crate) fn serve_extension(
+    plugin_id: &str,
+    dispatch: impl Fn(&str, &Value) -> std::result::Result<Value, (i32, String)>,
+) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    let mut ready = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = (&mut input)
+            .take((MAX_FRAME + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if size == 0 {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') {
+            return Err("Incomplete or oversized extension RPC frame.".into());
+        }
+        let mut reply = json!({"jsonrpc":"2.0","id":null});
+        let result = match serde_json::from_slice::<Value>(&line) {
+            Err(_) => Err((-32700, "Invalid JSON".to_owned())),
+            Ok(request) => {
+                let id = &request["id"];
+                if request["jsonrpc"] == "2.0"
+                    && request["method"].is_string()
+                    && request.get("id").is_none()
+                {
+                    continue;
+                }
+                if request["jsonrpc"] != "2.0"
+                    || !(id.is_string() || id.is_i64() || id.is_u64())
+                    || !request["method"].is_string()
+                {
+                    Err((-32600, "Invalid RPC request".into()))
+                } else {
+                    reply["id"] = id.clone();
+                    let params = &request["params"];
+                    match request["method"].as_str().expect("checked above") {
+                        "initialize" if ready => Err((-32002, "Already initialized".into())),
+                        "initialize"
+                            if params["protocol_major"] == PROTOCOL_MAJOR
+                                && params["protocol_minor"].is_u64() =>
+                        {
+                            ready = true;
+                            Ok(
+                                json!({"protocol_major":PROTOCOL_MAJOR,"protocol_minor":PROTOCOL_MINOR,"plugin_id":plugin_id,"kinds":["extension"]}),
+                            )
+                        }
+                        "initialize" => Err((-32001, "Incompatible protocol version".into())),
+                        _ if !ready => Err((-32000, "Initialize the plugin first".into())),
+                        method => dispatch(method, params),
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(value) => reply["result"] = value,
+            Err((code, message)) => reply["error"] = json!({"code":code,"message":message}),
+        }
+        serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
+        out.write_all(b"\n")
+            .and_then(|_| out.flush())
+            .map_err(|e| e.to_string())?;
+    }
+}
+
 pub(crate) fn read_frame(output: &mut impl BufRead) -> Result<Value> {
     let mut frame = Vec::new();
     output
@@ -737,6 +847,32 @@ pub(crate) fn read_frame(output: &mut impl BufRead) -> Result<Value> {
         return Err("expected one JSON-RPC response object".into());
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_selected_bundled_extensions_without_executing_them() {
+        let listing = list_manifests(
+            &[],
+            Bundled {
+                tasklist: true,
+                vault: true,
+                ..Bundled::default()
+            },
+        )
+        .unwrap();
+        let rows = listing["plugins"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, id) in rows.iter().zip(["turnq/tasklist", "turnq/vault"]) {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["bundled"], true);
+            assert_eq!(row["kinds"], json!(["extension"]));
+            assert!(row["manifest"].is_null());
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -832,13 +968,15 @@ mod tests {
     fn registry_deduplicates_paths_and_rejects_conflicting_ids() {
         let one = Fixture::new("exit 1");
         let two = Fixture::new("exit 1");
-        let listing = list_manifests(&[one.path(), one.path()], false).unwrap();
+        let listing = list_manifests(&[one.path(), one.path()], Bundled::default()).unwrap();
         assert_eq!(listing["plugins"].as_array().unwrap().len(), 1);
-        assert!(list_manifests(&[one.path(), two.path()], false)
-            .unwrap_err()
-            .contains("registered more than once"));
+        assert!(
+            list_manifests(&[one.path(), two.path()], Bundled::default())
+                .unwrap_err()
+                .contains("registered more than once")
+        );
         one.manifest("./fixture.sh", 2);
-        assert!(list_manifests(&[one.path()], false)
+        assert!(list_manifests(&[one.path()], Bundled::default())
             .unwrap_err()
             .contains("protocol major"));
     }
@@ -847,12 +985,12 @@ mod tests {
     fn manifest_rejects_escape_by_path_or_symlink() {
         let fixture = Fixture::new("exit 1");
         fixture.manifest("../fixture.sh", 1);
-        assert!(list_manifests(&[fixture.path()], false)
+        assert!(list_manifests(&[fixture.path()], Bundled::default())
             .unwrap_err()
             .contains("relative file"));
         symlink("/bin/sh", fixture.0.join("escape")).unwrap();
         fixture.manifest("escape", 1);
-        assert!(list_manifests(&[fixture.path()], false)
+        assert!(list_manifests(&[fixture.path()], Bundled::default())
             .unwrap_err()
             .contains("inside the plugin package"));
     }

@@ -18,10 +18,16 @@ impl Fixture {
     }
 
     fn chat(&self, cwd: &Path, profile: &str, script: &str) -> Output {
+        let output = self.invoke(cwd, &["--profile", profile], script);
+        assert!(output.status.success(), "{output:?}");
+        output
+    }
+
+    fn invoke(&self, cwd: &Path, args: &[&str], script: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_turnq"))
             .arg("--config")
             .arg(self.0.join("config.toml"))
-            .args(["--profile", profile])
+            .args(args)
             .current_dir(cwd)
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("LOCALAPPDATA", self.0.join("state"))
@@ -36,9 +42,7 @@ impl Fixture {
             .unwrap()
             .write_all(script.as_bytes())
             .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        output
+        child.wait_with_output().unwrap()
     }
 }
 
@@ -131,4 +135,33 @@ fn the_visible_transcript_and_the_models_retained_context_survive_independently(
             && display.contains("0 history messages"),
         "{display}"
     );
+}
+
+#[test]
+fn startup_resume_opens_named_history_and_fails_before_reading_input_on_error() {
+    let fixture = Fixture::new();
+    fixture.chat(&fixture.0, "demo", "Saved content\n/save notebook\n/exit\n");
+    let restored = fixture.invoke(&fixture.0, &["resume", "notebook"], "/status\n/exit\n");
+    assert!(restored.status.success());
+    let display = String::from_utf8_lossy(&restored.stderr);
+    assert!(
+        display.contains("2 history messages") && display.contains("Saved content"),
+        "{display}"
+    );
+
+    let missing = fixture.invoke(&fixture.0, &["resume", "absent"], "must never run\n");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+
+    let config = fixture.0.join("config.toml");
+    let remote = fs::read_to_string(&config).unwrap().replacen(
+        "provider = 'demo'",
+        "provider = 'openai-compatible'\nbase_url = 'http://127.0.0.1:9/v1'",
+        1,
+    );
+    fs::write(config, remote).unwrap();
+    let changed = fixture.invoke(&fixture.0, &["resume", "notebook"], "must never run\n");
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("terminal to confirm"));
+    assert!(changed.stdout.is_empty());
 }

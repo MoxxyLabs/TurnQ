@@ -50,6 +50,8 @@ A provider plugin uses the same manifest, process and JSON-RPC framing conventio
 
 An extension plugin declares `extension` in its manifest kinds and uses the same handshake. It can add custom commands and transform prompts when enabled for a profile. See the [slash action and prompt hook protocol](extensions.md).
 
+Profiles can replace the bundled subagent planner, task checklist extension and vault request policy. Their methods use the same handshake. [Subagent planner RPC](subagents.md#replace-the-bundled-plugin) · [Task checklist RPC and update event](tasklist.md#model-and-plugin-interfaces) · [Vault request policy](interactive-input.md#configuration-and-model-interfaces)
+
 ## Conversation compaction
 
 The profile plugin inventory (`turnq plugin list`) marks the built-in with `bundled: true` and a null manifest path. By default, profiles use the bundled offline extension `turnq/compact` for manual and automatic compaction. Select a replacement by setting `compaction_plugin = "plugins/my-compact/turnq-plugin.toml"` inside the profile table. Paths resolve from the configuration file. The selected extension receives earlier conversation content when the user runs `/compact` or when a request would overflow the profile budget.

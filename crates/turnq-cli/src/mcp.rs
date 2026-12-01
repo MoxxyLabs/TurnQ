@@ -27,7 +27,7 @@ const MAX_TOOLS: usize = 512;
 const MAX_CATALOG_BYTES: usize = 2 * MAX_FRAME;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServerConfig {
     command: PathBuf,
@@ -41,6 +41,10 @@ pub(crate) struct ServerConfig {
 }
 
 impl ServerConfig {
+    pub(crate) fn restrict_tools(&mut self, names: &std::collections::BTreeSet<String>) {
+        self.allow_tools.retain(|name, _| names.contains(name));
+    }
+
     pub(crate) fn allowed_tools(&self) -> &BTreeMap<String, String> {
         &self.allow_tools
     }

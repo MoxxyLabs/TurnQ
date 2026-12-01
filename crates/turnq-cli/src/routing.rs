@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 pub(crate) const TOOL_NAME: &str = "select_adapter";
 const OFF: &str = "off";
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Routing {
     default: Option<String>,
@@ -22,7 +22,7 @@ pub(crate) struct Routing {
     rules: Vec<Rule>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rule {
     #[serde(default)]

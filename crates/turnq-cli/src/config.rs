@@ -261,9 +261,16 @@ pub(crate) const CLOUD_PRESETS: &[Preset] = &[
     },
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default)]
+    pub tasklist: bool,
+    pub tasklist_plugin: Option<PathBuf>,
+    #[serde(default = "vault_enabled")]
+    pub vault: bool,
+    pub vault_plugin: Option<PathBuf>,
+    pub managed_policy: Option<PathBuf>,
     pub provider: ProviderKind,
     pub model: String,
     pub image_input: Option<bool>,
@@ -272,6 +279,11 @@ pub struct Profile {
     api_key_env: Option<String>,
     manifest: Option<PathBuf>,
     pub compaction_plugin: Option<PathBuf>,
+    #[serde(default)]
+    pub subagents: bool,
+    #[serde(default)]
+    pub subagent_profiles: Vec<String>,
+    pub subagent_plugin: Option<PathBuf>,
     #[serde(default)]
     pub adapters: Vec<String>,
     #[serde(default)]
@@ -297,7 +309,7 @@ pub struct Profile {
     pub include_reasoning: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionConfig {
     pub manifest: PathBuf,
@@ -369,6 +381,15 @@ impl Config {
         let directory = path
             .parent()
             .ok_or("The config path has no parent directory.")?;
+        for (name, profile) in &config.profiles {
+            for target in &profile.subagent_profiles {
+                if !config.profiles.contains_key(target) {
+                    return Err(format!(
+                        "Profile {name:?} lists unknown subagent profile {target:?}."
+                    ));
+                }
+            }
+        }
         for profile in config.profiles.values_mut() {
             if let Some(engine) = &mut profile.engine {
                 // A bare command uses PATH. A relative filename with a slash
@@ -379,6 +400,17 @@ impl Config {
                 {
                     *engine = directory.join(&*engine);
                 }
+            }
+            for path in [
+                &mut profile.subagent_plugin,
+                &mut profile.tasklist_plugin,
+                &mut profile.vault_plugin,
+                &mut profile.managed_policy,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *path = directory.join(&*path);
             }
             if let Some(path) = &mut profile.compaction_plugin {
                 *path = directory.join(&*path);
@@ -547,12 +579,19 @@ impl Config {
     }
 }
 
+fn vault_enabled() -> bool {
+    true
+}
+
 impl Profile {
     pub fn plugin_manifests(&self) -> Vec<PathBuf> {
         self.plugins
             .iter()
             .chain(self.manifest.iter())
             .chain(self.compaction_plugin.iter())
+            .chain(self.tasklist_plugin.iter())
+            .chain(self.vault_plugin.iter().filter(|_| self.vault))
+            .chain(self.subagent_plugin.iter().filter(|_| self.subagents))
             .chain(self.extensions.iter().map(|extension| &extension.manifest))
             .cloned()
             .collect()

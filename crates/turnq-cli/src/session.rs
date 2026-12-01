@@ -1,22 +1,51 @@
+mod actions;
+mod tools;
+
+use crate::agent_jobs::AgentJobs;
+use crate::agent_plugin::TOOL_NAME as AGENT_TOOL;
 use crate::compaction;
 use crate::config::StatuslineConfig;
 use crate::config::{AdapterSelection, Config, Profile};
 use crate::events::TurnOutput;
 use crate::extensions;
 use crate::images::{self, ImageAttachment};
-use crate::mcp::{self, RegisteredMcpTool};
-use crate::plugins::Plugin;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
 use crate::routing;
 use crate::skills;
+use crate::tasklist;
+use actions::{could_be_control_frame, interaction_instructions, parse_control_frame, ModelAction};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tools::{plugin_error, RegisteredTool};
 
 const MAX_MODEL_STEPS: usize = 4;
 const MAX_TOOL_CALLS: usize = 8;
+const MAX_PARENT_STEPS: usize = 12;
+const MAX_PARENT_CALLS: usize = 16;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WorkMode {
+    Plan,
+    Managed,
+    #[default]
+    Build,
+}
+
+impl WorkMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Managed => "Managed",
+            Self::Build => "Build",
+        }
+    }
+}
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -45,6 +74,14 @@ impl<'a> Selection<'a> {
 #[derive(Default)]
 pub struct Session {
     pub provider: Provider,
+    pub(crate) vault: crate::vault::Vault,
+    worker: bool,
+    pub(crate) mode: WorkMode,
+    pub(crate) policy: Option<Arc<crate::managed_policy::Policy>>,
+    pub(crate) tasklist: tasklist::State,
+    pub(crate) tasklist_active: bool,
+    pub(crate) agent_jobs: AgentJobs,
+    pub(crate) agent_config: Option<Arc<Config>>,
     history: Vec<Vec<Value>>,
     next_turn: u64,
     pub(crate) last_usage: ReportedUsage,
@@ -154,6 +191,14 @@ impl Session {
         }
     }
 
+    pub(crate) fn worker(provider: Provider) -> Self {
+        Self {
+            provider,
+            worker: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn chat(config_path: &Path) -> Self {
         Self {
             statusline_path: Some(config_path.to_owned()),
@@ -202,7 +247,8 @@ impl Session {
         if self.history.is_empty() {
             return Ok("No conversation history to compact.".into());
         }
-        let profile = selection.profile;
+        let projected = self.project(selection.profile)?;
+        let profile = projected.as_ref();
         let system = profile
             .system_prompt
             .as_ref()
@@ -231,6 +277,12 @@ impl Session {
     }
 
     pub fn clear_history(&mut self) {
+        self.agent_jobs.clear();
+        self.vault.clear();
+        self.mode = WorkMode::Build;
+        self.policy = None;
+        self.tasklist = tasklist::State::default();
+        self.tasklist_active = false;
         self.history.clear();
         self.last_usage = ReportedUsage::default();
     }
@@ -300,6 +352,20 @@ impl Session {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(Option<Value>, Option<compaction::Report>), Failure> {
+        let projected = self.project(selection.profile)?;
+        let effective;
+        let selection = if let Cow::Owned(profile) = &projected {
+            effective = Selection {
+                name: selection.name,
+                backend: selection.backend.clone(),
+                profile,
+                adapter: selection.adapter.clone(),
+                manual_adapter: selection.manual_adapter,
+            };
+            &effective
+        } else {
+            selection
+        };
         if prompt.trim().is_empty() {
             return Err(Failure::new(
                 "invalid_prompt",
@@ -312,7 +378,22 @@ impl Session {
             return Err(unsupported_images(profile));
         }
         let turn_id = out.turn_id().to_owned();
-        let system_prompt = turn_instructions(profile, skill)?;
+        let allow_agents = profile.subagents && !self.worker && self.permits(AGENT_TOOL);
+        let allow_tasks = self.has_tasklist(profile);
+        let ui = self.interactive_actions(profile, out.can_prompt());
+        let mut portable = Vec::new();
+        if !profile.tools {
+            if allow_agents {
+                portable.push(ModelAction::Subagent);
+            }
+            if allow_tasks {
+                portable.push(ModelAction::Tasklist);
+            }
+            if self.resource_access() {
+                portable.push(ModelAction::Resource);
+            }
+        }
+        let mut system_prompt = self.instructions(profile, skill, &portable, cancel)?;
         let mut routing = profile.lora_routing.as_ref().map(|settings| {
             settings.start(
                 &profile.adapters,
@@ -325,29 +406,62 @@ impl Session {
         let transformed =
             extensions::transform_prompt(profile, prompt, cancel).map_err(plugin_error)?;
         let prompt = transformed.as_deref().unwrap_or(prompt);
-        let registry = discover_tools(profile, self.statusline_path.as_deref(), Some(cancel))?;
+        let mut registry = self.discover_effective_tools(profile, &ui, Some(cancel))?;
+        let content = images::content(prompt, images)
+            .map_err(|error| Failure::new("invalid_prompt", error))?;
+        let mut current = vec![json!({"role": "user", "content": content})];
+        if !ui.is_empty() {
+            let mut augmented = system_prompt.clone().unwrap_or_default();
+            if !augmented.is_empty() {
+                augmented.push_str("\n\n");
+            }
+            augmented.push_str(interaction_instructions(profile.tools, &ui));
+            let instruction = json!({"role":"system","content":augmented});
+            let input_cost = context_cost(&instruction) + context_cost(&current[0]) + 8;
+            let tools_cost: usize = registry
+                .values()
+                .map(|tool| context_cost(&tool.definition))
+                .sum();
+            if input_cost.saturating_add(tools_cost)
+                <= (profile.context_tokens() - profile.max_output_tokens()) as usize
+            {
+                system_prompt = Some(augmented);
+                if !profile.tools {
+                    portable.extend(&ui);
+                }
+            } else {
+                // Optional UI capabilities must not turn a previously valid prompt into a context error.
+                for action in &ui {
+                    registry.remove(action.name());
+                }
+            }
+        }
         let has_skill_tool = registry
             .get(skills::TOOL_NAME)
             .is_some_and(RegisteredTool::turn_scoped);
         let has_adapter_tool = registry
             .get(routing::TOOL_NAME)
-            .is_some_and(|tool| matches!(&tool.host, RegisteredHost::Adapter));
+            .is_some_and(RegisteredTool::is_adapter);
         let mut definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
         let system = system_prompt.map(|content| json!({"role": "system", "content": content}));
-        let content = images::content(prompt, images)
-            .map_err(|error| Failure::new("invalid_prompt", error))?;
-        let mut current = vec![json!({"role": "user", "content": content})];
         let mut skill_results: Vec<usize> = Vec::new();
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
         let mut compacted_history: Option<Vec<Vec<Value>>> = None;
+        let mut clarifications = Vec::new();
         let mut native_continuation = false;
 
-        for step in 0..MAX_MODEL_STEPS {
+        // Each delegated task may need a spawn and a wait before the parent answers.
+        let (steps, calls) = if allow_agents || allow_tasks {
+            (MAX_PARENT_STEPS, MAX_PARENT_CALLS)
+        } else {
+            (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
+        };
+        for step in 0..steps {
             check_cancel(cancel)?;
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
@@ -387,9 +501,11 @@ impl Session {
                 return Err(unsupported_images(profile));
             }
             let mut text = String::new();
-            let completion = self.provider.generate(
-                &selection.backend,
-                &profile.model,
+            let mut possible_frame = !portable.is_empty();
+            let completion = self.provider.generate_in_profile(
+                selection,
+                self.vault
+                    .permitted_for(selection, self.mode, self.policy.as_deref()),
                 Request {
                     turn_id: &turn_id,
                     messages: &messages,
@@ -405,7 +521,16 @@ impl Session {
                 |delta| match delta {
                     StreamDelta::Text(delta) => {
                         text.push_str(delta);
-                        out.text(delta)
+                        if possible_frame {
+                            possible_frame = could_be_control_frame(&portable, &text);
+                            if possible_frame {
+                                Ok(())
+                            } else {
+                                out.text(&text)
+                            }
+                        } else {
+                            out.text(delta)
+                        }
                     }
                     StreamDelta::ReasoningStarted => out.event("reasoning.started", Value::Null),
                     StreamDelta::ReasoningDelta(delta) => {
@@ -418,7 +543,47 @@ impl Session {
             )?;
             check_cancel(cancel)?;
             usage = completion.usage.or(usage);
+            if possible_frame {
+                if let Some((action, args)) = parse_control_frame(&portable, &text)
+                    .filter(|_| completion.tool_calls.is_empty())
+                {
+                    if step + 1 == steps {
+                        return Err(Failure::new(
+                            "tool_budget",
+                            "This turn reached its tool call limit.",
+                        ));
+                    }
+                    out.event("tool.started", json!({"name":action.name()}))?;
+                    let question = if action == ModelAction::Ask {
+                        args["question"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    let result = self.apply_model_action(action, selection, args, cancel, out)?;
+                    if let (Some(question), Some(answer)) = (question, result["answer"].as_str()) {
+                        clarifications.push((question, answer.to_owned()));
+                    }
+                    out.event("tool.completed", json!({"name":action.name()}))?;
+                    current.push(json!({"role":"assistant", "content":text}));
+                    current.push(json!({"role":"user", "content":format!("{}{result}", action.result_prefix())}));
+                    continue;
+                }
+                if !text.is_empty() {
+                    out.text(&text)?;
+                }
+            }
             if completion.tool_calls.is_empty() {
+                if !portable.is_empty() {
+                    // Keep the user's prompt and the final reply. Protocol frames
+                    // and synthetic result messages exist only inside this turn.
+                    current.truncate(1);
+                }
+                let mut exchanges = Vec::new();
+                for (question, answer) in clarifications {
+                    current.push(json!({"role":"assistant","content":question}));
+                    exchanges.push(std::mem::take(&mut current));
+                    current.push(json!({"role":"user","content":answer}));
+                }
                 current.push(json!({"role": "assistant", "content": text}));
                 for index in skill_results {
                     current[index]["content"] =
@@ -437,12 +602,13 @@ impl Session {
                     self.history = history;
                     report
                 });
+                self.history.extend(exchanges);
                 self.history.push(current);
                 return Ok((usage, report));
             }
 
             called += completion.tool_calls.len();
-            if step + 1 == MAX_MODEL_STEPS || called > MAX_TOOL_CALLS {
+            if step + 1 == steps || called > calls {
                 return Err(Failure::new(
                     "tool_budget",
                     "This turn reached its model step or tool call limit.",
@@ -460,18 +626,49 @@ impl Session {
                 if has_skill_tool && call["function"]["name"].as_str() == Some(skills::TOOL_NAME) {
                     skill_results.push(current.len());
                 }
-                current.push(run_tool(
+                current.push(self.run_tool(
+                    selection,
                     call,
                     &registry,
                     &mut ids,
                     routing.as_mut(),
-                    &mut self.updated_statusline,
                     cancel,
                     out,
                 )?);
             }
         }
         unreachable!("every model step ends or continues to a bounded tool call")
+    }
+    pub(crate) fn has_tasklist(&self, profile: &Profile) -> bool {
+        !self.worker
+            && (self.tasklist_active || profile.tasklist)
+            && self.permits(tasklist::TOOL_NAME)
+    }
+
+    pub(crate) fn permits(&self, tool: &str) -> bool {
+        self.mode != WorkMode::Managed || self.policy.as_ref().is_some_and(|p| p.permits_tool(tool))
+    }
+
+    fn resource_access(&self) -> bool {
+        self.mode == WorkMode::Managed
+            && self.permits(ModelAction::Resource.name())
+            && self.policy.as_ref().is_some_and(|p| p.has_resources())
+    }
+
+    pub(crate) fn project<'a>(&self, profile: &'a Profile) -> Result<Cow<'a, Profile>, Failure> {
+        if self.mode != WorkMode::Managed {
+            return Ok(Cow::Borrowed(profile));
+        }
+        let policy = self.policy.as_ref().ok_or_else(|| {
+            Failure::new(
+                "managed_policy",
+                "Load a managed policy before using this mode.",
+            )
+        })?;
+        policy
+            .project(profile)
+            .map(Cow::Owned)
+            .map_err(|error| Failure::new("managed_policy", error))
     }
 }
 
@@ -547,254 +744,48 @@ pub(crate) fn context_cost(value: &Value) -> usize {
     bytes.saturating_add(8)
 }
 
-pub struct RegisteredTool {
-    definition: Value,
-    host: RegisteredHost,
-}
-
-enum RegisteredHost {
-    Native(std::rc::Rc<Plugin>),
-    Mcp(RegisteredMcpTool),
-    Skill(BTreeMap<String, skills::Skill>),
-    Statusline(PathBuf),
-    Adapter,
-}
-
-impl RegisteredTool {
-    pub fn plugin_id(&self) -> &str {
-        match &self.host {
-            RegisteredHost::Native(host) => host.id(),
-            RegisteredHost::Mcp(tool) => tool.server_id(),
-            RegisteredHost::Skill(_) => "TurnQ skills",
-            RegisteredHost::Statusline(_) => "TurnQ statusline",
-            RegisteredHost::Adapter => "TurnQ LoRA routing",
-        }
-    }
-
-    fn turn_scoped(&self) -> bool {
-        matches!(&self.host, RegisteredHost::Skill(_))
-    }
-}
-
-pub fn discover_tools(
-    profile: &Profile,
-    statusline_path: Option<&Path>,
-    cancel: Option<&AtomicBool>,
-) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
-    let mut tools = BTreeMap::new();
-    if !profile.tools {
-        return Ok(tools);
-    }
-    let mut plugins = BTreeSet::new();
-    for manifest in &profile.plugins {
-        let host = std::rc::Rc::new(Plugin::load(manifest).map_err(plugin_error)?);
-        if !plugins.insert(host.id().to_owned()) {
-            return Err(Failure::new(
-                "plugin_config",
-                format!("Duplicate plugin {}.", host.id()),
-            ));
-        }
-        let listed = match cancel {
-            Some(cancel) => host.tools_with_cancel(cancel),
-            None => host.tools(),
-        }
-        .map_err(plugin_error)?;
-        if let Some(descriptors) = listed["tools"].as_array() {
-            for tool in descriptors {
-                if tool["read_only"].as_bool() != Some(true) {
-                    continue;
-                }
-                let name = tool["name"].as_str().ok_or_else(|| {
-                    Failure::new("plugin_protocol", "A tool descriptor is missing its name.")
-                })?;
-                if tools.contains_key(name) {
-                    return Err(Failure::new(
-                        "plugin_config",
-                        format!("Multiple plugins offer {name:?}."),
-                    ));
-                }
-                let definition = json!({"type": "function", "function": {"name": name, "description": tool["description"], "parameters": tool["input_schema"]}});
-                tools.insert(
-                    name.to_owned(),
-                    RegisteredTool {
-                        definition,
-                        host: RegisteredHost::Native(host.clone()),
-                    },
-                );
-            }
-        }
-    }
-    for tool in mcp::discover(&profile.mcp, cancel).map_err(mcp_error)? {
-        if tools.contains_key(&tool.alias) {
-            return Err(Failure::new(
-                "mcp_config",
-                format!("Multiple tools use the model alias {:?}.", tool.alias),
-            ));
-        }
-        tools.insert(
-            tool.alias.clone(),
-            RegisteredTool {
-                definition: tool.definition.clone(),
-                host: RegisteredHost::Mcp(tool),
-            },
-        );
-    }
-    let inventory =
-        skills::inventory(profile).map_err(|error| Failure::new("skill_config", error))?;
-    if let Some(definition) = skills::tool_definition(&inventory) {
-        if tools.contains_key(skills::TOOL_NAME) {
-            return Err(Failure::new(
-                "skill_config",
-                "The tool name load_skill is reserved when the profile includes skills.",
-            ));
-        }
-        tools.insert(
-            skills::TOOL_NAME.into(),
-            RegisteredTool {
-                definition,
-                host: RegisteredHost::Skill(inventory),
-            },
-        );
-    }
-    if let Some(routing) = profile
-        .lora_routing
-        .as_ref()
-        .filter(|routing| routing.model_select)
-    {
-        if tools.contains_key(routing::TOOL_NAME) {
-            return Err(Failure::new(
-                "configuration",
-                "The tool name select_adapter is reserved when model LoRA routing is enabled.",
-            ));
-        }
-        tools.insert(
-            routing::TOOL_NAME.into(),
-            RegisteredTool {
-                definition: routing.tool_definition(&profile.adapters),
-                host: RegisteredHost::Adapter,
-            },
-        );
-    }
-    if let Some(path) = statusline_path {
-        if tools.contains_key(crate::statusline::TOOL) {
-            return Err(Failure::new(
-                "configuration",
-                "The tool name configure_statusline is reserved in chat.",
-            ));
-        }
-        tools.insert(
-            crate::statusline::TOOL.into(),
-            RegisteredTool {
-                definition: crate::statusline::definition(),
-                host: RegisteredHost::Statusline(path.to_owned()),
-            },
-        );
-    }
-    Ok(tools)
-}
-
-fn mcp_error(error: mcp::Error) -> Failure {
-    Failure::new(error.code, error.message)
-}
-
-fn plugin_error(message: String) -> Failure {
-    if message.starts_with("cancelled:") {
-        return Failure::cancelled();
-    }
-    let code = if message.starts_with("plugin_timeout") {
-        "plugin_timeout"
-    } else {
-        "plugin_error"
-    };
-    Failure::new(code, message)
-}
-
-fn run_tool(
-    call: &Value,
-    registry: &BTreeMap<String, RegisteredTool>,
-    ids: &mut BTreeSet<String>,
-    routing: Option<&mut routing::Turn<'_>>,
-    updated_statusline: &mut Option<StatuslineConfig>,
-    cancel: &AtomicBool,
-    out: &mut TurnOutput<'_>,
-) -> Result<Value, Failure> {
-    let id = call["id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Failure::new("tool_call", "A proposed tool call is missing its ID."))?;
-    if !ids.insert(id.to_owned()) {
-        return Err(Failure::new(
-            "tool_call",
-            "A proposed tool call repeats an ID.",
-        ));
-    }
-    let name = call["function"]["name"]
-        .as_str()
-        .ok_or_else(|| Failure::new("tool_call", "A proposed tool call is missing its name."))?;
-    let tool = registry.get(name).ok_or_else(|| {
-        Failure::new(
-            "tool_unavailable",
-            "The model requested a tool that is unavailable for this profile.",
-        )
-    })?;
-    let arguments = call["function"]["arguments"]
-        .as_str()
-        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
-        .filter(Value::is_object)
-        .ok_or_else(|| {
-            Failure::new(
-                "tool_arguments",
-                "The model returned invalid JSON object arguments for a tool.",
-            )
-        })?;
-    if matches!(&tool.host, RegisteredHost::Adapter)
-        && !routing.as_ref().is_some_and(|routing| routing.can_select())
-    {
-        return Err(Failure::new(
-            "tool_unavailable",
-            "Model adapter selection is unavailable for this turn.",
-        ));
-    }
-    out.event("tool.started", json!({"name": name}))?;
-    let result = match &tool.host {
-        RegisteredHost::Native(host) => host
-            .call_read_only_with_cancel(name, arguments, cancel)
-            .map_err(plugin_error)?,
-        RegisteredHost::Mcp(tool) => tool.call(arguments, cancel).map_err(mcp_error)?,
-        RegisteredHost::Statusline(path) => {
-            let edit = serde_json::from_value(arguments).map_err(|_| {
-                Failure::new(
-                    "tool_arguments",
-                    "Invalid statusline operation or segments.",
-                )
-            })?;
-            let (prefs, notice) = crate::statusline::save(path, edit)
-                .map_err(|error| Failure::new("configuration", error))?;
-            let result = json!({"message":notice, "segments":prefs.segments});
-            *updated_statusline = Some(prefs);
-            result
-        }
-        RegisteredHost::Adapter => routing
-            .expect("routing availability checked")
-            .select(id, &arguments)
-            .map_err(|error| Failure::new("tool_arguments", error))?,
-        RegisteredHost::Skill(skills) => {
-            let result = skills::tool_call(skills, &arguments)
-                .map_err(|error| Failure::new("tool_arguments", error))?;
-            if let (Some(routing), Some(skill)) = (routing, arguments["name"].as_str()) {
-                routing.skill_loaded(skill);
-            }
-            result
-        }
-    };
-    check_cancel(cancel)?;
-    out.event("tool.completed", json!({"name": name}))?;
-    Ok(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_skips_mcp_discovery_and_worker_cannot_edit_parent_state() {
+        let profile: Profile = toml::from_str(
+            r#"
+provider="openai-compatible"
+model="test"
+tools=true
+subagents=true
+tasklist=true
+[mcp.unreachable]
+command="unused-in-plan"
+allow_tools={manage="manage"}
+"#,
+        )
+        .unwrap();
+        let mut session = Session::chat(Path::new("config.toml"));
+        session.mode = WorkMode::Plan;
+        let tools = session.discover_tools(&profile, false, None).unwrap();
+        assert_eq!(
+            tools.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["subagent", "tasklist"]
+        );
+        let mut child = Session::worker(Provider::new());
+        child.mode = WorkMode::Plan;
+        assert!(child
+            .discover_tools(&profile, false, None)
+            .unwrap()
+            .is_empty());
+        assert!(child
+            .instructions(&profile, None, &[], &AtomicBool::new(false))
+            .unwrap()
+            .unwrap()
+            .contains("Do not execute the plan"));
+        session.tasklist_active = true;
+        session.clear_history();
+        assert_eq!(session.mode, WorkMode::Build);
+        assert!(!session.tasklist_active);
+    }
 
     #[test]
     fn only_a_committed_compaction_emits_estimates_and_removed_image_count() {
