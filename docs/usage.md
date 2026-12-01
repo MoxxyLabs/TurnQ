@@ -23,6 +23,9 @@ The default configuration path is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.co
 | --- | --- |
 | `/help` | Show session commands. |
 | `/new` | Start an empty conversation on the current profile. The model stays loaded. The terminal clears the transcript, panels and recalled prompts. |
+| `/restore` | Bring back the last failed or cancelled message with its image attachments for editing. |
+| `/save [NAME]` | Save the current conversation in this working directory. The default name is `latest`. |
+| `/resume [NAME]` | Restore a saved conversation or choose one from the current directory. |
 | `/clear` | Clear the transcript view and panels. The model retains conversation history for follow-up questions. In a pipe or dumb terminal, the command prints a separator notice. |
 | `/compact` | Compress earlier turns into a summary for the model. The transcript stays visible. |
 | `/status` | Show the profile, model, destination, adapter, estimated context use and message count. |
@@ -45,6 +48,20 @@ Use Ctrl+C during generation to cancel the active turn and return to the prompt.
 
 Set `NO_COLOR` for a monochrome terminal view. Set `TURNQ_PLAIN=1` for the linear interface. TurnQ also uses the linear interface with piped input or output, or when `TERM=dumb`.
 
+### Restore a failed message
+
+After a generation error or cancellation, use `/restore` to put the original message back in the composer, including images and any `/skill` invocation. Edit the text or remove an image, then press Enter when you want to send it. If the composer already contains a draft, choose which message to keep. In linear mode, `/restore` shows the failed input. Enter a replacement message or type `/send` to submit the displayed one.
+
+Each submission starts a new turn. If a tool started before the error, TurnQ tells you because another submission can repeat its actions. The recovery copy stays in memory until a successful turn, `/new`, or `/resume`. You can switch profiles, then restore and submit the recovered draft to the selected model.
+
+### Save and resume a conversation
+
+Use `/save review` before exiting TurnQ. Launch TurnQ again from the same directory and enter `/resume review`. TurnQ restores the saved profile, visible transcript and retained model context, including image data still in that context. Older visible messages survive context compaction. If you cleared the display before saving, the restored display also starts at that point.
+
+`/save` uses the name `latest`. Reusing a name updates that snapshot. Names support up to 64 ASCII letters, digits, underscores or hyphens. `/resume` restores the only snapshot or opens a picker when there are several. In the linear interface, the picker prints names for use with `/resume NAME`. A terminal asks before replacing an active conversation. When the saved remote profile points to a different destination or model, review the destination and confirm sending the saved history on the next turn. Piped input cannot confirm this transfer. When restoring the same saved remote destination from a pipe, start with `--profile NAME` for that destination.
+
+Snapshots are local JSON files, including the saved conversation content. TurnQ groups them by working directory in the user's state directory. On Linux and macOS this defaults to `~/.local/state/turnq/sessions` and follows `XDG_STATE_HOME`. On Windows TurnQ uses the local application data directory. Each saved session requires its original profile name in the active configuration.
+
 ### Paste an image
 
 Copy an image, put the cursor where it belongs in the message, and press Ctrl+V in the full-screen composer. Cmd+V also works when the terminal forwards that shortcut or pastes an absolute image path. If your macOS terminal consumes Cmd+V without sending input for an image, use Ctrl+V or bind Cmd+V to send Ctrl+V (hex `16`). On Linux, native clipboard reads use `wl-paste` on Wayland or `xclip` on X11. Over SSH, the clipboard helper runs on the TurnQ host.
@@ -59,7 +76,7 @@ TurnQ makes HTTP and HTTPS links and local image paths in terminal replies click
 
 The header shows the model, provider, and context meter, for example `qwen3 · llama.cpp | |||||||||| 20%`. Each of the ten bars represents one tenth of the profile's `context_tokens`. Orange shows estimated use, rounded to the nearest bar. The remaining bars are muted. The percentage uses a UTF-8 byte-based count, which can differ from the provider's tokenizer. The meter starts at zero in an empty conversation. In monochrome terminals, read the percentage for the fill level. `/status` gives the estimated token count and the configured capacity.
 
-Before each model request, TurnQ reserves `max_output_tokens` for generation. When history exceeds the estimated input budget, TurnQ asks the profile’s compaction plugin to compress older complete turns, keeping recent turns verbatim when space permits. The default plugin is `turnq/compact`. The bundled plugin makes local text excerpts without calling a model. Use `/compact` to free space earlier. A failed compaction preserves history and displays an error. If the current prompt, instructions and tools alone exceed the budget, shorten the input or adjust the profile's context and output limits. [Compaction plugin configuration and protocol](protocol.md#conversation-compaction)
+Before each model request, TurnQ reserves `max_output_tokens` for generation. When history exceeds the estimated input budget, TurnQ asks the profile’s compaction plugin to compress older complete turns, keeping recent turns verbatim when space permits. The default plugin is `turnq/compact`. The bundled plugin makes local text excerpts without calling a model. After a successful turn, a notice shows the estimated history size before and after automatic compaction. If compaction removed earlier image attachments from model context, the notice lists how many. Attach the image again to ask about its pixels. The linear chat writes the notice to stderr. Use `/compact` to free space earlier. A failed compaction preserves history and displays an error. If the current prompt, instructions and tools alone exceed the budget, shorten the input or adjust the profile's context and output limits. [Compaction plugin configuration and protocol](protocol.md#conversation-compaction)
 
 A completed response shows the elapsed wall time at the right edge of its assistant heading. The time covers the turn, including any tool calls and subsequent model requests. Cancelled or failed responses have no completion time.
 
@@ -91,7 +108,7 @@ For an OpenAI-compatible provider, configure `base_url` ending in the service's 
 
 The `/provider` picker groups configured profiles under **Local**, **Cloud** and, when present, **Other**. Choose **Add local provider…** or **Add cloud provider…** to open setup from the session. Exiting setup returns to your conversation. The cloud group offers Codex CLI, Claude Code, OpenAI and Claude API keys, and a custom OpenAI-compatible endpoint. See the [provider setup guide](setup.md).
 
-When switching to a new remote destination, TurnQ displays the profile and destination. Choose **New session** for empty history, **Carry** to send up to the displayed number of history messages with the next request, or **Cancel** to keep the current profile. In the linear terminal, enter `new`, `carry` or `cancel`. HTTP profiles of the same provider kind share a destination when their base URL and API-key variable match. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory for the session.
+When switching to a new remote destination, TurnQ displays the profile and destination. Choose **New session** for empty history, **Carry** to send up to the displayed number of history messages with the next request, or **Cancel** to keep the current profile. In the linear terminal, enter `new`, `carry` or `cancel`. HTTP profiles of the same provider kind share a destination when their base URL and API-key variable match. A non-interactive switch to a new remote destination requires `/provider PROFILE new`. Use an explicit `--profile NAME` when sending stdin to a remote profile or starting that profile with piped input. TurnQ keeps conversation history in memory until you explicitly save a local snapshot with `/save`.
 
 For ChatGPT or Claude subscription authentication through the official executables, see the [Codex CLI and Claude Code provider guide](cloud-cli.md).
 

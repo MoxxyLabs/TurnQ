@@ -54,7 +54,9 @@ Send with Enter and insert a newline with Alt+Enter. Type `/` or press Ctrl+P to
 | To | In TurnQ |
 | --- | --- |
 | Start fresh or clear the screen | `/new` starts an empty conversation on the same profile. `/clear` clears the view and keeps the model's history. |
-| Free up context | `/compact` condenses older turns. TurnQ also runs the bundled offline compactor when the estimated input would leave too little room for the reply. A profile can select a replacement plugin. |
+| Return to a conversation later | Use `/save review` to take a local snapshot. In a later TurnQ session opened in the same directory, `/resume review` restores the profile and retained history, including images. |
+| Edit a failed question | In full-screen chat, use `/restore` after a failed turn. The question and images return to the composer for editing and explicit resubmission. You can switch profiles before restoring. |
+| Free up context | `/compact` condenses older turns. TurnQ also runs the bundled offline compactor when the estimated input would leave too little room for the reply. An automatic compaction reports the estimated token counts before and after and whether any images need to be attached again. A profile can select a replacement plugin. |
 | Ask about a screenshot | Paste an image at the cursor with Ctrl+V in the full-screen chat. Type around its `[Image#1]` marker or delete the marker to remove the attachment. Cmd+V also works in macOS terminals that forward the paste. Use a vision-capable model. |
 | Open a link or image in a reply | Use your terminal’s open-link gesture on a web link or local image path. In terminals with OSC 8 support this is often Cmd+click or Ctrl+click. |
 | Customize the footer | Try `/statusline set Branch {branch}`. On a tool-capable profile with `tools = true`, ask “Show my branch and pull request number in the footer.” The setting persists across restarts. PR lookup uses the GitHub CLI. |

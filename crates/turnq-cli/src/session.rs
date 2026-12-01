@@ -214,11 +214,20 @@ impl Session {
             return Ok("Conversation history is already compact.".into());
         }
         let target = available.min((before.saturating_mul(2) / 3).max(minimum).min(before - 1));
-        self.history = compaction::reduce(profile, &self.history, target, cancel)?;
-        Ok(format!(
-            "Compacted conversation history from {before} to {} estimated tokens.",
-            compaction::history_cost(&self.history)
-        ))
+        let reduced = compaction::reduce(profile, &self.history, target, cancel)?;
+        let report = compaction::Report::between(&self.history, &reduced);
+        self.history = reduced;
+        Ok(report.notice(false))
+    }
+
+    pub(crate) fn retained_turns(&self) -> &[Vec<Value>] {
+        &self.history
+    }
+
+    pub(crate) fn restore_history(&mut self, history: Vec<Vec<Value>>) {
+        self.clear_history();
+        self.clear_applied_adapter();
+        self.history = history;
     }
 
     pub fn clear_history(&mut self) {
@@ -243,6 +252,7 @@ impl Session {
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Failure> {
         self.generate_with_images(selection, prompt, &[], skill, cancel, out)
+            .map(|_| ())
     }
 
     pub fn generate_with_images(
@@ -253,15 +263,18 @@ impl Session {
         skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<compaction::Report>, Failure> {
         self.clear_applied_adapter();
         out.event("turn.started", Value::Null)?;
         match self.converse(selection, prompt, images, skill, cancel, out) {
-            Ok(usage) => {
+            Ok((usage, compaction)) => {
+                if let Some(report) = &compaction {
+                    out.event("context.compacted", json!(report))?;
+                }
                 self.last_usage = ReportedUsage::from_response(usage.as_ref());
                 let fields = usage.map_or(Value::Null, |usage| json!({"usage": usage}));
                 out.event("turn.completed", fields)?;
-                Ok(())
+                Ok(compaction)
             }
             Err(error) => {
                 if error.code == "cancelled" {
@@ -286,7 +299,7 @@ impl Session {
         skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<Option<Value>, Failure> {
+    ) -> Result<(Option<Value>, Option<compaction::Report>), Failure> {
         if prompt.trim().is_empty() {
             return Err(Failure::new(
                 "invalid_prompt",
@@ -419,11 +432,13 @@ impl Session {
                         fields.remove(provider::NATIVE_ASSISTANT);
                     }
                 }
-                if let Some(history) = compacted_history {
+                let report = compacted_history.map(|history| {
+                    let report = compaction::Report::between(&self.history, &history);
                     self.history = history;
-                }
+                    report
+                });
                 self.history.push(current);
-                return Ok(usage);
+                return Ok((usage, report));
             }
 
             called += completion.tool_calls.len();
@@ -780,6 +795,74 @@ fn run_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_committed_compaction_emits_estimates_and_removed_image_count() {
+        use crate::events::OutputMode;
+        let mut profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=600\nmax_output_tokens=64",
+        )
+        .unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compactor/compactor.toml");
+        profile.compaction_plugin = Some(fixture.clone());
+        let mut selection = Selection {
+            name: "fixture",
+            profile: &profile,
+            backend: Backend::Plugin {
+                manifest: fixture.with_file_name("missing.toml"),
+            },
+            adapter: None,
+            manual_adapter: false,
+        };
+        let mut session = Session::new();
+        let history = vec![vec![
+            json!({"role":"user","content":[{"type":"text","text":"follow up"},{"type":"image_url","image_url":{"url":"data:image/png;base64,private"}}]}),
+            json!({"role":"assistant","content":"An image of a bridge."}),
+        ]];
+        session.history = history.clone();
+        let cancel = AtomicBool::new(false);
+        let mut log = Vec::new();
+        let generate = |session: &mut Session, selection: &Selection<'_>, log: &mut Vec<u8>| {
+            session.generate_with_images(
+                selection,
+                "What color?",
+                &[],
+                None,
+                &cancel,
+                &mut TurnOutput::new(log, OutputMode::Jsonl, 1),
+            )
+        };
+        assert!(generate(&mut session, &selection, &mut log).is_err());
+        assert_eq!(session.history, history);
+        assert!(String::from_utf8_lossy(&log).contains("turn.failed"));
+        assert!(!String::from_utf8_lossy(&log).contains("context.compacted"));
+        selection.backend = Backend::Demo;
+        log.clear();
+        let report = generate(&mut session, &selection, &mut log)
+            .unwrap()
+            .unwrap();
+        assert!(report
+            .notice(true)
+            .contains("Removed 1 image from model context"));
+        let events: Vec<Value> = serde_json::Deserializer::from_slice(&log)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let event = &events[events.len() - 2];
+        assert_eq!(event["type"], "context.compacted");
+        assert_eq!(
+            event["before_estimated_tokens"],
+            compaction::history_cost(&history)
+        );
+        assert_eq!(
+            event["after_estimated_tokens"],
+            compaction::history_cost(&session.history[..session.history.len() - 1])
+        );
+        assert_eq!(event["images_removed"], 1);
+        assert_eq!(events.last().unwrap()["type"], "turn.completed");
+        assert!(!String::from_utf8_lossy(&log).contains("base64"));
+    }
 
     #[test]
     fn context_meter_uses_profile_capacity_and_counts_only_a_live_conversation() {

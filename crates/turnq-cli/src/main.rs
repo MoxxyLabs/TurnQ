@@ -12,6 +12,7 @@ mod routing;
 mod session;
 mod setup;
 mod skills;
+mod snapshots;
 mod statusline;
 mod terminal;
 

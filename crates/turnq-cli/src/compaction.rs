@@ -18,6 +18,56 @@ pub(crate) fn history_cost(turns: &[Vec<Value>]) -> usize {
     turns.iter().flatten().map(context_cost).sum()
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Report {
+    before_estimated_tokens: usize,
+    after_estimated_tokens: usize,
+    images_removed: usize,
+}
+
+impl Report {
+    pub(crate) fn between(before: &[Vec<Value>], after: &[Vec<Value>]) -> Self {
+        let images = |turns: &[Vec<Value>]| {
+            turns
+                .iter()
+                .flatten()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|part| part["type"] == "image_url")
+                .count()
+        };
+        Self {
+            before_estimated_tokens: history_cost(before),
+            after_estimated_tokens: history_cost(after),
+            images_removed: images(before) - images(after),
+        }
+    }
+
+    pub(crate) fn notice(&self, automatic: bool) -> String {
+        let verb = if automatic {
+            "Automatically compacted"
+        } else {
+            "Compacted"
+        };
+        let mut text = format!(
+            "{verb} conversation history from {} to {} estimated tokens.",
+            self.before_estimated_tokens, self.after_estimated_tokens
+        );
+        if self.images_removed > 0 {
+            let noun = if self.images_removed == 1 {
+                "image"
+            } else {
+                "images"
+            };
+            text.push_str(&format!(
+                " Removed {} {noun} from model context. Attach again if needed.",
+                self.images_removed
+            ));
+        }
+        text
+    }
+}
+
 fn error(message: impl std::fmt::Display) -> Failure {
     Failure::new(
         "compaction_error",
@@ -265,6 +315,21 @@ mod tests {
             excerpts(&turns),
             vec![json!({"role":"user","text":"Describe [image]"})]
         );
+    }
+
+    #[test]
+    fn a_retained_image_does_not_trigger_a_removal_warning() {
+        let image_turn = vec![
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"example"}}]}),
+        ];
+        let before = vec![
+            vec![json!({"role":"user","content":"older text"})],
+            image_turn.clone(),
+        ];
+        let after = vec![summary_turn("summary"), image_turn];
+        let report = Report::between(&before, &after);
+        assert_eq!(report.images_removed, 0);
+        assert!(!report.notice(true).contains("image"));
     }
 
     #[test]

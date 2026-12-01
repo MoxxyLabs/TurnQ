@@ -3,21 +3,25 @@ pub(super) use links::Link;
 
 use super::render;
 use crate::events::terminal_text;
+use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::time::Duration;
 
 const MAX_DISPLAY_BYTES: usize = 120 * 1024;
 const MAX_REASONING_BYTES: usize = 48 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
     User,
     Assistant,
     Notice,
 }
 
-pub(super) struct Message {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Message {
     pub role: Role,
+    #[serde(skip)]
     links: OnceCell<Vec<Link>>,
     text: Text,
     reasoning: Text,
@@ -36,6 +40,25 @@ pub(super) struct Line {
 }
 
 impl Message {
+    pub(crate) fn valid(&self) -> bool {
+        let safe = |text: &Text, limit| {
+            text.value.len() <= limit + "\n[Display limit reached]".len()
+                && text.value.chars().all(|c| !c.is_control() || c == '\n')
+        };
+        safe(&self.text, MAX_DISPLAY_BYTES)
+            && safe(&self.reasoning, MAX_REASONING_BYTES)
+            && safe(&self.summary, MAX_REASONING_BYTES)
+    }
+
+    pub(crate) fn plain_text(&self) -> (&str, &str) {
+        let label = match self.role {
+            Role::User => "YOU",
+            Role::Assistant => "TURNQ",
+            Role::Notice => "SESSION",
+        };
+        (label, &self.text.value)
+    }
+
     pub fn new(role: Role, text: &str) -> Self {
         let mut message = Self {
             role,
@@ -79,7 +102,7 @@ impl Message {
             .unwrap_or("Reasoning only")
     }
 
-    pub fn lines(&self, width: usize) -> Vec<Line> {
+    pub(super) fn lines(&self, width: usize) -> Vec<Line> {
         let label = match self.role {
             Role::User => "YOU",
             Role::Assistant => "TURNQ",
@@ -192,7 +215,7 @@ impl Line {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Text {
     value: String,
     truncated: bool,

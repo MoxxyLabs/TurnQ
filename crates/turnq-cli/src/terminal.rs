@@ -28,9 +28,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
-use transcript::{Line, Message, Role};
+use transcript::{Line, Message};
+pub(crate) use transcript::{Message as SavedMessage, Role};
 
-const MAX_MESSAGES: usize = 160;
+pub(crate) const MAX_MESSAGES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 
 pub(crate) const OPENING_MARK: &[&str] = &[
@@ -219,7 +220,7 @@ struct Overlay<'a> {
     selected: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ChatInput {
     pub(crate) text: String,
     pub(crate) images: Vec<crate::images::ImageAttachment>,
@@ -256,6 +257,7 @@ pub(crate) struct Chat {
     saved_draft: Option<ChatInput>,
     pending_input: Option<ChatInput>,
     paste_error: Option<String>,
+    pub(crate) failed_input: Option<ChatInput>,
     scroll: usize,
     phase: Phase,
 }
@@ -289,6 +291,7 @@ impl Chat {
             saved_draft: None,
             pending_input: None,
             paste_error: None,
+            failed_input: None,
             scroll: 0,
             phase: Phase::Ready,
         })
@@ -349,11 +352,49 @@ impl Chat {
         self.refresh_palette();
     }
 
+    pub(crate) fn saved_messages(&self) -> Vec<SavedMessage> {
+        self.messages.iter().cloned().collect()
+    }
+
+    pub(crate) fn restore_transcript(&mut self, messages: Vec<SavedMessage>) {
+        self.messages = messages.into();
+        self.last_duration = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| message.elapsed);
+    }
+
+    pub(crate) fn restore_input(&mut self) -> io::Result<()> {
+        if self.failed_input.is_none() {
+            self.notice("There is no failed message to restore.");
+            return Ok(());
+        }
+        if !self.editor.text().is_empty() {
+            let choices = [
+                Choice::new("Keep current draft", "Continue editing the current message"),
+                Choice::new(
+                    "Replace with failed message",
+                    "Restore the message and its attachments",
+                ),
+            ];
+            if self.select("Restore failed message?", &choices, 0)? != Some(1) {
+                return Ok(());
+            }
+        }
+        self.editor
+            .replace(self.failed_input.as_ref().unwrap().clone());
+        self.refresh_palette();
+        self.notice("Message restored. Edit it and press Enter to send a new turn.");
+        Ok(())
+    }
+
     pub(crate) fn clear(&mut self) {
         self.clear_view();
         self.last_duration = None;
         self.editor = Editor::default();
         self.paste_error = None;
+        self.failed_input = None;
         self.saved_draft = None;
         self.pending_input = None;
     }

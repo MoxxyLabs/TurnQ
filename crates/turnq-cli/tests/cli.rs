@@ -521,6 +521,53 @@ fn piped_session_preserves_local_history_and_starts_remote_fresh() {
     );
 }
 
+#[test]
+fn restore_after_tool_failure_allows_edit_without_replaying_tools() {
+    let (url, server) = mocked_endpoint(
+        "200 OK",
+        vec![LOAD_SKILL_STREAM, "data: invalid\n\n", STREAM],
+    );
+    let config = skill_config(&url, &["skills"], true);
+    let output = run(
+        &config.path(),
+        &[],
+        Some("original task\n/restore\nrevised task\n/restore\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let ui = String::from_utf8_lossy(&output.stderr);
+    assert!(ui.contains("A tool already started"), "{ui}");
+    assert!(ui.contains("Restored message:\noriginal task"), "{ui}");
+    assert!(ui.contains("There is no failed message to restore"), "{ui}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    assert_eq!(
+        requests[2]["messages"],
+        json!([{"role":"user","content":"revised task"}])
+    );
+}
+
+#[test]
+fn switching_to_new_remote_preserves_a_failed_draft_until_explicit_send() {
+    let (local_url, local_server) = mocked_endpoint("429 Too Many Requests", vec!["{}"]);
+    let (remote_url, remote_server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = ConfigFile::new(&format!(
+        "{}\n[profiles.remote]\nprovider='openai-compatible'\nbase_url='{remote_url}'\nmodel='remote'\n",
+        local_config(&local_url)
+    ));
+    let output = run(
+        &config.path(),
+        &[],
+        Some("saved draft\n/provider remote new\n/restore\n/send\n/exit\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Restored message:\nsaved draft"));
+    assert_eq!(local_server.join().unwrap().len(), 1);
+    assert_eq!(
+        remote_server.join().unwrap()[0]["messages"],
+        json!([{"role":"user","content":"saved draft"}])
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_cancels_the_active_stream() {
@@ -586,11 +633,17 @@ fn compact_plugin_runs_manually_and_before_an_overflowing_request() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
-        assert_eq!(
-            stderr.contains("Compacted conversation"),
-            manual,
+        let label = if manual {
+            "Compacted"
+        } else {
+            "Automatically compacted"
+        };
+        assert!(
+            stderr.contains(&format!("{label} conversation history from")),
             "{stderr}"
         );
+        assert!(!stderr.contains("from model context"), "{stderr}");
+        assert_eq!(output.stdout, "Héllo\nHéllo\n".as_bytes());
         let requests = server.join().unwrap();
         let messages = requests[1]["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
@@ -614,22 +667,13 @@ fn replacement_compaction_plugin_preserves_history_on_failure_and_can_retry() {
         "{}compaction_plugin = 'compactor.toml'\n",
         local_config(&url)
     ));
-    let manifest = "schema=1\nid='test/compactor'\nversion='1.0.0'\nprotocol_major=1\nprotocol_minor=0\nkinds=['extension']\nentrypoint='compact.py'\n";
-    fs::write(config.root.join("compactor.toml"), manifest).unwrap();
+    fs::write(
+        config.root.join("compactor.toml"),
+        include_str!("fixtures/compactor/compactor.toml"),
+    )
+    .unwrap();
     let script = config.root.join("compact.py");
-    fs::write(&script, r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    call = json.loads(line)
-    if call["method"] == "initialize":
-        result = dict(protocol_major=1, protocol_minor=0, kinds=["extension"], plugin_id="test/compactor")
-    else:
-        assert call["method"] == "context/compact"
-        assert call["params"]["messages"][0]["role"] == "user"
-        has_followup = any(message["text"] == "follow up" for message in call["params"]["messages"])
-        result = {"summary": "Keep goal"} if has_followup else {"summary": ""}
-    print(json.dumps({"jsonrpc":"2.0", "id":call["id"], "result":result}), flush=True)
-"#).unwrap();
+    fs::write(&script, include_str!("fixtures/compactor/compact.py")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

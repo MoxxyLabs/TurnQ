@@ -61,7 +61,13 @@ The host negotiates the ordinary `extension` handshake and invokes `context/comp
 {"jsonrpc":"2.0","id":2,"result":{"summary":"Use a local SQLite database for the prototype."}}
 ```
 
-The host inserts the summary as user-level historical context, retains whole recent turns and sends the current turn intact. Automatic compaction is committed after a successful turn. The REPL reports a failed plugin invocation or invalid reply as `compaction_error`.
+The host inserts the summary as user-level historical context, retains whole recent turns and sends the current turn intact. After a successful turn that shortened history, the host emits one `context.compacted` event immediately before `turn.completed`. The two estimates count retained conversation history immediately before and after compaction, excluding the current turn, system instructions, tool definitions and output reserve. `images_removed` counts image blocks from older turns replaced by the summary. Failed and cancelled turns keep their original history. Manual `/compact` reports its result directly in chat.
+
+```jsonl
+{"v":1,"turn_id":"t9","seq":5,"type":"context.compacted","before_estimated_tokens":6820,"after_estimated_tokens":3110,"images_removed":1}
+```
+
+The REPL reports a failed plugin invocation or invalid reply as `compaction_error`.
 
 ## Turn event format
 

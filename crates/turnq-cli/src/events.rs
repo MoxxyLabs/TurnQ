@@ -7,6 +7,7 @@ pub struct TurnOutput<'a> {
     links: Option<StreamingLinks>,
     turn_id: String,
     seq: u64,
+    pub(crate) tools_started: bool,
 }
 
 pub(crate) type EventSink<'a> = dyn FnMut(&str, &Value) -> io::Result<()> + 'a;
@@ -41,6 +42,7 @@ impl<'a> TurnOutput<'a> {
             links,
             turn_id: format!("t{number}"),
             seq: 0,
+            tools_started: false,
         }
     }
 
@@ -49,6 +51,7 @@ impl<'a> TurnOutput<'a> {
     }
 
     pub fn event(&mut self, kind: &str, fields: Value) -> io::Result<()> {
+        self.tools_started |= kind == "tool.started";
         if let Target::Writer(out, OutputMode::Jsonl) = &mut self.sink {
             let mut record = fields.as_object().cloned().unwrap_or_else(Map::new);
             record.insert("v".into(), json!(1));

@@ -789,7 +789,7 @@ fn read_target(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-struct CleanupPath(PathBuf);
+pub(crate) struct CleanupPath(PathBuf);
 
 impl Drop for CleanupPath {
     fn drop(&mut self) {
@@ -797,7 +797,7 @@ impl Drop for CleanupPath {
     }
 }
 
-fn exclusive_file(path: PathBuf) -> io::Result<(File, CleanupPath)> {
+pub(crate) fn exclusive_file(path: PathBuf) -> io::Result<(File, CleanupPath)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
