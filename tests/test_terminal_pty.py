@@ -362,8 +362,12 @@ class TerminalTests(unittest.TestCase):
                 terminal.expect("Commands", "/exit", "Tab complete")
                 # Close the palette after Tab. Enter then submits the completed
                 # draft, so a selected menu entry cannot mask broken completion.
-                terminal.send(b"\t\x1b")
-                terminal.expect("Enter send")
+                terminal.send(b"\t")
+                terminal.expect("/exit", "Tab complete", "/exit", "Enter send")
+                terminal.send(b"\x1b")
+                # The bottom prompt alone also appears in frames with the palette
+                # open. Wait for the redraw triggered by Esc before sending Enter.
+                terminal.expect(b"\x1b[2J", b"/exit", b"Enter send", b"\x1b[?25h", raw=True)
                 terminal.send(b"\r")
                 terminal.expect(b"\x1b[?2004l", b"\x1b[?1049l", raw=True)
                 self.assertEqual(terminal.process.wait(timeout=TIMEOUT), 0)
