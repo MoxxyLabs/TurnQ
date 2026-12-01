@@ -11,7 +11,7 @@ actions = true
 prompt_hook = true
 ```
 
-Both flags default to `false`. List only packages you trust. Extension executables run with your OS permissions. The actions flag enables the plugin's custom commands in the terminal. The prompt hook flag lets that executable receive and replace the current user text on each turn. The hook receives the output of the previous hook when the profile enables multiple hooks. The host calls hooks in configuration order. Profile instructions, skill bodies, conversation history and tool results are outside the hook request.
+Both flags default to `false`. List only packages you trust. Extension executables run with your OS permissions. The actions flag enables the plugin's custom commands in the terminal. The prompt hook flag lets that executable receive and replace the current user text on each turn. The hook receives the output of the previous hook when the profile enables multiple hooks. The host calls hooks in configuration order. Profile instructions, skill bodies, conversation history and tool results are outside the hook request. For an image prompt, the hook receives its text with markers such as `[Image#1]`. Preserve each attached marker exactly once. TurnQ inserts the image at that position after the hooks complete.
 
 ## Plugin protocol
 

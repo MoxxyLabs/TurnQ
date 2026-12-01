@@ -36,7 +36,7 @@ When usage is available, the final JSONL event includes prompt, completion, and 
 
 ## Images in a conversation
 
-Paste an image into the full-screen chat and type your question before or after its marker. Deleting a marker from the draft removes its attachment. Images stay in conversation history so a later question can refer to an earlier screenshot. Carrying history to another provider also carries its images.
+Paste an image into the full-screen chat and type your question before or after its marker. Deleting a marker from the draft removes its attachment. A follow-up question can refer to a screenshot while its turn remains in model context. Carrying history to another provider also carries its retained images. The compaction plugin receives a text marker for each image in the turns it summarizes. Paste the screenshot again if you want the model to inspect it after that turn has been summarized.
 
 | Profile | Image input |
 | --- | --- |

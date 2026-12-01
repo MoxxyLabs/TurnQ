@@ -8,4 +8,6 @@ The example configuration uses the synthetic [Echo provider](../provider-echo/),
 turnq --config examples/prompt-style/config.toml --profile echo
 ```
 
-Enter `/style Preview text`, `/style-panel`, and `/style-details` to try the three presentations. Use Ctrl+F to focus a wide rail and Esc to dismiss a modal. The same actions print their text in a linear session. Enter `Draft a heading` to see the hook's effect. Use `/skills` to inspect the sample skill. To see the skill influence generation, configure an inference-capable provider for the profile.
+Enter `/style-panel` to pin the prefix and current context percentage. Send `Draft a heading for a release note about the new screenshot paste feature.` to see Echo return the transformed prompt. TurnQ updates the rail’s **Context estimate** after the turn. To display the same field in your footer, enter `/statusline add Context {rail.Context estimate}` while the rail is open.
+
+Try `/style Preview text` for an inline preview and `/style-details` for the modal. Ctrl+F focuses a wide rail and Esc dismisses the modal. The linear interface prints a snapshot of each action when it runs. Use `/skills` to inspect the sample skill. To see the skill influence generation, configure an inference-capable provider for the profile.

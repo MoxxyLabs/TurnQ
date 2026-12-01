@@ -4,7 +4,7 @@ TurnQ's release installers put a single executable in your user directory. They 
 
 The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples pin `v0.1.0-alpha.4` and download the installer from the matching source tag.
 
-After installing, run `turnq` in a terminal to [set up a profile](setup.md).
+After installing, run `turnq` in a terminal to [set up a profile](setup.md). To try features added after alpha.4, such as image paste, custom statusline segments and `/compact`, [build the current checkout](../README.md#build-and-contribute).
 
 ## Linux and macOS
 
