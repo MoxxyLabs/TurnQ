@@ -3,8 +3,6 @@
   <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
 </picture>
 
-# TurnQ
-
 TurnQ connects local and cloud language models from one terminal, using provider CLIs, APIs, OpenAI-compatible endpoints, or executable provider plugins. Profiles can match a compatible LoRA to each turn automatically. Use the slash command palette to change models or providers and override the adapter. The same profiles work in scripts, with JSON Lines for structured output.
 
 [![Public checks](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml)
