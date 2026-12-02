@@ -662,7 +662,10 @@ impl Profile {
                 kv,
                 "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1"
             ) {
-                return Err("kv_cache_type must be one of f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1.".into());
+                return Err(
+                    "kv_cache_type must be one of f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1."
+                        .into(),
+                );
             }
         }
         if let Some(reasoning) = self.reasoning.as_deref() {
@@ -720,9 +723,7 @@ impl Profile {
         }
         if let Some(limit) = self.max_tool_output_bytes {
             if !(256..=1_048_576).contains(&limit) {
-                return Err(
-                    "max_tool_output_bytes must be between 256 and 1048576 bytes.".into(),
-                );
+                return Err("max_tool_output_bytes must be between 256 and 1048576 bytes.".into());
             }
         }
         if let Some(steps) = self.max_steps {

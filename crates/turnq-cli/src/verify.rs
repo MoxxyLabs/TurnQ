@@ -218,7 +218,8 @@ pub fn run(
                     &left.diff,
                     cancel,
                 )?;
-                let (winner, consistent) = resolve_symmetric_pair(left.id, right.id, forward, reverse);
+                let (winner, consistent) =
+                    resolve_symmetric_pair(left.id, right.id, forward, reverse);
                 pair_matches.push(PairwiseMatch {
                     left_id: left.id,
                     right_id: right.id,
@@ -229,10 +230,8 @@ pub fn run(
                 });
             }
         }
-        let ids_and_sizes: Vec<(usize, usize)> = unique
-            .iter()
-            .map(|c| (c.id, c.changed_lines))
-            .collect();
+        let ids_and_sizes: Vec<(usize, usize)> =
+            unique.iter().map(|c| (c.id, c.changed_lines)).collect();
         let (winner, scores) = score_pairwise_matrix(&ids_and_sizes, &pair_matches);
         (winner, scores, pair_matches)
     };
@@ -334,10 +333,7 @@ pub fn evaluate_worktree(
             return Ok(CandidateReport {
                 id,
                 passed_gate: false,
-                rejected_reason: Some(format!(
-                    "test_files_modified: {}",
-                    edited_tests.join(", ")
-                )),
+                rejected_reason: Some(format!("test_files_modified: {}", edited_tests.join(", "))),
                 changed_files,
                 changed_lines,
                 diff_sha256,
@@ -586,7 +582,10 @@ pub fn render_summary(report: &VerifyReport) -> String {
         } else if let Some(dup) = cand.duplicate_of {
             format!("PASS (duplicate of #{dup})")
         } else if let Some(score) = report.scores.get(&cand.id) {
-            format!("PASS (pairwise score={score}, {} lines)", cand.changed_lines)
+            format!(
+                "PASS (pairwise score={score}, {} lines)",
+                cand.changed_lines
+            )
         } else {
             format!("PASS ({} lines)", cand.changed_lines)
         };
@@ -692,10 +691,8 @@ impl WorktreeGuard {
     fn create(repo_root: &Path, head: &str, id: usize) -> Result<Self, String> {
         let mut rand = [0u8; 8];
         getrandom::fill(&mut rand).map_err(|_| "Cannot generate worktree name.")?;
-        let path = std::env::temp_dir().join(format!(
-            "turnq-wt-{id}-{:016x}",
-            u64::from_ne_bytes(rand)
-        ));
+        let path =
+            std::env::temp_dir().join(format!("turnq-wt-{id}-{:016x}", u64::from_ne_bytes(rand)));
         let output = Command::new("git")
             .current_dir(repo_root)
             .args(["worktree", "add", "--detach"])
@@ -851,24 +848,27 @@ mod tests {
             .to_owned();
         let cancel = AtomicBool::new(false);
 
+        let check_cmd = if cfg!(windows) {
+            "findstr /C:\"value=2\" src\\lib.txt".to_owned()
+        } else {
+            "grep -q 'value=2' src/lib.txt".to_owned()
+        };
+
         // Candidate 1: clean source fix passes check
         let wt1_path;
         {
             let wt1 = WorktreeGuard::create(&repo, &head, 1).unwrap();
             wt1_path = wt1.path().to_path_buf();
             fs::write(wt1.path().join("src/lib.txt"), "value=2\n").unwrap();
-            let r1 = evaluate_worktree(
-                1,
-                wt1.path(),
-                &["grep -q 'value=2' src/lib.txt".to_owned()],
-                false,
-                &cancel,
-            )
-            .unwrap();
+            let r1 =
+                evaluate_worktree(1, wt1.path(), &[check_cmd.clone()], false, &cancel).unwrap();
             assert!(r1.passed_gate);
             assert_eq!(r1.changed_files, vec!["src/lib.txt"]);
         }
-        assert!(!wt1_path.exists(), "worktree guard must remove temp worktree");
+        assert!(
+            !wt1_path.exists(),
+            "worktree guard must remove temp worktree"
+        );
 
         // Candidate 2: edits test file -> deterministically rejected
         {
@@ -888,14 +888,7 @@ mod tests {
         {
             let wt3 = WorktreeGuard::create(&repo, &head, 3).unwrap();
             fs::write(wt3.path().join("src/lib.txt"), "value=999\n").unwrap();
-            let r3 = evaluate_worktree(
-                3,
-                wt3.path(),
-                &["grep -q 'value=2' src/lib.txt".to_owned()],
-                false,
-                &cancel,
-            )
-            .unwrap();
+            let r3 = evaluate_worktree(3, wt3.path(), &[check_cmd], false, &cancel).unwrap();
             assert!(!r3.passed_gate);
             assert!(r3
                 .rejected_reason

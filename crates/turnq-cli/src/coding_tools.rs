@@ -550,8 +550,9 @@ fn write_file(workspace: &Path, args: &Value) -> Result<Value, String> {
         .ok_or("write_file requires string content.")?;
     let path = resolve_workspace_path(workspace, raw_path, false)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Cannot create parent directory for {raw_path:?}: {error}."))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("Cannot create parent directory for {raw_path:?}: {error}.")
+        })?;
     }
     fs::write(&path, content.as_bytes())
         .map_err(|error| format!("Cannot write {raw_path:?}: {error}."))?;
@@ -602,14 +603,18 @@ fn run_command(
     let stdout_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.take((max_output_bytes.saturating_mul(4) as u64).max(65_536)).read_to_end(&mut buf);
+            let _ = pipe
+                .take((max_output_bytes.saturating_mul(4) as u64).max(65_536))
+                .read_to_end(&mut buf);
         }
         buf
     });
     let stderr_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.take((max_output_bytes.saturating_mul(4) as u64).max(65_536)).read_to_end(&mut buf);
+            let _ = pipe
+                .take((max_output_bytes.saturating_mul(4) as u64).max(65_536))
+                .read_to_end(&mut buf);
         }
         buf
     });
@@ -637,8 +642,10 @@ fn run_command(
         }
     };
 
-    let stdout_raw = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr_raw = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    let stdout_raw =
+        String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
+    let stderr_raw =
+        String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
     let half = (max_output_bytes / 2).max(256);
     let (stdout, out_trunc) = truncate_output(&stdout_raw, half);
     let (stderr, err_trunc) = truncate_output(&stderr_raw, half);
@@ -729,8 +736,7 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     match (pat.first(), path.first()) {
         (None, None) => true,
         (Some(&"**"), _) => {
-            match_segments(&pat[1..], path)
-                || (!path.is_empty() && match_segments(pat, &path[1..]))
+            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
         }
         (Some(p), Some(s)) => simple_glob_match(p, s) && match_segments(&pat[1..], &path[1..]),
         _ => false,
@@ -747,10 +753,8 @@ mod tests {
         fn new() -> Self {
             let mut rand = [0u8; 8];
             getrandom::fill(&mut rand).unwrap();
-            let dir = std::env::temp_dir().join(format!(
-                "turnq-coding-tools-{}",
-                u64::from_ne_bytes(rand)
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("turnq-coding-tools-{}", u64::from_ne_bytes(rand)));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -786,7 +790,10 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        assert!(read["content"].as_str().unwrap().contains("1: export const x = 1;"));
+        assert!(read["content"]
+            .as_str()
+            .unwrap()
+            .contains("1: export const x = 1;"));
 
         // edit_file unique replacement
         execute(

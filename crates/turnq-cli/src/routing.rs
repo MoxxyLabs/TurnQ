@@ -392,10 +392,8 @@ mod tests {
     fn routes_adapter_from_workspace_file_patterns() {
         let mut rand = [0u8; 8];
         getrandom::fill(&mut rand).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "turnq-routing-files-{}",
-            u64::from_ne_bytes(rand)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("turnq-routing-files-{}", u64::from_ne_bytes(rand)));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("next.config.ts"), "export default {};").unwrap();
 
@@ -413,7 +411,14 @@ mod tests {
         )
         .unwrap();
         let aliases = vec!["nextjs16".to_owned(), "python".to_owned()];
-        let turn = routing.start(&aliases, "fix the broken route", None, Some(&dir), false, None);
+        let turn = routing.start(
+            &aliases,
+            "fix the broken route",
+            None,
+            Some(&dir),
+            false,
+            None,
+        );
         assert_eq!(turn.decision.reason, "workspace");
         assert_eq!(
             turn.adapter().map(|a| (a.alias.as_str(), a.scale)),

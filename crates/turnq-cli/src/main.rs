@@ -155,7 +155,8 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .as_slice()
     {
         ["-h" | "--help"]
-        | ["setup" | "install" | "run" | "verify" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
+        | ["setup" | "install" | "run" | "verify" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] =>
+        {
             println!("{HELP}");
             return Ok(());
         }

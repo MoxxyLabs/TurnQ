@@ -93,7 +93,9 @@ Examples:
 pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<ResolvedSpec, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err("Specify a model spec such as kern@27B or kern@14B. Run turnq install --list.".into());
+        return Err(
+            "Specify a model spec such as kern@27B or kern@14B. Run turnq install --list.".into(),
+        );
     }
 
     if let Some(rest) = trimmed.strip_prefix("hf:") {
@@ -101,7 +103,9 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             return Err("Hugging Face specs must use hf:<org>/<repo>:<file.gguf>.".into());
         };
         if !repo.contains('/') || !filename.ends_with(".gguf") || filename.contains("..") {
-            return Err("Hugging Face specs must reference a valid <org>/<repo>:<file.gguf>.".into());
+            return Err(
+                "Hugging Face specs must reference a valid <org>/<repo>:<file.gguf>.".into(),
+            );
         }
         let stem = Path::new(filename)
             .file_stem()
@@ -109,7 +113,13 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             .unwrap_or("local-gguf")
             .to_ascii_lowercase()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect::<String>();
         return Ok(ResolvedSpec::Model {
             id: stem.clone(),
@@ -225,8 +235,12 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         Some(dir) => dir.clone(),
         None => default_models_dir()?,
     };
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Cannot create model directory {}: {e}.", target_dir.display()))?;
+    fs::create_dir_all(&target_dir).map_err(|e| {
+        format!(
+            "Cannot create model directory {}: {e}.",
+            target_dir.display()
+        )
+    })?;
 
     let (repo, filename) = match &resolved {
         ResolvedSpec::Model { repo, filename, .. } => (repo.as_str(), filename.as_str()),
@@ -285,8 +299,8 @@ fn default_models_dir() -> Result<PathBuf, String> {
 }
 
 fn verify_gguf_and_hash(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
-    let file = File::open(path)
-        .map_err(|e| format!("Cannot open GGUF file {}: {e}.", path.display()))?;
+    let file =
+        File::open(path).map_err(|e| format!("Cannot open GGUF file {}: {e}.", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut header = [0u8; 4];
     if reader.read_exact(&mut header).is_err() || &header != b"GGUF" {
@@ -434,12 +448,8 @@ fn download_hf_gguf(
 
     match download_result {
         Ok(sha) => {
-            fs::rename(&part_path, dest).map_err(|e| {
-                format!(
-                    "Cannot move downloaded GGUF to {}: {e}.",
-                    dest.display()
-                )
-            })?;
+            fs::rename(&part_path, dest)
+                .map_err(|e| format!("Cannot move downloaded GGUF to {}: {e}.", dest.display()))?;
             Ok(sha)
         }
         Err(err) => {
@@ -617,9 +627,9 @@ fn register_in_config(
                         .entry("rules")
                         .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
                     if let Some(aot) = rules.as_array_of_tables_mut() {
-                        let already = aot
-                            .iter()
-                            .any(|t| t.get("adapter").and_then(Item::as_str) == Some(alias.as_str()));
+                        let already = aot.iter().any(|t| {
+                            t.get("adapter").and_then(Item::as_str) == Some(alias.as_str())
+                        });
                         if !already {
                             let mut rule = Table::new();
                             let mut files_arr = Array::new();

@@ -14,11 +14,13 @@ use std::sync::atomic::AtomicBool;
 use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike};
 
 const GROUPS: &[&str] = &[
-    "KERN · install & configure KERN-27B or KERN-14B locally (Recommended)",
-    "Local · custom GGUF, existing server, or offline demo",
+    "Local · KERN-27B/14B, custom GGUF, existing server, or offline demo",
     "Cloud · official CLIs, APIs, and custom endpoints",
     "Cancel setup",
 ];
+
+const KERN_LOCAL_CHOICE: &str =
+    "KERN · install & configure KERN-27B or KERN-14B (download or local GGUF)";
 
 const KERN_MODELS: &[(&str, &str, &str)] = &[
     (
@@ -267,16 +269,15 @@ fn guide(
             Step::Group => match choose(
                 view,
                 "1 · Choose a connection",
-                "Install a local KERN coding model or connect another local/cloud provider.",
+                "Choose where TurnQ will run your prompts (Local includes one-click KERN-27B/14B setup).",
                 &[],
                 GROUPS,
             )? {
-                Some(0) => Step::KernModel,
-                Some(1) => {
+                Some(0) => {
                     group = ConnectionGroup::Local;
                     Step::Presets
                 }
-                Some(2) => {
+                Some(1) => {
                     group = ConnectionGroup::Cloud;
                     Step::Presets
                 }
@@ -302,7 +303,7 @@ fn guide(
                         kern.label = label;
                         Step::KernSource
                     }
-                    _ => Step::Group,
+                    _ => Step::Presets,
                 }
             }
             Step::KernSource => match choose(
@@ -406,13 +407,19 @@ fn guide(
                         LOCAL_PRESETS,
                     )
                 };
-                let choices: Vec<_> = presets
-                    .iter()
-                    .map(|preset| preset.label)
-                    .chain(["Back"])
-                    .collect();
+                let mut choices: Vec<_> = presets.iter().map(|preset| preset.label).collect();
+                let kern_choice_idx = if group == ConnectionGroup::Local {
+                    let idx = choices.len();
+                    choices.push(KERN_LOCAL_CHOICE);
+                    Some(idx)
+                } else {
+                    None
+                };
+                choices.push("Back");
                 let picked = choose(view, title, hint, &[], &choices)?;
-                if let Some(preset) = picked.and_then(|index| presets.get(index)) {
+                if picked.is_some() && picked == kern_choice_idx {
+                    Step::KernModel
+                } else if let Some(preset) = picked.and_then(|index| presets.get(index)) {
                     if answers.preset.kind != preset.kind {
                         answers = Answers::for_preset(*preset);
                     }
