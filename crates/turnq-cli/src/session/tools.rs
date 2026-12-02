@@ -2,6 +2,7 @@
 use super::actions::ModelAction;
 use super::{check_cancel, Failure, Selection, Session, WorkMode};
 use crate::agent_plugin::{self, TOOL_NAME as AGENT_TOOL};
+use crate::coding_tools::{self, BuiltinTool};
 use crate::config::Profile;
 use crate::events::TurnOutput;
 use crate::mcp::{self, RegisteredMcpTool};
@@ -18,6 +19,7 @@ pub struct RegisteredTool {
 }
 
 enum RegisteredHost {
+    Builtin(BuiltinTool),
     Native(std::rc::Rc<Plugin>),
     Mcp(RegisteredMcpTool),
     Skill(BTreeMap<String, skills::Skill>),
@@ -29,6 +31,7 @@ enum RegisteredHost {
 impl RegisteredTool {
     pub fn plugin_id(&self) -> &str {
         match &self.host {
+            RegisteredHost::Builtin(_) => "TurnQ coding tools",
             RegisteredHost::Native(host) => host.id(),
             RegisteredHost::Mcp(tool) => tool.server_id(),
             RegisteredHost::Skill(_) => "TurnQ skills",
@@ -70,8 +73,26 @@ impl Session {
         cancel: Option<&AtomicBool>,
     ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
         let mut tools = BTreeMap::new();
-        if !profile.tools {
+        if !profile.tools && !profile.coding_tools {
             return Ok(tools);
+        }
+        if profile.coding_tools {
+            for tool in BuiltinTool::ALL {
+                let allowed = match self.mode {
+                    WorkMode::Build => true,
+                    WorkMode::Plan => tool.is_read_only(),
+                    WorkMode::Managed => tool.is_read_only() && self.permits(tool.name()),
+                };
+                if allowed {
+                    tools.insert(
+                        tool.name().to_owned(),
+                        RegisteredTool {
+                            definition: tool.definition(),
+                            host: RegisteredHost::Builtin(*tool),
+                        },
+                    );
+                }
+            }
         }
         let mut plugins = BTreeSet::new();
         for manifest in &profile.plugins {
@@ -334,6 +355,22 @@ impl Session {
         }
         out.event("tool.started", json!({"name": name}))?;
         let result = match &tool.host {
+            RegisteredHost::Builtin(builtin) => {
+                let workspace = self.workspace_dir().map_err(|error| {
+                    Failure::new("configuration", format!("Workspace unavailable: {error}."))
+                })?;
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                match coding_tools::execute(*builtin, &workspace, &arguments, max_bytes, cancel) {
+                    Ok(output) => output,
+                    Err(message) if message.starts_with("cancelled:") => {
+                        return Err(Failure::cancelled());
+                    }
+                    Err(message) => json!({"error": message}),
+                }
+            }
             RegisteredHost::Action(action) => {
                 self.apply_model_action(*action, selection, arguments, cancel, out)?
             }
@@ -369,23 +406,30 @@ impl Session {
         };
         check_cancel(cancel)?;
         out.event("tool.completed", json!({"name": name}))?;
-        Ok(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}))
+        let raw_content = result.to_string();
+        let content = if let Some(limit) = selection.profile.max_tool_output_bytes {
+            coding_tools::truncate_output(&raw_content, limit).0
+        } else {
+            raw_content
+        };
+        Ok(json!({"role": "tool", "tool_call_id": id, "content": content}))
     }
 }
 
 // A managed grant for an external tool must never impersonate a host capability.
 fn reserved_host_name(name: &str) -> bool {
-    matches!(
-        name,
-        AGENT_TOOL
-            | tasklist::TOOL_NAME
-            | skills::TOOL_NAME
-            | routing::TOOL_NAME
-            | crate::statusline::TOOL
-            | "request_secret"
-            | "ask_user"
-            | "read_resource"
-    )
+    coding_tools::is_reserved_name(name)
+        || matches!(
+            name,
+            AGENT_TOOL
+                | tasklist::TOOL_NAME
+                | skills::TOOL_NAME
+                | routing::TOOL_NAME
+                | crate::statusline::TOOL
+                | "request_secret"
+                | "ask_user"
+                | "read_resource"
+        )
 }
 
 fn mcp_error(error: mcp::Error) -> Failure {

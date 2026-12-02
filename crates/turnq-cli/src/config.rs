@@ -1,4 +1,4 @@
-use crate::provider::{self, Backend, LocalAdapter};
+use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
@@ -307,6 +307,17 @@ pub struct Profile {
     pub include_usage: bool,
     #[serde(default)]
     pub include_reasoning: bool,
+    pub cache_prompt: Option<bool>,
+    pub kv_cache_type: Option<String>,
+    pub reasoning: Option<String>,
+    pub spec_type: Option<String>,
+    pub spec_draft_n_max: Option<u32>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub coding_tools: bool,
+    pub max_tool_output_bytes: Option<usize>,
+    pub max_steps: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -575,6 +586,14 @@ impl Config {
             model_digest: model.sha256.clone(),
             context_tokens: profile.context_tokens(),
             adapters,
+            options: LlamaOptions {
+                cache_prompt: profile.cache_prompt.unwrap_or(true),
+                kv_cache_type: profile.kv_cache_type.clone(),
+                reasoning: profile.reasoning.clone(),
+                spec_type: profile.spec_type.clone(),
+                spec_draft_n_max: profile.spec_draft_n_max,
+                extra_args: profile.extra_args.clone(),
+            },
         })
     }
 }
@@ -628,6 +647,88 @@ impl Profile {
             alias.is_empty() || alias == "off" || alias.chars().any(char::is_whitespace)
         }) {
             return Err("Adapter aliases must be nonempty words other than off.".into());
+        }
+        let has_llama_options = self.cache_prompt.is_some()
+            || self.kv_cache_type.is_some()
+            || self.reasoning.is_some()
+            || self.spec_type.is_some()
+            || self.spec_draft_n_max.is_some()
+            || !self.extra_args.is_empty();
+        if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
+            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, reasoning, spec_type, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
+        }
+        if let Some(kv) = self.kv_cache_type.as_deref() {
+            if !matches!(
+                kv,
+                "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1"
+            ) {
+                return Err("kv_cache_type must be one of f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1.".into());
+            }
+        }
+        if let Some(reasoning) = self.reasoning.as_deref() {
+            if !matches!(reasoning, "off" | "on" | "auto") {
+                return Err("reasoning must be one of off, on, or auto.".into());
+            }
+        }
+        if let Some(spec) = self.spec_type.as_deref() {
+            if !matches!(
+                spec,
+                "ngram-simple" | "ngram-cache" | "ngram-mod" | "ngram-map-k" | "ngram-map-k4v"
+            ) {
+                return Err("spec_type must be one of ngram-simple, ngram-cache, ngram-mod, ngram-map-k, or ngram-map-k4v.".into());
+            }
+        }
+        if let Some(draft_max) = self.spec_draft_n_max {
+            if self.spec_type.is_none() {
+                return Err("spec_draft_n_max requires spec_type to be set.".into());
+            }
+            if !(1..=128).contains(&draft_max) {
+                return Err("spec_draft_n_max must be between 1 and 128.".into());
+            }
+        }
+        if self.extra_args.len() > 32 {
+            return Err("A profile may pass at most 32 extra_args to llama-server.".into());
+        }
+        for arg in &self.extra_args {
+            if arg.is_empty() || arg.chars().any(char::is_control) {
+                return Err("extra_args entries must be nonempty single-line arguments.".into());
+            }
+            let flag = arg.split('=').next().unwrap_or(arg.as_str());
+            if matches!(
+                flag,
+                "--host"
+                    | "--port"
+                    | "--model"
+                    | "-m"
+                    | "--alias"
+                    | "--api-key"
+                    | "--lora"
+                    | "--lora-scaled"
+                    | "--lora-init-without-apply"
+                    | "--webui"
+                    | "--ctx-size"
+                    | "-c"
+                    | "--parallel"
+                    | "-np"
+                    | "--no-cache-prompt"
+                    | "--cache-prompt"
+            ) {
+                return Err(format!(
+                    "extra_args may not override managed llama-server flag {flag:?}."
+                ));
+            }
+        }
+        if let Some(limit) = self.max_tool_output_bytes {
+            if !(256..=1_048_576).contains(&limit) {
+                return Err(
+                    "max_tool_output_bytes must be between 256 and 1048576 bytes.".into(),
+                );
+            }
+        }
+        if let Some(steps) = self.max_steps {
+            if !(1..=200).contains(&steps) {
+                return Err("max_steps must be between 1 and 200.".into());
+            }
         }
         Ok(())
     }

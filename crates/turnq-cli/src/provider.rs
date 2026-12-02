@@ -41,6 +41,29 @@ pub struct LocalAdapter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlamaOptions {
+    pub cache_prompt: bool,
+    pub kv_cache_type: Option<String>,
+    pub reasoning: Option<String>,
+    pub spec_type: Option<String>,
+    pub spec_draft_n_max: Option<u32>,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LlamaOptions {
+    fn default() -> Self {
+        Self {
+            cache_prompt: true,
+            kv_cache_type: None,
+            reasoning: None,
+            spec_type: None,
+            spec_draft_n_max: None,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Backend {
     Demo,
     LocalEndpoint {
@@ -52,6 +75,7 @@ pub enum Backend {
         model_digest: Option<String>,
         context_tokens: u32,
         adapters: Vec<LocalAdapter>,
+        options: LlamaOptions,
     },
     OpenAi {
         base_url: String,
@@ -424,10 +448,12 @@ impl Connection {
             HttpApi::Responses => responses::body(model, &request)?,
             HttpApi::Anthropic => anthropic::body(model, &request)?,
         };
-        if self.managed.is_some() {
-            // Always start from the complete message list. Adapters and scale
-            // changes must never reuse another request's prompt state.
-            body["cache_prompt"] = json!(false);
+        if let Some(engine) = self.managed.as_mut() {
+            // Reuse KV prefix cache across turns when the active LoRA adapter
+            // and scale are unchanged; flush on startup or any adapter switch
+            // so stale adapter activations never contaminate another request.
+            let cache_prompt = engine.should_cache_prompt(&scales);
+            body["cache_prompt"] = json!(cache_prompt);
             if let Some(scales) = scales {
                 body["lora"] = scales;
             }

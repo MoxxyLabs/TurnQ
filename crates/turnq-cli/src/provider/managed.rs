@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
 use std::io::{BufReader, Read};
@@ -13,7 +14,9 @@ use reqwest::Url;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{check_cancel, wait_or_cancel, Backend, Endpoint, Error, LocalAdapter, Transport};
+use super::{
+    check_cancel, wait_or_cancel, Backend, Endpoint, Error, LlamaOptions, LocalAdapter, Transport,
+};
 
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(180);
 const ENGINE_START_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -109,6 +112,8 @@ pub(super) struct Managed {
     key: String,
     artifacts: Vec<Artifact>,
     adapters: BTreeMap<String, u64>,
+    cache_prompt: bool,
+    last_lora_state: Option<Option<Value>>,
 }
 
 impl Managed {
@@ -124,6 +129,7 @@ impl Managed {
             model_digest,
             context_tokens,
             adapters,
+            options,
         } = config
         else {
             unreachable!("called managed provider with an endpoint backend");
@@ -175,30 +181,14 @@ impl Managed {
         let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), true)?;
         let key = engine_key()?;
         let mut command = Command::new(engine);
-        command
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--model")
-            .arg(&artifacts[0].path)
-            .arg("--alias")
-            .arg(model)
-            .arg("--ctx-size")
-            .arg(context_tokens.to_string())
-            .args([
-                "--parallel",
-                "1",
-                "--offline",
-                "--no-webui",
-                "--no-cache-prompt",
-            ]);
-        if !adapter_files.is_empty() {
-            command.arg("--lora-init-without-apply");
-            for path in adapter_files.values() {
-                command.arg("--lora").arg(path);
-            }
-        }
+        command.args(build_llama_args(
+            port,
+            &artifacts[0].path,
+            model,
+            *context_tokens,
+            &adapter_files,
+            options,
+        ));
         command.env_clear();
         for name in [
             "PATH",
@@ -246,6 +236,8 @@ impl Managed {
             key,
             artifacts,
             adapters: BTreeMap::new(),
+            cache_prompt: options.cache_prompt,
+            last_lora_state: None,
         };
         let client = transport.client(&managed.endpoint);
         let mapping = transport.runtime.block_on(wait_or_cancel(
@@ -393,6 +385,18 @@ impl Managed {
         Some(Value::Array(scales))
     }
 
+    pub(super) fn should_cache_prompt(&mut self, scales: &Option<Value>) -> bool {
+        if !self.cache_prompt {
+            return false;
+        }
+        let same_adapter = self
+            .last_lora_state
+            .as_ref()
+            .is_some_and(|previous| previous == scales);
+        self.last_lora_state = Some(scales.clone());
+        same_adapter
+    }
+
     fn slot_url(&self) -> Url {
         self.origin
             .join("slots?fail_on_no_slot=1")
@@ -431,6 +435,74 @@ impl Drop for Managed {
             let _ = self.child.wait();
         }
     }
+}
+
+fn build_llama_args(
+    port: u16,
+    model_path: &Path,
+    model_alias: &str,
+    context_tokens: u32,
+    adapter_files: &BTreeMap<String, PathBuf>,
+    options: &LlamaOptions,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--host"),
+        OsString::from("127.0.0.1"),
+        OsString::from("--port"),
+        OsString::from(port.to_string()),
+        OsString::from("--model"),
+        model_path.as_os_str().to_owned(),
+        OsString::from("--alias"),
+        OsString::from(model_alias),
+        OsString::from("--ctx-size"),
+        OsString::from(context_tokens.to_string()),
+        OsString::from("--parallel"),
+        OsString::from("1"),
+        OsString::from("--offline"),
+        OsString::from("--no-webui"),
+    ];
+    if !options.cache_prompt {
+        args.push(OsString::from("--no-cache-prompt"));
+    }
+    if let Some(kv_type) = &options.kv_cache_type {
+        args.push(OsString::from("--cache-type-k"));
+        args.push(OsString::from(kv_type));
+        args.push(OsString::from("--cache-type-v"));
+        args.push(OsString::from(kv_type));
+    }
+    match options.reasoning.as_deref() {
+        Some("off") => {
+            args.push(OsString::from("--reasoning"));
+            args.push(OsString::from("off"));
+            args.push(OsString::from("--reasoning-budget"));
+            args.push(OsString::from("0"));
+            args.push(OsString::from("--no-reasoning-preserve"));
+        }
+        Some("on") => {
+            args.push(OsString::from("--reasoning"));
+            args.push(OsString::from("on"));
+        }
+        _ => {}
+    }
+    if let Some(spec_type) = &options.spec_type {
+        args.push(OsString::from("--spec-type"));
+        args.push(OsString::from(spec_type));
+        args.push(OsString::from("--spec-draft-n-max"));
+        args.push(OsString::from(
+            options.spec_draft_n_max.unwrap_or(16).to_string(),
+        ));
+    }
+    if !adapter_files.is_empty() {
+        args.push(OsString::from("--lora-init-without-apply"));
+        for path in adapter_files.values() {
+            args.push(OsString::from("--lora"));
+            args.push(path.as_os_str().to_owned());
+        }
+    }
+    for extra in &options.extra_args {
+        args.push(OsString::from(extra));
+    }
+    args
 }
 
 fn isolate_engine_signals(command: &mut Command) {
@@ -772,5 +844,57 @@ mod tests {
             map_adapters(&repeated_id, &files).unwrap_err().code,
             "adapter_incompatible",
         );
+    }
+
+    #[test]
+    fn builds_kern_ready_llama_server_arguments() {
+        let model = PathBuf::from("/models/kern-27b-q4.gguf");
+        let adapters = BTreeMap::from([("nextjs16".into(), PathBuf::from("/mods/nextjs16.gguf"))]);
+        let args: Vec<String> = build_llama_args(
+            8192,
+            &model,
+            "kern-27b",
+            131_072,
+            &adapters,
+            &LlamaOptions {
+                cache_prompt: true,
+                kv_cache_type: Some("q8_0".into()),
+                reasoning: Some("off".into()),
+                spec_type: Some("ngram-simple".into()),
+                spec_draft_n_max: Some(16),
+                extra_args: vec!["--flash-attn".into(), "on".into()],
+            },
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(!args.iter().any(|arg| arg == "--no-cache-prompt"));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
+        assert!(args.iter().any(|arg| arg == "--no-reasoning-preserve"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--spec-type", "ngram-simple"]));
+        assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "16"]));
+        assert!(args.iter().any(|arg| arg == "--lora-init-without-apply"));
+        assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
+
+        let no_cache_args: Vec<String> = build_llama_args(
+            8192,
+            &model,
+            "kern-27b",
+            4096,
+            &BTreeMap::new(),
+            &LlamaOptions {
+                cache_prompt: false,
+                ..LlamaOptions::default()
+            },
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(no_cache_args.iter().any(|arg| arg == "--no-cache-prompt"));
     }
 }

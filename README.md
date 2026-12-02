@@ -1,11 +1,17 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/turnq-on-dark.svg">
-  <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
-</picture>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/turnq-on-dark.svg">
+    <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
+  </picture>
 
-TurnQ connects local and cloud language models from one terminal, using provider CLIs, APIs, OpenAI-compatible endpoints, or executable provider plugins. Profiles can match a compatible LoRA to each turn automatically. Use the slash command palette to change models or providers and override the adapter. The same profiles work in scripts, with JSON Lines for structured output.
+  <p>TurnQ connects local and cloud language models from one terminal, using provider CLIs, APIs, OpenAI-compatible endpoints, or executable provider plugins. Profiles can match a compatible LoRA to each turn automatically. Use the slash command palette to change models or providers and override the adapter. The same profiles work in scripts, with JSON Lines for structured output.</p>
 
-[![Public checks](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml)
+  <p>
+    <a href="https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml">
+      <img src="https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml/badge.svg?branch=main" alt="Public checks">
+    </a>
+  </p>
+</div>
 
 ## See it in action
 
@@ -39,7 +45,7 @@ See the [installation guide](docs/install.md) for executable locations, platform
 
 ## Start a session
 
-Launch `turnq` in a terminal to start setup on the first run, or run `turnq setup` to set up a profile explicitly. Choose Local or Cloud. Local setup offers a managed GGUF model with `llama-server`, a running local endpoint, and an Offline demo that needs no model weights. Cloud setup offers official provider CLIs, APIs, and custom OpenAI-compatible endpoints. [Setup guide](docs/setup.md) · [Official cloud CLIs](docs/cloud-cli.md) · [Native APIs](docs/native-apis.md)
+Launch `turnq` in a terminal to start setup on the first run, or run `turnq setup` to set up a profile explicitly. Choose **KERN** to install and configure `KERN-27B` or `KERN-14B` locally with one guided flow (or run `turnq install kern@27B` directly from the shell). Local setup also supports custom GGUF models with `llama-server`, running local endpoints, and an Offline demo. Cloud setup offers official provider CLIs, APIs, and custom OpenAI-compatible endpoints. [Setup guide](docs/setup.md) · [Local KERN workflow & verification](docs/kern-verify.md) · [Official cloud CLIs](docs/cloud-cli.md) · [Native APIs](docs/native-apis.md)
 
 ```sh
 turnq
@@ -71,7 +77,7 @@ The screenshots show a running TurnQ session with a scripted local provider. The
 
 [Image paste and keyboard shortcuts](docs/usage.md#paste-an-image) · [Statusline configuration](docs/usage.md#configure-the-statusline) · [Extension fields](docs/extensions.md#action-presentations) · [Compaction plugin contract](docs/protocol.md#conversation-compaction)
 
-Managed profiles can select a compatible LoRA per turn using configured rules, a default, or an optional model decision. [Automatic LoRA routing](docs/lora.md) · [Live rule-based routing example](docs/media/turnq-lora.png)
+Managed profiles can select a compatible LoRA per turn using prompt rules, workspace file patterns (`files = ["next.config.*"]`), a default, or an optional model decision, and support adapter-aware KV prefix caching, quantized KV (`kv_cache_type = "q8_0"`), lossless speculative decoding (`spec_type = "ngram-simple"`), built-in workspace coding tools, and deterministic best-of-`k` patch verification (`turnq verify`). [Automatic LoRA routing](docs/lora.md) · [Local KERN workflow & verification](docs/kern-verify.md) · [Live rule-based routing example](docs/media/turnq-lora.png)
 
 ## Script turns and extend providers
 

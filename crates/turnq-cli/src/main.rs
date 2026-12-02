@@ -1,10 +1,12 @@
 mod agent_jobs;
 mod agent_plugin;
+mod coding_tools;
 mod compaction;
 mod config;
 mod events;
 mod extensions;
 mod images;
+mod install;
 mod interaction;
 mod managed_policy;
 mod mcp;
@@ -22,6 +24,7 @@ mod tasklist;
 mod terminal;
 mod vault;
 mod vault_plugin;
+mod verify;
 mod work_mode;
 
 use config::{AdapterSelection, Config};
@@ -44,7 +47,9 @@ TurnQ | Terminal for local and cloud language models
 Usage: turnq [--config FILE] [--profile NAME]
        turnq resume [NAME] [--config FILE] [--profile NAME]
        turnq setup [--config FILE] [--profile NAME]
+       turnq install [--list] [SPEC] [--quant Q] [--from-file FILE] [--dir DIR] [--engine PATH] [--no-default]
        turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] [--skill NAME] PROMPT
+       turnq verify [--config FILE] [--profile NAME] [--k N] [--check CMD]... [--allow-test-edits] [--apply] [--jsonl] PROMPT
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -53,20 +58,31 @@ Usage: turnq [--config FILE] [--profile NAME]
 Start an interactive session with turnq. First use opens setup in a terminal.
 Choose a local connection, cloud CLI, or API. Use turnq setup to add a profile.
 Use turnq resume to search saved sessions in the current directory.
+Use turnq verify to run best-of-k isolated worktree attempts with cand_gate and symmetric A/B+B/A local ranking.
 Use /help during a session.
 Use - as PROMPT to read UTF-8 from stdin. Use -- before a prompt beginning with -.
 Use --profile NAME explicitly when sending stdin to a remote profile.
 
 Options
-  --config FILE  Configuration path (or TURNQ_CONFIG)
-  --profile NAME Select a profile (or TURNQ_PROFILE or default_profile)
-  --mode MODE    Start a chat or run in build, plan or managed mode
-  --jsonl        Write one versioned event per line to stdout
-  --adapter NAME Select a registered LoRA adapter for a single turn
-  --scale N      Set the adapter scale to a number from 0 to 2 (default 1)
-  --skill NAME   Apply a configured prompt skill to a single turn
-  -h, --help     Show this help
-  -V, --version  Print the CLI version";
+  --config FILE       Configuration path (or TURNQ_CONFIG)
+  --profile NAME      Select a profile (or TURNQ_PROFILE or default_profile)
+  --mode MODE         Start a chat or run in build, plan or managed mode
+  --jsonl             Write one versioned event per line (or JSON report for verify)
+  --adapter NAME      Select a registered LoRA adapter for a single turn
+  --scale N           Set the adapter scale to a number from 0 to 2 (default 1)
+  --skill NAME        Apply a configured prompt skill to a single turn
+  --k N               Candidate count for turnq verify (1-8, default 4)
+  --check CMD         Deterministic verification command for turnq verify (repeatable)
+  --allow-test-edits  Allow candidates to modify test files during turnq verify
+  --apply             Apply the winning verified patch to the current working tree
+  --list              List built-in KERN models and VELM adapters for turnq install
+  --quant NAME        Quantization variant for turnq install (e.g. Q4_K_M, Q3_K_M, Q6_K)
+  --from-file PATH    Install and register a local GGUF artifact without downloading
+  --dir PATH          Target model storage directory for turnq install
+  --engine PATH       llama-server binary path recorded in the installed profile
+  --no-default        Do not set the installed profile as default_profile
+  -h, --help          Show this help
+  -V, --version       Print the CLI version";
 
 #[derive(Default)]
 struct Args {
@@ -78,6 +94,16 @@ struct Args {
     scale: Option<f64>,
     skill: Option<String>,
     plugin: Option<PathBuf>,
+    k: Option<usize>,
+    checks: Vec<String>,
+    allow_test_edits: bool,
+    apply: bool,
+    list: bool,
+    quant: Option<String>,
+    from_file: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    engine: Option<String>,
+    no_default: bool,
     positionals: Vec<String>,
 }
 
@@ -129,7 +155,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .as_slice()
     {
         ["-h" | "--help"]
-        | ["setup" | "run" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
+        | ["setup" | "install" | "run" | "verify" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -154,15 +180,42 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--mode is available when starting a chat or a run. Resume uses the saved mode.",
         ));
     }
-    let run = args
+    let run_or_verify = matches!(
+        args.positionals.first().map(String::as_str),
+        Some("run" | "verify")
+    );
+    let is_verify = args
         .positionals
         .first()
-        .is_some_and(|command| command == "run");
-    if !run
+        .is_some_and(|command| command == "verify");
+    let is_install = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "install");
+    if !run_or_verify
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
     {
         return Err(CliError::usage(
-            "--jsonl, --adapter, --scale and --skill require turnq run.",
+            "--jsonl, --adapter, --scale and --skill require turnq run or turnq verify.",
+        ));
+    }
+    if !is_verify
+        && (args.k.is_some() || !args.checks.is_empty() || args.allow_test_edits || args.apply)
+    {
+        return Err(CliError::usage(
+            "--k, --check, --allow-test-edits and --apply require turnq verify.",
+        ));
+    }
+    if !is_install
+        && (args.list
+            || args.quant.is_some()
+            || args.from_file.is_some()
+            || args.dir.is_some()
+            || args.engine.is_some()
+            || args.no_default)
+    {
+        return Err(CliError::usage(
+            "--list, --quant, --from-file, --dir, --engine and --no-default require turnq install.",
         ));
     }
     if matches!(
@@ -193,7 +246,9 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
             setup_and_chat(path, args.profile.as_deref(), args.mode.unwrap_or_default())
         }
+        [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" => run_once(args),
+        [command, ..] if command == "verify" => run_verify(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
@@ -283,6 +338,50 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                         adapter_scale(&utf8(value("--scale")?, "Adapter scale")?)
                             .map_err(CliError::usage)?,
                     );
+                    continue;
+                }
+                Some("--k") if args.k.is_none() => {
+                    let raw_k = utf8(value("--k")?, "Candidate count")?;
+                    let parsed = raw_k
+                        .parse::<usize>()
+                        .map_err(|_| CliError::usage("--k must be an integer between 1 and 8."))?;
+                    args.k = Some(parsed);
+                    continue;
+                }
+                Some("--check") => {
+                    args.checks.push(utf8(value("--check")?, "Check command")?);
+                    continue;
+                }
+                Some("--allow-test-edits") if !args.allow_test_edits => {
+                    args.allow_test_edits = true;
+                    continue;
+                }
+                Some("--apply") if !args.apply => {
+                    args.apply = true;
+                    continue;
+                }
+                Some("--list") if !args.list => {
+                    args.list = true;
+                    continue;
+                }
+                Some("--quant") if args.quant.is_none() => {
+                    args.quant = Some(utf8(value("--quant")?, "Quantization")?);
+                    continue;
+                }
+                Some("--from-file") if args.from_file.is_none() => {
+                    args.from_file = Some(value("--from-file")?.into());
+                    continue;
+                }
+                Some("--dir") if args.dir.is_none() => {
+                    args.dir = Some(value("--dir")?.into());
+                    continue;
+                }
+                Some("--engine") if args.engine.is_none() => {
+                    args.engine = Some(utf8(value("--engine")?, "Engine path")?);
+                    continue;
+                }
+                Some("--no-default") if !args.no_default => {
+                    args.no_default = true;
                     continue;
                 }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
@@ -447,6 +546,126 @@ fn run_once(args: Args) -> Result<(), CliError> {
                 format!("{} ({})", error.message, error.code)
             },
         })?;
+    Ok(())
+}
+
+fn run_install(args: Args) -> Result<(), CliError> {
+    if args.list {
+        print!("{}", install::render_catalog());
+        return Ok(());
+    }
+    let [_, spec] = args.positionals.as_slice() else {
+        return Err(CliError::usage(
+            "Use `turnq install kern@27B`, `turnq install kern@14B`, or `turnq install --list`.",
+        ));
+    };
+    let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
+    let cancel = cancel_token()?;
+    let res = install::run(
+        &install::InstallOptions {
+            spec: spec.clone(),
+            config_path,
+            profile_override: args.profile,
+            quant: args.quant,
+            dir: args.dir,
+            from_file: args.from_file,
+            engine: args.engine,
+            set_default: !args.no_default,
+        },
+        &cancel,
+    )
+    .map_err(CliError::runtime)?;
+    if res.is_adapter {
+        println!(
+            "Installed VELM adapter '{}' for profile '{}'\n  file:   {}\n  sha256: {}\n  config: {}",
+            res.model_or_adapter,
+            res.profile_name,
+            res.artifact_path.display(),
+            res.sha256,
+            res.config_path.display()
+        );
+    } else {
+        println!(
+            "Installed model '{}' as profile '{}'\n  file:   {}\n  sha256: {}\n  config: {}\n\nStart chatting with:\n  turnq --profile {}",
+            res.model_or_adapter,
+            res.profile_name,
+            res.artifact_path.display(),
+            res.sha256,
+            res.config_path.display(),
+            res.profile_name
+        );
+    }
+    Ok(())
+}
+
+fn run_verify(args: Args) -> Result<(), CliError> {
+    let [_, prompt] = args.positionals.as_slice() else {
+        return Err(CliError::usage(
+            "Use turnq verify [--profile NAME] [--k N] [--check CMD]... [--apply] PROMPT.",
+        ));
+    };
+    if args.scale.is_some() && args.adapter.is_none() {
+        return Err(CliError::usage("--scale requires --adapter NAME."));
+    }
+    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
+    let name = config
+        .initial_profile(args.profile.as_deref())
+        .map_err(CliError::usage)?;
+    let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
+    let prompt = if prompt == "-" {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_STDIN_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_STDIN_BYTES {
+            return Err(CliError::usage("The stdin prompt exceeds 4 MiB."));
+        }
+        String::from_utf8(bytes).map_err(|_| CliError::usage("The stdin prompt must be UTF-8."))?
+    } else {
+        prompt.clone()
+    };
+    let session = Session::new();
+    if let Some(adapter) = args.adapter {
+        if adapter == "off" {
+            if args.scale.is_some_and(|scale| scale != 0.0) {
+                return Err(CliError::usage(
+                    "Use scale 0 or omit the scale when the adapter is off.",
+                ));
+            }
+        } else {
+            select_adapter(
+                &mut selection,
+                &session,
+                &adapter,
+                args.scale.unwrap_or(1.0),
+            )
+            .map_err(CliError::usage)?;
+        }
+        selection.manual_adapter = true;
+    }
+    let cancel = cancel_token()?;
+    let options = verify::VerifyOptions {
+        k: args.k.unwrap_or(4),
+        checks: args.checks,
+        allow_test_edits: args.allow_test_edits,
+        apply: args.apply,
+        jsonl: args.jsonl,
+        skill: args.skill,
+    };
+    let report = verify::run(Arc::clone(&config), &selection, &prompt, &options, &cancel)
+        .map_err(CliError::runtime)?;
+    let mut out = io::stdout().lock();
+    if options.jsonl {
+        serde_json::to_writer(&mut out, &report)
+            .map_err(|error| CliError::runtime(error.to_string()))?;
+        out.write_all(b"\n")?;
+    } else {
+        out.write_all(verify::render_summary(&report).as_bytes())?;
+    }
+    if report.winner_id.is_none() {
+        return Err(CliError::runtime("No candidate passed cand_gate."));
+    }
     Ok(())
 }
 

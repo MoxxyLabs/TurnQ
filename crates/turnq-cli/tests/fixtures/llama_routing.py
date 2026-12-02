@@ -57,7 +57,7 @@ class Server(BaseHTTPRequestHandler):
             self.send_json(404, {})
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert body["cache_prompt"] is False
+        assert isinstance(body["cache_prompt"], bool)
         with log.open("a", encoding="utf-8") as file:
             file.write(json.dumps({"pid": os.getpid(), "body": body, "adapters": adapters}) + "\n")
         names = {tool["function"]["name"] for tool in body.get("tools", [])}

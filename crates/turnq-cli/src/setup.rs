@@ -3,22 +3,48 @@ use crate::config::{
     LOCAL_PRESETS,
 };
 use crate::events::terminal_text;
+use crate::install::{self, InstallOptions};
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike};
 
 const GROUPS: &[&str] = &[
-    "Local · models, existing servers, and offline demo",
+    "KERN · install & configure KERN-27B or KERN-14B locally (Recommended)",
+    "Local · custom GGUF, existing server, or offline demo",
     "Cloud · official CLIs, APIs, and custom endpoints",
     "Cancel setup",
 ];
 
+const KERN_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "kern@27B",
+        "Q4_K_M",
+        "KERN-27B · Flagship (16.7 GB Q4_K_M · 128K ctx · 32 GB+ RAM)",
+    ),
+    (
+        "kern@27B",
+        "Q3_K_M",
+        "KERN-27B · Compact quant (13.0 GB Q3_K_M · 128K ctx · 24-32 GB RAM)",
+    ),
+    (
+        "kern@14B",
+        "Q4_K_M",
+        "KERN-14B · Compact model (8.4 GB Q4_K_M · 64K ctx · 16-24 GB RAM)",
+    ),
+];
+
 enum Step {
     Group,
+    KernModel,
+    KernSource,
+    KernFile,
+    KernEngine,
+    KernReview,
     Presets,
     Engine,
     Gguf,
@@ -28,6 +54,31 @@ enum Step {
     KeyVariable,
     Reasoning,
     Review,
+}
+
+struct KernSetup {
+    spec: &'static str,
+    quant: &'static str,
+    label: &'static str,
+    from_file: Option<PathBuf>,
+    engine: String,
+}
+
+impl Default for KernSetup {
+    fn default() -> Self {
+        Self {
+            spec: KERN_MODELS[0].0,
+            quant: KERN_MODELS[0].1,
+            label: KERN_MODELS[0].2,
+            from_file: None,
+            engine: "llama-server".into(),
+        }
+    }
+}
+
+enum SetupOutcome {
+    Standard(Answers),
+    KernInstall(KernSetup),
 }
 
 struct Answers {
@@ -138,8 +189,8 @@ fn run_wizard(
     };
     let guidance = guide(view.as_ref(), &path, &document, requested, group);
     drop(view);
-    let answers = match guidance {
-        Ok(Some(answers)) => answers,
+    let outcome = match guidance {
+        Ok(Some(outcome)) => outcome,
         Ok(None) => {
             eprintln!("Setup cancelled.");
             return Ok(None);
@@ -150,13 +201,50 @@ fn run_wizard(
         }
         Err(error) => return Err(error.into()),
     };
-    let name = add_profile(&mut document, requested, answers).map_err(CliError::usage)?;
-    let config = save(&path, original.as_deref(), &document, &name)?;
-    eprintln!(
-        "Saved profile {name:?} in {}.",
-        terminal_text(&path.display().to_string())
-    );
-    Ok(Some((config, name)))
+    match outcome {
+        SetupOutcome::Standard(answers) => {
+            let name = add_profile(&mut document, requested, answers).map_err(CliError::usage)?;
+            let config = save(&path, original.as_deref(), &document, &name)?;
+            eprintln!(
+                "Saved profile {name:?} in {}.",
+                terminal_text(&path.display().to_string())
+            );
+            Ok(Some((config, name)))
+        }
+        SetupOutcome::KernInstall(kern) => {
+            let cancel = AtomicBool::new(false);
+            let (config, name) = complete_kern_setup(&path, requested, &kern, &cancel)?;
+            eprintln!(
+                "Installed KERN profile {name:?} in {}.",
+                terminal_text(&path.display().to_string())
+            );
+            Ok(Some((config, name)))
+        }
+    }
+}
+
+fn complete_kern_setup(
+    config_path: &Path,
+    requested: Option<&str>,
+    kern: &KernSetup,
+    cancel: &AtomicBool,
+) -> Result<(Config, String), CliError> {
+    let installed = install::run(
+        &InstallOptions {
+            spec: kern.spec.to_owned(),
+            config_path: config_path.to_path_buf(),
+            profile_override: requested.map(str::to_owned),
+            quant: Some(kern.quant.to_owned()),
+            dir: None,
+            from_file: kern.from_file.clone(),
+            engine: Some(kern.engine.clone()),
+            set_default: true,
+        },
+        cancel,
+    )
+    .map_err(CliError::runtime)?;
+    let config = Config::load(Some(config_path.to_path_buf())).map_err(CliError::runtime)?;
+    Ok((config, installed.profile_name))
 }
 
 fn guide(
@@ -165,8 +253,9 @@ fn guide(
     document: &DocumentMut,
     requested: Option<&str>,
     initial_group: Option<ConnectionGroup>,
-) -> io::Result<Option<Answers>> {
+) -> io::Result<Option<SetupOutcome>> {
     let mut answers = Answers::for_preset(LOCAL_PRESETS[0]);
+    let mut kern = KernSetup::default();
     let mut group = initial_group.unwrap_or(ConnectionGroup::Local);
     let mut step = if initial_group.is_some() {
         Step::Presets
@@ -175,19 +264,137 @@ fn guide(
     };
     loop {
         step = match step {
-            Step::Group => {
-                group = match choose(
+            Step::Group => match choose(
+                view,
+                "1 · Choose a connection",
+                "Install a local KERN coding model or connect another local/cloud provider.",
+                &[],
+                GROUPS,
+            )? {
+                Some(0) => Step::KernModel,
+                Some(1) => {
+                    group = ConnectionGroup::Local;
+                    Step::Presets
+                }
+                Some(2) => {
+                    group = ConnectionGroup::Cloud;
+                    Step::Presets
+                }
+                _ => return Ok(None),
+            },
+            Step::KernModel => {
+                let choices: Vec<_> = KERN_MODELS
+                    .iter()
+                    .map(|(_, _, label)| *label)
+                    .chain(["Back"])
+                    .collect();
+                match choose(
                     view,
-                    "1 · Choose a connection",
-                    "Choose where TurnQ will run your prompts.",
+                    "2 · Choose a local KERN model",
+                    "Pre-tuned with adapter-aware KV prefix caching, q8_0 KV, ngram-simple, and built-in coding tools.",
                     &[],
-                    GROUPS,
+                    &choices,
                 )? {
-                    Some(0) => ConnectionGroup::Local,
-                    Some(1) => ConnectionGroup::Cloud,
-                    _ => return Ok(None),
+                    Some(idx) if idx < KERN_MODELS.len() => {
+                        let (spec, quant, label) = KERN_MODELS[idx];
+                        kern.spec = spec;
+                        kern.quant = quant;
+                        kern.label = label;
+                        Step::KernSource
+                    }
+                    _ => Step::Group,
+                }
+            }
+            Step::KernSource => match choose(
+                view,
+                "3 · Model weights source",
+                "Download automatically from MoxxyLabsAI on Hugging Face, or register an existing local GGUF.",
+                &[],
+                &[
+                    "Download automatically from MoxxyLabsAI (Hugging Face)",
+                    "Use an existing local GGUF file on this machine",
+                    "Back",
+                ],
+            )? {
+                Some(0) => {
+                    kern.from_file = None;
+                    Step::KernEngine
+                }
+                Some(1) => Step::KernFile,
+                _ => Step::KernModel,
+            },
+            Step::KernFile => {
+                let current = kern
+                    .from_file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                match field(
+                    view,
+                    "3 · Local KERN GGUF file path",
+                    "Enter the path to an existing KERN GGUF file (validated via GGUF header + SHA-256).",
+                    &current,
+                    gguf_path,
+                )? {
+                    Some(file) => {
+                        kern.from_file = Some(PathBuf::from(file));
+                        Step::KernEngine
+                    }
+                    None => Step::KernSource,
+                }
+            }
+            Step::KernEngine => match field(
+                view,
+                "4 · llama-server path or command",
+                "Press Enter for llama-server on PATH, or enter an explicit binary path.",
+                &kern.engine,
+                |value| {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Ok("llama-server".into());
+                    }
+                    engine_path(trimmed).or_else(|_| Ok(trimmed.to_owned()))
+                },
+            )? {
+                Some(engine) => {
+                    kern.engine = engine;
+                    Step::KernReview
+                }
+                None => {
+                    if kern.from_file.is_some() {
+                        Step::KernFile
+                    } else {
+                        Step::KernSource
+                    }
+                }
+            },
+            Step::KernReview => {
+                let profile_label = requested
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| kern.spec.replace('@', "-").to_ascii_lowercase());
+                let source_line = match &kern.from_file {
+                    Some(file) => format!("Source: local file ({})", terminal_text(&file.display().to_string())),
+                    None => format!("Source: download {} ({}) from MoxxyLabsAI", kern.spec, kern.quant),
                 };
-                Step::Presets
+                let details = vec![
+                    format!("Configuration: {}", terminal_text(&path.display().to_string())),
+                    format!("Profile: {profile_label} (default)"),
+                    format!("Model: {}", kern.label),
+                    source_line,
+                    format!("Engine: {}", terminal_text(&kern.engine)),
+                    "Tuning: adapter-aware KV cache, q8_0 KV, reasoning off, ngram-simple, coding_tools".into(),
+                ];
+                match choose(
+                    view,
+                    "Review KERN installation",
+                    "TurnQ will verify GGUF + SHA-256, write your profile, and open chat.",
+                    &details,
+                    &["Install and start chat", "Back", "Cancel setup"],
+                )? {
+                    Some(0) => return Ok(Some(SetupOutcome::KernInstall(kern))),
+                    Some(2) => return Ok(None),
+                    _ => Step::KernEngine,
+                }
             }
             Step::Presets => {
                 let (title, hint, presets) = if group == ConnectionGroup::Cloud {
@@ -446,7 +653,7 @@ fn guide(
                     &details,
                     &["Save and start chat", "Back", "Cancel setup"],
                 )? {
-                    Some(0) => return Ok(Some(answers)),
+                    Some(0) => return Ok(Some(SetupOutcome::Standard(answers))),
                     Some(2) => return Ok(None),
                     _ => match answers.preset.kind {
                         ProviderKind::Llama => Step::Adapter,
@@ -1026,6 +1233,35 @@ mod tests {
         assert!(fs::read_to_string(&path)
             .unwrap()
             .contains("# Changed while setup was open."));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn kern_onboarding_installs_and_configures_tuned_profile() {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = env::temp_dir().join(format!(
+            "turnq-kern-onboarding-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let gguf = directory.join("KERN-27B-Q4_K_M.gguf");
+        fs::write(&gguf, b"GGUF onboarding fixture").unwrap();
+        let cfg = directory.join("config.toml");
+
+        let kern = KernSetup {
+            from_file: Some(gguf),
+            ..KernSetup::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let (config, name) = complete_kern_setup(&cfg, None, &kern, &cancel).unwrap();
+        assert_eq!(name, "kern-27b");
+        assert_eq!(config.default_profile.as_deref(), Some("kern-27b"));
+        let prof = &config.profiles["kern-27b"];
+        assert!(prof.coding_tools);
+        assert_eq!(prof.kv_cache_type.as_deref(), Some("q8_0"));
+        assert_eq!(prof.reasoning.as_deref(), Some("off"));
+        assert_eq!(prof.spec_type.as_deref(), Some("ngram-simple"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

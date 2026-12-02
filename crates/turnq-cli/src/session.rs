@@ -28,6 +28,8 @@ const MAX_MODEL_STEPS: usize = 4;
 const MAX_TOOL_CALLS: usize = 8;
 const MAX_PARENT_STEPS: usize = 12;
 const MAX_PARENT_CALLS: usize = 16;
+const MAX_CODING_STEPS: usize = 40;
+const MAX_CODING_CALLS: usize = 80;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum WorkMode {
@@ -87,6 +89,7 @@ pub struct Session {
     pub(crate) last_usage: ReportedUsage,
     applied_adapter: Option<routing::Decision>,
     statusline_path: Option<PathBuf>,
+    pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) updated_statusline: Option<StatuslineConfig>,
 }
 
@@ -203,6 +206,13 @@ impl Session {
         Self {
             statusline_path: Some(config_path.to_owned()),
             ..Self::new()
+        }
+    }
+
+    pub(crate) fn workspace_dir(&self) -> io::Result<PathBuf> {
+        match &self.workspace_root {
+            Some(path) => Ok(path.clone()),
+            None => std::env::current_dir(),
         }
     }
 
@@ -394,11 +404,13 @@ impl Session {
             }
         }
         let mut system_prompt = self.instructions(profile, skill, &portable, cancel)?;
+        let workspace_dir = self.workspace_dir().ok();
         let mut routing = profile.lora_routing.as_ref().map(|settings| {
             settings.start(
                 &profile.adapters,
                 prompt,
                 skill,
+                workspace_dir.as_deref(),
                 selection.manual_adapter,
                 selection.adapter.as_ref(),
             )
@@ -459,7 +471,12 @@ impl Session {
         let mut native_continuation = false;
 
         // Each delegated task may need a spawn and a wait before the parent answers.
-        let (steps, calls) = if allow_agents || allow_tasks {
+        // Coding sessions with built-in repo tools need a larger step budget.
+        let (steps, calls) = if let Some(custom) = profile.max_steps {
+            (custom, custom.saturating_mul(2))
+        } else if profile.coding_tools {
+            (MAX_CODING_STEPS, MAX_CODING_CALLS)
+        } else if allow_agents || allow_tasks {
             (MAX_PARENT_STEPS, MAX_PARENT_CALLS)
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)

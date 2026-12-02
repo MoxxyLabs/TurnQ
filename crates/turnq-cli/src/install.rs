@@ -1,0 +1,791 @@
+//! One-command local GGUF model & VELM LoRA adapter installer (`turnq install`).
+//!
+//! Supports short catalog specs such as `kern@27B`, `kern@14B`, `kern@27B:nextjs16`,
+//! `kern@27B:polyglot-py`, `kern@14B:nextjs16`, and generic Hugging Face specs
+//! (`hf:<org>/<repo>:<filename.gguf>`). Validates the GGUF header, computes SHA-256,
+//! and atomically registers the model, adapter, routing rule, and tuned profile in
+//! `config.toml`.
+
+use crate::config::Config;
+use reqwest::StatusCode;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
+
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug)]
+pub struct InstallOptions {
+    pub spec: String,
+    pub config_path: PathBuf,
+    pub profile_override: Option<String>,
+    pub quant: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub from_file: Option<PathBuf>,
+    pub engine: Option<String>,
+    pub set_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedSpec {
+    Model {
+        id: String,
+        profile_name: String,
+        repo: String,
+        filename: String,
+        context_tokens: u32,
+        max_output_tokens: u32,
+        ram_note: String,
+    },
+    Adapter {
+        alias: String,
+        base_model: String,
+        base_profile: String,
+        repo: String,
+        filename: String,
+        workspace_files: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallResult {
+    pub profile_name: String,
+    pub model_or_adapter: String,
+    pub artifact_path: PathBuf,
+    pub sha256: String,
+    pub config_path: PathBuf,
+    pub is_adapter: bool,
+}
+
+pub fn render_catalog() -> String {
+    "\
+TurnQ KERN / VELM Local Model Catalog
+
+Models:
+  kern@27B             Flagship 27B coding model (16.7 GB Q4_K_M · 128K ctx · 32 GB+ RAM)
+                       Quants: --quant Q4_K_M (default), Q3_K_M (13.0 GB), Q6_K (22.1 GB)
+  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 64K ctx · 16-24 GB RAM)
+                       Quants: --quant Q4_K_M (default), Q6_K (11.5 GB)
+
+VELM LoRA Modules (<1 ms hot-swap):
+  kern@27B:nextjs16    Next.js 16 App Router expert for KERN-27B (auto-routes next.config.*)
+  kern@27B:polyglot-py Joint JS/TS + Python expert for KERN-27B (auto-routes pyproject.toml)
+  kern@14B:nextjs16    Next.js 16 expert for KERN-14B (257 MB · auto-routes next.config.*)
+
+Custom Hugging Face GGUF:
+  hf:<org>/<repo>:<file.gguf>
+
+Examples:
+  turnq install kern@27B
+  turnq install kern@27B --quant Q3_K_M
+  turnq install kern@27B:nextjs16
+  turnq install kern@27B --from-file ./KERN-27B-Q4_K_M.gguf
+  turnq install hf:MoxxyLabsAI/KERN-27B-GGUF:KERN-27B-Q4_K_M.gguf
+"
+    .to_owned()
+}
+
+pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<ResolvedSpec, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Specify a model spec such as kern@27B or kern@14B. Run turnq install --list.".into());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("hf:") {
+        let Some((repo, filename)) = rest.split_once(':') else {
+            return Err("Hugging Face specs must use hf:<org>/<repo>:<file.gguf>.".into());
+        };
+        if !repo.contains('/') || !filename.ends_with(".gguf") || filename.contains("..") {
+            return Err("Hugging Face specs must reference a valid <org>/<repo>:<file.gguf>.".into());
+        }
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local-gguf")
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect::<String>();
+        return Ok(ResolvedSpec::Model {
+            id: stem.clone(),
+            profile_name: stem,
+            repo: repo.to_owned(),
+            filename: filename.to_owned(),
+            context_tokens: 32_768,
+            max_output_tokens: 4_096,
+            ram_note: "Custom Hugging Face GGUF".into(),
+        });
+    }
+
+    let normalized = trimmed.to_ascii_lowercase();
+    match normalized.as_str() {
+        "kern@27b" | "kern-27b" | "kern@27b-q4" | "kern@27b-q3" | "kern@27b-q6" => {
+            let inferred = if normalized.ends_with("-q3") {
+                Some("Q3_K_M")
+            } else if normalized.ends_with("-q6") {
+                Some("Q6_K")
+            } else {
+                None
+            };
+            let quant = normalize_quant(quant_override.or(inferred).unwrap_or("Q4_K_M"))?;
+            let (filename, ram_note) = match quant.as_str() {
+                "Q4_K_M" => ("KERN-27B-Q4_K_M.gguf", "16.7 GB weights · ~22 GB RAM at 128K"),
+                "Q3_K_M" => ("KERN-27B-Q3_K_M.gguf", "13.0 GB weights · ~18 GB RAM at 128K"),
+                "Q6_K" => ("KERN-27B-Q6_K.gguf", "22.1 GB weights · 36 GB+ RAM at 128K"),
+                _ => {
+                    return Err(format!(
+                        "Unsupported quant {quant:?} for kern@27B. Choose Q4_K_M, Q3_K_M, or Q6_K."
+                    ));
+                }
+            };
+            Ok(ResolvedSpec::Model {
+                id: "kern-27b".into(),
+                profile_name: "kern-27b".into(),
+                repo: "MoxxyLabsAI/KERN-27B-GGUF".into(),
+                filename: filename.into(),
+                context_tokens: 131_072,
+                max_output_tokens: 8_192,
+                ram_note: ram_note.into(),
+            })
+        }
+        "kern@14b" | "kern-14b" | "kern@14b-q4" | "kern@14b-q6" => {
+            let inferred = if normalized.ends_with("-q6") {
+                Some("Q6_K")
+            } else {
+                None
+            };
+            let quant = normalize_quant(quant_override.or(inferred).unwrap_or("Q4_K_M"))?;
+            let (filename, ram_note) = match quant.as_str() {
+                "Q4_K_M" => ("KERN-14B-Q4_K_M.gguf", "8.4 GB weights · 16-24 GB laptops"),
+                "Q6_K" => ("KERN-14B-Q6_K.gguf", "11.5 GB weights · 24 GB+ laptops"),
+                _ => {
+                    return Err(format!(
+                        "Unsupported quant {quant:?} for kern@14B. Choose Q4_K_M or Q6_K."
+                    ));
+                }
+            };
+            Ok(ResolvedSpec::Model {
+                id: "kern-14b".into(),
+                profile_name: "kern-14b".into(),
+                repo: "MoxxyLabsAI/KERN-14B-GGUF".into(),
+                filename: filename.into(),
+                context_tokens: 65_536,
+                max_output_tokens: 4_096,
+                ram_note: ram_note.into(),
+            })
+        }
+        "kern@27b:nextjs16" | "kern-27b:nextjs16" => Ok(ResolvedSpec::Adapter {
+            alias: "nextjs16".into(),
+            base_model: "kern-27b".into(),
+            base_profile: "kern-27b".into(),
+            repo: "MoxxyLabsAI/KERN-27B-VELM-Modules".into(),
+            filename: "KERN-27B-mod-nextjs16-F16.gguf".into(),
+            workspace_files: vec!["next.config.*".into()],
+        }),
+        "kern@27b:polyglot-py" | "kern-27b:polyglot-py" | "kern@27b:python" => {
+            Ok(ResolvedSpec::Adapter {
+                alias: "polyglot-py".into(),
+                base_model: "kern-27b".into(),
+                base_profile: "kern-27b".into(),
+                repo: "MoxxyLabsAI/KERN-27B-VELM-Modules".into(),
+                filename: "KERN-27B-mod-swe-poly-jsts-py-F16.gguf".into(),
+                workspace_files: vec!["pyproject.toml".into(), "setup.py".into()],
+            })
+        }
+        "kern@14b:nextjs16" | "kern-14b:nextjs16" => Ok(ResolvedSpec::Adapter {
+            alias: "nextjs16-14b".into(),
+            base_model: "kern-14b".into(),
+            base_profile: "kern-14b".into(),
+            repo: "MoxxyLabsAI/KERN-14B-VELM-Modules".into(),
+            filename: "KERN-14B-mod-nextjs16-F16.gguf".into(),
+            workspace_files: vec!["next.config.*".into()],
+        }),
+        _ => Err(format!(
+            "Unknown model spec {spec:?}. Run `turnq install --list` to see supported KERN models and adapters, or pass `hf:<org>/<repo>:<file.gguf>`."
+        )),
+    }
+}
+
+fn normalize_quant(raw: &str) -> Result<String, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return Err("Quantization name cannot be empty.".into());
+    }
+    Ok(up)
+}
+
+pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResult, String> {
+    let resolved = resolve_spec(&options.spec, options.quant.as_deref())?;
+    let target_dir = match &options.dir {
+        Some(dir) => dir.clone(),
+        None => default_models_dir()?,
+    };
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Cannot create model directory {}: {e}.", target_dir.display()))?;
+
+    let (repo, filename) = match &resolved {
+        ResolvedSpec::Model { repo, filename, .. } => (repo.as_str(), filename.as_str()),
+        ResolvedSpec::Adapter { repo, filename, .. } => (repo.as_str(), filename.as_str()),
+    };
+
+    let (artifact_path, sha256) = if let Some(local_src) = &options.from_file {
+        let canonical = local_src
+            .canonicalize()
+            .map_err(|e| format!("Cannot access local GGUF {}: {e}.", local_src.display()))?;
+        let digest = verify_gguf_and_hash(&canonical, cancel)?;
+        (canonical, digest)
+    } else {
+        let dest = target_dir.join(filename);
+        let digest = if dest.is_file() {
+            eprintln!("Using existing GGUF at {} ...", dest.display());
+            verify_gguf_and_hash(&dest, cancel)?
+        } else {
+            download_hf_gguf(repo, filename, &dest, &options.spec, cancel)?
+        };
+        (dest, digest)
+    };
+
+    let result = register_in_config(
+        &options.config_path,
+        &resolved,
+        &artifact_path,
+        &sha256,
+        options.profile_override.as_deref(),
+        options.engine.as_deref().unwrap_or("llama-server"),
+        options.set_default,
+    )?;
+
+    // Validate the resulting config through TurnQ's real Config parser.
+    Config::load(Some(options.config_path.clone()))
+        .map_err(|e| format!("Installed artifact but configuration validation failed: {e}"))?;
+
+    Ok(result)
+}
+
+fn default_models_dir() -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA")
+            .or_else(|| env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .map(|p| p.join("TurnQ").join("models"))
+            .ok_or_else(|| "Cannot determine model directory; pass --dir PATH.".into())
+    } else {
+        env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .map(|p| p.join("turnq").join("models"))
+            .ok_or_else(|| "Cannot determine model directory; pass --dir PATH.".into())
+    }
+}
+
+fn verify_gguf_and_hash(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("Cannot open GGUF file {}: {e}.", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut header = [0u8; 4];
+    if reader.read_exact(&mut header).is_err() || &header != b"GGUF" {
+        return Err(format!(
+            "File {} is not a valid GGUF artifact (missing GGUF magic header).",
+            path.display()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Installation cancelled.".into());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {} for SHA-256: {e}.", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn download_hf_gguf(
+    repo: &str,
+    filename: &str,
+    dest: &Path,
+    spec: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{filename}");
+    let hf_token = env::var("HF_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env::var("HUGGING_FACE_HUB_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Cannot start download runtime: {e}."))?;
+
+    let part_path = dest.with_extension("gguf.part");
+    let download_result = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("Cannot build HTTP client: {e}."))?;
+
+        let mut req = client.get(&url);
+        if let Some(token) = &hf_token {
+            req = req.bearer_auth(token);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Download request failed for {url}: {e}."))?;
+
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            let hint = if repo.starts_with("MoxxyLabsAI/KERN-") {
+                format!(
+                    "Artifact {repo}/{filename} is not publicly available yet (HTTP {}). Public KERN weights publish to https://huggingface.co/MoxxyLabsAI once M3 release gates pass. If you have local or early-access GGUF weights, install immediately with:\n  turnq install {spec} --from-file /path/to/{filename}\nOr set HF_TOKEN for private organization access.",
+                    resp.status().as_u16()
+                )
+            } else {
+                format!(
+                    "Could not download {url} (HTTP {}). Check the repository/filename or set HF_TOKEN for private repos.",
+                    resp.status().as_u16()
+                )
+            };
+            return Err(hint);
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Download failed for {url} with HTTP {}.",
+                resp.status().as_u16()
+            ));
+        }
+
+        let total = resp.content_length();
+        eprintln!("Downloading {repo}/{filename} -> {} ...", dest.display());
+        let mut file = File::create(&part_path)
+            .map_err(|e| format!("Cannot create {}: {e}.", part_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut header_checked = false;
+        let mut header_buf = Vec::with_capacity(4);
+        let mut last_report: u64 = 0;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Download interrupted: {e}."))?
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
+            }
+            if !header_checked {
+                for &b in chunk.iter() {
+                    if header_buf.len() < 4 {
+                        header_buf.push(b);
+                    }
+                }
+                if header_buf.len() == 4 {
+                    if header_buf.as_slice() != b"GGUF" {
+                        return Err(format!(
+                            "Downloaded stream from {url} is not a valid GGUF file."
+                        ));
+                    }
+                    header_checked = true;
+                }
+            }
+            file.write_all(&chunk)
+                .map_err(|e| format!("Failed writing {}: {e}.", part_path.display()))?;
+            hasher.update(&chunk);
+            downloaded += chunk.len() as u64;
+            if downloaded.saturating_sub(last_report) >= 64 * 1024 * 1024 {
+                last_report = downloaded;
+                if let Some(total) = total {
+                    let pct = (downloaded as f64 / total.max(1) as f64) * 100.0;
+                    eprintln!(
+                        "  {:.1} MB / {:.1} MB ({pct:.0}%)",
+                        downloaded as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    );
+                } else {
+                    eprintln!("  {:.1} MB downloaded", downloaded as f64 / 1_048_576.0);
+                }
+            }
+        }
+        if !header_checked {
+            return Err("Downloaded file was smaller than 4 bytes (invalid GGUF).".into());
+        }
+        file.flush()
+            .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
+        Ok(format!("{:x}", hasher.finalize()))
+    });
+
+    match download_result {
+        Ok(sha) => {
+            fs::rename(&part_path, dest).map_err(|e| {
+                format!(
+                    "Cannot move downloaded GGUF to {}: {e}.",
+                    dest.display()
+                )
+            })?;
+            Ok(sha)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            Err(err)
+        }
+    }
+}
+
+fn register_in_config(
+    config_path: &Path,
+    resolved: &ResolvedSpec,
+    artifact_path: &Path,
+    sha256: &str,
+    profile_override: Option<&str>,
+    engine: &str,
+    set_default: bool,
+) -> Result<InstallResult, String> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create config directory {}: {e}.", parent.display()))?;
+    }
+    let existing = match fs::read_to_string(config_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "Cannot read configuration {}: {err}.",
+                config_path.display()
+            ));
+        }
+    };
+    let mut doc: DocumentMut = match existing.as_deref() {
+        Some(text) => text
+            .parse()
+            .map_err(|e| format!("Existing config.toml is invalid TOML: {e}."))?,
+        None => "schema = 1\n".parse().expect("valid schema header"),
+    };
+    if doc.get("schema").and_then(Item::as_integer) != Some(1) {
+        doc["schema"] = value(1);
+    }
+
+    let artifact_str = artifact_path.to_string_lossy().into_owned();
+    let result = match resolved {
+        ResolvedSpec::Model {
+            id,
+            profile_name,
+            context_tokens,
+            max_output_tokens,
+            ..
+        } => {
+            let profile_key = profile_override.unwrap_or(profile_name.as_str()).to_owned();
+            if set_default || doc.get("default_profile").is_none() {
+                doc["default_profile"] = value(profile_key.clone());
+            }
+
+            let models = ensure_table(&mut doc, "models");
+            let mut model_tbl = Table::new();
+            model_tbl["file"] = value(artifact_str.clone());
+            model_tbl["sha256"] = value(sha256.to_owned());
+            models.insert(id, Item::Table(model_tbl));
+
+            let profiles = ensure_table(&mut doc, "profiles");
+            let existing_adapters = profiles
+                .get(&profile_key)
+                .and_then(Item::as_table_like)
+                .and_then(|t| t.get("adapters"))
+                .cloned();
+            let existing_routing = profiles
+                .get(&profile_key)
+                .and_then(Item::as_table_like)
+                .and_then(|t| t.get("lora_routing"))
+                .cloned();
+
+            let mut prof = Table::new();
+            prof["provider"] = value("llama.cpp");
+            prof["engine"] = value(engine.to_owned());
+            prof["model"] = value(id.clone());
+            prof["context_tokens"] = value(*context_tokens as i64);
+            prof["max_output_tokens"] = value(*max_output_tokens as i64);
+            prof["tools"] = value(true);
+            prof["coding_tools"] = value(true);
+            prof["max_tool_output_bytes"] = value(16_384_i64);
+            prof["max_steps"] = value(40_i64);
+            prof["cache_prompt"] = value(true);
+            prof["kv_cache_type"] = value("q8_0");
+            prof["reasoning"] = value("off");
+            prof["spec_type"] = value("ngram-simple");
+            prof["spec_draft_n_max"] = value(16_i64);
+            if let Some(adapters) = existing_adapters {
+                prof.insert("adapters", adapters);
+            }
+            if let Some(routing) = existing_routing {
+                prof.insert("lora_routing", routing);
+            }
+            profiles.insert(&profile_key, Item::Table(prof));
+
+            InstallResult {
+                profile_name: profile_key,
+                model_or_adapter: id.clone(),
+                artifact_path: artifact_path.to_path_buf(),
+                sha256: sha256.to_owned(),
+                config_path: config_path.to_path_buf(),
+                is_adapter: false,
+            }
+        }
+        ResolvedSpec::Adapter {
+            alias,
+            base_model,
+            base_profile,
+            workspace_files,
+            ..
+        } => {
+            let profile_key = profile_override.unwrap_or(base_profile.as_str()).to_owned();
+            let has_base = doc
+                .get("models")
+                .and_then(Item::as_table_like)
+                .is_some_and(|m| m.contains_key(base_model));
+            if !has_base {
+                return Err(format!(
+                    "Base model {base_model:?} is not installed yet. Install it first (e.g. `turnq install kern@27B`)."
+                ));
+            }
+            let base_sha = doc
+                .get("models")
+                .and_then(Item::as_table_like)
+                .and_then(|m| m.get(base_model))
+                .and_then(Item::as_table_like)
+                .and_then(|m| m.get("sha256"))
+                .and_then(Item::as_str)
+                .map(str::to_owned);
+
+            let adapters = ensure_table(&mut doc, "adapters");
+            let mut adapter_tbl = Table::new();
+            adapter_tbl["file"] = value(artifact_str.clone());
+            adapter_tbl["base"] = value(base_model.clone());
+            adapter_tbl["sha256"] = value(sha256.to_owned());
+            if let Some(bsha) = base_sha {
+                adapter_tbl["base_sha256"] = value(bsha);
+            }
+            adapters.insert(alias, Item::Table(adapter_tbl));
+
+            let profiles = ensure_table(&mut doc, "profiles");
+            let Some(profile_item) = profiles.get_mut(&profile_key) else {
+                return Err(format!(
+                    "Profile {profile_key:?} does not exist yet. Install its base model first."
+                ));
+            };
+            let prof_tbl = profile_item
+                .as_table_mut()
+                .ok_or_else(|| format!("Profile {profile_key:?} is not a TOML table."))?;
+
+            let mut list = prof_tbl
+                .get("adapters")
+                .and_then(Item::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !list.iter().any(|v| v.as_str() == Some(alias.as_str())) {
+                list.push(alias.as_str());
+            }
+            prof_tbl["adapters"] = value(list);
+
+            if !workspace_files.is_empty() {
+                if !prof_tbl.contains_key("lora_routing") {
+                    let mut routing = Table::new();
+                    routing["default"] = value("off");
+                    routing["model_select"] = value(true);
+                    prof_tbl.insert("lora_routing", Item::Table(routing));
+                }
+                if let Some(routing_tbl) = prof_tbl
+                    .get_mut("lora_routing")
+                    .and_then(Item::as_table_mut)
+                {
+                    let rules = routing_tbl
+                        .entry("rules")
+                        .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
+                    if let Some(aot) = rules.as_array_of_tables_mut() {
+                        let already = aot
+                            .iter()
+                            .any(|t| t.get("adapter").and_then(Item::as_str) == Some(alias.as_str()));
+                        if !already {
+                            let mut rule = Table::new();
+                            let mut files_arr = Array::new();
+                            for pat in workspace_files {
+                                files_arr.push(pat.as_str());
+                            }
+                            rule["files"] = value(files_arr);
+                            rule["adapter"] = value(alias.as_str());
+                            rule["scale"] = value(1.0);
+                            aot.push(rule);
+                        }
+                    }
+                }
+            }
+
+            InstallResult {
+                profile_name: profile_key,
+                model_or_adapter: alias.clone(),
+                artifact_path: artifact_path.to_path_buf(),
+                sha256: sha256.to_owned(),
+                config_path: config_path.to_path_buf(),
+                is_adapter: true,
+            }
+        }
+    };
+
+    let tmp_path = config_path.with_extension("toml.tmp");
+    fs::write(&tmp_path, doc.to_string().as_bytes())
+        .map_err(|e| format!("Cannot write temporary config {}: {e}.", tmp_path.display()))?;
+    fs::rename(&tmp_path, config_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Cannot save config {}: {e}.", config_path.display())
+    })?;
+
+    Ok(result)
+}
+
+fn ensure_table<'a>(doc: &'a mut DocumentMut, key: &str) -> &'a mut Table {
+    if !doc.contains_key(key) || !doc[key].is_table() {
+        let mut t = Table::new();
+        t.set_implicit(true);
+        doc[key] = Item::Table(t);
+    }
+    doc[key].as_table_mut().expect("inserted table")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_kern_catalog_and_hf_specs() {
+        let m27 = resolve_spec("kern@27B", None).unwrap();
+        match m27 {
+            ResolvedSpec::Model {
+                id,
+                filename,
+                context_tokens,
+                ..
+            } => {
+                assert_eq!(id, "kern-27b");
+                assert_eq!(filename, "KERN-27B-Q4_K_M.gguf");
+                assert_eq!(context_tokens, 131_072);
+            }
+            _ => panic!("expected model"),
+        }
+
+        let m27_q3 = resolve_spec("kern@27b", Some("q3_k_m")).unwrap();
+        match m27_q3 {
+            ResolvedSpec::Model { filename, .. } => {
+                assert_eq!(filename, "KERN-27B-Q3_K_M.gguf");
+            }
+            _ => panic!("expected model"),
+        }
+
+        let m14 = resolve_spec("kern@14B", None).unwrap();
+        match m14 {
+            ResolvedSpec::Model { id, filename, .. } => {
+                assert_eq!(id, "kern-14b");
+                assert_eq!(filename, "KERN-14B-Q4_K_M.gguf");
+            }
+            _ => panic!("expected model"),
+        }
+
+        let adapter = resolve_spec("kern@27B:nextjs16", None).unwrap();
+        match adapter {
+            ResolvedSpec::Adapter {
+                alias,
+                base_model,
+                workspace_files,
+                ..
+            } => {
+                assert_eq!(alias, "nextjs16");
+                assert_eq!(base_model, "kern-27b");
+                assert_eq!(workspace_files, vec!["next.config.*"]);
+            }
+            _ => panic!("expected adapter"),
+        }
+
+        let hf = resolve_spec("hf:MoxxyLabsAI/KERN-27B-GGUF:KERN-27B-Q4_K_M.gguf", None).unwrap();
+        assert!(matches!(hf, ResolvedSpec::Model { .. }));
+        assert!(resolve_spec("unknown@99B", None).is_err());
+    }
+
+    #[test]
+    fn installs_local_gguf_and_adapter_into_valid_config() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "turnq-install-test-{:016x}",
+            u64::from_ne_bytes(rand)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let base_gguf = root.join("KERN-27B-Q4_K_M.gguf");
+        let lora_gguf = root.join("KERN-27B-mod-nextjs16-F16.gguf");
+        let cfg_path = root.join("config.toml");
+        fs::write(&base_gguf, b"GGUF fake base model bytes").unwrap();
+        fs::write(&lora_gguf, b"GGUF fake adapter bytes").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = run(
+            &InstallOptions {
+                spec: "kern@27B".into(),
+                config_path: cfg_path.clone(),
+                profile_override: None,
+                quant: None,
+                dir: Some(root.join("models")),
+                from_file: Some(base_gguf.clone()),
+                engine: Some("llama-server".into()),
+                set_default: true,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(res.profile_name, "kern-27b");
+        assert!(!res.sha256.is_empty());
+
+        let adapter_res = run(
+            &InstallOptions {
+                spec: "kern@27B:nextjs16".into(),
+                config_path: cfg_path.clone(),
+                profile_override: None,
+                quant: None,
+                dir: Some(root.join("models")),
+                from_file: Some(lora_gguf.clone()),
+                engine: None,
+                set_default: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(adapter_res.is_adapter);
+        assert_eq!(adapter_res.model_or_adapter, "nextjs16");
+
+        let loaded = Config::load(Some(cfg_path)).unwrap();
+        assert_eq!(loaded.default_profile.as_deref(), Some("kern-27b"));
+        let prof = &loaded.profiles["kern-27b"];
+        assert!(prof.coding_tools);
+        assert_eq!(prof.kv_cache_type.as_deref(), Some("q8_0"));
+        assert_eq!(prof.reasoning.as_deref(), Some("off"));
+        assert_eq!(prof.spec_type.as_deref(), Some("ngram-simple"));
+        assert_eq!(prof.adapters, vec!["nextjs16"]);
+        assert!(prof.lora_routing.is_some());
+        // Full backend + routing validation must succeed cleanly.
+        loaded.backend(prof).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
