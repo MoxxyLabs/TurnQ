@@ -840,6 +840,7 @@ mod tests {
             assert!(status.success(), "git {args:?} failed");
         };
         git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "initial"]);
         let head = git_stdout(&repo, &["rev-parse", "HEAD"])
@@ -849,7 +850,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let check_cmd = if cfg!(windows) {
-            "findstr /C:\"value=2\" src\\lib.txt".to_owned()
+            "findstr /L value=2 src\\lib.txt".to_owned()
         } else {
             "grep -q 'value=2' src/lib.txt".to_owned()
         };
@@ -862,7 +863,11 @@ mod tests {
             fs::write(wt1.path().join("src/lib.txt"), "value=2\n").unwrap();
             let r1 =
                 evaluate_worktree(1, wt1.path(), &[check_cmd.clone()], false, &cancel).unwrap();
-            assert!(r1.passed_gate);
+            assert!(
+                r1.passed_gate,
+                "candidate 1 unexpectedly rejected: {:?} (checks: {:?})",
+                r1.rejected_reason, r1.checks
+            );
             assert_eq!(r1.changed_files, vec!["src/lib.txt"]);
         }
         assert!(
