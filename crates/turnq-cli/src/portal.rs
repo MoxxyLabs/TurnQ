@@ -33,6 +33,7 @@ pub struct PullOptions {
     pub spec: String,
     pub portal_override: Option<String>,
     pub dir: Option<PathBuf>,
+    pub pull_base: bool,
     pub json: bool,
 }
 
@@ -238,6 +239,10 @@ pub struct PullResult {
     pub bytes: u64,
     pub provenance_id: String,
     pub downloaded_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model_pull: Option<Box<PullResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model_note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1003,7 +1008,136 @@ pub fn adapter_list(portal_override: Option<&str>) -> Result<CatalogResponse, St
     })
 }
 
+fn is_base_model_slug(slug: &str) -> bool {
+    let lower = slug.trim().to_ascii_lowercase();
+    lower.starts_with("kern-27b")
+        || lower.starts_with("kern-14b")
+        || lower.starts_with("qwen")
+        || lower.starts_with("base-")
+}
+
+fn resolve_base_model_release<'a>(
+    requested_slug: &str,
+    base_model: &str,
+    releases: &'a [CatalogRelease],
+) -> Option<&'a CatalogRelease> {
+    if is_base_model_slug(requested_slug) {
+        return None;
+    }
+    let bm_lower = base_model.trim().to_ascii_lowercase();
+    if bm_lower.is_empty() {
+        return None;
+    }
+
+    let wants_27b = bm_lower.contains("27b");
+    let wants_14b = bm_lower.contains("14b");
+
+    // 1. Exact/prefix match for official KERN base models (e.g. Qwen3.8-27B -> kern-27b-*)
+    if wants_27b {
+        if let Some(found) = releases.iter().find(|r| {
+            !r.slug.eq_ignore_ascii_case(requested_slug)
+                && r.slug.to_ascii_lowercase().starts_with("kern-27b")
+        }) {
+            return Some(found);
+        }
+    }
+    if wants_14b {
+        if let Some(found) = releases.iter().find(|r| {
+            !r.slug.eq_ignore_ascii_case(requested_slug)
+                && r.slug.to_ascii_lowercase().starts_with("kern-14b")
+        }) {
+            return Some(found);
+        }
+    }
+
+    // 2. Fallback: any base-model slug matching the normalized base_model token
+    let bm_norm: String = bm_lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    releases.iter().find(|r| {
+        !r.slug.eq_ignore_ascii_case(requested_slug)
+            && is_base_model_slug(&r.slug)
+            && (r.slug.to_ascii_lowercase().contains(&bm_norm)
+                || bm_norm.contains(&r.slug.to_ascii_lowercase()))
+    })
+}
+
 pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResult, String> {
+    let mut primary = adapter_pull_single(opts, cancel)?;
+
+    if !opts.pull_base || primary.base_model.trim().is_empty() || is_base_model_slug(&primary.slug) {
+        return Ok(primary);
+    }
+
+    let out_dir = match &opts.dir {
+        Some(dir) => dir.clone(),
+        None => default_adapters_dir()?,
+    };
+
+    match adapter_list(opts.portal_override.as_deref()) {
+        Ok(catalog) => {
+            if let Some(base_rel) =
+                resolve_base_model_release(&primary.slug, &primary.base_model, &catalog.releases)
+            {
+                let base_manifest = out_dir
+                    .join(&base_rel.slug)
+                    .join(&base_rel.version)
+                    .join("manifest.json");
+                if base_manifest.is_file() {
+                    primary.base_model_note = Some(format!(
+                        "Base model {}@{} already cached locally ({})",
+                        base_rel.slug,
+                        base_rel.version,
+                        base_manifest
+                            .parent()
+                            .unwrap_or(&out_dir)
+                            .display()
+                    ));
+                } else {
+                    if !opts.json {
+                        eprintln!(
+                            "Auto-pulling required base model {}@{} ({:.1} MB) ...",
+                            base_rel.slug, base_rel.version, base_rel.size_mb
+                        );
+                    }
+                    let base_opts = PullOptions {
+                        spec: format!("{}@{}", base_rel.slug, base_rel.version),
+                        portal_override: opts.portal_override.clone(),
+                        dir: opts.dir.clone(),
+                        pull_base: false,
+                        json: opts.json,
+                    };
+                    match adapter_pull_single(&base_opts, cancel) {
+                        Ok(base_res) => {
+                            primary.base_model_pull = Some(Box::new(base_res));
+                        }
+                        Err(err) => {
+                            primary.base_model_note = Some(format!(
+                                "Base model {}@{} could not be auto-pulled ({err}). Run `turnq install kern@27B` or pull it manually later.",
+                                base_rel.slug, base_rel.version
+                            ));
+                        }
+                    }
+                }
+            } else {
+                primary.base_model_note = Some(format!(
+                    "No matching base model release for '{}' found in registry catalog. Run `turnq install kern@27B` if you don't have it locally.",
+                    primary.base_model
+                ));
+            }
+        }
+        Err(err) => {
+            primary.base_model_note = Some(format!(
+                "Skipped base model lookup ({err})."
+            ));
+        }
+    }
+
+    Ok(primary)
+}
+
+fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResult, String> {
     let (req_slug, req_version) = parse_adapter_spec(&opts.spec)?;
     let (_path, creds, _claims) = load_valid_credentials()?;
     let portal_url = resolve_portal_url(opts.portal_override.as_deref(), Some(&creds.portal_url))?;
@@ -1233,6 +1367,8 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
             bytes: total_bytes,
             provenance_id: effective_provenance,
             downloaded_at,
+            base_model_pull: None,
+            base_model_note: None,
         })
     })
 }
@@ -1360,8 +1496,8 @@ pub fn render_catalog_table(catalog: &CatalogResponse) -> String {
 }
 
 pub fn render_pull_summary(res: &PullResult) -> String {
-    format!(
-        "Pulled VELM adapter '{}@{}'\n  base_model:  {}\n  file:        {}\n  manifest:    {}\n  sha256:      {}\n  bytes:       {}\n  provenance:  {}\n",
+    let mut out = format!(
+        "Pulled VELM artifact '{}@{}'\n  base_model:  {}\n  file:        {}\n  manifest:    {}\n  sha256:      {}\n  bytes:       {}\n  provenance:  {}\n",
         res.slug,
         res.version,
         if res.base_model.is_empty() {
@@ -1378,7 +1514,16 @@ pub fn render_pull_summary(res: &PullResult) -> String {
         } else {
             &res.provenance_id
         }
-    )
+    );
+    if let Some(base) = &res.base_model_pull {
+        out.push_str(&format!(
+            "\nAuto-pulled base model '{}@{}'\n  file:        {}\n  sha256:      {}\n  bytes:       {}\n",
+            base.slug, base.version, base.artifact_path, base.sha256, base.bytes
+        ));
+    } else if let Some(note) = &res.base_model_note {
+        out.push_str(&format!("\nBase model note: {note}\n"));
+    }
+    out
 }
 
 fn extract_error_detail(body: &str) -> String {
@@ -1535,5 +1680,50 @@ mod tests {
         assert_eq!(loaded.org_slug.as_deref(), Some("acme"));
         assert!(loaded.has_dev_seat);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_matching_base_model_for_adapter_and_skips_for_base() {
+        let releases = vec![
+            CatalogRelease {
+                id: "1".into(),
+                slug: "kern-27b-v0.1".into(),
+                name: "KERN-27B Base".into(),
+                version: "0.1.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                sha256: "a".into(),
+                size_mb: 16560.0,
+                scope: "global".into(),
+            },
+            CatalogRelease {
+                id: "2".into(),
+                slug: "kern-14b-compact".into(),
+                name: "KERN-14B Compact".into(),
+                version: "0.1.0".into(),
+                base_model: "Qwen3-14B".into(),
+                sha256: "b".into(),
+                size_mb: 8584.0,
+                scope: "global".into(),
+            },
+            CatalogRelease {
+                id: "3".into(),
+                slug: "mod-nextjs16-v2".into(),
+                name: "Next.js 16".into(),
+                version: "2.0.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                sha256: "c".into(),
+                size_mb: 342.0,
+                scope: "global".into(),
+            },
+        ];
+
+        let base_27 = resolve_base_model_release("mod-nextjs16-v2", "Qwen3.8-27B", &releases);
+        assert_eq!(base_27.map(|r| r.slug.as_str()), Some("kern-27b-v0.1"));
+
+        let base_14 = resolve_base_model_release("mod-nextjs16-14b", "Qwen3-14B", &releases);
+        assert_eq!(base_14.map(|r| r.slug.as_str()), Some("kern-14b-compact"));
+
+        // Pulling a base model itself must never recurse into another base pull
+        assert!(resolve_base_model_release("kern-27b-v0.1", "Qwen3.8-27B", &releases).is_none());
     }
 }
