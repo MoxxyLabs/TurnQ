@@ -25,6 +25,7 @@ mod snapshots;
 mod statusline;
 mod tasklist;
 mod terminal;
+mod update;
 mod vault;
 mod vault_plugin;
 mod verify;
@@ -61,6 +62,7 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
        turnq adapter list [--portal URL] [--json]
        turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
+       turnq update [check] [--check-only] [--json]
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -116,7 +118,8 @@ Options
   --portal URL        MoxxyLabs Portal URL (default https://app.moxxylabs.com or TURNQ_PORTAL_URL)
   --no-open           Do not open the browser automatically during turnq login
   --no-base           Skip automatically pulling the matching base model during turnq pull
-  --json              Write machine-readable JSON output (login, logout, whoami, pull, adapter)
+  --check-only        Check for a newer TurnQ release without installing (turnq update)
+  --json              Write machine-readable JSON output (login, logout, whoami, pull, adapter, update)
   -h, --help          Show this help
   -V, --version       Print the CLI version";
 
@@ -164,6 +167,7 @@ struct Args {
     portal: Option<String>,
     no_open: bool,
     no_base: bool,
+    check_only: bool,
     json: bool,
     positionals: Vec<String>,
 }
@@ -217,7 +221,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     {
         ["-h" | "--help"]
         | ["setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
-        | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter", "-h" | "--help"]
+        | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter" | "update", "-h" | "--help"]
         | ["adapter", "list" | "pull", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
@@ -271,9 +275,13 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "adapter");
+    let is_update = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "update");
     let is_portal_cmd = matches!(
         args.positionals.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "pull" | "adapter")
+        Some("login" | "logout" | "whoami" | "pull" | "adapter" | "update")
     );
     if !run_or_verify
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
@@ -319,9 +327,12 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--no-base requires turnq pull or turnq adapter pull.",
         ));
     }
+    if args.check_only && !is_update {
+        return Err(CliError::usage("--check-only requires turnq update."));
+    }
     if args.json && !is_portal_cmd {
         return Err(CliError::usage(
-            "--json requires turnq login, turnq logout, turnq whoami, turnq pull, or turnq adapter.",
+            "--json requires turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
         ));
     }
     if matches!(
@@ -362,6 +373,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "whoami" => run_whoami(args),
         [command, ..] if command == "pull" => run_pull(args),
         [command, ..] if command == "adapter" => run_adapter(args),
+        [command, ..] if command == "update" => run_update(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
@@ -600,6 +612,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--no-base") if !args.no_base => {
                     args.no_base = true;
+                    continue;
+                }
+                Some("--check-only") if !args.check_only => {
+                    args.check_only = true;
                     continue;
                 }
                 Some("--json") if !args.json => {
@@ -1246,6 +1262,33 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
             "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
         )),
     }
+}
+
+fn run_update(args: Args) -> Result<(), CliError> {
+    let check_subcmd = match args.positionals.as_slice() {
+        [_] => false,
+        [_, sub] if sub == "check" => true,
+        _ => {
+            return Err(CliError::usage(
+                "Use `turnq update [check] [--check-only] [--json]`.",
+            ));
+        }
+    };
+    let cancel = cancel_token()?;
+    let res = update::run(
+        &update::UpdateOptions {
+            check_only: args.check_only || check_subcmd,
+            json: args.json,
+        },
+        &cancel,
+    )
+    .map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", update::render_update_result(&res));
+    }
+    Ok(())
 }
 
 fn select_adapter(

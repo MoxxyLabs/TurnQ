@@ -30,6 +30,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Compact earlier conversation into a summary"),
     ("/help", "Show commands and keyboard shortcuts"),
     ("/status", "Show the current connection and context"),
+    ("/update", "Check if a newer TurnQ CLI release is available"),
     (
         "/statusline",
         "Choose the footer mode and statusline fields",
@@ -121,6 +122,9 @@ pub(crate) fn run(
     let cancel = cancel_token()?;
     let mut catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
     console.palette(&config, &current, &catalog);
+    if let Some(notice) = crate::update::startup_update_notice() {
+        console.notice(&notice)?;
+    }
     loop {
         cancel.store(false, Ordering::Relaxed);
         let Some(input) = console.read(&mut session.agent_jobs)? else {
@@ -368,6 +372,7 @@ fn handle_command<'a>(
             console.notice(&format!("{commands}\n\n/ or Ctrl+P opens the palette. Tab completes a command.\nAlt+Enter inserts a newline. Ctrl+C cancels generation.\nCtrl+R opens provider reasoning. Ctrl+F focuses a plugin panel.\nPage Up and Page Down scroll.\nThe context meter estimates use against the profile's token budget."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
+        ("update", []) => console.notice(&crate::update::check_for_repl())?,
         ("statusline", args) => set_statusline(config, console, args, split_argument(arguments).1)?,
         ("reasoning", []) => console.reasoning()?,
         ("model", []) => {
