@@ -1066,7 +1066,8 @@ fn resolve_base_model_release<'a>(
 pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResult, String> {
     let mut primary = adapter_pull_single(opts, cancel)?;
 
-    if !opts.pull_base || primary.base_model.trim().is_empty() || is_base_model_slug(&primary.slug) {
+    if !opts.pull_base || primary.base_model.trim().is_empty() || is_base_model_slug(&primary.slug)
+    {
         return Ok(primary);
     }
 
@@ -1089,10 +1090,7 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
                         "Base model {}@{} already cached locally ({})",
                         base_rel.slug,
                         base_rel.version,
-                        base_manifest
-                            .parent()
-                            .unwrap_or(&out_dir)
-                            .display()
+                        base_manifest.parent().unwrap_or(&out_dir).display()
                     ));
                 } else {
                     if !opts.json {
@@ -1128,9 +1126,7 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
             }
         }
         Err(err) => {
-            primary.base_model_note = Some(format!(
-                "Skipped base model lookup ({err})."
-            ));
+            primary.base_model_note = Some(format!("Skipped base model lookup ({err})."));
         }
     }
 
