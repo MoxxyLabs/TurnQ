@@ -3,8 +3,10 @@ mod agent_plugin;
 mod coding_tools;
 mod compaction;
 mod config;
+mod eval;
 mod events;
 mod extensions;
+mod foundry;
 mod images;
 mod install;
 mod interaction;
@@ -50,6 +52,8 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq install [--list] [SPEC] [--quant Q] [--from-file FILE] [--dir DIR] [--engine PATH] [--no-default]
        turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] [--skill NAME] PROMPT
        turnq verify [--config FILE] [--profile NAME] [--k N] [--check CMD]... [--allow-test-edits] [--apply] [--jsonl] PROMPT
+       turnq eval --suite FILE [--config FILE] [--profile NAME] [--k N] [--out FILE] [--baseline FILE] [--export-traces FILE] [--min-net N] [--no-regressions] [--jsonl]
+       turnq foundry init|status|install|train|promote|register-backend [OPTIONS]
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -81,6 +85,26 @@ Options
   --dir PATH          Target model storage directory for turnq install
   --engine PATH       llama-server binary path recorded in the installed profile
   --no-default        Do not set the installed profile as default_profile
+  --suite FILE        Task suite JSONL/JSON for turnq eval
+  --out PATH          Output report file (eval) or output directory (foundry train)
+  --baseline FILE     Baseline eval_report.json for paired McNemar comparison
+  --export-traces FILE Export verified passing trajectories to traces.jsonl
+  --min-net N         Fail eval/promote if paired net delta is below N
+  --no-regressions    Fail eval/promote if any baseline-passing task regresses
+  --backend NAME      Backend for foundry (mlx-lm|cuda-trl|mock|sglang|sglang-mlx|mlx)
+  --model ID          Base model ID for foundry init / register-backend
+  --endpoint URL      Server endpoint URL for foundry register-backend
+  --rank N            LoRA rank for foundry init (default 32)
+  --recipe FILE       Path to foundry.yaml for foundry train
+  --traces FILE       Path to verified traces.jsonl for foundry train
+  --plugin-dir PATH   Explicit kern-foundry plugin directory
+  --from-dir PATH     Install kern-foundry plugin from local directory
+  --from-archive PATH Install kern-foundry plugin from offline tar archive
+  --run-dir PATH      Completed foundry run directory for foundry promote
+  --eval-report FILE  Evaluation report JSON for foundry promote
+  --adapter-name NAME Adapter alias to register in config.toml on promote
+  --workspace-file F  Workspace routing glob for promoted adapter (repeatable)
+  --dry-run           Validate foundry recipe & traces without training
   -h, --help          Show this help
   -V, --version       Print the CLI version";
 
@@ -104,6 +128,26 @@ struct Args {
     dir: Option<PathBuf>,
     engine: Option<String>,
     no_default: bool,
+    suite: Option<PathBuf>,
+    out: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+    export_traces: Option<PathBuf>,
+    min_net: Option<i64>,
+    no_regressions: bool,
+    backend: Option<String>,
+    model: Option<String>,
+    endpoint: Option<String>,
+    rank: Option<u32>,
+    recipe: Option<PathBuf>,
+    traces: Option<PathBuf>,
+    plugin_dir: Option<PathBuf>,
+    from_dir: Option<PathBuf>,
+    from_archive: Option<PathBuf>,
+    run_dir: Option<PathBuf>,
+    eval_report: Option<PathBuf>,
+    adapter_name: Option<String>,
+    workspace_files: Vec<String>,
+    dry_run: bool,
     positionals: Vec<String>,
 }
 
@@ -155,8 +199,11 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .as_slice()
     {
         ["-h" | "--help"]
-        | ["setup" | "install" | "run" | "verify" | "resume" | "skills" | "plugin" | "tool", "-h" | "--help"] =>
-        {
+        | [
+            "setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
+            | "plugin" | "tool",
+            "-h" | "--help",
+        ] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -183,31 +230,36 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     }
     let run_or_verify = matches!(
         args.positionals.first().map(String::as_str),
-        Some("run" | "verify")
+        Some("run" | "verify" | "eval")
     );
-    let is_verify = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "verify");
+    let is_verify_or_eval = matches!(
+        args.positionals.first().map(String::as_str),
+        Some("verify" | "eval")
+    );
     let is_install = args
         .positionals
         .first()
         .is_some_and(|command| command == "install");
+    let is_foundry = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "foundry");
     if !run_or_verify
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
     {
         return Err(CliError::usage(
-            "--jsonl, --adapter, --scale and --skill require turnq run or turnq verify.",
+            "--jsonl, --adapter, --scale and --skill require turnq run, turnq verify, or turnq eval.",
         ));
     }
-    if !is_verify
+    if !is_verify_or_eval
         && (args.k.is_some() || !args.checks.is_empty() || args.allow_test_edits || args.apply)
     {
         return Err(CliError::usage(
-            "--k, --check, --allow-test-edits and --apply require turnq verify.",
+            "--k, --check, --allow-test-edits and --apply require turnq verify or turnq eval.",
         ));
     }
     if !is_install
+        && !is_foundry
         && (args.list
             || args.quant.is_some()
             || args.from_file.is_some()
@@ -250,6 +302,8 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" => run_once(args),
         [command, ..] if command == "verify" => run_verify(args),
+        [command, ..] if command == "eval" => run_eval(args),
+        [command, ..] if command == "foundry" => run_foundry(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
@@ -383,6 +437,95 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--no-default") if !args.no_default => {
                     args.no_default = true;
+                    continue;
+                }
+                Some("--suite") if args.suite.is_none() => {
+                    args.suite = Some(value("--suite")?.into());
+                    continue;
+                }
+                Some("--out") if args.out.is_none() => {
+                    args.out = Some(value("--out")?.into());
+                    continue;
+                }
+                Some("--baseline") if args.baseline.is_none() => {
+                    args.baseline = Some(value("--baseline")?.into());
+                    continue;
+                }
+                Some("--export-traces") if args.export_traces.is_none() => {
+                    args.export_traces = Some(value("--export-traces")?.into());
+                    continue;
+                }
+                Some("--min-net") if args.min_net.is_none() => {
+                    let raw_n = utf8(value("--min-net")?, "Minimum net delta")?;
+                    let parsed = raw_n
+                        .parse::<i64>()
+                        .map_err(|_| CliError::usage("--min-net must be an integer."))?;
+                    args.min_net = Some(parsed);
+                    continue;
+                }
+                Some("--no-regressions") if !args.no_regressions => {
+                    args.no_regressions = true;
+                    continue;
+                }
+                Some("--backend") if args.backend.is_none() => {
+                    args.backend = Some(utf8(value("--backend")?, "Backend")?);
+                    continue;
+                }
+                Some("--model") if args.model.is_none() => {
+                    args.model = Some(utf8(value("--model")?, "Model")?);
+                    continue;
+                }
+                Some("--endpoint") if args.endpoint.is_none() => {
+                    args.endpoint = Some(utf8(value("--endpoint")?, "Endpoint")?);
+                    continue;
+                }
+                Some("--rank") if args.rank.is_none() => {
+                    let raw_r = utf8(value("--rank")?, "LoRA rank")?;
+                    let parsed = raw_r
+                        .parse::<u32>()
+                        .map_err(|_| CliError::usage("--rank must be a positive integer."))?;
+                    args.rank = Some(parsed);
+                    continue;
+                }
+                Some("--recipe") if args.recipe.is_none() => {
+                    args.recipe = Some(value("--recipe")?.into());
+                    continue;
+                }
+                Some("--traces") if args.traces.is_none() => {
+                    args.traces = Some(value("--traces")?.into());
+                    continue;
+                }
+                Some("--plugin-dir") if args.plugin_dir.is_none() => {
+                    args.plugin_dir = Some(value("--plugin-dir")?.into());
+                    continue;
+                }
+                Some("--from-dir") if args.from_dir.is_none() => {
+                    args.from_dir = Some(value("--from-dir")?.into());
+                    continue;
+                }
+                Some("--from-archive") if args.from_archive.is_none() => {
+                    args.from_archive = Some(value("--from-archive")?.into());
+                    continue;
+                }
+                Some("--run-dir") if args.run_dir.is_none() => {
+                    args.run_dir = Some(value("--run-dir")?.into());
+                    continue;
+                }
+                Some("--eval-report") if args.eval_report.is_none() => {
+                    args.eval_report = Some(value("--eval-report")?.into());
+                    continue;
+                }
+                Some("--adapter-name") if args.adapter_name.is_none() => {
+                    args.adapter_name = Some(utf8(value("--adapter-name")?, "Adapter name")?);
+                    continue;
+                }
+                Some("--workspace-file") => {
+                    args.workspace_files
+                        .push(utf8(value("--workspace-file")?, "Workspace file")?);
+                    continue;
+                }
+                Some("--dry-run") if !args.dry_run => {
+                    args.dry_run = true;
                     continue;
                 }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
@@ -667,6 +810,184 @@ fn run_verify(args: Args) -> Result<(), CliError> {
     if report.winner_id.is_none() {
         return Err(CliError::runtime("No candidate passed cand_gate."));
     }
+    Ok(())
+}
+
+fn run_eval(args: Args) -> Result<(), CliError> {
+    let suite_path = args
+        .suite
+        .or_else(|| args.positionals.get(1).map(PathBuf::from))
+        .ok_or_else(|| {
+            CliError::usage(
+                "Use turnq eval --suite FILE [--profile NAME] [--k N] [--out FILE] [--baseline FILE].",
+            )
+        })?;
+    if args.scale.is_some() && args.adapter.is_none() {
+        return Err(CliError::usage("--scale requires --adapter NAME."));
+    }
+    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
+    let name = config
+        .initial_profile(args.profile.as_deref())
+        .map_err(CliError::usage)?;
+    let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
+    let session = Session::new();
+    if let Some(adapter) = args.adapter {
+        if adapter != "off" {
+            select_adapter(
+                &mut selection,
+                &session,
+                &adapter,
+                args.scale.unwrap_or(1.0),
+            )
+            .map_err(CliError::usage)?;
+        }
+        selection.manual_adapter = true;
+    }
+    let cancel = cancel_token()?;
+    let options = eval::EvalOptions {
+        suite_path,
+        k: args.k.unwrap_or(1),
+        extra_checks: args.checks,
+        allow_test_edits: args.allow_test_edits,
+        jsonl: args.jsonl,
+        skill: args.skill,
+        out_path: args.out,
+        baseline_path: args.baseline,
+        export_traces_path: args.export_traces,
+        min_net: args.min_net,
+        no_regressions: args.no_regressions,
+        ..eval::EvalOptions::default()
+    };
+    let report = eval::run(Arc::clone(&config), &selection, &options, &cancel)
+        .map_err(CliError::runtime)?;
+    let mut out = io::stdout().lock();
+    if options.jsonl {
+        serde_json::to_writer(&mut out, &report)
+            .map_err(|error| CliError::runtime(error.to_string()))?;
+        out.write_all(b"\n")?;
+    } else {
+        out.write_all(eval::render_summary(&report).as_bytes())?;
+    }
+    eval::check_gates(&report, options.min_net, options.no_regressions)
+        .map_err(CliError::runtime)?;
+    Ok(())
+}
+
+fn run_foundry(args: Args) -> Result<(), CliError> {
+    let sub = args.positionals.get(1).map(String::as_str).unwrap_or("");
+    let json_out = match sub {
+        "init" => {
+            let dir = args
+                .dir
+                .unwrap_or_else(|| PathBuf::from(".turnq").join("foundry").join("run-01"));
+            let path = foundry::init_recipe(
+                &dir,
+                args.model.as_deref(),
+                args.backend.as_deref(),
+                args.rank,
+            )
+            .map_err(CliError::runtime)?;
+            serde_json::json!({
+                "ok": true,
+                "recipe_path": path.display().to_string(),
+            })
+        }
+        "status" => {
+            let st = foundry::status(args.dir.as_deref(), args.plugin_dir.as_deref());
+            serde_json::to_value(st).map_err(|e| CliError::runtime(e.to_string()))?
+        }
+        "install" => {
+            let dest = foundry::install_plugin(
+                args.from_dir.as_deref(),
+                args.from_archive.as_deref(),
+                args.dir.as_deref(),
+            )
+            .map_err(CliError::runtime)?;
+            serde_json::json!({
+                "ok": true,
+                "installed_plugin_dir": dest.display().to_string(),
+            })
+        }
+        "train" => {
+            let recipe_path = args.recipe.ok_or_else(|| {
+                CliError::usage(
+                    "Use turnq foundry train --recipe foundry.yaml --traces traces.jsonl [--out DIR] [--backend mlx-lm|cuda-trl|mock].",
+                )
+            })?;
+            let traces_path = args.traces.ok_or_else(|| {
+                CliError::usage("turnq foundry train requires --traces traces.jsonl.")
+            })?;
+            let out_dir = args.out.unwrap_or_else(|| {
+                recipe_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("out")
+            });
+            foundry::run_train(&foundry::TrainOptions {
+                recipe_path,
+                traces_path,
+                out_dir,
+                backend_override: args.backend,
+                plugin_dir: args.plugin_dir,
+                dry_run: args.dry_run,
+            })
+            .map_err(CliError::runtime)?
+        }
+        "promote" => {
+            let run_dir = args.run_dir.ok_or_else(|| {
+                CliError::usage(
+                    "Use turnq foundry promote --run-dir DIR --eval-report eval_report.json --adapter-name NAME [--baseline FILE] [--min-net N] [--no-regressions].",
+                )
+            })?;
+            let eval_report_path = args.eval_report.ok_or_else(|| {
+                CliError::usage("turnq foundry promote requires --eval-report FILE.")
+            })?;
+            let adapter_name = args.adapter_name.ok_or_else(|| {
+                CliError::usage("turnq foundry promote requires --adapter-name NAME.")
+            })?;
+            let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
+            let profile_name = args.profile.unwrap_or_else(|| "kern-27b".to_owned());
+            let res = foundry::promote_adapter(&foundry::PromoteOptions {
+                run_dir,
+                eval_report_path,
+                baseline_report_path: args.baseline,
+                min_net: args.min_net,
+                no_regressions: args.no_regressions,
+                config_path,
+                profile_name,
+                adapter_name,
+                workspace_files: args.workspace_files,
+            })
+            .map_err(CliError::runtime)?;
+            serde_json::to_value(res).map_err(|e| CliError::runtime(e.to_string()))?
+        }
+        "register-backend" => {
+            let backend = args.backend.ok_or_else(|| {
+                CliError::usage(
+                    "Use turnq foundry register-backend --backend sglang|sglang-mlx|mlx [--endpoint URL] [--model ID] [--profile NAME].",
+                )
+            })?;
+            let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
+            foundry::register_inference_backend(
+                &config_path,
+                &backend,
+                args.profile.as_deref(),
+                args.endpoint.as_deref(),
+                args.model.as_deref(),
+                !args.no_default,
+            )
+            .map_err(CliError::runtime)?
+        }
+        _ => {
+            return Err(CliError::usage(
+                "Use turnq foundry init|status|install|train|promote|register-backend. See turnq --help.",
+            ));
+        }
+    };
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, &json_out)
+        .map_err(|error| CliError::runtime(error.to_string()))?;
+    out.write_all(b"\n")?;
     Ok(())
 }
 

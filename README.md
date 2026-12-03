@@ -96,6 +96,26 @@ Try the read-only Echo tool from a source checkout with Python 3.11 or newer.
 turnq tool call --plugin examples/echo/turnq-plugin.toml echo '{"text":"Hello"}'
 ```
 
+## Evaluation & On-Demand LoRA Foundry
+
+TurnQ includes a zero-Python benchmark evaluator (`turnq eval`) and a thin Rust orchestrator (`turnq foundry`) for an isolated, on-demand LoRA training plugin (`plugins/kern-foundry`, supporting Apple Silicon `mlx-lm` and CUDA `cuda-trl`) plus first-class `SGLang` / `SGLang-MLX` backend registration:
+
+```sh
+# 1. Register SGLang-MLX (RadixAttention shared-prefix KV cache) or MLX backend
+turnq foundry register-backend --backend sglang-mlx --profile kern-sglang-mlx
+
+# 2. Run a paired benchmark suite (Wilson 95% CI, McNemar p-value) and export passing traces
+turnq eval --suite tasks.jsonl --k 4 --out eval_base.json --export-traces traces.jsonl
+
+# 3. Install the isolated training plugin (online or offline air-gapped archive) and train LoRA r=32
+turnq foundry install --from-dir plugins/kern-foundry
+turnq foundry init --dir .turnq/foundry/run-01 --backend mlx-lm --model Qwen/Qwen3.8-27B --rank 32
+turnq foundry train --recipe .turnq/foundry/run-01/foundry.yaml --traces traces.jsonl --out .turnq/foundry/run-01/out
+
+# 4. Enforce mandatory SHA-256 + non-regression eval gate before activating hot-swap routing
+turnq foundry promote --run-dir .turnq/foundry/run-01/out --eval-report eval_cand.json --baseline eval_base.json --min-net 1 --no-regressions --adapter-name mod-custom --workspace-file "next.config.*"
+```
+
 ## Build and contribute
 
 ```sh
