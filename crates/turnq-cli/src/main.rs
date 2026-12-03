@@ -13,6 +13,7 @@ mod interaction;
 mod managed_policy;
 mod mcp;
 mod plugins;
+mod portal;
 mod provider;
 mod repl;
 mod reply_links;
@@ -54,6 +55,11 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq verify [--config FILE] [--profile NAME] [--k N] [--check CMD]... [--allow-test-edits] [--apply] [--jsonl] PROMPT
        turnq eval --suite FILE [--config FILE] [--profile NAME] [--k N] [--out FILE] [--baseline FILE] [--export-traces FILE] [--min-net N] [--no-regressions] [--jsonl]
        turnq foundry init|status|install|train|promote|register-backend [OPTIONS]
+       turnq login [--portal URL] [--no-open] [--json]
+       turnq logout [--json]
+       turnq whoami [--json]
+       turnq adapter list [--portal URL] [--json]
+       turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--json]
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -82,7 +88,7 @@ Options
   --list              List built-in KERN models and VELM adapters for turnq install
   --quant NAME        Quantization variant for turnq install (e.g. Q4_K_M, Q3_K_M, Q6_K)
   --from-file PATH    Install and register a local GGUF artifact without downloading
-  --dir PATH          Target model storage directory for turnq install
+  --dir PATH          Target storage directory for turnq install, foundry, or adapter pull
   --engine PATH       llama-server binary path recorded in the installed profile
   --no-default        Do not set the installed profile as default_profile
   --suite FILE        Task suite JSONL/JSON for turnq eval
@@ -106,6 +112,9 @@ Options
   --adapter-name NAME Adapter alias to register in config.toml on promote
   --workspace-file F  Workspace routing glob for promoted adapter (repeatable)
   --dry-run           Validate foundry recipe & traces without training
+  --portal URL        MoxxyLabs Portal URL (default https://app.moxxylabs.com or TURNQ_PORTAL_URL)
+  --no-open           Do not open the browser automatically during turnq login
+  --json              Write machine-readable JSON output (login, logout, whoami, adapter)
   -h, --help          Show this help
   -V, --version       Print the CLI version";
 
@@ -150,6 +159,9 @@ struct Args {
     adapter_name: Option<String>,
     workspace_files: Vec<String>,
     dry_run: bool,
+    portal: Option<String>,
+    no_open: bool,
+    json: bool,
     positionals: Vec<String>,
 }
 
@@ -202,7 +214,8 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     {
         ["-h" | "--help"]
         | ["setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
-        | "plugin" | "tool", "-h" | "--help"] => {
+        | "plugin" | "tool" | "login" | "logout" | "whoami" | "adapter", "-h" | "--help"]
+        | ["adapter", "list" | "pull", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -243,6 +256,18 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "foundry");
+    let is_login = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "login");
+    let is_adapter = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "adapter");
+    let is_portal_cmd = matches!(
+        args.positionals.first().map(String::as_str),
+        Some("login" | "logout" | "whoami" | "adapter")
+    );
     if !run_or_verify
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
     {
@@ -262,12 +287,29 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         && (args.list
             || args.quant.is_some()
             || args.from_file.is_some()
-            || args.dir.is_some()
             || args.engine.is_some()
             || args.no_default)
     {
         return Err(CliError::usage(
-            "--list, --quant, --from-file, --dir, --engine and --no-default require turnq install.",
+            "--list, --quant, --from-file, --engine and --no-default require turnq install.",
+        ));
+    }
+    if args.dir.is_some() && !is_install && !is_foundry && !is_adapter {
+        return Err(CliError::usage(
+            "--dir requires turnq install, turnq foundry, or turnq adapter pull.",
+        ));
+    }
+    if args.portal.is_some() && !is_login && !is_adapter {
+        return Err(CliError::usage(
+            "--portal requires turnq login or turnq adapter.",
+        ));
+    }
+    if args.no_open && !is_login {
+        return Err(CliError::usage("--no-open requires turnq login."));
+    }
+    if args.json && !is_portal_cmd {
+        return Err(CliError::usage(
+            "--json requires turnq login, turnq logout, turnq whoami, or turnq adapter.",
         ));
     }
     if matches!(
@@ -303,6 +345,10 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "verify" => run_verify(args),
         [command, ..] if command == "eval" => run_eval(args),
         [command, ..] if command == "foundry" => run_foundry(args),
+        [command, ..] if command == "login" => run_login(args),
+        [command, ..] if command == "logout" => run_logout(args),
+        [command, ..] if command == "whoami" => run_whoami(args),
+        [command, ..] if command == "adapter" => run_adapter(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
@@ -529,6 +575,18 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--dry-run") if !args.dry_run => {
                     args.dry_run = true;
+                    continue;
+                }
+                Some("--portal") if args.portal.is_none() => {
+                    args.portal = Some(utf8(value("--portal")?, "Portal URL")?);
+                    continue;
+                }
+                Some("--no-open") if !args.no_open => {
+                    args.no_open = true;
+                    continue;
+                }
+                Some("--json") if !args.json => {
+                    args.json = true;
                     continue;
                 }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
@@ -999,6 +1057,109 @@ fn run_foundry(args: Args) -> Result<(), CliError> {
         .map_err(|error| CliError::runtime(error.to_string()))?;
     out.write_all(b"\n")?;
     Ok(())
+}
+
+fn write_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, value)
+        .map_err(|error| CliError::runtime(error.to_string()))?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+fn run_login(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage(
+            "Use turnq login [--portal URL] [--no-open] [--json].",
+        ));
+    }
+    let cancel = cancel_token()?;
+    let res = portal::login(
+        &portal::LoginOptions {
+            portal_override: args.portal,
+            no_open: args.no_open,
+            json: args.json,
+        },
+        &cancel,
+    )
+    .map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", portal::render_login_summary(&res));
+    }
+    Ok(())
+}
+
+fn run_logout(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage("Use turnq logout [--json]."));
+    }
+    let res = portal::logout().map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else if res.was_logged_in {
+        println!(
+            "Logged out from MoxxyLabs (removed {}).",
+            res.credentials_path
+        );
+    } else {
+        println!("Already logged out.");
+    }
+    Ok(())
+}
+
+fn run_whoami(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage("Use turnq whoami [--json]."));
+    }
+    let res = portal::whoami().map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", portal::render_whoami(&res));
+    }
+    Ok(())
+}
+
+fn run_adapter(args: Args) -> Result<(), CliError> {
+    match args.positionals.as_slice() {
+        [_, action] if action == "list" => {
+            if args.dir.is_some() {
+                return Err(CliError::usage("--dir is only valid with turnq adapter pull."));
+            }
+            let catalog =
+                portal::adapter_list(args.portal.as_deref()).map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&catalog)?;
+            } else {
+                print!("{}", portal::render_catalog_table(&catalog));
+            }
+            Ok(())
+        }
+        [_, action, spec] if action == "pull" => {
+            let cancel = cancel_token()?;
+            let res = portal::adapter_pull(
+                &portal::PullOptions {
+                    spec: spec.clone(),
+                    portal_override: args.portal,
+                    dir: args.dir,
+                    json: args.json,
+                },
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pull_summary(&res));
+            }
+            Ok(())
+        }
+        _ => Err(CliError::usage(
+            "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--json]`.",
+        )),
+    }
 }
 
 fn select_adapter(

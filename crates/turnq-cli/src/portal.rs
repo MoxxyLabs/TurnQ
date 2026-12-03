@@ -1,0 +1,1539 @@
+//! MoxxyLabs Control Plane authentication (RFC 8628 Device Authorization Grant)
+//! and private VELM Adapter Registry client (`turnq login`, `turnq logout`,
+//! `turnq whoami`, `turnq adapter list`, `turnq adapter pull`).
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use reqwest::StatusCode;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORTAL_URL: &str = "https://app.moxxylabs.com";
+const CLIENT_NAME: &str = "turnq-cli";
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_API_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+pub struct LoginOptions {
+    pub portal_override: Option<String>,
+    pub no_open: bool,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PullOptions {
+    pub spec: String,
+    pub portal_override: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Credentials {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub portal_url: String,
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+    pub entitlement_jwt: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default)]
+    pub saved_at_unix: u64,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(default)]
+    pub public_key_pem: Option<String>,
+    #[serde(default)]
+    pub org_slug: Option<String>,
+    #[serde(default)]
+    pub has_dev_seat: bool,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_token_type() -> String {
+    "Bearer".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JwtClaims {
+    #[serde(default)]
+    pub sub: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default, alias = "orgSlug", alias = "org")]
+    pub org_slug: Option<String>,
+    #[serde(default, alias = "orgId")]
+    pub org_id: Option<String>,
+    #[serde(default, alias = "planTier", alias = "plan")]
+    pub plan_tier: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default, alias = "hasDevSeat")]
+    pub has_dev_seat: Option<bool>,
+    #[serde(default)]
+    pub exp: Option<u64>,
+    #[serde(default)]
+    pub iat: Option<u64>,
+    #[serde(default)]
+    pub iss: Option<String>,
+}
+
+impl JwtClaims {
+    pub fn effective_roles(&self) -> Vec<String> {
+        if !self.roles.is_empty() {
+            self.roles.clone()
+        } else if let Some(role) = &self.role {
+            vec![role.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s]),
+        Some(Value::Array(items)) => Ok(items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LoginResult {
+    pub status: String,
+    pub portal_url: String,
+    pub credentials_path: String,
+    pub email: Option<String>,
+    pub org_slug: Option<String>,
+    pub plan_tier: Option<String>,
+    pub roles: Vec<String>,
+    pub has_dev_seat: bool,
+    pub expires_at_unix: Option<u64>,
+    pub expires_at: Option<String>,
+    pub kid: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogoutResult {
+    pub logged_out: bool,
+    pub was_logged_in: bool,
+    pub credentials_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WhoamiResult {
+    pub authenticated: bool,
+    pub expired: bool,
+    pub portal_url: String,
+    pub credentials_path: String,
+    pub email: Option<String>,
+    pub sub: Option<String>,
+    pub org_slug: Option<String>,
+    pub plan_tier: Option<String>,
+    pub roles: Vec<String>,
+    pub has_dev_seat: bool,
+    pub expires_at_unix: Option<u64>,
+    pub expires_at: Option<String>,
+    pub kid: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogRelease {
+    #[serde(default)]
+    pub id: String,
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    pub version: String,
+    #[serde(default, alias = "base_model", rename = "baseModel")]
+    pub base_model: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, alias = "size_mb", rename = "sizeMb")]
+    pub size_mb: f64,
+    #[serde(default)]
+    pub scope: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogResponse {
+    #[serde(default, alias = "org_slug", rename = "orgSlug")]
+    pub org_slug: String,
+    #[serde(default, alias = "plan_tier", rename = "planTier")]
+    pub plan_tier: String,
+    #[serde(default, alias = "has_dev_seat", rename = "hasDevSeat")]
+    pub has_dev_seat: bool,
+    #[serde(default)]
+    pub releases: Vec<CatalogRelease>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedManifestPayload {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub release_id: String,
+    pub slug: String,
+    pub version: String,
+    #[serde(default)]
+    pub base_model: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size_mb: f64,
+    #[serde(default)]
+    pub org_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub provenance_id: String,
+    #[serde(default)]
+    pub issued_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedManifest {
+    pub payload: SignedManifestPayload,
+    #[serde(default)]
+    pub kid: String,
+    #[serde(default)]
+    pub signature_b64: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PullResult {
+    pub slug: String,
+    pub version: String,
+    pub base_model: String,
+    pub artifact_path: String,
+    pub manifest_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub provenance_id: String,
+    pub downloaded_at: String,
+}
+
+#[derive(Serialize)]
+struct DeviceStartRequest {
+    client_name: String,
+    client_version: String,
+    hostname: String,
+    os: String,
+}
+
+#[derive(Deserialize)]
+struct DeviceStartResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(default)]
+    verification_uri_complete: Option<String>,
+    #[serde(default = "default_device_expires_in")]
+    expires_in: u64,
+    #[serde(default = "default_device_interval")]
+    interval: u64,
+}
+
+fn default_device_expires_in() -> u64 {
+    600
+}
+
+fn default_device_interval() -> u64 {
+    5
+}
+
+#[derive(Serialize)]
+struct DevicePollRequest<'a> {
+    device_code: &'a str,
+}
+
+#[derive(Deserialize)]
+struct DevicePollResponse {
+    #[serde(default, alias = "error")]
+    status: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    entitlement_jwt: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    public_key_pem: Option<String>,
+    #[serde(default, alias = "orgSlug")]
+    org_slug: Option<String>,
+    #[serde(default, alias = "hasDevSeat")]
+    has_dev_seat: Option<bool>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DownloadRequest<'a> {
+    slug: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+}
+
+pub fn resolve_portal_url(
+    cli_override: Option<&str>,
+    stored: Option<&str>,
+) -> Result<String, String> {
+    let env_override = env::var("TURNQ_PORTAL_URL").ok();
+    resolve_portal_url_inner(cli_override, env_override.as_deref(), stored)
+}
+
+fn resolve_portal_url_inner(
+    cli_override: Option<&str>,
+    env_override: Option<&str>,
+    stored: Option<&str>,
+) -> Result<String, String> {
+    let raw = cli_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_override.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| stored.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_PORTAL_URL);
+
+    let normalized = raw.trim_end_matches('/').to_owned();
+    let rest = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("http://"))
+        .ok_or_else(|| {
+            format!("Invalid portal URL {raw:?}: expected an http:// or https:// URL.")
+        })?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(format!("Invalid portal URL {raw:?}: missing host."));
+    }
+    Ok(normalized)
+}
+
+pub fn credentials_path() -> Result<PathBuf, String> {
+    if let Ok(custom) = env::var("TURNQ_CREDENTIALS_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Ok(home_dir()?.join(".turnq").join("credentials.json"))
+}
+
+pub fn default_adapters_dir() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join(".turnq").join("adapters"))
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "Cannot determine home directory (USERPROFILE/HOME unset); set TURNQ_CREDENTIALS_PATH or pass --dir.".into()
+            })
+    } else {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "Cannot determine home directory (HOME unset); set TURNQ_CREDENTIALS_PATH or pass --dir.".into()
+            })
+    }
+}
+
+pub fn decode_jwt_claims(jwt: &str) -> Result<JwtClaims, String> {
+    let mut parts = jwt.split('.');
+    let _header = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or("Invalid JWT: missing header segment.")?;
+    let payload_b64 = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or("Invalid JWT: missing payload segment.")?;
+    let _signature = parts
+        .next()
+        .ok_or("Invalid JWT: missing signature segment.")?;
+    if parts.next().is_some() {
+        return Err("Invalid JWT: expected 3 dot-separated segments.".into());
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .map_err(|e| format!("Invalid JWT payload base64url encoding: {e}."))?;
+    serde_json::from_slice::<JwtClaims>(&decoded)
+        .map_err(|e| format!("Invalid JWT payload JSON: {e}."))
+}
+
+pub fn parse_adapter_spec(spec: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Specify an adapter slug, e.g. `turnq adapter pull mod-nextjs16-v2` or `mod-nextjs16-v2@2.0.0`.".into());
+    }
+    let (slug, version) = match trimmed.split_once('@') {
+        Some((s, v)) => {
+            if v.contains('@') {
+                return Err(format!(
+                    "Invalid adapter spec {spec:?}: use `<slug>` or `<slug>@<version>`."
+                ));
+            }
+            (s.trim(), Some(v.trim()))
+        }
+        None => (trimmed, None),
+    };
+    validate_path_segment(slug, "adapter slug")?;
+    if let Some(v) = version {
+        validate_path_segment(v, "adapter version")?;
+    }
+    Ok((slug.to_owned(), version.map(str::to_owned)))
+}
+
+fn validate_path_segment(segment: &str, label: &str) -> Result<(), String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains("..")
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid {label} {segment:?}."));
+    }
+    Ok(())
+}
+
+pub fn infer_extension_from_url(url: &str) -> String {
+    let before_query = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let filename = before_query.rsplit('/').next().unwrap_or("");
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") {
+        return "tar.gz".into();
+    }
+    if lower.ends_with(".tar.zst") {
+        return "tar.zst".into();
+    }
+    if let Some((_, ext)) = filename.rsplit_once('.') {
+        let clean = ext.to_ascii_lowercase();
+        if !clean.is_empty()
+            && clean.len() <= 16
+            && clean.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return clean;
+        }
+    }
+    "gguf".into()
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let time_of_day = secs % 86_400;
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day % 3_600) / 60;
+    let second = time_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn get_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Ok(output) = Command::new("hostname")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            let host = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !host.is_empty() {
+                return host;
+            }
+        }
+    }
+    "unknown".into()
+}
+
+fn open_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "linux")]
+    let status = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "windows")]
+    let status = Command::new("cmd")
+        .args(["/c", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let status: io::Result<std::process::Child> = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Could not open browser automatically ({e})."))
+}
+
+fn no_browser_env() -> bool {
+    matches!(
+        env::var("TURNQ_NO_BROWSER").ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid credentials path {}.", path.display()))?;
+    #[cfg(unix)]
+    let parent_existed = parent.exists();
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "Cannot create credentials directory {}: {e}.",
+            parent.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    if !parent_existed && parent.file_name().and_then(|n| n.to_str()) == Some(".turnq") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let tmp_name = format!(
+        ".credentials.{}.{:016x}.tmp",
+        std::process::id(),
+        u64::from_ne_bytes(rand_bytes)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut bytes = serde_json::to_vec_pretty(creds)
+        .map_err(|e| format!("Cannot serialize credentials: {e}."))?;
+    bytes.push(b'\n');
+
+    let write_res: Result<(), String> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Cannot create temporary credentials file: {e}."))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Cannot set 0600 permissions on credentials file: {e}."))?;
+        }
+
+        file.write_all(&bytes)
+            .map_err(|e| format!("Cannot write credentials file: {e}."))?;
+        file.flush()
+            .map_err(|e| format!("Cannot flush credentials file: {e}."))?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Cannot save credentials to {}: {e}.", path.display())
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
+pub fn load_credentials(path: &Path) -> Result<Credentials, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err("Not logged in. Run `turnq login` to authenticate with MoxxyLabs.".into());
+        }
+        Err(err) => {
+            return Err(format!(
+                "Cannot read credentials at {}: {err}.",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str::<Credentials>(&raw).map_err(|e| {
+        format!(
+            "Credentials file {} is corrupted ({e}). Run `turnq login` to re-authenticate.",
+            path.display()
+        )
+    })
+}
+
+fn load_valid_credentials() -> Result<(PathBuf, Credentials, Option<JwtClaims>), String> {
+    let path = credentials_path()?;
+    let creds = load_credentials(&path)?;
+    if creds.entitlement_jwt.trim().is_empty() {
+        return Err(
+            "Stored credentials are missing an entitlement token. Run `turnq login`.".into(),
+        );
+    }
+    let claims = decode_jwt_claims(&creds.entitlement_jwt).ok();
+    let exp = claims
+        .as_ref()
+        .and_then(|c| c.exp)
+        .or(creds.expires_at_unix);
+    if exp.is_some_and(|e| now_unix() >= e) {
+        return Err(
+            "Your MoxxyLabs session has expired. Run `turnq login` to re-authenticate.".into(),
+        );
+    }
+    Ok((path, creds, claims))
+}
+
+fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Cannot start HTTP runtime: {e}."))
+}
+
+fn build_api_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_API_TIMEOUT)
+        .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Cannot build HTTP client: {e}."))
+}
+
+fn build_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Cannot build download HTTP client: {e}."))
+}
+
+fn poll_delay(interval_secs: u64) -> Duration {
+    match interval_secs {
+        0 => Duration::from_millis(25),
+        1 => Duration::from_millis(150),
+        secs => Duration::from_secs(secs.min(30)),
+    }
+}
+
+async fn sleep_interruptible(
+    duration: Duration,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let target = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Login cancelled.".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(
+                "Device authorization timed out. Run `turnq login` to start a new session.".into(),
+            );
+        }
+        if now >= target {
+            return Ok(());
+        }
+        let remaining = target.saturating_duration_since(now);
+        let slice = remaining.min(Duration::from_millis(100));
+        tokio::time::sleep(slice).await;
+    }
+}
+
+pub fn login(opts: &LoginOptions, cancel: &AtomicBool) -> Result<LoginResult, String> {
+    let portal_url = resolve_portal_url(opts.portal_override.as_deref(), None)?;
+    let creds_path = credentials_path()?;
+    let rt = build_runtime()?;
+
+    rt.block_on(async {
+        let client = build_api_client()?;
+        let start_url = format!("{portal_url}/api/auth/device/start");
+        let start_req = DeviceStartRequest {
+            client_name: CLIENT_NAME.into(),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            hostname: get_hostname(),
+            os: env::consts::OS.into(),
+        };
+
+        let resp = client
+            .post(&start_url)
+            .json(&start_req)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach MoxxyLabs Portal at {start_url}: {e}."))?;
+
+        let status = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading device/start response: {e}."))?;
+        if !status.is_success() {
+            return Err(format!(
+                "Portal rejected device login start (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_detail(&body_text)
+            ));
+        }
+
+        let start: DeviceStartResponse = serde_json::from_str(&body_text)
+            .map_err(|e| format!("Invalid JSON from {start_url}: {e}."))?;
+        if start.device_code.trim().is_empty() || start.user_code.trim().is_empty() {
+            return Err("Portal returned an incomplete device authorization response.".into());
+        }
+
+        let open_url = start
+            .verification_uri_complete
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&start.verification_uri);
+
+        if opts.json {
+            eprintln!("Enter code {} at {}", start.user_code, open_url);
+        } else {
+            println!("Authenticate TurnQ with MoxxyLabs Control Plane");
+            println!("  Verification URL: {}", open_url);
+            println!("  One-time code:    {}", start.user_code);
+            println!("Waiting for approval...");
+            let _ = io::stdout().flush();
+        }
+
+        if !opts.no_open && !no_browser_env() {
+            if let Err(err) = open_browser(open_url) {
+                eprintln!("{err} Open the URL above manually.");
+            }
+        }
+
+        let poll_url = format!("{portal_url}/api/auth/device/poll");
+        let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(1));
+        let mut interval_secs = start.interval;
+
+        loop {
+            sleep_interruptible(poll_delay(interval_secs), deadline, cancel).await?;
+
+            let poll_resp = client
+                .post(&poll_url)
+                .json(&DevicePollRequest {
+                    device_code: &start.device_code,
+                })
+                .send()
+                .await
+                .map_err(|e| format!("Failed polling {poll_url}: {e}."))?;
+
+            let http_status = poll_resp.status();
+            let poll_text = poll_resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed reading device/poll response: {e}."))?;
+
+            let parsed: Option<DevicePollResponse> = serde_json::from_str(&poll_text).ok();
+            let status_tag = parsed
+                .as_ref()
+                .and_then(|p| p.status.as_deref())
+                .unwrap_or("");
+
+            if status_tag == "access_denied" || http_status == StatusCode::FORBIDDEN {
+                return Err("Device authorization was denied.".into());
+            }
+            if status_tag == "expired_token" || http_status == StatusCode::GONE {
+                return Err(
+                    "Device authorization code expired. Run `turnq login` to start a new session."
+                        .into(),
+                );
+            }
+            if status_tag == "slow_down" {
+                interval_secs = parsed
+                    .as_ref()
+                    .and_then(|p| p.interval)
+                    .unwrap_or(interval_secs.saturating_add(5))
+                    .max(interval_secs.saturating_add(1));
+                continue;
+            }
+            if status_tag == "authorization_pending"
+                || http_status == StatusCode::ACCEPTED
+                || http_status.as_u16() == 428
+            {
+                if let Some(next_interval) = parsed.as_ref().and_then(|p| p.interval) {
+                    interval_secs = next_interval;
+                }
+                continue;
+            }
+            if http_status == StatusCode::OK && status_tag == "approved" {
+                let approved = parsed.expect("parsed poll response");
+                let jwt = approved
+                    .entitlement_jwt
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Portal approved device login but omitted entitlement_jwt.")?;
+                let claims = decode_jwt_claims(&jwt).ok();
+                let saved_at = now_unix();
+                let expires_at_unix = claims
+                    .as_ref()
+                    .and_then(|c| c.exp)
+                    .or_else(|| approved.expires_in.map(|d| saved_at.saturating_add(d)));
+                let org_slug = approved
+                    .org_slug
+                    .or_else(|| claims.as_ref().and_then(|c| c.org_slug.clone()));
+                let has_dev_seat = approved
+                    .has_dev_seat
+                    .or_else(|| claims.as_ref().and_then(|c| c.has_dev_seat))
+                    .unwrap_or(false);
+
+                let creds = Credentials {
+                    schema_version: 1,
+                    portal_url: portal_url.clone(),
+                    token_type: approved.token_type.unwrap_or_else(default_token_type),
+                    entitlement_jwt: jwt,
+                    refresh_token: approved.refresh_token,
+                    expires_in: approved.expires_in,
+                    expires_at_unix,
+                    saved_at_unix: saved_at,
+                    kid: approved.kid.clone(),
+                    public_key_pem: approved.public_key_pem,
+                    org_slug: org_slug.clone(),
+                    has_dev_seat,
+                };
+                save_credentials(&creds_path, &creds)?;
+
+                return Ok(LoginResult {
+                    status: "approved".into(),
+                    portal_url,
+                    credentials_path: creds_path.display().to_string(),
+                    email: claims.as_ref().and_then(|c| c.email.clone()),
+                    org_slug,
+                    plan_tier: claims.as_ref().and_then(|c| c.plan_tier.clone()),
+                    roles: claims
+                        .as_ref()
+                        .map(JwtClaims::effective_roles)
+                        .unwrap_or_default(),
+                    has_dev_seat,
+                    expires_at_unix,
+                    expires_at: expires_at_unix.map(format_unix_utc),
+                    kid: approved.kid,
+                });
+            }
+
+            let detail = parsed
+                .and_then(|p| p.message)
+                .unwrap_or_else(|| extract_error_detail(&poll_text));
+            return Err(format!(
+                "Unexpected response from device/poll (HTTP {}): {detail}",
+                http_status.as_u16()
+            ));
+        }
+    })
+}
+
+pub fn logout() -> Result<LogoutResult, String> {
+    let path = credentials_path()?;
+    let was_logged_in = match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "Cannot remove credentials file {}: {err}.",
+                path.display()
+            ));
+        }
+    };
+    Ok(LogoutResult {
+        logged_out: true,
+        was_logged_in,
+        credentials_path: path.display().to_string(),
+    })
+}
+
+pub fn whoami() -> Result<WhoamiResult, String> {
+    let path = credentials_path()?;
+    let creds = load_credentials(&path)?;
+    let claims = decode_jwt_claims(&creds.entitlement_jwt)?;
+    let expires_at_unix = claims.exp.or(creds.expires_at_unix);
+    let expired = expires_at_unix.is_some_and(|exp| now_unix() >= exp);
+    let org_slug = claims.org_slug.clone().or(creds.org_slug.clone());
+    let has_dev_seat = claims.has_dev_seat.unwrap_or(creds.has_dev_seat);
+
+    Ok(WhoamiResult {
+        authenticated: !expired,
+        expired,
+        portal_url: creds.portal_url,
+        credentials_path: path.display().to_string(),
+        email: claims.email.clone(),
+        sub: claims.sub.clone(),
+        org_slug,
+        plan_tier: claims.plan_tier.clone(),
+        roles: claims.effective_roles(),
+        has_dev_seat,
+        expires_at_unix,
+        expires_at: expires_at_unix.map(format_unix_utc),
+        kid: creds.kid,
+    })
+}
+
+pub fn adapter_list(portal_override: Option<&str>) -> Result<CatalogResponse, String> {
+    let (_path, creds, _claims) = load_valid_credentials()?;
+    let portal_url = resolve_portal_url(portal_override, Some(&creds.portal_url))?;
+    let rt = build_runtime()?;
+
+    rt.block_on(async {
+        let client = build_api_client()?;
+        let url = format!("{portal_url}/api/registry/catalog");
+        let resp = client
+            .get(&url)
+            .bearer_auth(&creds.entitlement_jwt)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach registry catalog at {url}: {e}."))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading catalog response: {e}."))?;
+
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(format!(
+                "Registry authentication failed (HTTP {}). Run `turnq login` to authenticate.",
+                status.as_u16()
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "Registry catalog request failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_detail(&body)
+            ));
+        }
+
+        serde_json::from_str::<CatalogResponse>(&body)
+            .map_err(|e| format!("Invalid JSON from {url}: {e}."))
+    })
+}
+
+pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResult, String> {
+    let (req_slug, req_version) = parse_adapter_spec(&opts.spec)?;
+    let (_path, creds, _claims) = load_valid_credentials()?;
+    let portal_url = resolve_portal_url(opts.portal_override.as_deref(), Some(&creds.portal_url))?;
+    let out_dir = match &opts.dir {
+        Some(dir) => dir.clone(),
+        None => default_adapters_dir()?,
+    };
+    let rt = build_runtime()?;
+
+    rt.block_on(async {
+        let api_client = build_api_client()?;
+        let url = format!("{portal_url}/api/registry/download");
+        let resp = api_client
+            .post(&url)
+            .bearer_auth(&creds.entitlement_jwt)
+            .json(&DownloadRequest {
+                slug: &req_slug,
+                version: req_version.as_deref(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Failed requesting adapter download from {url}: {e}."))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading download response: {e}."))?;
+
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(format!(
+                "Registry download unauthorized (HTTP {}). Run `turnq login` or check your seat entitlement.",
+                status.as_u16()
+            ));
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(format!(
+                "Adapter {:?} was not found in the VELM registry.",
+                opts.spec
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "Registry download request failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_detail(&body)
+            ));
+        }
+
+        let raw_json: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("Invalid JSON from {url}: {e}."))?;
+        let download_url = raw_json
+            .get("downloadUrl")
+            .or_else(|| raw_json.get("download_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Registry response is missing downloadUrl.")?
+            .to_owned();
+        let provenance_id = raw_json
+            .get("provenanceId")
+            .or_else(|| raw_json.get("provenance_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let public_key_pem = raw_json
+            .get("publicKeyPem")
+            .or_else(|| raw_json.get("public_key_pem"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let signed_manifest_raw = raw_json
+            .get("signedManifest")
+            .or_else(|| raw_json.get("signed_manifest"))
+            .cloned()
+            .ok_or("Registry response is missing signedManifest.")?;
+        let signed_manifest: SignedManifest = serde_json::from_value(signed_manifest_raw.clone())
+            .map_err(|e| format!("Invalid signedManifest in registry response: {e}."))?;
+
+        let resolved_slug = if signed_manifest.payload.slug.trim().is_empty() {
+            req_slug.clone()
+        } else {
+            signed_manifest.payload.slug.trim().to_owned()
+        };
+        let resolved_version = signed_manifest.payload.version.trim().to_owned();
+        validate_path_segment(&resolved_slug, "manifest slug")?;
+        validate_path_segment(&resolved_version, "manifest version")?;
+
+        let expected_sha256 = signed_manifest.payload.sha256.trim().to_owned();
+        if expected_sha256.is_empty() {
+            return Err("Signed manifest is missing payload.sha256.".into());
+        }
+
+        let ext = infer_extension_from_url(&download_url);
+        let final_filename = format!("adapter.{ext}");
+        let target_dir = out_dir.join(&resolved_slug).join(&resolved_version);
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            format!(
+                "Cannot create adapter directory {}: {e}.",
+                target_dir.display()
+            )
+        })?;
+
+        let part_path = target_dir.join(format!("{final_filename}.part"));
+        let final_path = target_dir.join(&final_filename);
+        let manifest_path = target_dir.join("manifest.json");
+
+        let dl_client = build_download_client()?;
+        let stream_res: Result<(String, u64), String> = async {
+            let mut dl_resp = dl_client
+                .get(&download_url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed downloading adapter artifact: {e}."))?;
+
+            if !dl_resp.status().is_success() {
+                return Err(format!(
+                    "Artifact download failed with HTTP {}.",
+                    dl_resp.status().as_u16()
+                ));
+            }
+
+            if !opts.json {
+                eprintln!(
+                    "Downloading {}@{} -> {} ...",
+                    resolved_slug,
+                    resolved_version,
+                    final_path.display()
+                );
+            }
+
+            let mut file = File::create(&part_path)
+                .map_err(|e| format!("Cannot create {}: {e}.", part_path.display()))?;
+            let mut hasher = Sha256::new();
+            let mut total_bytes: u64 = 0;
+
+            while let Some(chunk) = dl_resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Artifact download interrupted: {e}."))?
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Download cancelled.".into());
+                }
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Failed writing {}: {e}.", part_path.display()))?;
+                hasher.update(&chunk);
+                total_bytes += chunk.len() as u64;
+            }
+            file.flush()
+                .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
+            let _ = file.sync_all();
+            Ok((format!("{:x}", hasher.finalize()), total_bytes))
+        }
+        .await;
+
+        let (actual_sha256, total_bytes) = match stream_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
+            }
+        };
+
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "SHA-256 verification failed for {resolved_slug}@{resolved_version}: expected {expected_sha256}, got {actual_sha256}. Partial download deleted."
+            ));
+        }
+
+        let downloaded_at = format_unix_utc(now_unix());
+        let effective_provenance = if provenance_id.is_empty() {
+            signed_manifest.payload.provenance_id.clone()
+        } else {
+            provenance_id
+        };
+
+        let manifest_doc = serde_json::json!({
+            "signedManifest": signed_manifest_raw,
+            "provenanceId": effective_provenance,
+            "publicKeyPem": public_key_pem,
+            "downloaded_at": downloaded_at,
+            "sha256": actual_sha256,
+            "artifact_file": final_filename,
+            "bytes": total_bytes,
+        });
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest_doc)
+            .map_err(|e| format!("Cannot serialize manifest.json: {e}."))?;
+        manifest_bytes.push(b'\n');
+
+        let manifest_tmp = target_dir.join("manifest.json.tmp");
+        if let Err(e) = fs::write(&manifest_tmp, &manifest_bytes) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&manifest_tmp);
+            return Err(format!("Cannot write {}: {e}.", manifest_tmp.display()));
+        }
+        #[cfg(windows)]
+        if manifest_path.exists() {
+            let _ = fs::remove_file(&manifest_path);
+        }
+        if let Err(e) = fs::rename(&manifest_tmp, &manifest_path) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&manifest_tmp);
+            return Err(format!("Cannot save {}: {e}.", manifest_path.display()));
+        }
+
+        #[cfg(windows)]
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path);
+        }
+        if let Err(e) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "Cannot move verified adapter to {}: {e}.",
+                final_path.display()
+            ));
+        }
+
+        Ok(PullResult {
+            slug: resolved_slug,
+            version: resolved_version,
+            base_model: signed_manifest.payload.base_model,
+            artifact_path: final_path.display().to_string(),
+            manifest_path: manifest_path.display().to_string(),
+            sha256: actual_sha256,
+            bytes: total_bytes,
+            provenance_id: effective_provenance,
+            downloaded_at,
+        })
+    })
+}
+
+pub fn render_login_summary(res: &LoginResult) -> String {
+    let mut out = String::new();
+    out.push_str("Logged in to MoxxyLabs Control Plane\n");
+    if let Some(email) = &res.email {
+        out.push_str(&format!("  email:        {email}\n"));
+    }
+    if let Some(org) = &res.org_slug {
+        out.push_str(&format!("  org:          {org}\n"));
+    }
+    if let Some(plan) = &res.plan_tier {
+        out.push_str(&format!("  plan:         {plan}\n"));
+    }
+    out.push_str(&format!("  dev_seat:     {}\n", res.has_dev_seat));
+    if let Some(exp) = &res.expires_at {
+        out.push_str(&format!("  expires_at:   {exp}\n"));
+    }
+    out.push_str(&format!("  portal:       {}\n", res.portal_url));
+    out.push_str(&format!("  credentials:  {}\n", res.credentials_path));
+    out
+}
+
+pub fn render_whoami(res: &WhoamiResult) -> String {
+    let mut out = String::new();
+    let status_label = if res.expired {
+        "expired (run `turnq login` to re-authenticate)"
+    } else {
+        "authenticated"
+    };
+    out.push_str(&format!("Status:       {status_label}\n"));
+    out.push_str(&format!(
+        "Email:        {}\n",
+        res.email.as_deref().unwrap_or("-")
+    ));
+    out.push_str(&format!(
+        "Org:          {}\n",
+        res.org_slug.as_deref().unwrap_or("-")
+    ));
+    out.push_str(&format!(
+        "Plan:         {}\n",
+        res.plan_tier.as_deref().unwrap_or("-")
+    ));
+    out.push_str(&format!(
+        "Roles:        {}\n",
+        if res.roles.is_empty() {
+            "-".to_owned()
+        } else {
+            res.roles.join(", ")
+        }
+    ));
+    out.push_str(&format!("Dev seat:     {}\n", res.has_dev_seat));
+    out.push_str(&format!("Portal:       {}\n", res.portal_url));
+    out.push_str(&format!(
+        "Expires at:   {}\n",
+        res.expires_at.as_deref().unwrap_or("-")
+    ));
+    out
+}
+
+pub fn render_catalog_table(catalog: &CatalogResponse) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "VELM Registry Catalog (org: {}, plan: {}, dev_seat: {})\n",
+        if catalog.org_slug.is_empty() {
+            "-"
+        } else {
+            &catalog.org_slug
+        },
+        if catalog.plan_tier.is_empty() {
+            "-"
+        } else {
+            &catalog.plan_tier
+        },
+        catalog.has_dev_seat
+    ));
+    if catalog.releases.is_empty() {
+        out.push_str("  (no adapter releases available)\n");
+        return out;
+    }
+
+    let slug_w = catalog
+        .releases
+        .iter()
+        .map(|r| r.slug.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let ver_w = catalog
+        .releases
+        .iter()
+        .map(|r| r.version.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let model_w = catalog
+        .releases
+        .iter()
+        .map(|r| r.base_model.len())
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let scope_w = catalog
+        .releases
+        .iter()
+        .map(|r| r.scope.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+
+    out.push_str(&format!(
+        "\n{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>9}  {:<scope_w$}  {}\n",
+        "SLUG", "VERSION", "BASE MODEL", "SIZE", "SCOPE", "NAME"
+    ));
+    for rel in &catalog.releases {
+        let size = format!("{:.1} MB", rel.size_mb);
+        out.push_str(&format!(
+            "{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>9}  {:<scope_w$}  {}\n",
+            rel.slug, rel.version, rel.base_model, size, rel.scope, rel.name
+        ));
+    }
+    out
+}
+
+pub fn render_pull_summary(res: &PullResult) -> String {
+    format!(
+        "Pulled VELM adapter '{}@{}'\n  base_model:  {}\n  file:        {}\n  manifest:    {}\n  sha256:      {}\n  bytes:       {}\n  provenance:  {}\n",
+        res.slug,
+        res.version,
+        if res.base_model.is_empty() {
+            "-"
+        } else {
+            &res.base_model
+        },
+        res.artifact_path,
+        res.manifest_path,
+        res.sha256,
+        res.bytes,
+        if res.provenance_id.is_empty() {
+            "-"
+        } else {
+            &res.provenance_id
+        }
+    )
+}
+
+fn extract_error_detail(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        for key in ["error", "message", "detail", "status"] {
+            if let Some(msg) = val.get(key).and_then(Value::as_str) {
+                if !msg.trim().is_empty() {
+                    return msg.trim().to_owned();
+                }
+            }
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "empty response".into()
+    } else if trimmed.len() > 240 {
+        format!("{}...", &trimmed[..240])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_portal_url_with_precedence_and_validation() {
+        assert_eq!(
+            resolve_portal_url_inner(
+                Some("https://portal.example.com/"),
+                Some("https://env.example.com"),
+                Some("https://old.example.com"),
+            )
+            .unwrap(),
+            "https://portal.example.com"
+        );
+        assert_eq!(
+            resolve_portal_url_inner(
+                None,
+                Some("https://env.example.com/"),
+                Some("https://old.example.com"),
+            )
+            .unwrap(),
+            "https://env.example.com"
+        );
+        assert_eq!(
+            resolve_portal_url_inner(None, None, Some("http://127.0.0.1:8080/")).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            resolve_portal_url_inner(None, None, None).unwrap(),
+            DEFAULT_PORTAL_URL
+        );
+        assert!(resolve_portal_url_inner(Some("ftp://bad.example.com"), None, None).is_err());
+        assert!(resolve_portal_url_inner(Some("https://"), None, None).is_err());
+    }
+
+    #[test]
+    fn parses_adapter_specs_and_rejects_traversal() {
+        assert_eq!(
+            parse_adapter_spec("mod-nextjs16-v2").unwrap(),
+            ("mod-nextjs16-v2".into(), None)
+        );
+        assert_eq!(
+            parse_adapter_spec("mod-nextjs16-v2@2.0.0").unwrap(),
+            ("mod-nextjs16-v2".into(), Some("2.0.0".into()))
+        );
+        assert!(parse_adapter_spec("").is_err());
+        assert!(parse_adapter_spec("mod-nextjs16-v2@").is_err());
+        assert!(parse_adapter_spec("../escape@1.0.0").is_err());
+        assert!(parse_adapter_spec("slug@1.0/../../bad").is_err());
+    }
+
+    #[test]
+    fn infers_artifact_extension_from_presigned_urls() {
+        assert_eq!(
+            infer_extension_from_url(
+                "https://r2.example.com/adapters/mod.gguf?X-Amz-Signature=abc"
+            ),
+            "gguf"
+        );
+        assert_eq!(
+            infer_extension_from_url("https://r2.example.com/adapters/lora.safetensors?token=xyz"),
+            "safetensors"
+        );
+        assert_eq!(
+            infer_extension_from_url("https://r2.example.com/adapters/bundle.tar.gz?sig=1"),
+            "tar.gz"
+        );
+        assert_eq!(
+            infer_extension_from_url("https://r2.example.com/download/blob?sig=1"),
+            "gguf"
+        );
+    }
+
+    #[test]
+    fn decodes_base64url_jwt_claims() {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"usr_123","email":"dev@moxxylabs.com","org_slug":"acme","plan_tier":"pro","roles":["admin","dev"],"has_dev_seat":true,"exp":1900000000}"#,
+        );
+        let jwt = format!("{header}.{payload}.fakesig");
+        let claims = decode_jwt_claims(&jwt).unwrap();
+        assert_eq!(claims.email.as_deref(), Some("dev@moxxylabs.com"));
+        assert_eq!(claims.org_slug.as_deref(), Some("acme"));
+        assert_eq!(claims.plan_tier.as_deref(), Some("pro"));
+        assert_eq!(claims.effective_roles(), vec!["admin", "dev"]);
+        assert_eq!(claims.has_dev_seat, Some(true));
+        assert_eq!(claims.exp, Some(1_900_000_000));
+    }
+
+    #[test]
+    fn formats_unix_timestamps_as_iso8601_utc() {
+        assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_unix_utc(1_796_311_637), "2026-12-03T15:27:17Z");
+    }
+
+    #[test]
+    fn saves_credentials_atomically_with_0600_permissions() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let root = env::temp_dir().join(format!(
+            "turnq-portal-cred-test-{:016x}",
+            u64::from_ne_bytes(rand)
+        ));
+        let path = root.join(".turnq").join("credentials.json");
+        let creds = Credentials {
+            schema_version: 1,
+            portal_url: DEFAULT_PORTAL_URL.into(),
+            token_type: "Bearer".into(),
+            entitlement_jwt: "a.b.c".into(),
+            refresh_token: Some("rt_123".into()),
+            expires_in: Some(3600),
+            expires_at_unix: Some(1_900_000_000),
+            saved_at_unix: 1_899_996_400,
+            kid: Some("k1".into()),
+            public_key_pem: None,
+            org_slug: Some("acme".into()),
+            has_dev_seat: true,
+        };
+        save_credentials(&path, &creds).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.json must have 0600 permissions");
+        }
+
+        let loaded = load_credentials(&path).unwrap();
+        assert_eq!(loaded.entitlement_jwt, "a.b.c");
+        assert_eq!(loaded.org_slug.as_deref(), Some("acme"));
+        assert!(loaded.has_dev_seat);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

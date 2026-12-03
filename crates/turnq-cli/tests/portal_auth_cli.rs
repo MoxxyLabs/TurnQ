@@ -1,0 +1,761 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+fn turnq_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_turnq")
+}
+
+struct TempDir {
+    root: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "turnq-{prefix}-{}-{}",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp dir");
+        Self { root }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct MockResponse {
+    status: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl MockResponse {
+    fn json(status: &str, value: &Value) -> Self {
+        Self {
+            status: status.to_owned(),
+            content_type: "application/json".to_owned(),
+            body: serde_json::to_vec(value).unwrap(),
+        }
+    }
+
+    fn bytes(status: &str, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status: status.to_owned(),
+            content_type: content_type.to_owned(),
+            body,
+        }
+    }
+}
+
+struct MockServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&CapturedRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reqs_clone = Arc::clone(&requests);
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stop_clone.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        if let Some(req) = read_http_request(&mut stream) {
+                            let resp = handler(&req);
+                            reqs_clone.lock().unwrap().push(req);
+                            let header = format!(
+                                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp.status,
+                                resp.content_type,
+                                resp.body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&resp.body);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn captured(&self) -> Vec<CapturedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<CapturedRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+
+    let mut headers = HashMap::new();
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    Some(CapturedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn make_test_jwt(payload: &Value) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT","kid":"kid-test-1"}"#);
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+    format!("{header}.{body}.mock_ed25519_sig")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+#[test]
+fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
+    let tmp = TempDir::new("portal-e2e");
+    let creds_path = tmp.root.join(".turnq").join("credentials.json");
+    let adapters_dir = tmp.root.join("adapters");
+
+    let exp = now_unix() + 3600;
+    let jwt = make_test_jwt(&json!({
+        "sub": "usr_42",
+        "email": "ada@moxxylabs.com",
+        "org_slug": "moxxy-eng",
+        "plan_tier": "enterprise",
+        "roles": ["owner", "developer"],
+        "has_dev_seat": true,
+        "exp": exp,
+        "iat": now_unix()
+    }));
+
+    let good_bytes = b"GGUF-mock-velm-nextjs16-adapter-payload-v2.0.0".to_vec();
+    let good_sha256 = sha256_hex(&good_bytes);
+    let bad_bytes = b"GGUF-CORRUPTED-adapter-bytes".to_vec();
+
+    // Separate mock R2 binary endpoint
+    let r2_good = good_bytes.clone();
+    let r2_bad = bad_bytes.clone();
+    let r2_server = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", p) if p.starts_with("/r2/mod-nextjs16-v2.gguf") => {
+            MockResponse::bytes("200 OK", "application/octet-stream", r2_good.clone())
+        }
+        ("GET", p) if p.starts_with("/r2/corrupted.gguf") => {
+            MockResponse::bytes("200 OK", "application/octet-stream", r2_bad.clone())
+        }
+        _ => MockResponse::json("404 Not Found", &json!({"error": "not found"})),
+    });
+
+    let r2_base = r2_server.base_url.clone();
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_srv = Arc::clone(&poll_calls);
+    let jwt_srv = jwt.clone();
+    let good_sha_srv = good_sha256.clone();
+
+    let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/auth/device/start") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["client_name"], "turnq-cli");
+            assert!(body["client_version"].as_str().is_some());
+            assert!(body["hostname"].as_str().is_some());
+            assert!(body["os"].as_str().is_some());
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "device_code": "dev-code-xyz",
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "https://app.moxxylabs.com/device",
+                    "verification_uri_complete": "https://app.moxxylabs.com/device?user_code=ABCD-EFGH",
+                    "expires_in": 600,
+                    "interval": 0
+                }),
+            )
+        }
+        ("POST", "/api/auth/device/poll") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["device_code"], "dev-code-xyz");
+            let attempt = poll_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                MockResponse::json(
+                    "202 Accepted",
+                    &json!({
+                        "status": "authorization_pending",
+                        "interval": 0
+                    }),
+                )
+            } else {
+                MockResponse::json(
+                    "200 OK",
+                    &json!({
+                        "status": "approved",
+                        "token_type": "Bearer",
+                        "entitlement_jwt": jwt_srv,
+                        "refresh_token": "rt_mock_999",
+                        "expires_in": 3600,
+                        "kid": "kid-test-1",
+                        "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest\n-----END PUBLIC KEY-----\n",
+                        "org_slug": "moxxy-eng",
+                        "has_dev_seat": true
+                    }),
+                )
+            }
+        }
+        ("GET", "/api/registry/catalog") => {
+            let auth = req.headers.get("authorization").map(String::as_str);
+            if auth != Some(&format!("Bearer {jwt_srv}")) {
+                return MockResponse::json("401 Unauthorized", &json!({"error": "invalid token"}));
+            }
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "orgSlug": "moxxy-eng",
+                    "planTier": "enterprise",
+                    "hasDevSeat": true,
+                    "releases": [
+                        {
+                            "id": "rel_1",
+                            "slug": "mod-nextjs16-v2",
+                            "name": "Next.js 16 App Router Expert",
+                            "version": "2.0.0",
+                            "baseModel": "Qwen3.8-27B",
+                            "sha256": good_sha_srv,
+                            "sizeMb": 342.4,
+                            "scope": "official"
+                        }
+                    ]
+                }),
+            )
+        }
+        ("POST", "/api/registry/download") => {
+            let auth = req.headers.get("authorization").map(String::as_str);
+            if auth != Some(&format!("Bearer {jwt_srv}")) {
+                return MockResponse::json("401 Unauthorized", &json!({"error": "invalid token"}));
+            }
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let slug = body["slug"].as_str().unwrap_or("");
+            let version = body["version"].as_str().unwrap_or("2.0.0");
+            let dl_url = if slug == "mod-corrupted" {
+                format!("{r2_base}/r2/corrupted.gguf?X-Amz-Signature=deadbeef")
+            } else {
+                format!("{r2_base}/r2/mod-nextjs16-v2.gguf?X-Amz-Signature=cafebabe")
+            };
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "downloadUrl": dl_url,
+                    "provenanceId": "prov_001",
+                    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest\n-----END PUBLIC KEY-----\n",
+                    "signedManifest": {
+                        "payload": {
+                            "schema": "moxxy.adapter.manifest.v1",
+                            "release_id": "rel_1",
+                            "slug": slug,
+                            "version": version,
+                            "base_model": "Qwen3.8-27B",
+                            "sha256": good_sha_srv.to_uppercase(),
+                            "size_mb": 342.4,
+                            "org_id": "org_1",
+                            "user_id": "usr_42",
+                            "provenance_id": "prov_001",
+                            "issued_at": "2026-12-03T15:27:00Z",
+                            "expires_at": "2026-12-03T15:32:00Z"
+                        },
+                        "kid": "kid-test-1",
+                        "signature_b64": "mock_sig_b64"
+                    }
+                }),
+            )
+        }
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+
+    // 1. Login via RFC 8628 device flow (pending -> approved)
+    let login = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env_remove("TURNQ_PORTAL_URL")
+        .args(["login", "--portal", &portal.base_url, "--no-open"])
+        .output()
+        .unwrap();
+    assert!(
+        login.status.success(),
+        "login failed: stderr={}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    let login_stdout = String::from_utf8_lossy(&login.stdout);
+    assert!(login_stdout.contains("ABCD-EFGH"), "stdout={login_stdout}");
+    assert!(
+        login_stdout.contains("ada@moxxylabs.com"),
+        "stdout={login_stdout}"
+    );
+    assert!(login_stdout.contains("moxxy-eng"), "stdout={login_stdout}");
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 2);
+    assert!(creds_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials.json must have 0600 permissions");
+    }
+
+    // 2. Whoami (--json and plain)
+    let whoami = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["whoami", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        whoami.status.success(),
+        "whoami failed: {}",
+        String::from_utf8_lossy(&whoami.stderr)
+    );
+    let whoami_json: Value = serde_json::from_slice(&whoami.stdout).unwrap();
+    assert_eq!(whoami_json["authenticated"], true);
+    assert_eq!(whoami_json["expired"], false);
+    assert_eq!(whoami_json["email"], "ada@moxxylabs.com");
+    assert_eq!(whoami_json["org_slug"], "moxxy-eng");
+    assert_eq!(whoami_json["plan_tier"], "enterprise");
+    assert_eq!(whoami_json["has_dev_seat"], true);
+    assert_eq!(whoami_json["roles"], json!(["owner", "developer"]));
+    assert_eq!(whoami_json["portal_url"], portal.base_url);
+
+    // 3. Adapter list (uses stored portal_url from credentials.json)
+    let list = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env_remove("TURNQ_PORTAL_URL")
+        .args(["adapter", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "adapter list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_stdout.contains("mod-nextjs16-v2"),
+        "list stdout={list_stdout}"
+    );
+    assert!(list_stdout.contains("2.0.0"), "list stdout={list_stdout}");
+    assert!(
+        list_stdout.contains("Qwen3.8-27B"),
+        "list stdout={list_stdout}"
+    );
+
+    // 4. Adapter pull with exact SHA-256 verification (case-insensitive check!)
+    let pull = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env_remove("TURNQ_PORTAL_URL")
+        .args([
+            "adapter",
+            "pull",
+            "mod-nextjs16-v2@2.0.0",
+            "--dir",
+            adapters_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull.status.success(),
+        "adapter pull failed: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let pull_json: Value = serde_json::from_slice(&pull.stdout).unwrap();
+    assert_eq!(pull_json["slug"], "mod-nextjs16-v2");
+    assert_eq!(pull_json["version"], "2.0.0");
+    assert_eq!(pull_json["sha256"], good_sha256);
+    assert_eq!(pull_json["bytes"], good_bytes.len() as u64);
+
+    let version_dir = adapters_dir.join("mod-nextjs16-v2").join("2.0.0");
+    let artifact_path = version_dir.join("adapter.gguf");
+    let part_path = version_dir.join("adapter.gguf.part");
+    let manifest_path = version_dir.join("manifest.json");
+    assert!(artifact_path.is_file());
+    assert!(!part_path.exists());
+    assert!(manifest_path.is_file());
+    assert_eq!(fs::read(&artifact_path).unwrap(), good_bytes);
+
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["provenanceId"], "prov_001");
+    assert_eq!(manifest["sha256"], good_sha256);
+    assert!(manifest["downloaded_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(
+        manifest["signedManifest"]["payload"]["schema"],
+        "moxxy.adapter.manifest.v1"
+    );
+    assert_eq!(manifest["signedManifest"]["signature_b64"], "mock_sig_b64");
+
+    // Verify R2 presigned request did NOT receive the portal Authorization header
+    let r2_reqs = r2_server.captured();
+    assert_eq!(r2_reqs.len(), 1);
+    assert!(
+        !r2_reqs[0].headers.contains_key("authorization"),
+        "presigned R2 request must not include portal Authorization header"
+    );
+
+    // 5. Corrupted adapter pull MUST fail cleanly and delete .part
+    let bad_pull = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args([
+            "adapter",
+            "pull",
+            "mod-corrupted@1.0.0",
+            "--dir",
+            adapters_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_pull.status.success(),
+        "corrupted pull must fail SHA-256 verification"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_pull.stderr);
+    assert!(
+        bad_stderr.contains("SHA-256 verification failed"),
+        "stderr={bad_stderr}"
+    );
+    let bad_dir = adapters_dir.join("mod-corrupted").join("1.0.0");
+    assert!(!bad_dir.join("adapter.gguf.part").exists());
+    assert!(!bad_dir.join("adapter.gguf").exists());
+    assert!(!bad_dir.join("manifest.json").exists());
+
+    // 6. Logout removes credentials.json cleanly and is idempotent
+    let logout1 = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["logout", "--json"])
+        .output()
+        .unwrap();
+    assert!(logout1.status.success());
+    let logout1_json: Value = serde_json::from_slice(&logout1.stdout).unwrap();
+    assert_eq!(logout1_json["logged_out"], true);
+    assert_eq!(logout1_json["was_logged_in"], true);
+    assert!(!creds_path.exists());
+
+    let logout2 = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["logout", "--json"])
+        .output()
+        .unwrap();
+    assert!(logout2.status.success());
+    let logout2_json: Value = serde_json::from_slice(&logout2.stdout).unwrap();
+    assert_eq!(logout2_json["logged_out"], true);
+    assert_eq!(logout2_json["was_logged_in"], false);
+
+    // 7. Whoami and adapter pull after logout fail with clear guidance to run `turnq login`
+    let whoami_after = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["whoami"])
+        .output()
+        .unwrap();
+    assert!(!whoami_after.status.success());
+    assert!(String::from_utf8_lossy(&whoami_after.stderr).contains("turnq login"));
+
+    let pull_after = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["adapter", "pull", "mod-nextjs16-v2@2.0.0"])
+        .output()
+        .unwrap();
+    assert!(!pull_after.status.success());
+    assert!(String::from_utf8_lossy(&pull_after.stderr).contains("turnq login"));
+}
+
+#[test]
+fn portal_login_handles_access_denied_and_expired_token() {
+    let tmp = TempDir::new("portal-errors");
+    let creds_path = tmp.root.join("credentials.json");
+
+    let denied_server = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/auth/device/start") => MockResponse::json(
+            "200 OK",
+            &json!({
+                "device_code": "dc-deny",
+                "user_code": "DENY-1234",
+                "verification_uri": "https://app.moxxylabs.com/device",
+                "expires_in": 60,
+                "interval": 0
+            }),
+        ),
+        ("POST", "/api/auth/device/poll") => {
+            MockResponse::json("403 Forbidden", &json!({ "status": "access_denied" }))
+        }
+        _ => MockResponse::json("404 Not Found", &json!({})),
+    });
+
+    let deny = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_PORTAL_URL", &denied_server.base_url)
+        .args(["login", "--no-open"])
+        .output()
+        .unwrap();
+    assert!(!deny.status.success());
+    assert!(String::from_utf8_lossy(&deny.stderr).contains("denied"));
+    assert!(!creds_path.exists());
+
+    let expired_server = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/auth/device/start") => MockResponse::json(
+            "200 OK",
+            &json!({
+                "device_code": "dc-exp",
+                "user_code": "EXPD-1234",
+                "verification_uri": "https://app.moxxylabs.com/device",
+                "expires_in": 60,
+                "interval": 0
+            }),
+        ),
+        ("POST", "/api/auth/device/poll") => {
+            MockResponse::json("410 Gone", &json!({ "status": "expired_token" }))
+        }
+        _ => MockResponse::json("404 Not Found", &json!({})),
+    });
+
+    let exp = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["login", "--portal", &expired_server.base_url, "--no-open"])
+        .output()
+        .unwrap();
+    assert!(!exp.status.success());
+    assert!(String::from_utf8_lossy(&exp.stderr).contains("expired"));
+    assert!(!creds_path.exists());
+}
+
+#[test]
+fn portal_expired_jwt_and_latest_version_pull() {
+    let tmp = TempDir::new("portal-expiry-latest");
+    let creds_path = tmp.root.join("credentials.json");
+    let adapters_dir = tmp.root.join("adapters");
+
+    // 1. Expired JWT is reported cleanly by whoami and rejected by adapter commands
+    let expired_jwt = make_test_jwt(&json!({
+        "sub": "usr_old",
+        "email": "old@moxxylabs.com",
+        "org_slug": "legacy-org",
+        "plan_tier": "pro",
+        "roles": ["developer"],
+        "has_dev_seat": true,
+        "exp": 1_000_000
+    }));
+    fs::write(
+        &creds_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "portal_url": "https://app.moxxylabs.com",
+            "token_type": "Bearer",
+            "entitlement_jwt": expired_jwt,
+            "expires_at_unix": 1_000_000,
+            "saved_at_unix": 999_000,
+            "org_slug": "legacy-org",
+            "has_dev_seat": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let whoami = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["whoami", "--json"])
+        .output()
+        .unwrap();
+    assert!(whoami.status.success());
+    let whoami_json: Value = serde_json::from_slice(&whoami.stdout).unwrap();
+    assert_eq!(whoami_json["authenticated"], false);
+    assert_eq!(whoami_json["expired"], true);
+    assert_eq!(whoami_json["email"], "old@moxxylabs.com");
+
+    let list_expired = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args(["adapter", "list"])
+        .output()
+        .unwrap();
+    assert!(!list_expired.status.success());
+    let stderr = String::from_utf8_lossy(&list_expired.stderr);
+    assert!(stderr.contains("expired") && stderr.contains("turnq login"));
+
+    // 2. Pull without @version omits `version` in POST body and resolves from signedManifest
+    let fresh_jwt = make_test_jwt(&json!({
+        "sub": "usr_ok",
+        "email": "dev@moxxylabs.com",
+        "org_slug": "moxxy",
+        "exp": now_unix() + 3600
+    }));
+    let payload_bytes = b"safetensors-adapter-weights-v3.1.0".to_vec();
+    let payload_sha = sha256_hex(&payload_bytes);
+    let r2_bytes = payload_bytes.clone();
+    let r2 = MockServer::start(move |_req| {
+        MockResponse::bytes("200 OK", "application/octet-stream", r2_bytes.clone())
+    });
+    let r2_url = format!("{}/weights/adapter.safetensors?sig=1", r2.base_url);
+    let sha_srv = payload_sha.clone();
+    let portal = MockServer::start(move |req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/registry/download");
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["slug"], "mod-nextjs16-v2");
+        assert!(
+            body.get("version").is_none(),
+            "version must be omitted when not specified"
+        );
+        MockResponse::json(
+            "200 OK",
+            &json!({
+                "downloadUrl": r2_url,
+                "provenanceId": "prov_latest",
+                "publicKeyPem": "",
+                "signedManifest": {
+                    "payload": {
+                        "schema": "moxxy.adapter.manifest.v1",
+                        "release_id": "rel_310",
+                        "slug": "mod-nextjs16-v2",
+                        "version": "3.1.0",
+                        "base_model": "Qwen3.8-27B",
+                        "sha256": sha_srv,
+                        "size_mb": 128.0,
+                        "org_id": "org_1",
+                        "user_id": "usr_ok",
+                        "provenance_id": "prov_latest",
+                        "issued_at": "2026-12-03T15:27:00Z",
+                        "expires_at": "2026-12-03T15:32:00Z"
+                    },
+                    "kid": "kid-1",
+                    "signature_b64": "sig-latest"
+                }
+            }),
+        )
+    });
+
+    fs::write(
+        &creds_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "portal_url": portal.base_url,
+            "token_type": "Bearer",
+            "entitlement_jwt": fresh_jwt,
+            "expires_at_unix": now_unix() + 3600,
+            "saved_at_unix": now_unix(),
+            "org_slug": "moxxy",
+            "has_dev_seat": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let pull = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .args([
+            "adapter",
+            "pull",
+            "mod-nextjs16-v2",
+            "--dir",
+            adapters_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull.status.success(),
+        "pull latest failed: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    let expected_file = adapters_dir
+        .join("mod-nextjs16-v2")
+        .join("3.1.0")
+        .join("adapter.safetensors");
+    assert!(expected_file.is_file());
+    assert_eq!(fs::read(&expected_file).unwrap(), payload_bytes);
+}
