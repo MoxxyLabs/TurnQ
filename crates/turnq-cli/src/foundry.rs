@@ -623,16 +623,34 @@ pub fn build_train_invocation(
     )
 }
 
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = env::current_dir().map_err(|e| {
+            format!(
+                "Cannot resolve current directory for {}: {e}.",
+                path.display()
+            )
+        })?;
+        Ok(cwd.join(path))
+    }
+}
+
 pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
-    let recipe_raw = fs::read_to_string(&options.recipe_path)
-        .map_err(|e| format!("Cannot read recipe {}: {e}.", options.recipe_path.display()))?;
+    let abs_recipe = absolutize_path(&options.recipe_path)?;
+    let abs_traces = absolutize_path(&options.traces_path)?;
+    let abs_out = absolutize_path(&options.out_dir)?;
+
+    let recipe_raw = fs::read_to_string(&abs_recipe)
+        .map_err(|e| format!("Cannot read recipe {}: {e}.", abs_recipe.display()))?;
     let recipe: FoundryRecipe =
         serde_yaml_ng::from_str(&recipe_raw).map_err(|e| format!("Invalid foundry.yaml: {e}."))?;
     let backend = options
         .backend_override
         .clone()
         .unwrap_or_else(|| recipe.backend.clone());
-    let audit = audit_traces_file(&options.traces_path, recipe.max_trace_chars)?;
+    let audit = audit_traces_file(&abs_traces, recipe.max_trace_chars)?;
 
     let plugin_dir = resolve_plugin_dir(options.plugin_dir.as_deref()).ok_or_else(|| {
         "kern-foundry plugin is not installed. Run `turnq foundry install --from-dir plugins/kern-foundry` (or pass --plugin-dir PATH).".to_owned()
@@ -663,11 +681,11 @@ pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
 
     cmd.arg("train")
         .arg("--recipe")
-        .arg(&options.recipe_path)
+        .arg(&abs_recipe)
         .arg("--traces")
-        .arg(&options.traces_path)
+        .arg(&abs_traces)
         .arg("--out")
-        .arg(&options.out_dir)
+        .arg(&abs_out)
         .arg("--backend")
         .arg(&backend);
     if options.dry_run {
@@ -696,7 +714,7 @@ pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
         })
     });
     if !options.dry_run {
-        let (manifest, _) = verify_manifest(&options.out_dir)?;
+        let (manifest, _) = verify_manifest(&abs_out)?;
         parsed["rust_sha256_verified"] = serde_json::json!(true);
         parsed["rust_trace_audit"] = serde_json::to_value(&audit).unwrap_or_default();
         parsed["verified_sha256"] = serde_json::json!(manifest.adapter_sha256);
