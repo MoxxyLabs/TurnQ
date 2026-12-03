@@ -221,6 +221,7 @@ pub struct SignedManifestPayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedManifest {
+    #[serde(alias = "manifest")]
     pub payload: SignedManifestPayload,
     #[serde(default)]
     pub kid: String,
