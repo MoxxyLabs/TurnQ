@@ -17,9 +17,8 @@ TARGETS = {
 }
 
 TEMPLATE = '''class Turnq < Formula
-  desc "Terminal for local and cloud language models with LoRA routing, evals, and foundry"
+  desc "Terminal for local and cloud LLMs with LoRA routing, evals, and foundry"
   homepage "https://github.com/MoxxyLabs/TurnQ"
-  version "{version}"
   license "MIT"
 
   head do

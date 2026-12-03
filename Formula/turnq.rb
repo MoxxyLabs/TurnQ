@@ -1,7 +1,6 @@
 class Turnq < Formula
-  desc "Terminal for local and cloud language models with LoRA routing, evals, and foundry"
+  desc "Terminal for local and cloud LLMs with LoRA routing, evals, and foundry"
   homepage "https://github.com/MoxxyLabs/TurnQ"
-  version "0.1.0-alpha.3"
   license "MIT"
 
   head do
