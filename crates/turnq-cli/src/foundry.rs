@@ -887,7 +887,7 @@ pub fn register_inference_backend(
     }
     let mut prof = Table::new();
     prof["provider"] = value("local-openai-compatible");
-    prof["endpoint"] = value(endpoint);
+    prof["base_url"] = value(endpoint);
     prof["model"] = value(model);
     prof["context_tokens"] = value(131_072);
     prof["coding_tools"] = value(true);
@@ -951,5 +951,38 @@ mod tests {
 
         let err = build_train_invocation("mlx-lm", &plugin, None, None).unwrap_err();
         assert!(err.contains("--bootstrap-python"));
+    }
+
+    #[test]
+    fn register_backend_writes_base_url_accepted_by_config_loader() {
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-register-backend-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("turnq.toml");
+
+        let out = register_inference_backend(
+            &cfg,
+            "mlx",
+            Some("local-mlx"),
+            Some("http://127.0.0.1:18088/v1"),
+            Some("mlx-community/Qwen3-14B-4bit"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        let raw = fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("base_url = \"http://127.0.0.1:18088/v1\""));
+        assert!(!raw.contains("endpoint ="));
+        let loaded = crate::config::Config::load(Some(cfg.clone()))
+            .expect("register_inference_backend output must parse cleanly via Config::load");
+        assert_eq!(
+            loaded.initial_profile(Some("local-mlx")).unwrap(),
+            "local-mlx"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
