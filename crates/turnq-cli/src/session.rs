@@ -522,45 +522,56 @@ impl Session {
             }
             let mut text = String::new();
             let mut possible_frame = !portable.is_empty();
-            let completion = self.provider.generate_in_profile(
-                selection,
-                self.vault
-                    .permitted_for(selection, self.mode, self.policy.as_deref()),
-                Request {
-                    turn_id: &turn_id,
-                    messages: &messages,
-                    tools: &definitions,
-                    adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
-                    max_tokens: Some(profile.max_output_tokens()),
-                    temperature: profile.temperature,
-                    seed: profile.seed,
-                    include_usage: profile.include_usage,
-                    include_reasoning: profile.include_reasoning,
-                },
-                cancel,
-                |delta| match delta {
-                    StreamDelta::Text(delta) => {
-                        text.push_str(delta);
-                        if possible_frame {
-                            possible_frame = could_be_control_frame(&portable, &text);
-                            if possible_frame {
-                                Ok(())
-                            } else {
-                                out.text(&text)
+            let completion = {
+                let out_cell = std::cell::RefCell::new(&mut *out);
+                self.provider.generate_in_profile(
+                    selection,
+                    self.vault
+                        .permitted_for(selection, self.mode, self.policy.as_deref()),
+                    Request {
+                        turn_id: &turn_id,
+                        messages: &messages,
+                        tools: &definitions,
+                        adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
+                        max_tokens: Some(profile.max_output_tokens()),
+                        temperature: profile.temperature,
+                        seed: profile.seed,
+                        include_usage: profile.include_usage,
+                        include_reasoning: profile.include_reasoning,
+                    },
+                    cancel,
+                    |status| {
+                        let _ = out_cell.borrow_mut().status(status);
+                    },
+                    |delta| {
+                        let mut out = out_cell.borrow_mut();
+                        match delta {
+                            StreamDelta::Text(delta) => {
+                                text.push_str(delta);
+                                if possible_frame {
+                                    possible_frame = could_be_control_frame(&portable, &text);
+                                    if possible_frame {
+                                        Ok(())
+                                    } else {
+                                        out.text(&text)
+                                    }
+                                } else {
+                                    out.text(delta)
+                                }
                             }
-                        } else {
-                            out.text(delta)
+                            StreamDelta::ReasoningStarted => {
+                                out.event("reasoning.started", Value::Null)
+                            }
+                            StreamDelta::ReasoningDelta(delta) => {
+                                out.event("reasoning.delta", json!({"text": delta}))
+                            }
+                            StreamDelta::ReasoningSummary(delta) => {
+                                out.event("reasoning.summary", json!({"text": delta}))
+                            }
                         }
-                    }
-                    StreamDelta::ReasoningStarted => out.event("reasoning.started", Value::Null),
-                    StreamDelta::ReasoningDelta(delta) => {
-                        out.event("reasoning.delta", json!({"text": delta}))
-                    }
-                    StreamDelta::ReasoningSummary(delta) => {
-                        out.event("reasoning.summary", json!({"text": delta}))
-                    }
-                },
-            )?;
+                    },
+                )?
+            };
             check_cancel(cancel)?;
             usage = completion.usage.or(usage);
             if possible_frame {

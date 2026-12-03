@@ -267,24 +267,16 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     };
     let header_row = usize::from(rows >= 12);
     frame.write(0, header_row, &title, Tone::Accent, true, glyphs)?;
-    let phase = match chat.phase {
-        Phase::Ready => "",
-        Phase::Working => "Working",
-        Phase::Thinking => "Generating",
-        Phase::Reasoning => "Thinking",
-        Phase::Streaming => "Responding",
-        Phase::Cancelling => "Cancelling",
-    };
-    let status = if phase.is_empty() {
-        chat.header.identity.clone()
-    } else {
-        format!("{} · {phase}{}", chat.header.identity, glyphs.ellipsis)
+    let phase = chat.active_stage_label();
+    let status = match &phase {
+        None => chat.header.identity.clone(),
+        Some(stage) => format!("{} · {stage}", chat.header.identity),
     };
     let room = frame.width.saturating_sub(width(&title) + 2);
-    let state = if width(&status) <= room || phase.is_empty() {
-        clip(&status, room, glyphs)
-    } else {
-        clip(phase, room, glyphs)
+    let state = match &phase {
+        None => clip(&status, room, glyphs),
+        Some(stage) if width(&status) <= room => clip(&status, room, glyphs),
+        Some(stage) => clip(stage, room, glyphs),
     };
     let state_width = width(&state);
     if state_width + width(&title) + 2 <= frame.width {

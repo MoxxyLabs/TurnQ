@@ -1454,6 +1454,7 @@ impl Console {
                             reply.append(text);
                             return writer.text(text);
                         }
+                        "status.updated" => return Ok(()),
                         "reasoning.delta" => reply.append_reasoning(text, false),
                         "reasoning.summary" => reply.append_reasoning(text, true),
                         _ => {}

@@ -74,6 +74,13 @@ impl<'a> TurnOutput<'a> {
         &self.turn_id
     }
 
+    pub fn status(&mut self, text: &str) -> io::Result<()> {
+        if let Target::Observer(sink) = &mut self.sink {
+            sink("status.updated", &json!({ "text": text }))?;
+        }
+        Ok(())
+    }
+
     pub fn event(&mut self, kind: &str, fields: Value) -> io::Result<()> {
         self.tools_started |= kind == "tool.started";
         if let Target::Writer(out, OutputMode::Jsonl) = &mut self.sink {

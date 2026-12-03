@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +25,10 @@ const ENGINE_PROBE_TIMEOUT: Duration = Duration::from_millis(225);
 const ENGINE_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 const ENGINE_PROBE_INTERVAL: Duration = Duration::from_millis(45);
 const MAX_ENGINE_METADATA_BYTES: usize = 1024 * 1024;
+const STDERR_RING_LIMIT: usize = 40;
+const STDERR_LINE_LIMIT: usize = 512;
+const VERIFY_REPORT_INTERVAL: Duration = Duration::from_millis(300);
+const VERIFY_CACHE_LIMIT: usize = 64;
 
 /// Only live providers and accepted jobs keep a worker alive. The registry holds
 /// weak references, so the final release reaps the process and its recovery task.
@@ -103,6 +108,122 @@ impl Lease {
     }
 }
 
+#[derive(Default)]
+struct EngineLogState {
+    lines: VecDeque<String>,
+    stage: Option<String>,
+}
+
+struct EngineLog {
+    state: Arc<Mutex<EngineLogState>>,
+}
+
+impl EngineLog {
+    fn attach(stderr: Option<std::process::ChildStderr>) -> Self {
+        let state = Arc::new(Mutex::new(EngineLogState::default()));
+        if let Some(stderr) = stderr {
+            let shared = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("turnq-llama-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = Vec::with_capacity(256);
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if buf.len() > STDERR_LINE_LIMIT {
+                                    buf.truncate(STDERR_LINE_LIMIT);
+                                }
+                                let line = String::from_utf8_lossy(&buf).trim().to_owned();
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                let stage = infer_engine_stage(&line);
+                                let mut guard =
+                                    shared.lock().unwrap_or_else(|error| error.into_inner());
+                                if let Some(stage) = stage {
+                                    guard.stage = Some(stage.to_owned());
+                                }
+                                // Skip progress-dot-only lines in the error tail buffer.
+                                if !line.chars().all(|c| c == '.' || c.is_whitespace()) {
+                                    if guard.lines.len() >= STDERR_RING_LIMIT {
+                                        guard.lines.pop_front();
+                                    }
+                                    guard.lines.push_back(line);
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+        Self { state }
+    }
+
+    fn current_stage(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stage
+            .clone()
+    }
+
+    fn recent_error_summary(&self) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let tail: Vec<&str> = guard
+            .lines
+            .iter()
+            .rev()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if tail.is_empty() {
+            None
+        } else {
+            Some(tail.join(" | "))
+        }
+    }
+}
+
+fn infer_engine_stage(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("warming up the model") {
+        return Some("Warming up model");
+    }
+    if lower.contains("llama_adapter_lora_init") || lower.contains("loading lora adapter") {
+        return Some("Loading VELM LoRA adapter");
+    }
+    if lower.contains("llama_kv_cache")
+        || lower.contains("constructing llama_context")
+        || lower.contains("kv_self")
+    {
+        return Some("Allocating KV context cache");
+    }
+    if lower.contains("offloaded ") || lower.contains("offloading ") {
+        return Some("Offloading layers to GPU");
+    }
+    if lower.contains("load_tensors")
+        || lower.contains("llama_model_load")
+        || lower.contains("loading model tensors")
+    {
+        return Some("Loading model weights into GPU/RAM");
+    }
+    if lower.contains("ggml_metal") {
+        return Some("Initializing Metal GPU");
+    }
+    if lower.contains("ggml_cuda") {
+        return Some("Initializing CUDA GPU");
+    }
+    if lower.contains("server is listening on") || lower.contains("starting the main loop") {
+        return Some("Connecting to local engine");
+    }
+    None
+}
+
 pub(super) struct Managed {
     child: Child,
     config: Backend,
@@ -114,6 +235,7 @@ pub(super) struct Managed {
     adapters: BTreeMap<String, u64>,
     cache_prompt: bool,
     last_lora_state: Option<Option<Value>>,
+    logs: EngineLog,
 }
 
 impl Managed {
@@ -122,6 +244,7 @@ impl Managed {
         model: &str,
         transport: &Transport,
         cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
     ) -> Result<Self, Error> {
         let Backend::Llama {
             engine,
@@ -142,6 +265,7 @@ impl Managed {
             calculate_base_digest,
             "model",
             cancel,
+            on_status,
         )?;
         let mut adapter_files = BTreeMap::new();
         let mut paths = BTreeSet::new();
@@ -154,6 +278,7 @@ impl Managed {
                 adapter.digest.is_some(),
                 "adapter",
                 cancel,
+                on_status,
             )?;
             if !paths.insert(artifact.path.clone()) || adapter_files.contains_key(&adapter.alias) {
                 return Err(Error::new(
@@ -166,6 +291,7 @@ impl Managed {
         }
         check_cancel(cancel)?;
 
+        on_status("Starting llama-server");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| Error::new("engine_start", "Could not reserve a loopback port."))?;
         let port = listener
@@ -202,6 +328,8 @@ impl Managed {
             "LC_ALL",
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "GGML_METAL_PATH_RESOURCES",
             "CUDA_VISIBLE_DEVICES",
             "HIP_VISIBLE_DEVICES",
             "ROCR_VISIBLE_DEVICES",
@@ -215,10 +343,10 @@ impl Managed {
             .env("LLAMA_API_KEY", &key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         isolate_engine_signals(&mut command);
         drop(listener);
-        let child = command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             Error::new(
                 "engine_start",
                 format!(
@@ -227,6 +355,7 @@ impl Managed {
                 ),
             )
         })?;
+        let logs = EngineLog::attach(child.stderr.take());
         let mut managed = Self {
             child,
             config: config.clone(),
@@ -238,10 +367,11 @@ impl Managed {
             adapters: BTreeMap::new(),
             cache_prompt: options.cache_prompt,
             last_lora_state: None,
+            logs,
         };
         let client = transport.client(&managed.endpoint);
         let mapping = transport.runtime.block_on(wait_or_cancel(
-            managed.wait_for_ready(client, &adapter_files),
+            managed.wait_for_ready(client, &adapter_files, on_status),
             cancel,
         ))?;
         managed.adapters = mapping;
@@ -253,15 +383,29 @@ impl Managed {
         &mut self,
         client: &reqwest::Client,
         adapter_files: &BTreeMap<String, PathBuf>,
+        on_status: &mut dyn FnMut(&str),
     ) -> Result<BTreeMap<String, u64>, Error> {
         let deadline = Instant::now() + ENGINE_START_TIMEOUT;
         let health_url = self.origin.join("health").expect("valid health URL");
+        let mut last_stage = String::from("Loading model into memory");
+        on_status(&last_stage);
         loop {
+            if let Some(stage) = self.logs.current_stage() {
+                if stage != last_stage {
+                    on_status(&stage);
+                    last_stage = stage;
+                }
+            }
             self.check_running()?;
             if Instant::now() >= deadline {
+                let tail = self
+                    .logs
+                    .recent_error_summary()
+                    .map(|summary| format!(" Last engine output: {summary}"))
+                    .unwrap_or_default();
                 return Err(Error::new(
                     "engine_not_ready",
-                    "llama-server did not become ready within three minutes.",
+                    format!("llama-server did not become ready within three minutes.{tail}"),
                 ));
             }
             let response = client
@@ -275,6 +419,7 @@ impl Managed {
             }
             tokio::time::sleep(ENGINE_PROBE_INTERVAL).await;
         }
+        on_status("Verifying local engine");
         let slots = self.slot_url();
         // These one-shot checks establish authentication. A busy engine can answer
         // them more slowly than a health or recovery polling interval.
@@ -304,6 +449,7 @@ impl Managed {
         if adapter_files.is_empty() {
             return Ok(BTreeMap::new());
         }
+        on_status("Checking VELM LoRA adapter");
         let url = self
             .origin
             .join("lora-adapters")
@@ -333,11 +479,27 @@ impl Managed {
     fn check_running(&mut self) -> Result<(), Error> {
         match self.child.try_wait() {
             Ok(None) => Ok(()),
-            Ok(Some(status)) => Err(Error::new(
+            Ok(Some(status)) => {
+                // Give the stderr reader a moment to drain the final error lines.
+                for _ in 0..5 {
+                    if self.logs.recent_error_summary().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let detail = match self.logs.recent_error_summary() {
+                    Some(summary) => format!(": {summary}"),
+                    None => ". Check the engine build and GGUF artifacts.".to_owned(),
+                };
+                Err(Error::new(
+                    "engine_start",
+                    format!("llama-server exited during startup ({status}){detail}"),
+                ))
+            }
+            Err(_) => Err(Error::new(
                 "engine_start",
-                format!("llama-server exited during startup ({status}). Check the engine build and GGUF artifacts."),
+                "Could not inspect the llama-server process.",
             )),
-            Err(_) => Err(Error::new("engine_start", "Could not inspect the llama-server process.")),
         }
     }
 
@@ -589,12 +751,14 @@ pub(super) fn validate_adapter(
     adapter: &LocalAdapter,
 ) -> Result<(), Error> {
     let cancel = AtomicBool::new(false);
+    let mut noop = |_: &str| {};
     let (_, base_digest) = Artifact::load(
         model_file,
         model_digest,
         model_digest.is_some() || adapter.base_digest.is_some(),
         "model",
         &cancel,
+        &mut noop,
     )?;
     check_base_digest(adapter, base_digest.as_deref())?;
     Artifact::load(
@@ -603,8 +767,32 @@ pub(super) fn validate_adapter(
         adapter.digest.is_some(),
         "adapter",
         &cancel,
+        &mut noop,
     )?;
     Ok(())
+}
+
+/// Record a freshly-verified GGUF artifact's kernel stamp + SHA-256 so the next
+/// `llama-server` startup verifies integrity in <1 ms instead of re-hashing
+/// multi-gigabyte weights synchronously before spawning.
+pub(crate) fn record_verified_artifact(path: &Path, sha256: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(cache_path) = verified_cache_path() else {
+        return;
+    };
+    let Ok(canonical) = path.canonicalize() else {
+        return;
+    };
+    let Ok(metadata) = canonical.metadata() else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let stamp = FileStamp::new(&metadata);
+    store_cached_digest_at(&cache_path, &canonical, &stamp, sha256);
 }
 
 fn check_base_digest(adapter: &LocalAdapter, model_digest: Option<&str>) -> Result<(), Error> {
@@ -635,6 +823,7 @@ impl Artifact {
         calculate_digest: bool,
         kind: &'static str,
         cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
     ) -> Result<(Self, Option<String>), Error> {
         let artifact_error = |details: &str| {
             let code = if kind == "adapter" {
@@ -671,26 +860,53 @@ impl Artifact {
             return Err(artifact_error("missing GGUF signature"));
         }
         let digest = if calculate_digest {
-            let mut hasher = Sha256::new();
-            hasher.update(header);
-            let mut buffer = vec![0; 128 * 1024];
-            loop {
-                check_cancel(cancel)?;
-                let count = reader
-                    .read(&mut buffer)
-                    .map_err(|_| artifact_error("could not read file for SHA-256 verification"))?;
-                if count == 0 {
-                    break;
+            let cache_path = (!cfg!(test)).then(verified_cache_path).flatten();
+            let cached = cache_path
+                .as_deref()
+                .and_then(|cp| lookup_cached_digest_at(cp, &path, &stamp))
+                .filter(|actual| {
+                    expected_digest.is_none_or(|expected| digest_matches(expected, actual))
+                });
+            if let Some(actual) = cached {
+                Some(actual)
+            } else {
+                let total_bytes = stamp.size;
+                if total_bytes >= 32 * 1024 * 1024 {
+                    on_status(&format!("Verifying {kind} integrity"));
                 }
-                hasher.update(&buffer[..count]);
+                let mut hasher = Sha256::new();
+                hasher.update(header);
+                let mut buffer = vec![0; 1024 * 1024];
+                let mut read_bytes: u64 = header.len() as u64;
+                let mut last_report = Instant::now();
+                loop {
+                    check_cancel(cancel)?;
+                    let count = reader.read(&mut buffer).map_err(|_| {
+                        artifact_error("could not read file for SHA-256 verification")
+                    })?;
+                    if count == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..count]);
+                    read_bytes = read_bytes.saturating_add(count as u64);
+                    if total_bytes >= 32 * 1024 * 1024
+                        && last_report.elapsed() >= VERIFY_REPORT_INTERVAL
+                    {
+                        last_report = Instant::now();
+                        on_status(&format_verify_progress(kind, read_bytes, total_bytes));
+                    }
+                }
+                let actual = format!("{:x}", hasher.finalize());
+                if expected_digest.is_some_and(|expected| !digest_matches(expected, &actual)) {
+                    return Err(artifact_error(
+                        "SHA-256 does not match the configured digest",
+                    ));
+                }
+                if let Some(cp) = cache_path.as_deref() {
+                    store_cached_digest_at(cp, &path, &stamp, &actual);
+                }
+                Some(actual)
             }
-            let actual = format!("{:x}", hasher.finalize());
-            if expected_digest.is_some_and(|expected| !digest_matches(expected, &actual)) {
-                return Err(artifact_error(
-                    "SHA-256 does not match the configured digest",
-                ));
-            }
-            Some(actual)
         } else {
             None
         };
@@ -718,6 +934,130 @@ impl Artifact {
                 self.configured.display()
             ),
         ))
+    }
+}
+
+fn format_verify_progress(kind: &str, read_bytes: u64, total_bytes: u64) -> String {
+    let pct = ((read_bytes as f64 / total_bytes.max(1) as f64) * 100.0).min(100.0);
+    if total_bytes >= 1_073_741_824 {
+        format!(
+            "Verifying {kind} ({pct:.0}% · {:.1}/{:.1} GB)",
+            read_bytes as f64 / 1_073_741_824.0,
+            total_bytes as f64 / 1_073_741_824.0,
+        )
+    } else {
+        format!(
+            "Verifying {kind} ({pct:.0}% · {:.0}/{:.0} MB)",
+            read_bytes as f64 / 1_048_576.0,
+            total_bytes as f64 / 1_048_576.0,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedArtifactEntry {
+    size: u64,
+    modified_secs: Option<u64>,
+    modified_nanos: Option<u32>,
+    identity: (u64, u64, i64, i64),
+    sha256: String,
+}
+
+impl CachedArtifactEntry {
+    fn from_stamp(stamp: &FileStamp, sha256: &str) -> Self {
+        let (modified_secs, modified_nanos) = stamp
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((None, None), |d| {
+                (Some(d.as_secs()), Some(d.subsec_nanos()))
+            });
+        Self {
+            size: stamp.size,
+            modified_secs,
+            modified_nanos,
+            identity: stamp.identity,
+            sha256: sha256.to_ascii_lowercase(),
+        }
+    }
+
+    fn matches(&self, stamp: &FileStamp) -> bool {
+        let (modified_secs, modified_nanos) = stamp
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((None, None), |d| {
+                (Some(d.as_secs()), Some(d.subsec_nanos()))
+            });
+        self.size == stamp.size
+            && self.modified_secs == modified_secs
+            && self.modified_nanos == modified_nanos
+            && self.identity == stamp.identity
+    }
+}
+
+fn verified_cache_path() -> Option<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".turnq")
+            .join("verified_artifacts.json"),
+    )
+}
+
+fn read_verified_cache(cache_path: &Path) -> BTreeMap<String, CachedArtifactEntry> {
+    let Ok(bytes) = std::fs::read(cache_path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn lookup_cached_digest_at(
+    cache_path: &Path,
+    canonical: &Path,
+    stamp: &FileStamp,
+) -> Option<String> {
+    let key = canonical.to_string_lossy();
+    let entries = read_verified_cache(cache_path);
+    entries
+        .get(key.as_ref())
+        .filter(|entry| entry.matches(stamp))
+        .map(|entry| entry.sha256.clone())
+}
+
+fn store_cached_digest_at(cache_path: &Path, canonical: &Path, stamp: &FileStamp, sha256: &str) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut entries = read_verified_cache(cache_path);
+    entries.insert(
+        canonical.to_string_lossy().into_owned(),
+        CachedArtifactEntry::from_stamp(stamp, sha256),
+    );
+    while entries.len() > VERIFY_CACHE_LIMIT {
+        if let Some(first) = entries.keys().next().cloned() {
+            entries.remove(&first);
+        } else {
+            break;
+        }
+    }
+    let Ok(mut bytes) = serde_json::to_vec_pretty(&entries) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let tmp = cache_path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, cache_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -806,8 +1146,16 @@ mod tests {
             validate_adapter(&base, None, &adapter).unwrap_err().code,
             "adapter_incompatible",
         );
-        let (original, digest) =
-            Artifact::load(&base, None, true, "model", &AtomicBool::new(false)).unwrap();
+        let mut noop = |_: &str| {};
+        let (original, digest) = Artifact::load(
+            &base,
+            None,
+            true,
+            "model",
+            &AtomicBool::new(false),
+            &mut noop,
+        )
+        .unwrap();
         let adapter = LocalAdapter {
             base_digest: digest,
             ..adapter
@@ -819,6 +1167,107 @@ mod tests {
             original.check_unchanged().unwrap_err().code,
             "artifact_changed"
         );
+    }
+
+    #[test]
+    fn verified_artifact_cache_hits_unchanged_files_and_invalidates_on_edit() {
+        let fixture = Fixture::new();
+        let cache_path = fixture.0.join("verified_artifacts.json");
+        let model = fixture.file("model.gguf", b"GGUF cached payload");
+        let canonical = model.canonicalize().unwrap();
+        let stamp = FileStamp::new(&canonical.metadata().unwrap());
+        let expected_sha = format!("{:x}", Sha256::digest(b"GGUF cached payload"));
+
+        assert_eq!(
+            lookup_cached_digest_at(&cache_path, &canonical, &stamp),
+            None
+        );
+        store_cached_digest_at(&cache_path, &canonical, &stamp, &expected_sha);
+        assert_eq!(
+            lookup_cached_digest_at(&cache_path, &canonical, &stamp).as_deref(),
+            Some(expected_sha.as_str())
+        );
+
+        // Any content mutation changes the FileStamp and invalidates the cache entry.
+        fs::write(&model, b"GGUF tampered payload!!").unwrap();
+        let mutated_stamp = FileStamp::new(&canonical.metadata().unwrap());
+        assert_eq!(
+            lookup_cached_digest_at(&cache_path, &canonical, &mutated_stamp),
+            None
+        );
+    }
+
+    #[test]
+    fn infers_loading_stages_from_llama_server_stderr() {
+        assert_eq!(
+            infer_engine_stage("ggml_metal_init: allocating"),
+            Some("Initializing Metal GPU")
+        );
+        assert_eq!(
+            infer_engine_stage("load_tensors: loading model tensors, this can take a while..."),
+            Some("Loading model weights into GPU/RAM")
+        );
+        assert_eq!(
+            infer_engine_stage("llm_load_tensors: offloaded 65/65 layers to GPU"),
+            Some("Offloading layers to GPU")
+        );
+        assert_eq!(
+            infer_engine_stage("llama_context: constructing llama_context"),
+            Some("Allocating KV context cache")
+        );
+        assert_eq!(
+            infer_engine_stage("llama_adapter_lora_init: loading lora adapter"),
+            Some("Loading VELM LoRA adapter")
+        );
+        assert_eq!(
+            infer_engine_stage("main: warming up the model with an empty run"),
+            Some("Warming up model")
+        );
+        assert_eq!(
+            infer_engine_stage("main: server is listening on http://127.0.0.1:8080"),
+            Some("Connecting to local engine")
+        );
+        assert_eq!(infer_engine_stage("........"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_stderr_when_llama_server_exits_during_startup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let model = fixture.file("model.gguf", b"GGUF dummy");
+        let engine = fixture.file(
+            "fake-llama-server",
+            b"#!/bin/sh\necho 'ggml_metal_init: allocating' >&2\necho 'error: invalid argument: --spec-type' >&2\nexit 1\n",
+        );
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = Backend::Llama {
+            engine,
+            model_file: model,
+            model_digest: None,
+            context_tokens: 4096,
+            adapters: Vec::new(),
+            options: LlamaOptions::default(),
+        };
+        let transport = Transport::new().unwrap();
+        let mut stages = Vec::new();
+        let err = Managed::start(
+            &backend,
+            "kern-27b",
+            &transport,
+            &AtomicBool::new(false),
+            &mut |s| stages.push(s.to_owned()),
+        )
+        .err()
+        .expect("startup should fail");
+        assert_eq!(err.code, "engine_start");
+        assert!(
+            err.message.contains("invalid argument: --spec-type"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(stages.iter().any(|s| s == "Starting llama-server"));
     }
 
     #[test]

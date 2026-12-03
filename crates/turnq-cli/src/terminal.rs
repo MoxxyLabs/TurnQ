@@ -36,6 +36,9 @@ pub(crate) use transcript::{Message as SavedMessage, Role};
 
 pub(crate) const MAX_MESSAGES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
+const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
+const UNICODE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ASCII_SPINNER: &[&str] = &["|", "/", "-", "\\"];
 
 pub(crate) const OPENING_MARK: &[&str] = &[
     "    o o o o o",
@@ -199,7 +202,7 @@ impl Header {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Ready,
     Working,
@@ -263,6 +266,9 @@ pub(crate) struct Chat {
     pub(crate) failed_input: Option<ChatInput>,
     scroll: usize,
     phase: Phase,
+    turn_started: Option<Instant>,
+    status_detail: Option<String>,
+    spinner_tick: usize,
     mode: crate::session::WorkMode,
     tasklist: crate::tasklist::State,
 }
@@ -299,6 +305,9 @@ impl Chat {
             failed_input: None,
             scroll: 0,
             phase: Phase::Ready,
+            turn_started: None,
+            status_detail: None,
+            spinner_tick: 0,
             mode: crate::session::WorkMode::Build,
             tasklist: Default::default(),
         })
@@ -586,10 +595,14 @@ impl Chat {
         } else {
             Phase::Working
         };
+        self.turn_started = Some(Instant::now());
+        self.status_detail = None;
+        self.spinner_tick = 0;
         let (sender, receiver) = mpsc::sync_channel(32);
         let result = thread::scope(|scope| {
             let worker = scope.spawn(move || work(sender));
             let display: io::Result<()> = (|| {
+                let mut last_tick = Instant::now();
                 render::draw(self)?;
                 loop {
                     let mut changed = false;
@@ -610,6 +623,13 @@ impl Chat {
                     }
                     if cancel.load(Ordering::Relaxed) && self.phase != Phase::Cancelling {
                         self.phase = Phase::Cancelling;
+                        changed = true;
+                    }
+                    if !matches!(self.phase, Phase::Ready | Phase::Streaming)
+                        && last_tick.elapsed() >= SPINNER_INTERVAL
+                    {
+                        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+                        last_tick = Instant::now();
                         changed = true;
                     }
                     if changed {
@@ -652,6 +672,9 @@ impl Chat {
             completed.map_err(|_| io::Error::other("Model worker stopped unexpectedly."))
         });
         self.phase = Phase::Ready;
+        self.turn_started = None;
+        self.status_detail = None;
+        self.spinner_tick = 0;
         result
     }
 
@@ -670,19 +693,29 @@ impl Chat {
                 self.tasklist = state;
                 return;
             }
+            (TurnChunk::Status(text), _) => {
+                self.status_detail = Some(display_line(&text));
+                return;
+            }
             (TurnChunk::Text(text), Some(reply)) => {
                 reply.append(&text);
+                self.status_detail = None;
                 Phase::Streaming
             }
             (TurnChunk::Reasoning(text), Some(reply)) => {
                 reply.append_reasoning(&text, false);
+                self.status_detail = None;
                 Phase::Reasoning
             }
             (TurnChunk::Summary(text), Some(reply)) => {
                 reply.append_reasoning(&text, true);
+                self.status_detail = None;
                 Phase::Reasoning
             }
-            (TurnChunk::ReasoningStarted, _) => Phase::Reasoning,
+            (TurnChunk::ReasoningStarted, _) => {
+                self.status_detail = None;
+                Phase::Reasoning
+            }
             _ => return,
         };
         if self.phase != Phase::Cancelling
@@ -978,6 +1011,51 @@ impl Chat {
             .map(|&choice| choice.clone())
     }
 
+    fn active_stage_label(&self) -> Option<String> {
+        let base = match self.phase {
+            Phase::Ready => return None,
+            Phase::Working => self.status_detail.as_deref().unwrap_or("Working"),
+            Phase::Thinking => self.status_detail.as_deref().unwrap_or("Generating"),
+            Phase::Reasoning => "Thinking",
+            Phase::Streaming => "Responding",
+            Phase::Cancelling => "Cancelling",
+        };
+        if let Some(secs) = self
+            .turn_started
+            .map(|t| t.elapsed().as_secs())
+            .filter(|&s| s >= 1 && self.phase != Phase::Streaming)
+        {
+            Some(format!("{base}{} {secs}s", self.glyphs.ellipsis))
+        } else {
+            Some(format!("{base}{}", self.glyphs.ellipsis))
+        }
+    }
+
+    fn loading_indicator_line(&self, width: usize) -> Option<Line> {
+        if self.phase == Phase::Ready || self.phase == Phase::Streaming {
+            return None;
+        }
+        let frames = if self.glyphs.line == "-" {
+            ASCII_SPINNER
+        } else {
+            UNICODE_SPINNER
+        };
+        let spinner = frames[self.spinner_tick % frames.len()];
+        let label = self.active_stage_label()?;
+        let left = format!("{spinner} {label}");
+        let hint = "Ctrl+C to cancel";
+        let right =
+            (render::width(&left) + render::width(hint) + 3 <= width).then(|| hint.to_owned());
+        Some(Line {
+            links: Vec::new(),
+            left,
+            right,
+            role: Role::Assistant,
+            heading: false,
+            muted: true,
+        })
+    }
+
     fn transcript(&self, width: usize) -> Vec<Line> {
         let mut lines = Vec::new();
         // Wrap enough recent rows for the viewport and current scroll offset.
@@ -986,11 +1064,18 @@ impl Chat {
             .1
             .saturating_add(self.scroll)
             .saturating_add(4);
-        for message in self.messages.iter().rev() {
+        let last_index = self.messages.len().saturating_sub(1);
+        for (index, message) in self.messages.iter().enumerate().rev() {
             if !lines.is_empty() {
                 lines.push(Line::blank());
             }
-            lines.extend(message.lines(width).into_iter().rev());
+            let mut rendered = message.lines(width);
+            if index == last_index && message.role == Role::Assistant && message.is_empty() {
+                if let Some(status_line) = self.loading_indicator_line(width) {
+                    rendered.push(status_line);
+                }
+            }
+            lines.extend(rendered.into_iter().rev());
             if lines.len() >= count {
                 break;
             }
@@ -1006,6 +1091,7 @@ enum TurnChunk {
         SyncSender<crate::interaction::Reply>,
     ),
     Tasklist(crate::tasklist::State),
+    Status(String),
     Text(String),
     ReasoningStarted,
     Reasoning(String),
@@ -1027,6 +1113,7 @@ impl TurnChunk {
             .as_str()
             .filter(|text| !text.is_empty())?;
         match kind {
+            "status.updated" => Some(Self::Status(text.into())),
             "text.delta" => Some(Self::Text(text.into())),
             "reasoning.delta" => Some(Self::Reasoning(text.into())),
             "reasoning.summary" => Some(Self::Summary(text.into())),
@@ -1069,4 +1156,87 @@ fn nonzero_size(cols: u16, rows: u16) -> (usize, usize) {
         usize::from(if cols == 0 { 80 } else { cols }),
         usize::from(if rows == 0 { 24 } else { rows }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_chat() -> Chat {
+        Chat {
+            terminal: None,
+            dimensions: (80, 24),
+            color: false,
+            glyphs: Glyphs::UNICODE,
+            header: Header {
+                identity: "kern-27b".into(),
+                model: "kern-27b".into(),
+                provider: "llama.cpp".into(),
+                adapter: "nextjs16".into(),
+                usage: Default::default(),
+                context: ContextUsage {
+                    used: 0,
+                    limit: 131_072,
+                    is_estimate: true,
+                },
+            },
+            statusline: StatuslineConfig::default(),
+            repository: Default::default(),
+            directory: ".".into(),
+            last_duration: None,
+            rail: None,
+            rail_focused: false,
+            modal: None,
+            messages: VecDeque::new(),
+            editor: Editor::default(),
+            overlay: None,
+            palette: Vec::new(),
+            palette_index: 0,
+            dismissed: false,
+            saved_draft: None,
+            pending_input: None,
+            paste_error: None,
+            failed_input: None,
+            scroll: 0,
+            phase: Phase::Ready,
+            turn_started: None,
+            status_detail: None,
+            spinner_tick: 0,
+            mode: crate::session::WorkMode::Build,
+            tasklist: Default::default(),
+        }
+    }
+
+    #[test]
+    fn renders_inline_loading_stage_until_first_token_arrives() {
+        let mut chat = test_chat();
+        chat.user("hello");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Thinking;
+        chat.turn_started = Some(Instant::now() - Duration::from_secs(7));
+        chat.spinner_tick = 1;
+
+        let chunk = TurnChunk::read(
+            "status.updated",
+            &serde_json::json!({ "text": "Loading model weights into GPU/RAM" }),
+        )
+        .expect("status chunk");
+        chat.delta(chunk);
+
+        let lines = chat.transcript(80);
+        let loading = lines.last().expect("loading indicator row");
+        assert!(loading.muted);
+        assert!(loading
+            .left
+            .contains("⠙ Loading model weights into GPU/RAM…"));
+        assert!(loading.left.contains("7s"));
+        assert_eq!(loading.right.as_deref(), Some("Ctrl+C to cancel"));
+
+        // First streamed token replaces the loading indicator cleanly.
+        chat.delta(TurnChunk::Text("Hi there!".into()));
+        assert_eq!(chat.phase, Phase::Streaming);
+        assert!(chat.status_detail.is_none());
+        let streamed = chat.transcript(80);
+        assert_eq!(streamed.last().unwrap().left, "Hi there!");
+    }
 }

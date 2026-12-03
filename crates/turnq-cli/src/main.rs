@@ -1166,9 +1166,13 @@ fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>)
             println!("Ready! Start coding locally with:\n  turnq");
         } else {
             println!(
-                "One last step — install llama.cpp once:\n  brew install llama.cpp\nThen start coding locally with:\n  turnq"
+                "One last step: install llama.cpp once:\n  brew install llama.cpp\nThen start coding locally with:\n  turnq"
             );
         }
+    } else {
+        println!(
+            "\nAdapter saved. Pull a matching base model (`turnq pull kern-27b-v0.1`) or run `turnq` to chat."
+        );
     }
 }
 
@@ -1200,8 +1204,9 @@ fn run_pull(args: Args) -> Result<(), CliError> {
         write_pretty_json(&res)?;
     } else {
         print!("{}", portal::render_pull_summary(&res));
-        if let Some((cfg_path, prof)) = configured_profile {
-            print_pull_ready_footer(&cfg_path, Some(&prof));
+        match configured_profile {
+            Some((cfg_path, prof)) => print_pull_ready_footer(&cfg_path, Some(&prof)),
+            None => print_pull_ready_footer(std::path::Path::new(""), None),
         }
     }
     Ok(())

@@ -60,6 +60,7 @@ fn scoped_credential_rotates_on_the_same_client_and_stays_out_of_http_errors() {
                 Some(vault),
                 test_request(&messages),
                 &AtomicBool::new(false),
+                |_| {},
                 |_| Ok(()),
             )
             .unwrap_err()
@@ -113,6 +114,7 @@ fn anthropic_uses_native_key_header_and_filters_reflected_tool_arguments() {
             Some(&vault),
             test_request(&[json!({"role":"user","content":"hello"})]),
             &AtomicBool::new(false),
+            |_| {},
             |_| Ok(()),
         )
         .unwrap_err();

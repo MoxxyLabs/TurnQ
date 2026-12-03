@@ -595,7 +595,9 @@ fn verify_gguf_and_hash(path: &Path, cancel: &AtomicBool) -> Result<String, Stri
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let sha = format!("{:x}", hasher.finalize());
+    crate::provider::record_verified_artifact(path, &sha);
+    Ok(sha)
 }
 
 fn download_hf_gguf(
@@ -721,6 +723,7 @@ fn download_hf_gguf(
         Ok(sha) => {
             fs::rename(&part_path, dest)
                 .map_err(|e| format!("Cannot move downloaded GGUF to {}: {e}.", dest.display()))?;
+            crate::provider::record_verified_artifact(dest, &sha);
             Ok(sha)
         }
         Err(err) => {

@@ -99,6 +99,7 @@ pub enum Backend {
 }
 
 pub use cloud_cli::CloudFlavor;
+pub(crate) use managed::record_verified_artifact;
 
 pub struct Request<'a> {
     pub turn_id: &'a str,
@@ -206,14 +207,16 @@ impl Provider {
         vault: Option<&crate::vault::Vault>,
         request: Request<'_>,
         cancel: &AtomicBool,
+        mut on_status: impl FnMut(&str),
         mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         let Some(auth) = vault.and_then(|v| v.authorization(current)) else {
-            return self.generate(
+            return self.generate_with_status(
                 &current.backend,
                 &current.profile.model,
                 request,
                 cancel,
+                Some(&mut on_status),
                 emit,
             );
         };
@@ -227,6 +230,7 @@ impl Provider {
             request,
             cancel,
             Some(&auth),
+            Some(&mut on_status),
             |delta| guard.forward(delta, &mut emit),
         );
         guard.finish(completion, &mut emit)
@@ -240,12 +244,24 @@ impl Provider {
         cancel: &AtomicBool,
         emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
+        self.generate_with_status(backend, model, request, cancel, None, emit)
+    }
+
+    fn generate_with_status(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        on_status: Option<&mut dyn FnMut(&str)>,
+        emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
         if !matches!(backend, Backend::Llama { .. }) {
             self.stop();
             return self
                 .direct
-                .generate(backend, model, request, cancel, None, emit);
+                .generate(backend, model, request, cancel, None, on_status, emit);
         }
 
         if !self
@@ -259,7 +275,7 @@ impl Provider {
             .as_ref()
             .expect("assigned managed lease")
             .connection(cancel)?
-            .generate(backend, model, request, cancel, None, emit)
+            .generate(backend, model, request, cancel, None, on_status, emit)
     }
 }
 
@@ -331,6 +347,7 @@ impl Connection {
         managed::validate_adapter(model_file, model_digest.as_deref(), adapter)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         backend: &Backend,
@@ -338,6 +355,7 @@ impl Connection {
         request: Request<'_>,
         cancel: &AtomicBool,
         vault_auth: Option<&crate::vault::Authorization<'_>>,
+        mut on_status: Option<&mut dyn FnMut(&str)>,
         mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
@@ -428,7 +446,18 @@ impl Connection {
                     engine.matches(backend) && engine.has_model(model) && engine.is_running()
                 }) {
                     self.managed.take();
-                    self.managed = Some(Managed::start(backend, model, transport, cancel)?);
+                    let mut report = |stage: &str| {
+                        if let Some(cb) = on_status.as_deref_mut() {
+                            cb(stage);
+                        }
+                    };
+                    self.managed = Some(Managed::start(
+                        backend,
+                        model,
+                        transport,
+                        cancel,
+                        &mut report,
+                    )?);
                 }
                 let engine = self.managed.as_ref().expect("managed process started");
                 if let Err(error) = engine.check_files() {
@@ -457,6 +486,9 @@ impl Connection {
             if let Some(scales) = scales {
                 body["lora"] = scales;
             }
+        }
+        if let Some(cb) = on_status {
+            cb("Processing prompt");
         }
         let wire_request = HttpRequest {
             api,
