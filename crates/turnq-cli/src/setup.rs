@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::events::terminal_text;
 use crate::install::{self, InstallOptions};
+use crate::portal;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
 use std::env;
@@ -231,6 +232,27 @@ fn complete_kern_setup(
     kern: &KernSetup,
     cancel: &AtomicBool,
 ) -> Result<(Config, String), CliError> {
+    if kern.from_file.is_none() {
+        let needs_login = match portal::whoami() {
+            Ok(w) => !w.authenticated || w.expired,
+            Err(_) => true,
+        };
+        if needs_login {
+            eprintln!(
+                "\nAuthenticating with MoxxyLabs Private Registry ({}) ...",
+                portal::DEFAULT_PORTAL_URL
+            );
+            portal::login(
+                &portal::LoginOptions {
+                    portal_override: None,
+                    no_open: false,
+                    json: false,
+                },
+                cancel,
+            )
+            .map_err(CliError::runtime)?;
+        }
+    }
     let installed = install::run(
         &InstallOptions {
             spec: kern.spec.to_owned(),
@@ -309,10 +331,10 @@ fn guide(
             Step::KernSource => match choose(
                 view,
                 "3 · Model weights source",
-                "Download automatically from MoxxyLabsAI on Hugging Face, or register an existing local GGUF.",
+                "Download private Ed25519-signed weights from your MoxxyLabs workspace (R2), or register an existing local GGUF.",
                 &[],
                 &[
-                    "Download automatically from MoxxyLabsAI (Hugging Face)",
+                    "Download from MoxxyLabs Private Registry (uses turnq login)",
                     "Use an existing local GGUF file on this machine",
                     "Back",
                 ],
@@ -375,7 +397,10 @@ fn guide(
                     .unwrap_or_else(|| kern.spec.replace('@', "-").to_ascii_lowercase());
                 let source_line = match &kern.from_file {
                     Some(file) => format!("Source: local file ({})", terminal_text(&file.display().to_string())),
-                    None => format!("Source: download {} ({}) from MoxxyLabsAI", kern.spec, kern.quant),
+                    None => format!(
+                        "Source: download {} ({}) from MoxxyLabs Private Registry",
+                        kern.spec, kern.quant
+                    ),
                 };
                 let details = vec![
                     format!("Configuration: {}", terminal_text(&path.display().to_string())),

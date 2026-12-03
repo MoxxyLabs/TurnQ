@@ -1,12 +1,14 @@
 //! One-command local GGUF model & VELM LoRA adapter installer (`turnq install`).
 //!
-//! Supports short catalog specs such as `kern@27B`, `kern@14B`, `kern@27B:nextjs16`,
-//! `kern@27B:polyglot-py`, `kern@14B:nextjs16`, and generic Hugging Face specs
-//! (`hf:<org>/<repo>:<filename.gguf>`). Validates the GGUF header, computes SHA-256,
-//! and atomically registers the model, adapter, routing rule, and tuned profile in
-//! `config.toml`.
+//! Built-in KERN specs (`kern@27B`, `kern@14B`, `kern@27B:nextjs16`,
+//! `kern@27B:polyglot-py`, `kern@14B:nextjs16`) pull private Ed25519-signed
+//! artifacts from the MoxxyLabs Registry (`https://app.moxxylabs.com` -> R2,
+//! authenticated via `turnq login`), or register an existing local GGUF via
+//! `--from-file`. Custom public/private Hugging Face GGUFs remain supported via
+//! explicit `hf:<org>/<repo>:<filename.gguf>`.
 
 use crate::config::Config;
+use crate::portal;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -38,6 +40,7 @@ pub enum ResolvedSpec {
         profile_name: String,
         repo: String,
         filename: String,
+        registry_slugs: Vec<String>,
         context_tokens: u32,
         max_output_tokens: u32,
         ram_note: String,
@@ -48,6 +51,7 @@ pub enum ResolvedSpec {
         base_profile: String,
         repo: String,
         filename: String,
+        registry_slugs: Vec<String>,
         workspace_files: Vec<String>,
     },
 }
@@ -64,9 +68,9 @@ pub struct InstallResult {
 
 pub fn render_catalog() -> String {
     "\
-TurnQ KERN / VELM Local Model Catalog
+TurnQ KERN / VELM Local Model Catalog (Private MoxxyLabs Registry)
 
-Models:
+Models (authenticated via `turnq login`, downloaded from private R2):
   kern@27B             Flagship 27B coding model (16.7 GB Q4_K_M · 128K ctx · 32 GB+ RAM)
                        Quants: --quant Q4_K_M (default), Q3_K_M (13.0 GB), Q6_K (22.1 GB)
   kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 64K ctx · 16-24 GB RAM)
@@ -77,15 +81,15 @@ VELM LoRA Modules (<1 ms hot-swap):
   kern@27B:polyglot-py Joint JS/TS + Python expert for KERN-27B (auto-routes pyproject.toml)
   kern@14B:nextjs16    Next.js 16 expert for KERN-14B (257 MB · auto-routes next.config.*)
 
-Custom Hugging Face GGUF:
+Custom Hugging Face GGUF (BYO open weights):
   hf:<org>/<repo>:<file.gguf>
 
 Examples:
+  turnq login
   turnq install kern@27B
-  turnq install kern@27B --quant Q3_K_M
   turnq install kern@27B:nextjs16
+  turnq pull mod-nextjs16-27b
   turnq install kern@27B --from-file ./KERN-27B-Q4_K_M.gguf
-  turnq install hf:MoxxyLabsAI/KERN-27B-GGUF:KERN-27B-Q4_K_M.gguf
 "
     .to_owned()
 }
@@ -126,6 +130,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             profile_name: stem,
             repo: repo.to_owned(),
             filename: filename.to_owned(),
+            registry_slugs: Vec::new(),
             context_tokens: 32_768,
             max_output_tokens: 4_096,
             ram_note: "Custom Hugging Face GGUF".into(),
@@ -158,6 +163,11 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 profile_name: "kern-27b".into(),
                 repo: "MoxxyLabsAI/KERN-27B-GGUF".into(),
                 filename: filename.into(),
+                registry_slugs: vec![
+                    format!("kern-27b-{}", quant.to_ascii_lowercase()),
+                    "kern-27b-v0.1".into(),
+                    "kern-27b".into(),
+                ],
                 context_tokens: 131_072,
                 max_output_tokens: 8_192,
                 ram_note: ram_note.into(),
@@ -184,6 +194,11 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 profile_name: "kern-14b".into(),
                 repo: "MoxxyLabsAI/KERN-14B-GGUF".into(),
                 filename: filename.into(),
+                registry_slugs: vec![
+                    format!("kern-14b-{}", quant.to_ascii_lowercase()),
+                    "kern-14b-compact".into(),
+                    "kern-14b".into(),
+                ],
                 context_tokens: 65_536,
                 max_output_tokens: 4_096,
                 ram_note: ram_note.into(),
@@ -195,6 +210,11 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             base_profile: "kern-27b".into(),
             repo: "MoxxyLabsAI/KERN-27B-VELM-Modules".into(),
             filename: "KERN-27B-mod-nextjs16-F16.gguf".into(),
+            registry_slugs: vec![
+                "mod-nextjs16-27b".into(),
+                "mod-nextjs16-v2".into(),
+                "mod-nextjs16".into(),
+            ],
             workspace_files: vec!["next.config.*".into()],
         }),
         "kern@27b:polyglot-py" | "kern-27b:polyglot-py" | "kern@27b:python" => {
@@ -204,6 +224,11 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 base_profile: "kern-27b".into(),
                 repo: "MoxxyLabsAI/KERN-27B-VELM-Modules".into(),
                 filename: "KERN-27B-mod-swe-poly-jsts-py-F16.gguf".into(),
+                registry_slugs: vec![
+                    "mod-swe-python-v2".into(),
+                    "mod-polyglot-py-v2".into(),
+                    "mod-polyglot-py".into(),
+                ],
                 workspace_files: vec!["pyproject.toml".into(), "setup.py".into()],
             })
         }
@@ -213,6 +238,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             base_profile: "kern-14b".into(),
             repo: "MoxxyLabsAI/KERN-14B-VELM-Modules".into(),
             filename: "KERN-14B-mod-nextjs16-F16.gguf".into(),
+            registry_slugs: vec!["mod-nextjs16-14b".into(), "mod-nextjs16".into()],
             workspace_files: vec!["next.config.*".into()],
         }),
         _ => Err(format!(
@@ -242,9 +268,19 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         )
     })?;
 
-    let (repo, filename) = match &resolved {
-        ResolvedSpec::Model { repo, filename, .. } => (repo.as_str(), filename.as_str()),
-        ResolvedSpec::Adapter { repo, filename, .. } => (repo.as_str(), filename.as_str()),
+    let (repo, filename, registry_slugs) = match &resolved {
+        ResolvedSpec::Model {
+            repo,
+            filename,
+            registry_slugs,
+            ..
+        } => (repo.as_str(), filename.as_str(), registry_slugs.as_slice()),
+        ResolvedSpec::Adapter {
+            repo,
+            filename,
+            registry_slugs,
+            ..
+        } => (repo.as_str(), filename.as_str(), registry_slugs.as_slice()),
     };
 
     let (artifact_path, sha256) = if let Some(local_src) = &options.from_file {
@@ -253,6 +289,15 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
             .map_err(|e| format!("Cannot access local GGUF {}: {e}.", local_src.display()))?;
         let digest = verify_gguf_and_hash(&canonical, cancel)?;
         (canonical, digest)
+    } else if !registry_slugs.is_empty() {
+        let dest = target_dir.join(filename);
+        if dest.is_file() {
+            eprintln!("Using existing GGUF at {} ...", dest.display());
+            let digest = verify_gguf_and_hash(&dest, cancel)?;
+            (dest, digest)
+        } else {
+            pull_from_moxxy_registry(registry_slugs, &options.spec, options.dir.clone(), cancel)?
+        }
     } else {
         let dest = target_dir.join(filename);
         let digest = if dest.is_file() {
@@ -279,6 +324,72 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         .map_err(|e| format!("Installed artifact but configuration validation failed: {e}"))?;
 
     Ok(result)
+}
+
+fn select_registry_release<'a>(
+    preferred_slugs: &[String],
+    releases: &'a [portal::CatalogRelease],
+) -> Option<&'a portal::CatalogRelease> {
+    for want in preferred_slugs {
+        let want_l = want.to_ascii_lowercase();
+        if let Some(exact) = releases
+            .iter()
+            .find(|r| r.slug.to_ascii_lowercase() == want_l)
+        {
+            return Some(exact);
+        }
+    }
+    for want in preferred_slugs {
+        let want_l = want.to_ascii_lowercase();
+        if let Some(pref) = releases
+            .iter()
+            .find(|r| r.slug.to_ascii_lowercase().starts_with(&want_l))
+        {
+            return Some(pref);
+        }
+    }
+    None
+}
+
+fn pull_from_moxxy_registry(
+    preferred_slugs: &[String],
+    spec: &str,
+    dir: Option<PathBuf>,
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, String), String> {
+    match portal::whoami() {
+        Ok(w) if w.authenticated && !w.expired => {}
+        _ => {
+            return Err(format!(
+                "KERN weights are private and distributed through the MoxxyLabs Registry ({}).\nRun `turnq login` first to authenticate with your workspace, then re-run `turnq install {spec}` (or pass `--from-file /path/to/model.gguf`).",
+                portal::DEFAULT_PORTAL_URL
+            ));
+        }
+    }
+
+    let catalog = portal::adapter_list(None)?;
+    let release = select_registry_release(preferred_slugs, &catalog.releases).ok_or_else(|| {
+        format!(
+            "No approved release matching {spec:?} was found in your MoxxyLabs Registry catalog. Run `turnq adapter list` to inspect available releases, or pass `--from-file /path/to/model.gguf`."
+        )
+    })?;
+
+    eprintln!(
+        "Pulling private release {}@{} ({:.1} MB) from MoxxyLabs Registry ...",
+        release.slug, release.version, release.size_mb
+    );
+    let pulled = portal::adapter_pull(
+        &portal::PullOptions {
+            spec: format!("{}@{}", release.slug, release.version),
+            portal_override: None,
+            dir,
+            pull_base: false,
+            json: false,
+        },
+        cancel,
+    )?;
+
+    Ok((PathBuf::from(pulled.artifact_path), pulled.sha256))
 }
 
 fn default_models_dir() -> Result<PathBuf, String> {
@@ -730,8 +841,43 @@ mod tests {
         }
 
         let hf = resolve_spec("hf:MoxxyLabsAI/KERN-27B-GGUF:KERN-27B-Q4_K_M.gguf", None).unwrap();
-        assert!(matches!(hf, ResolvedSpec::Model { .. }));
+        match hf {
+            ResolvedSpec::Model { registry_slugs, .. } => assert!(registry_slugs.is_empty()),
+            _ => panic!("expected model"),
+        }
         assert!(resolve_spec("unknown@99B", None).is_err());
+
+        let catalog = vec![
+            portal::CatalogRelease {
+                id: "1".into(),
+                slug: "kern-27b-v0.1".into(),
+                name: "KERN-27B".into(),
+                version: "0.1.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                sha256: "a".into(),
+                size_mb: 16560.0,
+                scope: "global".into(),
+            },
+            portal::CatalogRelease {
+                id: "2".into(),
+                slug: "mod-nextjs16-27b".into(),
+                name: "Next.js 16".into(),
+                version: "2.1.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                sha256: "b".into(),
+                size_mb: 608.0,
+                scope: "global".into(),
+            },
+        ];
+        let matched = select_registry_release(
+            &[
+                "kern-27b-q4_k_m".into(),
+                "kern-27b-v0.1".into(),
+                "kern-27b".into(),
+            ],
+            &catalog,
+        );
+        assert_eq!(matched.map(|r| r.slug.as_str()), Some("kern-27b-v0.1"));
     }
 
     #[test]
