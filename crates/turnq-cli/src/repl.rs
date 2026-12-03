@@ -42,6 +42,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose a model at the current destination"),
     ("/provider", "Choose a local or cloud profile"),
     (
+        "/engine",
+        "Show or stop the persistent local llama-server daemon",
+    ),
+    (
         "/adapter",
         "Choose automatic routing, a specific LoRA, or base weights",
     ),
@@ -122,6 +126,11 @@ pub(crate) fn run(
     let cancel = cancel_token()?;
     let mut catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
     console.palette(&config, &current, &catalog);
+    console.set_prewarm(
+        session
+            .provider
+            .prewarm_async(&current.backend, &current.profile.model),
+    );
     if let Some(notice) = crate::update::startup_update_notice() {
         console.notice(&notice)?;
     }
@@ -150,6 +159,11 @@ pub(crate) fn run(
                 CommandResult::ProfileChanged => {
                     catalog = Catalog::load(&current, &session, &mut console, &cancel)?;
                     console.palette(&config, &current, &catalog);
+                    console.set_prewarm(
+                        session
+                            .provider
+                            .prewarm_async(&current.backend, &current.profile.model),
+                    );
                 }
                 CommandResult::Setup(group) => {
                     let Some((updated, added)) =
@@ -318,6 +332,20 @@ fn handle_command<'a>(
         ("tasks", _) => controls::tasks(arguments, current, session, console, cancel)?,
         ("vault", _) => controls::vault(&words, current, session, console, cancel)?,
         ("agent", _) => agents::command(arguments, current, session, console, cancel)?,
+        ("engine", []) | ("engine", ["status"]) => {
+            let st = crate::provider::daemon::status();
+            console.notice(crate::provider::daemon::render_status(&st).trim_end())?;
+        }
+        ("engine", ["stop"]) => {
+            session.provider.stop();
+            match crate::provider::daemon::stop() {
+                Ok(res) => console.notice(&res.message)?,
+                Err(err) => console.notice(&err)?,
+            }
+        }
+        ("engine", _) => {
+            console.notice("Use /engine [status|stop].")?;
+        }
         ("exit", []) => return Ok(CommandResult::Exit),
         ("save", [] | [_]) => checkpoints::save(
             current,
@@ -1392,6 +1420,12 @@ impl Console {
             choices.push(Choice::new(format!("/adapter {name}"), "GGUF LoRA"));
         }
         chat.set_palette(choices);
+    }
+
+    fn set_prewarm(&mut self, handle: Option<Arc<std::sync::Mutex<Option<String>>>>) {
+        if let Self::Screen(chat) = self {
+            chat.set_prewarm(handle);
+        }
     }
 
     fn generate(

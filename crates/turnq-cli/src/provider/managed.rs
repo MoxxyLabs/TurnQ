@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_cancel, wait_or_cancel, Backend, Endpoint, Error, LlamaOptions, LocalAdapter, Transport,
+    check_cancel, daemon, wait_or_cancel, Backend, Endpoint, Error, LlamaOptions, LocalAdapter,
+    Transport,
 };
 
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(180);
@@ -40,6 +41,7 @@ struct RegisteredWorker {
     connection: Weak<Mutex<super::Connection>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Lease {
     backend: Backend,
     model: String,
@@ -224,8 +226,67 @@ fn infer_engine_stage(line: &str) -> Option<&'static str> {
     None
 }
 
+enum EngineProcess {
+    Owned(Child),
+    Detached { child: Option<Child>, pid: u32 },
+}
+
+impl EngineProcess {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Owned(child) => child.id(),
+            Self::Detached { pid, .. } => *pid,
+        }
+    }
+
+    fn try_exited(&mut self) -> Result<Option<String>, ()> {
+        match self {
+            Self::Owned(child) => match child.try_wait() {
+                Ok(None) => Ok(None),
+                Ok(Some(status)) => Ok(Some(status.to_string())),
+                Err(_) => Err(()),
+            },
+            Self::Detached {
+                child: Some(child), ..
+            } => match child.try_wait() {
+                Ok(None) => Ok(None),
+                Ok(Some(status)) => Ok(Some(status.to_string())),
+                Err(_) => Err(()),
+            },
+            Self::Detached { child: None, pid } => {
+                if daemon::is_pid_alive(*pid) {
+                    Ok(None)
+                } else {
+                    Ok(Some("process exited".into()))
+                }
+            }
+        }
+    }
+
+    fn is_detached(&self) -> bool {
+        matches!(self, Self::Detached { .. })
+    }
+
+    fn detach(&mut self) {
+        if let Self::Owned(_) = self {
+            let placeholder = Self::Detached {
+                child: None,
+                pid: 0,
+            };
+            let prev = std::mem::replace(self, placeholder);
+            if let Self::Owned(child) = prev {
+                let pid = child.id();
+                *self = Self::Detached {
+                    child: Some(child),
+                    pid,
+                };
+            }
+        }
+    }
+}
+
 pub(super) struct Managed {
-    child: Child,
+    process: EngineProcess,
     config: Backend,
     model: String,
     endpoint: Endpoint,
@@ -291,7 +352,56 @@ impl Managed {
         }
         check_cancel(cancel)?;
 
-        on_status("Starting llama-server");
+        let effective_ctx = daemon::effective_context_tokens(
+            *context_tokens,
+            daemon::host_ram_bytes(),
+            Some(artifacts[0].stamp.size),
+        );
+        let persist = daemon::should_persist_engine(engine);
+        let fingerprint = daemon::compute_fingerprint(
+            engine,
+            &artifacts[0].path,
+            model,
+            effective_ctx,
+            &adapter_files,
+            options,
+        );
+
+        if persist {
+            if let Some(record) = daemon::read_record() {
+                if record.fingerprint == fingerprint && daemon::is_pid_alive(record.pid) {
+                    on_status("Connecting to resident llama-server");
+                    if let Some(attached) = Self::try_attach_daemon(
+                        &record,
+                        config,
+                        model,
+                        artifacts.clone(),
+                        &adapter_files,
+                        options.cache_prompt,
+                        transport,
+                        cancel,
+                    ) {
+                        daemon::touch_heartbeat(record.pid);
+                        return Ok(attached);
+                    }
+                } else if daemon::is_pid_alive(record.pid) {
+                    // Never keep two multi-GB models competing for unified RAM.
+                    on_status("Stopping previous llama-server");
+                    let _ = daemon::terminate_pid(record.pid);
+                    daemon::remove_if_pid(record.pid);
+                } else {
+                    daemon::remove_if_pid(record.pid);
+                }
+            }
+        }
+
+        if effective_ctx < *context_tokens {
+            on_status(&format!(
+                "Starting llama-server (ctx {effective_ctx} for host RAM)"
+            ));
+        } else {
+            on_status("Starting llama-server");
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| Error::new("engine_start", "Could not reserve a loopback port."))?;
         let port = listener
@@ -306,14 +416,16 @@ impl Managed {
         let origin = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL");
         let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), true)?;
         let key = engine_key()?;
+        let slot_save_dir = daemon::kv_cache_dir();
         let mut command = Command::new(engine);
         command.args(build_llama_args(
             port,
             &artifacts[0].path,
             model,
-            *context_tokens,
+            effective_ctx,
             &adapter_files,
             options,
+            slot_save_dir.as_deref(),
         ));
         command.env_clear();
         for name in [
@@ -357,7 +469,7 @@ impl Managed {
         })?;
         let logs = EngineLog::attach(child.stderr.take());
         let mut managed = Self {
-            child,
+            process: EngineProcess::Owned(child),
             config: config.clone(),
             model: model.to_owned(),
             endpoint,
@@ -376,7 +488,108 @@ impl Managed {
         ))?;
         managed.adapters = mapping;
         managed.check_files()?;
+        if persist {
+            let pid = managed.process.pid();
+            let now = daemon::now_unix();
+            let idle_secs = daemon::idle_timeout_secs();
+            let record = daemon::DaemonRecord {
+                pid,
+                port,
+                key: managed.key.clone(),
+                fingerprint,
+                model: model.to_owned(),
+                context_tokens: effective_ctx,
+                started_at_unix: now,
+                last_used_unix: now,
+                idle_timeout_secs: idle_secs,
+            };
+            if daemon::write_record(&record).is_ok() {
+                managed.process.detach();
+                daemon::spawn_idle_watchdog(pid, port, idle_secs);
+            }
+        }
         Ok(managed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_attach_daemon(
+        record: &daemon::DaemonRecord,
+        config: &Backend,
+        model: &str,
+        artifacts: Vec<Artifact>,
+        adapter_files: &BTreeMap<String, PathBuf>,
+        cache_prompt: bool,
+        transport: &Transport,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        let origin = Url::parse(&format!("http://127.0.0.1:{}/", record.port)).ok()?;
+        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{}/v1", record.port), true).ok()?;
+        let client = transport.client(&endpoint);
+        let mut candidate = Self {
+            process: EngineProcess::Detached {
+                child: None,
+                pid: record.pid,
+            },
+            config: config.clone(),
+            model: model.to_owned(),
+            endpoint,
+            origin,
+            key: record.key.clone(),
+            artifacts,
+            adapters: BTreeMap::new(),
+            cache_prompt,
+            last_lora_state: None,
+            logs: EngineLog::attach(None),
+        };
+        let health_url = candidate.origin.join("health").ok()?;
+        let slots_url = candidate.slot_url();
+        let mapping = transport
+            .runtime
+            .block_on(wait_or_cancel(
+                async {
+                    let health = client
+                        .get(health_url)
+                        .timeout(Duration::from_millis(400))
+                        .send()
+                        .await;
+                    if !health.is_ok_and(|r| r.status().is_success()) {
+                        return Err(Error::new("engine_not_ready", "daemon unhealthy"));
+                    }
+                    let auth = client
+                        .get(slots_url)
+                        .bearer_auth(&candidate.key)
+                        .timeout(Duration::from_millis(800))
+                        .send()
+                        .await;
+                    if !auth.is_ok_and(|r| {
+                        r.status().is_success()
+                            || r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    }) {
+                        return Err(Error::new("engine_start", "daemon auth mismatch"));
+                    }
+                    if adapter_files.is_empty() {
+                        return Ok(BTreeMap::new());
+                    }
+                    let lora_url = candidate.origin.join("lora-adapters").expect("valid URL");
+                    let resp = client
+                        .get(lora_url)
+                        .bearer_auth(&candidate.key)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        .map_err(|_| Error::new("adapter_incompatible", "lora query failed"))?;
+                    if !resp.status().is_success() {
+                        return Err(Error::new("adapter_incompatible", "lora query rejected"));
+                    }
+                    let entries = engine_json(resp).await?;
+                    map_adapters(&entries, adapter_files)
+                },
+                cancel,
+            ))
+            .ok()?;
+        candidate.adapters = mapping;
+        candidate.check_files().ok()?;
+        Some(candidate)
     }
 
     async fn wait_for_ready(
@@ -477,7 +690,7 @@ impl Managed {
     }
 
     fn check_running(&mut self) -> Result<(), Error> {
-        match self.child.try_wait() {
+        match self.process.try_exited() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
                 // Give the stderr reader a moment to drain the final error lines.
@@ -496,7 +709,7 @@ impl Managed {
                     format!("llama-server exited during startup ({status}){detail}"),
                 ))
             }
-            Err(_) => Err(Error::new(
+            Err(()) => Err(Error::new(
                 "engine_start",
                 "Could not inspect the llama-server process.",
             )),
@@ -504,7 +717,13 @@ impl Managed {
     }
 
     pub(super) fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.process.try_exited(), Ok(None))
+    }
+
+    pub(super) fn touch_heartbeat(&self) {
+        if self.process.is_detached() {
+            daemon::touch_heartbeat(self.process.pid());
+        }
     }
 
     pub(super) fn matches(&self, config: &Backend) -> bool {
@@ -592,11 +811,19 @@ impl Managed {
 
 impl Drop for Managed {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let EngineProcess::Owned(child) = &mut self.process {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
+}
+
+fn has_flag(extra_args: &[String], flag: &str) -> bool {
+    extra_args
+        .iter()
+        .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
 }
 
 fn build_llama_args(
@@ -606,6 +833,7 @@ fn build_llama_args(
     context_tokens: u32,
     adapter_files: &BTreeMap<String, PathBuf>,
     options: &LlamaOptions,
+    slot_save_path: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--host"),
@@ -623,6 +851,9 @@ fn build_llama_args(
         OsString::from("--offline"),
         OsString::from("--no-webui"),
     ];
+    if !has_flag(&options.extra_args, "--warmup") && !has_flag(&options.extra_args, "--no-warmup") {
+        args.push(OsString::from("--no-warmup"));
+    }
     if !options.cache_prompt {
         args.push(OsString::from("--no-cache-prompt"));
     }
@@ -631,6 +862,16 @@ fn build_llama_args(
         args.push(OsString::from(kv_type));
         args.push(OsString::from("--cache-type-v"));
         args.push(OsString::from(kv_type));
+        if !has_flag(&options.extra_args, "--flash-attn") && !has_flag(&options.extra_args, "-fa") {
+            args.push(OsString::from("--flash-attn"));
+            args.push(OsString::from("on"));
+        }
+    }
+    if let Some(dir) = slot_save_path {
+        if !has_flag(&options.extra_args, "--slot-save-path") {
+            args.push(OsString::from("--slot-save-path"));
+            args.push(dir.as_os_str().to_owned());
+        }
     }
     match options.reasoning.as_deref() {
         Some("off") => {
@@ -667,7 +908,7 @@ fn build_llama_args(
     args
 }
 
-fn isolate_engine_signals(command: &mut Command) {
+pub(super) fn isolate_engine_signals(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -810,6 +1051,7 @@ fn check_base_digest(adapter: &LocalAdapter, model_digest: Option<&str>) -> Resu
     Ok(())
 }
 
+#[derive(Clone)]
 struct Artifact {
     configured: PathBuf,
     path: PathBuf,
@@ -1068,7 +1310,7 @@ fn digest_matches(expected: &str, actual: &str) -> bool {
         .eq_ignore_ascii_case(actual)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     size: u64,
     modified: Option<std::time::SystemTime>,
@@ -1299,11 +1541,12 @@ mod tests {
     fn builds_kern_ready_llama_server_arguments() {
         let model = PathBuf::from("/models/kern-27b-q4.gguf");
         let adapters = BTreeMap::from([("nextjs16".into(), PathBuf::from("/mods/nextjs16.gguf"))]);
+        let kv_dir = PathBuf::from("/tmp/turnq-kv");
         let args: Vec<String> = build_llama_args(
             8192,
             &model,
             "kern-27b",
-            131_072,
+            32_768,
             &adapters,
             &LlamaOptions {
                 cache_prompt: true,
@@ -1311,15 +1554,21 @@ mod tests {
                 reasoning: Some("off".into()),
                 spec_type: Some("ngram-simple".into()),
                 spec_draft_n_max: Some(16),
-                extra_args: vec!["--flash-attn".into(), "on".into()],
+                extra_args: vec![],
             },
+            Some(&kv_dir),
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
         assert!(!args.iter().any(|arg| arg == "--no-cache-prompt"));
+        assert!(args.iter().any(|arg| arg == "--no-warmup"));
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--slot-save-path", "/tmp/turnq-kv"]));
         assert!(args.windows(2).any(|w| w == ["--reasoning", "off"]));
         assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
         assert!(args.iter().any(|arg| arg == "--no-reasoning-preserve"));
@@ -1328,7 +1577,6 @@ mod tests {
             .any(|w| w == ["--spec-type", "ngram-simple"]));
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "16"]));
         assert!(args.iter().any(|arg| arg == "--lora-init-without-apply"));
-        assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
 
         let no_cache_args: Vec<String> = build_llama_args(
             8192,
@@ -1338,12 +1586,16 @@ mod tests {
             &BTreeMap::new(),
             &LlamaOptions {
                 cache_prompt: false,
+                extra_args: vec!["--warmup".into()],
                 ..LlamaOptions::default()
             },
+            None,
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
         assert!(no_cache_args.iter().any(|arg| arg == "--no-cache-prompt"));
+        assert!(!no_cache_args.iter().any(|arg| arg == "--no-warmup"));
+        assert!(no_cache_args.iter().any(|arg| arg == "--warmup"));
     }
 }

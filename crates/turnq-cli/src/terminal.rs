@@ -29,6 +29,7 @@ use std::env;
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use transcript::{Line, Message};
@@ -269,6 +270,8 @@ pub(crate) struct Chat {
     turn_started: Option<Instant>,
     status_detail: Option<String>,
     spinner_tick: usize,
+    prewarm: Option<Arc<Mutex<Option<String>>>>,
+    prewarm_last: Option<String>,
     mode: crate::session::WorkMode,
     tasklist: crate::tasklist::State,
 }
@@ -308,9 +311,19 @@ impl Chat {
             turn_started: None,
             status_detail: None,
             spinner_tick: 0,
+            prewarm: None,
+            prewarm_last: None,
             mode: crate::session::WorkMode::Build,
             tasklist: Default::default(),
         })
+    }
+
+    pub(crate) fn set_prewarm(&mut self, handle: Option<Arc<Mutex<Option<String>>>>) {
+        self.prewarm = handle;
+        self.prewarm_last = self
+            .prewarm
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
     }
 
     pub(crate) fn suspend(&mut self) {
@@ -420,9 +433,19 @@ impl Chat {
                 }
             }
             let notices = jobs.take_notices();
-            let redraw = !notices.is_empty();
+            let mut redraw = !notices.is_empty();
             for notice in notices {
                 self.notice(notice);
+            }
+            if let Some(slot) = &self.prewarm {
+                let current = slot.lock().ok().and_then(|g| g.clone());
+                if current != self.prewarm_last {
+                    self.prewarm_last = current.clone();
+                    redraw = true;
+                }
+                if current.is_none() {
+                    self.prewarm = None;
+                }
             }
             if self.repository.refresh(&self.statusline) || redraw {
                 render::draw(self)?;
@@ -430,6 +453,10 @@ impl Chat {
             let mut timeout = self.repository.poll_interval();
             if jobs.has_pending_notices() {
                 let interval = Duration::from_millis(200);
+                timeout = Some(timeout.unwrap_or(interval).min(interval));
+            }
+            if self.prewarm.is_some() {
+                let interval = Duration::from_millis(150);
                 timeout = Some(timeout.unwrap_or(interval).min(interval));
             }
             if let Some(timeout) = timeout {
@@ -1013,7 +1040,10 @@ impl Chat {
 
     fn active_stage_label(&self) -> Option<String> {
         let base = match self.phase {
-            Phase::Ready => return None,
+            Phase::Ready => {
+                let stage = self.prewarm_last.as_deref()?;
+                return Some(format!("{stage}{}", self.glyphs.ellipsis));
+            }
             Phase::Working => self.status_detail.as_deref().unwrap_or("Working"),
             Phase::Thinking => self.status_detail.as_deref().unwrap_or("Generating"),
             Phase::Reasoning => "Thinking",
@@ -1202,6 +1232,8 @@ mod tests {
             turn_started: None,
             status_detail: None,
             spinner_tick: 0,
+            prewarm: None,
+            prewarm_last: None,
             mode: crate::session::WorkMode::Build,
             tasklist: Default::default(),
         }
@@ -1238,5 +1270,23 @@ mod tests {
         assert!(chat.status_detail.is_none());
         let streamed = chat.transcript(80);
         assert_eq!(streamed.last().unwrap().left, "Hi there!");
+    }
+
+    #[test]
+    fn header_stage_reflects_background_prewarm_while_idle() {
+        let mut chat = test_chat();
+        assert_eq!(chat.active_stage_label(), None);
+
+        let slot = Arc::new(Mutex::new(Some(
+            "Loading model weights into GPU/RAM".into(),
+        )));
+        chat.set_prewarm(Some(Arc::clone(&slot)));
+        assert_eq!(
+            chat.active_stage_label().as_deref(),
+            Some("Loading model weights into GPU/RAM…")
+        );
+
+        chat.set_prewarm(None);
+        assert_eq!(chat.active_stage_label(), None);
     }
 }

@@ -4,6 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode, Url};
@@ -13,6 +14,7 @@ use tokio::task::JoinHandle;
 
 mod anthropic;
 mod cloud_cli;
+pub mod daemon;
 mod demo;
 mod diagnostics;
 mod external;
@@ -99,6 +101,7 @@ pub enum Backend {
 }
 
 pub use cloud_cli::CloudFlavor;
+pub(crate) use daemon::recommended_context_tokens;
 pub(crate) use managed::record_verified_artifact;
 
 pub struct Request<'a> {
@@ -190,6 +193,56 @@ impl Provider {
 
     pub fn stop(&mut self) {
         self.worker = None;
+    }
+
+    /// Start (or attach to) the managed local `llama-server` on a background
+    /// thread so it warms up while the user reads the screen and types their
+    /// first prompt. Returns a shared status slot polled by the TUI header.
+    pub(crate) fn prewarm_async(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+    ) -> Option<Arc<Mutex<Option<String>>>> {
+        if cfg!(test) || !matches!(backend, Backend::Llama { .. }) {
+            return None;
+        }
+        if !self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.matches(backend, model))
+        {
+            self.worker = Some(managed::Lease::acquire(backend, model));
+        }
+        let lease = self.worker.as_ref()?.clone();
+        if lease.is_ready() {
+            return None;
+        }
+        let status = Arc::new(Mutex::new(Some("Warming up local engine".to_owned())));
+        let status_bg = Arc::clone(&status);
+        let backend_owned = backend.clone();
+        let model_owned = model.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("turnq-prewarm".into())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                if let Ok(mut conn) = lease.connection(&cancel) {
+                    let mut report = |stage: &str| {
+                        if let Ok(mut guard) = status_bg.lock() {
+                            *guard = Some(stage.to_owned());
+                        }
+                    };
+                    let _ = conn.ensure_managed_ready(
+                        &backend_owned,
+                        &model_owned,
+                        &cancel,
+                        &mut report,
+                    );
+                }
+                if let Ok(mut guard) = status_bg.lock() {
+                    *guard = None;
+                }
+            });
+        Some(status)
     }
 
     pub fn validate_adapter(&self, backend: &Backend, alias: &str) -> Result<(), Error> {
@@ -304,6 +357,33 @@ impl Connection {
 
     fn transport(&self) -> &Transport {
         self.transport.as_ref().expect("transport initialized")
+    }
+
+    fn ensure_managed_ready(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
+    ) -> Result<(), Error> {
+        if !matches!(backend, Backend::Llama { .. }) {
+            return Ok(());
+        }
+        validate_backend(backend)?;
+        self.finish_recovery(cancel)?;
+        if self.transport.is_none() {
+            self.transport = Some(Transport::new()?);
+        }
+        let transport = self.transport.as_ref().expect("transport initialized");
+        if !self.managed.as_mut().is_some_and(|engine| {
+            engine.matches(backend) && engine.has_model(model) && engine.is_running()
+        }) {
+            self.managed.take();
+            self.managed = Some(Managed::start(
+                backend, model, transport, cancel, on_status,
+            )?);
+        }
+        Ok(())
     }
 
     fn finish_recovery(&mut self, cancel: &AtomicBool) -> Result<(), Error> {
@@ -460,6 +540,7 @@ impl Connection {
                     )?);
                 }
                 let engine = self.managed.as_ref().expect("managed process started");
+                engine.touch_heartbeat();
                 if let Err(error) = engine.check_files() {
                     self.managed.take();
                     return Err(error);

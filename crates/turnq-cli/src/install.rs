@@ -798,11 +798,17 @@ fn register_in_config(
                 .and_then(|t| t.get("lora_routing"))
                 .cloned();
 
+            let safe_ctx = if cfg!(test) {
+                *context_tokens
+            } else {
+                let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
+                crate::provider::recommended_context_tokens(model_bytes).min(*context_tokens)
+            };
             let mut prof = Table::new();
             prof["provider"] = value("llama.cpp");
             prof["engine"] = value(engine.to_owned());
             prof["model"] = value(id.clone());
-            prof["context_tokens"] = value(*context_tokens as i64);
+            prof["context_tokens"] = value(safe_ctx as i64);
             prof["max_output_tokens"] = value(*max_output_tokens as i64);
             prof["tools"] = value(true);
             prof["coding_tools"] = value(true);

@@ -63,6 +63,7 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq adapter list [--portal URL] [--json]
        turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
        turnq update [check] [--check-only] [--json]
+       turnq engine status|stop [--json]
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -221,9 +222,24 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     {
         ["-h" | "--help"]
         | ["setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
-        | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter" | "update", "-h" | "--help"]
-        | ["adapter", "list" | "pull", "-h" | "--help"] => {
+        | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter" | "update"
+        | "engine", "-h" | "--help"]
+        | ["adapter", "list" | "pull", "-h" | "--help"]
+        | ["engine", "status" | "stop", "-h" | "--help"] => {
             println!("{HELP}");
+            return Ok(());
+        }
+        ["__daemon-watch", "--pid", pid, "--port", port, "--idle-secs", idle] => {
+            let pid = pid
+                .parse::<u32>()
+                .map_err(|_| CliError::usage("Invalid --pid"))?;
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| CliError::usage("Invalid --port"))?;
+            let idle = idle
+                .parse::<u64>()
+                .map_err(|_| CliError::usage("Invalid --idle-secs"))?;
+            provider::daemon::run_watchdog(pid, port, idle);
             return Ok(());
         }
         ["--stdio-tasklist"] => return tasklist::stdio().map_err(CliError::runtime),
@@ -281,7 +297,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .is_some_and(|command| command == "update");
     let is_portal_cmd = matches!(
         args.positionals.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "pull" | "adapter" | "update")
+        Some("login" | "logout" | "whoami" | "pull" | "adapter" | "update" | "engine")
     );
     if !run_or_verify
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
@@ -374,6 +390,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "pull" => run_pull(args),
         [command, ..] if command == "adapter" => run_adapter(args),
         [command, ..] if command == "update" => run_update(args),
+        [command, ..] if command == "engine" => run_engine(args),
         [command, action] if command == "skills" && action == "list" => list_skills(args),
         _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
     }
@@ -1265,6 +1282,32 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
         }
         _ => Err(CliError::usage(
             "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
+        )),
+    }
+}
+
+fn run_engine(args: Args) -> Result<(), CliError> {
+    match args.positionals.as_slice() {
+        [_, action] if action == "status" => {
+            let st = provider::daemon::status();
+            if args.json {
+                write_pretty_json(&st)?;
+            } else {
+                print!("{}", provider::daemon::render_status(&st));
+            }
+            Ok(())
+        }
+        [_, action] if action == "stop" => {
+            let res = provider::daemon::stop().map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                println!("{}", res.message);
+            }
+            Ok(())
+        }
+        _ => Err(CliError::usage(
+            "Use `turnq engine status [--json]` or `turnq engine stop [--json]`.",
         )),
     }
 }
