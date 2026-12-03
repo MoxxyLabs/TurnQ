@@ -326,6 +326,166 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
     Ok(result)
 }
 
+pub fn is_engine_on_path(engine: &str) -> bool {
+    let p = Path::new(engine);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(engine);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if dir.join(format!("{engine}.exe")).is_file() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> ResolvedSpec {
+    let hint = format!("{slug} {base_model}").to_ascii_lowercase();
+    if hint.contains("14b") {
+        ResolvedSpec::Model {
+            id: "kern-14b".into(),
+            profile_name: "kern-14b".into(),
+            repo: String::new(),
+            filename: filename.to_owned(),
+            registry_slugs: Vec::new(),
+            context_tokens: 65_536,
+            max_output_tokens: 4_096,
+            ram_note: "KERN-14B Compact".into(),
+        }
+    } else {
+        ResolvedSpec::Model {
+            id: "kern-27b".into(),
+            profile_name: "kern-27b".into(),
+            repo: String::new(),
+            filename: filename.to_owned(),
+            registry_slugs: Vec::new(),
+            context_tokens: 131_072,
+            max_output_tokens: 8_192,
+            ram_note: "KERN-27B Flagship".into(),
+        }
+    }
+}
+
+fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedSpec {
+    let lower = slug.to_ascii_lowercase();
+    let is_14b = lower.contains("14b") || base_model.to_ascii_lowercase().contains("14b");
+    let base_id = if is_14b { "kern-14b" } else { "kern-27b" };
+    let (alias, workspace_files) = if lower.contains("nextjs") {
+        (
+            if is_14b { "nextjs16-14b" } else { "nextjs16" }.to_owned(),
+            vec!["next.config.*".to_owned()],
+        )
+    } else if lower.contains("python") || lower.contains("polyglot-py") {
+        (
+            "polyglot-py".to_owned(),
+            vec!["pyproject.toml".to_owned(), "setup.py".to_owned()],
+        )
+    } else {
+        (
+            lower
+                .trim_start_matches("mod-")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect(),
+            Vec::new(),
+        )
+    };
+    ResolvedSpec::Adapter {
+        alias,
+        base_model: base_id.to_owned(),
+        base_profile: base_id.to_owned(),
+        repo: String::new(),
+        filename: filename.to_owned(),
+        registry_slugs: Vec::new(),
+        workspace_files,
+    }
+}
+
+/// Auto-register GGUF base models and VELM adapters downloaded via `turnq pull`
+/// into `config.toml` so the user can immediately launch `turnq`.
+pub fn register_pulled_result(
+    config_path: &Path,
+    pulled: &portal::PullResult,
+) -> Result<Option<String>, String> {
+    let mut configured_profile: Option<String> = None;
+
+    // 1. Register base model first (either the pulled artifact itself or its auto-pulled base)
+    let base_target: Option<&portal::PullResult> = if portal::is_base_model_slug(&pulled.slug) {
+        Some(pulled)
+    } else {
+        pulled.base_model_pull.as_deref()
+    };
+
+    if let Some(base) = base_target {
+        let base_path = Path::new(&base.artifact_path);
+        if base_path.extension().and_then(|e| e.to_str()) == Some("gguf") && base_path.is_file() {
+            let fname = base_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("adapter.gguf");
+            let spec = infer_profile_spec_for_base(&base.slug, &base.base_model, fname);
+            let reg = register_in_config(
+                config_path,
+                &spec,
+                base_path,
+                &base.sha256,
+                None,
+                "llama-server",
+                true,
+            )?;
+            configured_profile = Some(reg.profile_name);
+        }
+    }
+
+    // 2. If the primary pull is a GGUF LoRA adapter, register it onto its base profile
+    if !portal::is_base_model_slug(&pulled.slug) {
+        let adapter_path = Path::new(&pulled.artifact_path);
+        if adapter_path.extension().and_then(|e| e.to_str()) == Some("gguf")
+            && adapter_path.is_file()
+        {
+            let fname = adapter_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("adapter.gguf");
+            let spec = infer_adapter_spec(&pulled.slug, &pulled.base_model, fname);
+            if let Ok(reg) = register_in_config(
+                config_path,
+                &spec,
+                adapter_path,
+                &pulled.sha256,
+                None,
+                "llama-server",
+                false,
+            ) {
+                configured_profile = Some(reg.profile_name);
+            }
+        }
+    }
+
+    if configured_profile.is_some() {
+        Config::load(Some(config_path.to_path_buf()))
+            .map_err(|e| format!("Auto-configured profile failed validation: {e}"))?;
+    }
+
+    Ok(configured_profile)
+}
+
 fn select_registry_release<'a>(
     preferred_slugs: &[String],
     releases: &'a [portal::CatalogRelease],
@@ -941,6 +1101,41 @@ mod tests {
         assert!(prof.lora_routing.is_some());
         // Full backend + routing validation must succeed cleanly.
         loaded.backend(prof).unwrap();
+
+        // Also verify turnq pull auto-registration wires base + adapter into config.toml
+        let cfg_pull = root.join("config_pull.toml");
+        let pulled = portal::PullResult {
+            slug: "mod-nextjs16-27b".into(),
+            version: "2.1.0".into(),
+            base_model: "Qwen3.8-27B".into(),
+            artifact_path: lora_gguf.display().to_string(),
+            manifest_path: root.join("manifest.json").display().to_string(),
+            sha256: adapter_res.sha256.clone(),
+            bytes: 24,
+            provenance_id: "prov-1".into(),
+            downloaded_at: "2026-12-03T18:00:00Z".into(),
+            base_model_pull: Some(Box::new(portal::PullResult {
+                slug: "kern-27b-v0.1".into(),
+                version: "0.2.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                artifact_path: base_gguf.display().to_string(),
+                manifest_path: root.join("base_manifest.json").display().to_string(),
+                sha256: res.sha256.clone(),
+                bytes: 25,
+                provenance_id: "prov-0".into(),
+                downloaded_at: "2026-12-03T18:00:00Z".into(),
+                base_model_pull: None,
+                base_model_note: None,
+            })),
+            base_model_note: None,
+        };
+        let prof_name = register_pulled_result(&cfg_pull, &pulled).unwrap();
+        assert_eq!(prof_name.as_deref(), Some("kern-27b"));
+        let loaded_pull = Config::load(Some(cfg_pull)).unwrap();
+        assert_eq!(loaded_pull.default_profile.as_deref(), Some("kern-27b"));
+        let p2 = &loaded_pull.profiles["kern-27b"];
+        assert_eq!(p2.adapters, vec!["nextjs16"]);
+        loaded_pull.backend(p2).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

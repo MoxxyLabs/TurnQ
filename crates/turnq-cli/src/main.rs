@@ -1139,6 +1139,23 @@ fn run_whoami(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>) {
+    if let Some(prof) = profile {
+        println!(
+            "\nConfigured TurnQ profile '{}' in {}",
+            prof,
+            config_path.display()
+        );
+        if install::is_engine_on_path("llama-server") {
+            println!("Ready! Start coding locally with:\n  turnq");
+        } else {
+            println!(
+                "One last step — install llama.cpp once:\n  brew install llama.cpp\nThen start coding locally with:\n  turnq"
+            );
+        }
+    }
+}
+
 fn run_pull(args: Args) -> Result<(), CliError> {
     let [_, spec] = args.positionals.as_slice() else {
         return Err(CliError::usage(
@@ -1157,10 +1174,19 @@ fn run_pull(args: Args) -> Result<(), CliError> {
         &cancel,
     )
     .map_err(CliError::runtime)?;
+    let configured_profile = config::resolve_path(args.config).ok().and_then(|cfg_path| {
+        install::register_pulled_result(&cfg_path, &res)
+            .ok()
+            .flatten()
+            .map(|p| (cfg_path, p))
+    });
     if args.json {
         write_pretty_json(&res)?;
     } else {
         print!("{}", portal::render_pull_summary(&res));
+        if let Some((cfg_path, prof)) = configured_profile {
+            print_pull_ready_footer(&cfg_path, Some(&prof));
+        }
     }
     Ok(())
 }
@@ -1198,10 +1224,21 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
                 &cancel,
             )
             .map_err(CliError::runtime)?;
+            let configured_profile = config::resolve_path(args.config)
+                .ok()
+                .and_then(|cfg_path| {
+                    install::register_pulled_result(&cfg_path, &res)
+                        .ok()
+                        .flatten()
+                        .map(|p| (cfg_path, p))
+                });
             if args.json {
                 write_pretty_json(&res)?;
             } else {
                 print!("{}", portal::render_pull_summary(&res));
+                if let Some((cfg_path, prof)) = configured_profile {
+                    print_pull_ready_footer(&cfg_path, Some(&prof));
+                }
             }
             Ok(())
         }

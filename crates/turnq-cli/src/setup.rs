@@ -221,6 +221,13 @@ fn run_wizard(
                 "Installed KERN profile {name:?} in {}.",
                 terminal_text(&path.display().to_string())
             );
+            if !install::is_engine_on_path(&kern.engine) {
+                eprintln!(
+                    "\nOne last dependency before chatting: `{}` was not found on PATH.\nInstall llama.cpp once with:\n  brew install llama.cpp\nThen start TurnQ with:\n  turnq",
+                    kern.engine
+                );
+                return Ok(None);
+            }
             Ok(Some((config, name)))
         }
     }

@@ -1008,12 +1008,58 @@ pub fn adapter_list(portal_override: Option<&str>) -> Result<CatalogResponse, St
     })
 }
 
-fn is_base_model_slug(slug: &str) -> bool {
+pub fn is_base_model_slug(slug: &str) -> bool {
     let lower = slug.trim().to_ascii_lowercase();
     lower.starts_with("kern-27b")
         || lower.starts_with("kern-14b")
         || lower.starts_with("qwen")
         || lower.starts_with("base-")
+}
+
+fn load_cached_pull(
+    manifest_path: &Path,
+    expected_slug: &str,
+    expected_ver: &str,
+) -> Option<PullResult> {
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let artifact_file = doc.get("artifact_file").and_then(Value::as_str)?;
+    let artifact_path = manifest_path.parent()?.join(artifact_file);
+    if !artifact_path.is_file() {
+        return None;
+    }
+    let sha256 = doc.get("sha256").and_then(Value::as_str)?.to_owned();
+    let bytes = doc.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let base_model = doc
+        .get("signedManifest")
+        .and_then(|m| m.get("payload"))
+        .and_then(|p| p.get("base_model"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let provenance_id = doc
+        .get("provenanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let downloaded_at = doc
+        .get("downloaded_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(PullResult {
+        slug: expected_slug.to_owned(),
+        version: expected_ver.to_owned(),
+        base_model,
+        artifact_path: artifact_path.display().to_string(),
+        manifest_path: manifest_path.display().to_string(),
+        sha256,
+        bytes,
+        provenance_id,
+        downloaded_at,
+        base_model_pull: None,
+        base_model_note: None,
+    })
 }
 
 fn resolve_base_model_release<'a>(
@@ -1085,7 +1131,10 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
                     .join(&base_rel.slug)
                     .join(&base_rel.version)
                     .join("manifest.json");
-                if base_manifest.is_file() {
+                if let Some(cached_base) =
+                    load_cached_pull(&base_manifest, &base_rel.slug, &base_rel.version)
+                {
+                    primary.base_model_pull = Some(Box::new(cached_base));
                     primary.base_model_note = Some(format!(
                         "Base model {}@{} already cached locally ({})",
                         base_rel.slug,
@@ -1241,6 +1290,21 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
         let final_path = target_dir.join(&final_filename);
         let manifest_path = target_dir.join("manifest.json");
 
+        // Instant cache hit when the exact verified SHA-256 is already on disk
+        if let Some(cached) = load_cached_pull(&manifest_path, &resolved_slug, &resolved_version) {
+            if cached.sha256.eq_ignore_ascii_case(&expected_sha256) && final_path.is_file() {
+                if !opts.json {
+                    eprintln!(
+                        "Using cached verified artifact {}@{} ({}).",
+                        resolved_slug,
+                        resolved_version,
+                        final_path.display()
+                    );
+                }
+                return Ok(cached);
+            }
+        }
+
         let dl_client = build_download_client()?;
         let stream_res: Result<(String, u64), String> = async {
             let mut dl_resp = dl_client
@@ -1256,19 +1320,33 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
                 ));
             }
 
+            let expected_total = dl_resp.content_length();
             if !opts.json {
-                eprintln!(
-                    "Downloading {}@{} -> {} ...",
-                    resolved_slug,
-                    resolved_version,
-                    final_path.display()
-                );
+                if let Some(total) = expected_total {
+                    eprintln!(
+                        "Downloading {}@{} ({:.1} MB) -> {} ...",
+                        resolved_slug,
+                        resolved_version,
+                        total as f64 / 1_048_576.0,
+                        final_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "Downloading {}@{} -> {} ...",
+                        resolved_slug,
+                        resolved_version,
+                        final_path.display()
+                    );
+                }
             }
 
             let mut file = File::create(&part_path)
                 .map_err(|e| format!("Cannot create {}: {e}.", part_path.display()))?;
             let mut hasher = Sha256::new();
             let mut total_bytes: u64 = 0;
+            let started = Instant::now();
+            let mut last_progress = Instant::now();
+            let mut showed_progress = false;
 
             while let Some(chunk) = dl_resp
                 .chunk()
@@ -1282,6 +1360,32 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
                     .map_err(|e| format!("Failed writing {}: {e}.", part_path.display()))?;
                 hasher.update(&chunk);
                 total_bytes += chunk.len() as u64;
+
+                if !opts.json && last_progress.elapsed() >= Duration::from_millis(250) {
+                    last_progress = Instant::now();
+                    let secs = started.elapsed().as_secs_f64().max(0.01);
+                    let mb_s = (total_bytes as f64 / 1_048_576.0) / secs;
+                    if let Some(total) = expected_total.filter(|&t| t > 0) {
+                        let pct = ((total_bytes as f64 / total as f64) * 100.0).min(100.0);
+                        eprint!(
+                            "\r  {:.1} MB / {:.1} MB ({pct:3.0}%) · {:.1} MB/s   ",
+                            total_bytes as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0,
+                            mb_s
+                        );
+                    } else {
+                        eprint!(
+                            "\r  {:.1} MB downloaded · {:.1} MB/s   ",
+                            total_bytes as f64 / 1_048_576.0,
+                            mb_s
+                        );
+                    }
+                    let _ = io::stderr().flush();
+                    showed_progress = true;
+                }
+            }
+            if showed_progress && !opts.json {
+                eprintln!();
             }
             file.flush()
                 .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
@@ -1387,6 +1491,16 @@ pub fn render_login_summary(res: &LoginResult) -> String {
     }
     out.push_str(&format!("  portal:       {}\n", res.portal_url));
     out.push_str(&format!("  credentials:  {}\n", res.credentials_path));
+    if res.has_dev_seat {
+        out.push_str(
+            "\nNext steps:\n  1. Pull a verified model + VELM adapter (auto-configures TurnQ):\n       turnq pull mod-nextjs16-27b\n     (or see all available releases with: turnq adapter list)\n  2. Start coding locally:\n       turnq\n",
+        );
+    } else {
+        out.push_str(&format!(
+            "\nNote: Your account does not have a Paid Developer Seat in this workspace yet.\nAsk an Owner or Security Admin to assign a seat at {}/seats.\n",
+            res.portal_url
+        ));
+    }
     out
 }
 
