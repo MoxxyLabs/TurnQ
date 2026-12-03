@@ -23,9 +23,21 @@ For a walkthrough of first-run setup and local inference, the alpha.4 recording 
 
 ## Install
 
-The commands below install the published `v0.1.0-alpha.4` prerelease. The installers verify each archive against the checksums published with that release.
+**Homebrew (macOS and Linux)**
 
-**macOS and Linux**
+```sh
+brew install moxxylabs/tap/turnq
+```
+
+To install the latest `main` build (including `turnq eval` and `turnq foundry` before the next tagged release):
+
+```sh
+brew install --HEAD moxxylabs/tap/turnq
+```
+
+**Shell installer (macOS and Linux)**
+
+The commands below install a published prerelease and verify each archive against `SHA256SUMS`.
 
 ```sh
 version=v0.1.0-alpha.4
@@ -98,7 +110,9 @@ turnq tool call --plugin examples/echo/turnq-plugin.toml echo '{"text":"Hello"}'
 
 ## Evaluation & On-Demand LoRA Foundry
 
-TurnQ includes a zero-Python benchmark evaluator (`turnq eval`) and a thin Rust orchestrator (`turnq foundry`) for an isolated, on-demand LoRA training plugin (`plugins/kern-foundry`, supporting Apple Silicon `mlx-lm` and CUDA `cuda-trl`) plus first-class `SGLang` / `SGLang-MLX` backend registration:
+TurnQ includes a zero-Python benchmark evaluator (`turnq eval`) and a thin Rust orchestrator (`turnq foundry`) for an isolated, on-demand LoRA training plugin (`plugins/kern-foundry`, supporting Apple Silicon `mlx-lm` and CUDA `cuda-trl`) plus first-class `SGLang` / `SGLang-MLX` backend registration.
+
+No system Python is required: `turnq foundry install --bootstrap-python` (and `turnq foundry train`) automatically installs standalone `uv` if missing and runs `uv run --python 3.12`, which downloads and isolates a managed Python 3.12 runtime automatically.
 
 ```sh
 # 1. Register SGLang-MLX (RadixAttention shared-prefix KV cache) or MLX backend
@@ -107,8 +121,8 @@ turnq foundry register-backend --backend sglang-mlx --profile kern-sglang-mlx
 # 2. Run a paired benchmark suite (Wilson 95% CI, McNemar p-value) and export passing traces
 turnq eval --suite tasks.jsonl --k 4 --out eval_base.json --export-traces traces.jsonl
 
-# 3. Install the isolated training plugin (online or offline air-gapped archive) and train LoRA r=32
-turnq foundry install --from-dir plugins/kern-foundry
+# 3. Install the isolated training plugin (auto-provisions uv + Python 3.12 if absent) and train LoRA r=32
+turnq foundry install --from-dir plugins/kern-foundry --bootstrap-python
 turnq foundry init --dir .turnq/foundry/run-01 --backend mlx-lm --model Qwen/Qwen3.8-27B --rank 32
 turnq foundry train --recipe .turnq/foundry/run-01/foundry.yaml --traces traces.jsonl --out .turnq/foundry/run-01/out
 

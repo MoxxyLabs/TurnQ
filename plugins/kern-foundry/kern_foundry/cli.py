@@ -25,7 +25,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - pure-stdlib fallback for offline mock/CI
+    yaml = None
 
 
 def sha256_file(path: Path) -> str:
@@ -39,8 +42,40 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _parse_flat_yaml(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if not v:
+            out[k] = ""
+        elif v.lower() == "true":
+            out[k] = True
+        elif v.lower() == "false":
+            out[k] = False
+        elif (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+            out[k] = v[1:-1]
+        else:
+            try:
+                out[k] = int(v)
+            except ValueError:
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    out[k] = v
+    return out
+
+
 def load_recipe(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    if yaml is not None:
+        data = yaml.safe_load(text)
+    else:
+        data = _parse_flat_yaml(text)
     if not isinstance(data, dict):
         raise ValueError(f"Recipe {path} must be a YAML mapping.")
     return data

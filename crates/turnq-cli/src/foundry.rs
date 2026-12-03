@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 const DEFAULT_MAX_TRACE_CHARS: usize = 48_000;
+pub const MANAGED_PYTHON_VERSION: &str = "3.12";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FoundryRecipe {
@@ -99,7 +100,10 @@ pub struct AdapterManifest {
 pub struct FoundryStatus {
     pub installed_plugin_dir: Option<String>,
     pub uv_available: bool,
+    pub uv_path: Option<String>,
     pub python3_available: bool,
+    pub managed_python_version: String,
+    pub uv_manages_python: bool,
     pub llama_server_available: bool,
     pub sglang_available: bool,
     pub runs: Vec<String>,
@@ -282,6 +286,106 @@ fn binary_exists(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Resolve `uv` from `PATH` or standard Astral standalone install locations
+/// (`~/.local/bin/uv`, `~/.cargo/bin/uv`) so freshly bootstrapped installs work
+/// immediately without restarting the shell.
+pub fn resolve_uv_binary() -> Option<PathBuf> {
+    if binary_exists("uv") {
+        return Some(PathBuf::from("uv"));
+    }
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        for candidate in [
+            h.join(".local").join("bin").join("uv"),
+            h.join(".cargo").join("bin").join("uv"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn offline_mode_enabled() -> bool {
+    matches!(
+        env::var("TURNQ_FOUNDRY_OFFLINE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+/// Ensure standalone `uv` is available; if missing and `allow_install` is true,
+/// install Astral's zero-Python standalone `uv` binary automatically.
+pub fn ensure_uv(allow_install: bool) -> Result<PathBuf, String> {
+    if let Some(uv) = resolve_uv_binary() {
+        return Ok(uv);
+    }
+    if !allow_install || offline_mode_enabled() {
+        return Err(
+            "uv is not installed and automatic bootstrap is disabled. Install uv (https://astral.sh/uv) or run `turnq foundry install --bootstrap-python`."
+                .into(),
+        );
+    }
+    if cfg!(target_os = "windows") {
+        let status = Command::new("powershell")
+            .args([
+                "-ExecutionPolicy",
+                "ByPass",
+                "-c",
+                "irm https://astral.sh/uv/install.ps1 | iex",
+            ])
+            .status()
+            .map_err(|e| format!("Failed launching uv installer on Windows: {e}."))?;
+        if !status.success() {
+            return Err(format!(
+                "Astral uv installer failed (exit {:?}).",
+                status.code()
+            ));
+        }
+    } else {
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                "curl -LsSf --proto '=https' --tlsv1.2 https://astral.sh/uv/install.sh | sh",
+            ])
+            .status()
+            .map_err(|e| format!("Failed launching uv installer: {e}."))?;
+        if !status.success() {
+            return Err(format!(
+                "Astral uv installer failed (exit {:?}).",
+                status.code()
+            ));
+        }
+    }
+    resolve_uv_binary().ok_or_else(|| {
+        "uv installer completed, but `uv` was not found in PATH, ~/.local/bin, or ~/.cargo/bin."
+            .into()
+    })
+}
+
+/// Pre-provision standalone managed Python via `uv` so users need zero system Python.
+pub fn bootstrap_python_runtime(allow_uv_install: bool) -> Result<serde_json::Value, String> {
+    let uv = ensure_uv(allow_uv_install)?;
+    let out = Command::new(&uv)
+        .args(["python", "install", MANAGED_PYTHON_VERSION])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed running `uv python install {MANAGED_PYTHON_VERSION}`: {e}."))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`uv python install {MANAGED_PYTHON_VERSION}` failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(serde_json::json!({
+        "uv_path": uv.display().to_string(),
+        "managed_python_version": MANAGED_PYTHON_VERSION,
+        "python_bootstrapped": true,
+    }))
+}
+
 pub fn status(runs_dir: Option<&Path>, explicit_plugin: Option<&Path>) -> FoundryStatus {
     let base = runs_dir
         .map(Path::to_path_buf)
@@ -296,10 +400,14 @@ pub fn status(runs_dir: Option<&Path>, explicit_plugin: Option<&Path>) -> Foundr
         }
     }
     runs.sort();
+    let uv_bin = resolve_uv_binary();
     FoundryStatus {
         installed_plugin_dir: resolve_plugin_dir(explicit_plugin).map(|p| p.display().to_string()),
-        uv_available: binary_exists("uv"),
+        uv_available: uv_bin.is_some(),
+        uv_path: uv_bin.map(|p| p.display().to_string()),
         python3_available: binary_exists("python3"),
+        managed_python_version: MANAGED_PYTHON_VERSION.to_owned(),
+        uv_manages_python: true,
         llama_server_available: binary_exists("llama-server"),
         sglang_available: binary_exists("sglang"),
         runs,
@@ -415,6 +523,90 @@ pub struct TrainOptions {
     pub dry_run: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainInvocation {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub pythonpath: Option<PathBuf>,
+}
+
+/// Construct the exact launcher invocation for `kern-foundry`.
+/// When `uv` is used, `--python 3.12` tells `uv` to automatically download and
+/// isolate a standalone Python 3.12 runtime if none is installed on the host.
+pub fn build_train_invocation(
+    backend: &str,
+    plugin_dir: &Path,
+    uv_bin: Option<&Path>,
+    python3_available: bool,
+) -> Result<TrainInvocation, String> {
+    if backend == "mock" {
+        // Offline-safe fast path for CI/mock tests when system python3 is available.
+        if python3_available {
+            return Ok(TrainInvocation {
+                program: PathBuf::from("python3"),
+                args: vec!["-m".into(), "kern_foundry.cli".into()],
+                pythonpath: Some(plugin_dir.to_path_buf()),
+            });
+        }
+        if let Some(uv) = uv_bin {
+            return Ok(TrainInvocation {
+                program: uv.to_path_buf(),
+                args: vec![
+                    "run".into(),
+                    "--python".into(),
+                    MANAGED_PYTHON_VERSION.into(),
+                    "--with".into(),
+                    "pyyaml".into(),
+                    "python".into(),
+                    "-m".into(),
+                    "kern_foundry.cli".into(),
+                ],
+                pythonpath: Some(plugin_dir.to_path_buf()),
+            });
+        }
+        return Err(
+            "Neither python3 nor uv is available to run the mock backend. Run `turnq foundry install --bootstrap-python`."
+                .into(),
+        );
+    }
+
+    if let Some(uv) = uv_bin {
+        let mut args = vec![
+            "run".into(),
+            "--python".into(),
+            MANAGED_PYTHON_VERSION.into(),
+            "--directory".into(),
+            plugin_dir.display().to_string(),
+        ];
+        if backend == "mlx-lm" {
+            args.push("--extra".into());
+            args.push("mlx".into());
+        } else if backend == "cuda-trl" {
+            args.push("--extra".into());
+            args.push("cuda".into());
+        }
+        args.extend(["python".into(), "-m".into(), "kern_foundry.cli".into()]);
+        return Ok(TrainInvocation {
+            program: uv.to_path_buf(),
+            args,
+            pythonpath: None,
+        });
+    }
+
+    if python3_available {
+        return Ok(TrainInvocation {
+            program: PathBuf::from("python3"),
+            args: vec!["-m".into(), "kern_foundry.cli".into()],
+            pythonpath: Some(plugin_dir.to_path_buf()),
+        });
+    }
+
+    Err(
+        "No Python runtime or uv found. Run `turnq foundry install --bootstrap-python` (uv will auto-install standalone Python 3.12)."
+            .into(),
+    )
+}
+
 pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
     let recipe_raw = fs::read_to_string(&options.recipe_path)
         .map_err(|e| format!("Cannot read recipe {}: {e}.", options.recipe_path.display()))?;
@@ -430,35 +622,23 @@ pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
         "kern-foundry plugin is not installed. Run `turnq foundry install --from-dir plugins/kern-foundry` (or pass --plugin-dir PATH).".to_owned()
     })?;
 
-    let mut cmd = if backend == "mock" {
-        // Fast zero-network execution for mock/CI runs using system python3 or uv.
-        if binary_exists("uv") {
-            let mut c = Command::new("uv");
-            c.args(["run", "--with", "pyyaml", "python3", "-m", "kern_foundry.cli"]);
-            c.env("PYTHONPATH", &plugin_dir);
-            c
-        } else {
-            let mut c = Command::new("python3");
-            c.args(["-m", "kern_foundry.cli"]);
-            c.env("PYTHONPATH", &plugin_dir);
-            c
+    // For real training backends (mlx-lm / cuda-trl), auto-bootstrap standalone uv
+    // when neither uv nor python3 is present (unless TURNQ_FOUNDRY_OFFLINE=1 or dry_run).
+    let python3_avail = binary_exists("python3");
+    let uv_bin = match resolve_uv_binary() {
+        Some(path) => Some(path),
+        None if backend != "mock" && !options.dry_run && !offline_mode_enabled() => {
+            ensure_uv(true).ok()
         }
-    } else if binary_exists("uv") {
-        let mut c = Command::new("uv");
-        c.arg("run").arg("--directory").arg(&plugin_dir);
-        if backend == "mlx-lm" {
-            c.args(["--extra", "mlx"]);
-        } else if backend == "cuda-trl" {
-            c.args(["--extra", "cuda"]);
-        }
-        c.args(["python", "-m", "kern_foundry.cli"]);
-        c
-    } else {
-        let mut c = Command::new("python3");
-        c.args(["-m", "kern_foundry.cli"]);
-        c.env("PYTHONPATH", &plugin_dir);
-        c
+        None => None,
     };
+
+    let inv = build_train_invocation(&backend, &plugin_dir, uv_bin.as_deref(), python3_avail)?;
+    let mut cmd = Command::new(&inv.program);
+    cmd.args(&inv.args);
+    if let Some(pp) = &inv.pythonpath {
+        cmd.env("PYTHONPATH", pp);
+    }
 
     cmd.arg("train")
         .arg("--recipe")
@@ -644,7 +824,7 @@ pub fn register_inference_backend(
             "kern-mlx",
             "http://127.0.0.1:8080/v1",
             "mlx-community/Qwen3.8-27B-4bit",
-            "uv run --with mlx-lm mlx_lm.server --model <mlx-27b-dir> --port 8080 --host 127.0.0.1",
+            "uv run --python 3.12 --with mlx-lm mlx_lm.server --model <mlx-27b-dir> --port 8080 --host 127.0.0.1",
         ),
         _ => {
             return Err(format!(
@@ -690,4 +870,47 @@ pub fn register_inference_backend(
         "config_path": config_path.display().to_string(),
         "launch_hint": launch_hint,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uv_invocation_provisions_managed_python_312_without_system_python() {
+        let plugin = PathBuf::from("/tmp/kern-foundry");
+        let uv = PathBuf::from("/Users/dev/.local/bin/uv");
+
+        let mlx = build_train_invocation("mlx-lm", &plugin, Some(&uv), false).unwrap();
+        assert_eq!(mlx.program, uv);
+        assert_eq!(
+            mlx.args,
+            vec![
+                "run",
+                "--python",
+                "3.12",
+                "--directory",
+                "/tmp/kern-foundry",
+                "--extra",
+                "mlx",
+                "python",
+                "-m",
+                "kern_foundry.cli",
+            ]
+        );
+        assert_eq!(mlx.pythonpath, None);
+
+        let cuda = build_train_invocation("cuda-trl", &plugin, Some(&uv), false).unwrap();
+        assert!(cuda.args.contains(&"--python".to_owned()));
+        assert!(cuda.args.contains(&"3.12".to_owned()));
+        assert!(cuda.args.contains(&"cuda".to_owned()));
+
+        let mock_no_py = build_train_invocation("mock", &plugin, Some(&uv), false).unwrap();
+        assert_eq!(mock_no_py.program, uv);
+        assert!(mock_no_py.args.contains(&"--python".to_owned()));
+        assert!(mock_no_py.args.contains(&"3.12".to_owned()));
+
+        let err = build_train_invocation("mlx-lm", &plugin, None, false).unwrap_err();
+        assert!(err.contains("--bootstrap-python"));
+    }
 }

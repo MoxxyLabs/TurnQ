@@ -100,6 +100,7 @@ Options
   --plugin-dir PATH   Explicit kern-foundry plugin directory
   --from-dir PATH     Install kern-foundry plugin from local directory
   --from-archive PATH Install kern-foundry plugin from offline tar archive
+  --bootstrap-python  Install standalone uv (if missing) and managed Python 3.12 during foundry install
   --run-dir PATH      Completed foundry run directory for foundry promote
   --eval-report FILE  Evaluation report JSON for foundry promote
   --adapter-name NAME Adapter alias to register in config.toml on promote
@@ -143,6 +144,7 @@ struct Args {
     plugin_dir: Option<PathBuf>,
     from_dir: Option<PathBuf>,
     from_archive: Option<PathBuf>,
+    bootstrap_python: bool,
     run_dir: Option<PathBuf>,
     eval_report: Option<PathBuf>,
     adapter_name: Option<String>,
@@ -505,6 +507,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--from-archive") if args.from_archive.is_none() => {
                     args.from_archive = Some(value("--from-archive")?.into());
+                    continue;
+                }
+                Some("--bootstrap-python") if !args.bootstrap_python => {
+                    args.bootstrap_python = true;
                     continue;
                 }
                 Some("--run-dir") if args.run_dir.is_none() => {
@@ -903,9 +909,16 @@ fn run_foundry(args: Args) -> Result<(), CliError> {
                 args.dir.as_deref(),
             )
             .map_err(CliError::runtime)?;
+            let runtime = if args.bootstrap_python {
+                Some(foundry::bootstrap_python_runtime(true).map_err(CliError::runtime)?)
+            } else {
+                None
+            };
             serde_json::json!({
                 "ok": true,
                 "installed_plugin_dir": dest.display().to_string(),
+                "managed_python_version": foundry::MANAGED_PYTHON_VERSION,
+                "runtime_bootstrap": runtime,
             })
         }
         "train" => {

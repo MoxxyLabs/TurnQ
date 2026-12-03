@@ -6,7 +6,23 @@ The installers look up the latest stable release when you omit the version. For 
 
 After installing, run `turnq` in a terminal to [set up a profile](setup.md). To try features added after alpha.4, such as image paste, custom statusline segments and `/compact`, [build the current checkout](../README.md#build-and-contribute).
 
-## Linux and macOS
+## Homebrew (macOS and Linux)
+
+Install TurnQ directly from the official MoxxyLabs Homebrew tap (pre-built binaries for Apple Silicon, Intel macOS, ARM64 Linux, and x86-64 Linux):
+
+```sh
+brew install moxxylabs/tap/turnq
+```
+
+To build the latest `main` branch (including `turnq eval` and `turnq foundry`):
+
+```sh
+brew install --HEAD moxxylabs/tap/turnq
+```
+
+Upgrade later with `brew upgrade moxxylabs/tap/turnq` and uninstall with `brew uninstall turnq`.
+
+## Linux and macOS (shell installer)
 
 TurnQ provides binaries for x86-64 and ARM64 macOS and glibc-based Linux. The installer uses `curl`, `tar`, and either `sha256sum` or `shasum`.
 

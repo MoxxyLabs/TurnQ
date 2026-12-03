@@ -222,6 +222,8 @@ fn foundry_end_to_end_init_install_train_gate_promote_and_sglang_backend() {
     assert!(status.status.success());
     let st_json: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(st_json["installed_plugin_dir"].as_str().is_some());
+    assert_eq!(st_json["uv_manages_python"], true);
+    assert_eq!(st_json["managed_python_version"], "3.12");
 
     let _ = fs::remove_dir_all(&tmp);
 }
