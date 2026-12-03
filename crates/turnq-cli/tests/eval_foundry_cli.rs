@@ -19,10 +19,7 @@ fn plugin_source_dir() -> PathBuf {
 
 #[test]
 fn foundry_end_to_end_init_install_train_gate_promote_and_sglang_backend() {
-    let tmp = std::env::temp_dir().join(format!(
-        "turnq-foundry-e2e-{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("turnq-foundry-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 

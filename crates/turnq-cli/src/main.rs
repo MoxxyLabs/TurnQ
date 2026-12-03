@@ -201,11 +201,8 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .as_slice()
     {
         ["-h" | "--help"]
-        | [
-            "setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
-            | "plugin" | "tool",
-            "-h" | "--help",
-        ] => {
+        | ["setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
+        | "plugin" | "tool", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -864,8 +861,8 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         no_regressions: args.no_regressions,
         ..eval::EvalOptions::default()
     };
-    let report = eval::run(Arc::clone(&config), &selection, &options, &cancel)
-        .map_err(CliError::runtime)?;
+    let report =
+        eval::run(Arc::clone(&config), &selection, &options, &cancel).map_err(CliError::runtime)?;
     let mut out = io::stdout().lock();
     if options.jsonl {
         serde_json::to_writer(&mut out, &report)

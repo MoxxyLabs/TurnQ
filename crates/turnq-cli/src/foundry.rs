@@ -155,9 +155,7 @@ pub fn init_recipe(
         .map_err(|e| format!("Cannot create foundry directory {}: {e}.", dir.display()))?;
     let recipe = FoundryRecipe {
         base_model: base_model.unwrap_or("Qwen/Qwen3.8-27B").to_owned(),
-        backend: backend
-            .map(str::to_owned)
-            .unwrap_or_else(default_backend),
+        backend: backend.map(str::to_owned).unwrap_or_else(default_backend),
         rank: rank.unwrap_or(32),
         alpha: rank.unwrap_or(32) * 2,
         num_layers: 16,
@@ -171,8 +169,7 @@ pub fn init_recipe(
     let path = dir.join("foundry.yaml");
     let body = serde_yaml_ng::to_string(&recipe)
         .map_err(|e| format!("Cannot serialize foundry.yaml: {e}."))?;
-    fs::write(&path, body)
-        .map_err(|e| format!("Cannot write {}: {e}.", path.display()))?;
+    fs::write(&path, body).map_err(|e| format!("Cannot write {}: {e}.", path.display()))?;
     Ok(path)
 }
 
@@ -202,8 +199,7 @@ pub fn install_plugin(
         if !archive.is_file() {
             return Err(format!("Plugin archive not found: {}.", archive.display()));
         }
-        fs::create_dir_all(&dest)
-            .map_err(|e| format!("Cannot create {}: {e}.", dest.display()))?;
+        fs::create_dir_all(&dest).map_err(|e| format!("Cannot create {}: {e}.", dest.display()))?;
         let status = Command::new("tar")
             .arg("-xf")
             .arg(archive)
@@ -227,8 +223,7 @@ pub fn install_plugin(
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("Cannot create {}: {e}.", dst.display()))?;
+    fs::create_dir_all(dst).map_err(|e| format!("Cannot create {}: {e}.", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}.", src.display()))? {
         let entry = entry.map_err(|e| format!("Read error in {}: {e}.", src.display()))?;
         let name = entry.file_name();
@@ -280,10 +275,29 @@ pub fn resolve_plugin_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn binary_exists(name: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
-        .status()
-        .is_ok_and(|s| s.success())
+    if cfg!(windows) {
+        Command::new("where")
+            .arg(name)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+fn resolve_system_python() -> Option<PathBuf> {
+    if binary_exists("python3") {
+        return Some(PathBuf::from("python3"));
+    }
+    if cfg!(windows) && binary_exists("python") {
+        return Some(PathBuf::from("python"));
+    }
+    None
 }
 
 /// Resolve `uv` from `PATH` or standard Astral standalone install locations
@@ -371,7 +385,9 @@ pub fn bootstrap_python_runtime(allow_uv_install: bool) -> Result<serde_json::Va
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Failed running `uv python install {MANAGED_PYTHON_VERSION}`: {e}."))?;
+        .map_err(|e| {
+            format!("Failed running `uv python install {MANAGED_PYTHON_VERSION}`: {e}.")
+        })?;
     if !out.status.success() {
         return Err(format!(
             "`uv python install {MANAGED_PYTHON_VERSION}` failed (exit {:?}): {}",
@@ -405,7 +421,7 @@ pub fn status(runs_dir: Option<&Path>, explicit_plugin: Option<&Path>) -> Foundr
         installed_plugin_dir: resolve_plugin_dir(explicit_plugin).map(|p| p.display().to_string()),
         uv_available: uv_bin.is_some(),
         uv_path: uv_bin.map(|p| p.display().to_string()),
-        python3_available: binary_exists("python3"),
+        python3_available: resolve_system_python().is_some(),
         managed_python_version: MANAGED_PYTHON_VERSION.to_owned(),
         uv_manages_python: true,
         llama_server_available: binary_exists("llama-server"),
@@ -492,8 +508,8 @@ pub fn verify_manifest(run_dir: &Path) -> Result<(AdapterManifest, PathBuf), Str
     let manifest_path = run_dir.join("adapter_manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("Cannot read {}: {e}.", manifest_path.display()))?;
-    let manifest: AdapterManifest = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid adapter_manifest.json: {e}."))?;
+    let manifest: AdapterManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid adapter_manifest.json: {e}."))?;
     let adapter_path = run_dir.join(&manifest.adapter_file);
     if !adapter_path.is_file() {
         return Err(format!(
@@ -537,13 +553,13 @@ pub fn build_train_invocation(
     backend: &str,
     plugin_dir: &Path,
     uv_bin: Option<&Path>,
-    python3_available: bool,
+    python_bin: Option<&Path>,
 ) -> Result<TrainInvocation, String> {
     if backend == "mock" {
-        // Offline-safe fast path for CI/mock tests when system python3 is available.
-        if python3_available {
+        // Offline-safe fast path for CI/mock tests when system python is available.
+        if let Some(py) = python_bin {
             return Ok(TrainInvocation {
-                program: PathBuf::from("python3"),
+                program: py.to_path_buf(),
                 args: vec!["-m".into(), "kern_foundry.cli".into()],
                 pythonpath: Some(plugin_dir.to_path_buf()),
             });
@@ -593,9 +609,9 @@ pub fn build_train_invocation(
         });
     }
 
-    if python3_available {
+    if let Some(py) = python_bin {
         return Ok(TrainInvocation {
-            program: PathBuf::from("python3"),
+            program: py.to_path_buf(),
             args: vec!["-m".into(), "kern_foundry.cli".into()],
             pythonpath: Some(plugin_dir.to_path_buf()),
         });
@@ -610,8 +626,8 @@ pub fn build_train_invocation(
 pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
     let recipe_raw = fs::read_to_string(&options.recipe_path)
         .map_err(|e| format!("Cannot read recipe {}: {e}.", options.recipe_path.display()))?;
-    let recipe: FoundryRecipe = serde_yaml_ng::from_str(&recipe_raw)
-        .map_err(|e| format!("Invalid foundry.yaml: {e}."))?;
+    let recipe: FoundryRecipe =
+        serde_yaml_ng::from_str(&recipe_raw).map_err(|e| format!("Invalid foundry.yaml: {e}."))?;
     let backend = options
         .backend_override
         .clone()
@@ -624,7 +640,7 @@ pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
 
     // For real training backends (mlx-lm / cuda-trl), auto-bootstrap standalone uv
     // when neither uv nor python3 is present (unless TURNQ_FOUNDRY_OFFLINE=1 or dry_run).
-    let python3_avail = binary_exists("python3");
+    let python_bin = resolve_system_python();
     let uv_bin = match resolve_uv_binary() {
         Some(path) => Some(path),
         None if backend != "mock" && !options.dry_run && !offline_mode_enabled() => {
@@ -633,7 +649,12 @@ pub fn run_train(options: &TrainOptions) -> Result<serde_json::Value, String> {
         None => None,
     };
 
-    let inv = build_train_invocation(&backend, &plugin_dir, uv_bin.as_deref(), python3_avail)?;
+    let inv = build_train_invocation(
+        &backend,
+        &plugin_dir,
+        uv_bin.as_deref(),
+        python_bin.as_deref(),
+    )?;
     let mut cmd = Command::new(&inv.program);
     cmd.args(&inv.args);
     if let Some(pp) = &inv.pythonpath {
@@ -881,7 +902,7 @@ mod tests {
         let plugin = PathBuf::from("/tmp/kern-foundry");
         let uv = PathBuf::from("/Users/dev/.local/bin/uv");
 
-        let mlx = build_train_invocation("mlx-lm", &plugin, Some(&uv), false).unwrap();
+        let mlx = build_train_invocation("mlx-lm", &plugin, Some(&uv), None).unwrap();
         assert_eq!(mlx.program, uv);
         assert_eq!(
             mlx.args,
@@ -900,17 +921,17 @@ mod tests {
         );
         assert_eq!(mlx.pythonpath, None);
 
-        let cuda = build_train_invocation("cuda-trl", &plugin, Some(&uv), false).unwrap();
+        let cuda = build_train_invocation("cuda-trl", &plugin, Some(&uv), None).unwrap();
         assert!(cuda.args.contains(&"--python".to_owned()));
         assert!(cuda.args.contains(&"3.12".to_owned()));
         assert!(cuda.args.contains(&"cuda".to_owned()));
 
-        let mock_no_py = build_train_invocation("mock", &plugin, Some(&uv), false).unwrap();
+        let mock_no_py = build_train_invocation("mock", &plugin, Some(&uv), None).unwrap();
         assert_eq!(mock_no_py.program, uv);
         assert!(mock_no_py.args.contains(&"--python".to_owned()));
         assert!(mock_no_py.args.contains(&"3.12".to_owned()));
 
-        let err = build_train_invocation("mlx-lm", &plugin, None, false).unwrap_err();
+        let err = build_train_invocation("mlx-lm", &plugin, None, None).unwrap_err();
         assert!(err.contains("--bootstrap-python"));
     }
 }

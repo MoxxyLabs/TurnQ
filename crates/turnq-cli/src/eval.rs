@@ -149,7 +149,10 @@ pub fn load_suite(path: &Path) -> Result<Vec<EvalTask>, String> {
         out
     };
     if tasks.is_empty() {
-        return Err(format!("Eval suite {} contains zero tasks.", path.display()));
+        return Err(format!(
+            "Eval suite {} contains zero tasks.",
+            path.display()
+        ));
     }
     let mut seen = BTreeMap::new();
     for t in &tasks {
@@ -285,8 +288,9 @@ pub fn export_verified_traces(
 ) -> Result<usize, String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create trace output dir {}: {e}.", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("Cannot create trace output dir {}: {e}.", parent.display())
+            })?;
         }
     }
     let mut file = fs::File::create(out_path)
@@ -402,10 +406,7 @@ pub fn run(
         suite: options.suite_path.display().to_string(),
         profile: selection.name.to_owned(),
         model: selection.profile.model.clone(),
-        adapter: selection
-            .adapter
-            .as_ref()
-            .map(|a| a.alias.clone()),
+        adapter: selection.adapter.as_ref().map(|a| a.alias.clone()),
         k: options.k,
         total,
         passed,
@@ -567,7 +568,12 @@ mod tests {
         assert!(check_gates(&cand, Some(3), false).is_err());
 
         // Regression fails --no-regressions
-        let mut reg = fake_report(&[("t1", false, ""), ("t2", true, "d"), ("t3", true, "d"), ("t4", false, "")]);
+        let mut reg = fake_report(&[
+            ("t1", false, ""),
+            ("t2", true, "d"),
+            ("t3", true, "d"),
+            ("t4", false, ""),
+        ]);
         reg.paired_vs_baseline = Some(compare_reports(&base, &reg));
         assert!(check_gates(&reg, None, true).is_err());
     }
@@ -575,11 +581,16 @@ mod tests {
     #[test]
     fn exports_only_verified_passing_concise_traces() {
         let rep = fake_report(&[
-            ("pass_short", true, "diff --git a/a.ts b/a.ts\n+const x = 1;"),
+            (
+                "pass_short",
+                true,
+                "diff --git a/a.ts b/a.ts\n+const x = 1;",
+            ),
             ("fail_case", false, ""),
             ("pass_too_long", true, &"x".repeat(500)),
         ]);
-        let tmp = std::env::temp_dir().join(format!("turnq-eval-trace-{}.jsonl", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("turnq-eval-trace-{}.jsonl", std::process::id()));
         let n = export_verified_traces(&rep, &tmp, 300).expect("export");
         assert_eq!(n, 1);
         let body = fs::read_to_string(&tmp).expect("read");
