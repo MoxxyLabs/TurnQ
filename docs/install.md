@@ -2,7 +2,7 @@
 
 TurnQ's release installers put a single executable in your user directory. They verify the release archive against `SHA256SUMS` before replacing a previous installation. You can run them without administrator privileges.
 
-The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples pin `v0.1.0-alpha.4` and download the installer from the matching source tag.
+The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples pin `v0.1.0-alpha.5` and download the installer from the matching source tag.
 
 After installing, run `turnq` in a terminal to [set up a profile](setup.md). To try features added after alpha.4, such as image paste, custom statusline segments and `/compact`, [build the current checkout](../README.md#build-and-contribute).
 
@@ -27,7 +27,7 @@ Upgrade later with `brew upgrade moxxylabs/tap/turnq` and uninstall with `brew u
 TurnQ provides binaries for x86-64 and ARM64 macOS and glibc-based Linux. The installer uses `curl`, `tar`, and either `sha256sum` or `shasum`.
 
 ```sh
-version=v0.1.0-alpha.4
+version=v0.1.0-alpha.5
 curl -q --proto '=https' --proto-redir '=https' --fail --location \
   --output install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
 ```
@@ -46,7 +46,7 @@ To choose a different location, add `--install-dir "path/to/bin"`. Add your inst
 TurnQ provides an x64 Windows binary. Run the installer in PowerShell with `curl.exe` available.
 
 ```powershell
-$version = 'v0.1.0-alpha.4'
+$version = 'v0.1.0-alpha.5'
 curl.exe -q --proto '=https' --proto-redir '=https' --fail --location --output install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
 ```
 

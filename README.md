@@ -40,7 +40,7 @@ brew install --HEAD moxxylabs/tap/turnq
 The commands below install a published prerelease and verify each archive against `SHA256SUMS`.
 
 ```sh
-version=v0.1.0-alpha.4
+version=v0.1.0-alpha.5
 curl -q --proto '=https' --proto-redir '=https' -fL -o install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
 sh install.sh --version "$version"
 ```
@@ -48,7 +48,7 @@ sh install.sh --version "$version"
 **Windows PowerShell**
 
 ```powershell
-$version = 'v0.1.0-alpha.4'
+$version = 'v0.1.0-alpha.5'
 curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
