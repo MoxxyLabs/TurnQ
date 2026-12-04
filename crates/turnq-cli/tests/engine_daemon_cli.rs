@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct DaemonFixture {
     root: PathBuf,
@@ -16,7 +19,10 @@ impl DaemonFixture {
             .unwrap()
             .as_nanos();
         let pid = std::process::id();
-        let root = std::env::temp_dir().join(format!("turnq-daemon-e2e-{pid}-{nanos}"));
+        // Two tests can read the same microsecond, so the clock alone would let
+        // them share a directory and stop each other's engine.
+        let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("turnq-daemon-e2e-{pid}-{nanos}-{serial}"));
         let state_dir = root.join("state");
         fs::create_dir_all(&state_dir).unwrap();
 
