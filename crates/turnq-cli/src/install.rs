@@ -174,16 +174,26 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                     ));
                 }
             };
+            let registry_slugs = if quant == "Q3_K_M" {
+                vec![
+                    "kern-27b-q3".into(),
+                    "kern-27b-q3_k_m".into(),
+                    "kern-27b-v0.1".into(),
+                    "kern-27b".into(),
+                ]
+            } else {
+                vec![
+                    format!("kern-27b-{}", quant.to_ascii_lowercase()),
+                    "kern-27b-v0.1".into(),
+                    "kern-27b".into(),
+                ]
+            };
             Ok(ResolvedSpec::Model {
                 id: "kern-27b".into(),
                 profile_name: "kern-27b".into(),
                 repo: "MoxxyLabsAI/KERN-27B-GGUF".into(),
                 filename: filename.into(),
-                registry_slugs: vec![
-                    format!("kern-27b-{}", quant.to_ascii_lowercase()),
-                    "kern-27b-v0.1".into(),
-                    "kern-27b".into(),
-                ],
+                registry_slugs,
                 context_tokens: 131_072,
                 max_output_tokens: 8_192,
                 ram_note: ram_note.into(),
@@ -272,7 +282,20 @@ fn normalize_quant(raw: &str) -> Result<String, String> {
 }
 
 pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResult, String> {
-    let resolved = resolve_spec(&options.spec, options.quant.as_deref())?;
+    let auto_quant = if !cfg!(test)
+        && options.quant.is_none()
+        && options.from_file.is_none()
+        && matches!(
+            options.spec.trim().to_ascii_lowercase().as_str(),
+            "kern@27b" | "kern-27b"
+        )
+        && crate::provider::daemon::prefers_compact_q3()
+    {
+        Some("Q3_K_M")
+    } else {
+        options.quant.as_deref()
+    };
+    let resolved = resolve_spec(&options.spec, auto_quant)?;
     let target_dir = match &options.dir {
         Some(dir) => dir.clone(),
         None => default_models_dir()?,
@@ -975,6 +998,18 @@ fn register_in_config(
             model_tbl["sha256"] = value(sha256.to_owned());
             models.insert(id, Item::Table(model_tbl));
 
+            // Keep previously installed VELM LoRA adapters compatible when the user
+            // switches between approved quants (e.g. Q4_K_M <-> Q3_K_M) of the same base model.
+            if let Some(adapters_tbl) = doc.get_mut("adapters").and_then(Item::as_table_mut) {
+                for (_, item) in adapters_tbl.iter_mut() {
+                    if let Some(adapter_tbl) = item.as_table_mut() {
+                        if adapter_tbl.get("base").and_then(Item::as_str) == Some(id.as_str()) {
+                            adapter_tbl["base_sha256"] = value(sha256.to_owned());
+                        }
+                    }
+                }
+            }
+
             let profiles = ensure_table(&mut doc, "profiles");
             let existing_adapters = profiles
                 .get(&profile_key)
@@ -1343,12 +1378,39 @@ mod tests {
                 .unwrap();
         assert_eq!(df_res.spec_type, "draft-dflash");
         assert_eq!(df_res.spec_draft_n_max, 7);
-        let loaded_df = Config::load(Some(cfg_pull)).unwrap();
+        let loaded_df = Config::load(Some(cfg_pull.clone())).unwrap();
         let p3 = &loaded_df.profiles["kern-27b"];
         assert_eq!(p3.spec_type.as_deref(), Some("draft-dflash"));
         assert_eq!(p3.spec_draft_n_max, Some(7));
         assert_eq!(p3.spec_draft_sha256.as_deref(), Some(DFLASH2_27B_SHA256));
         loaded_df.backend(p3).unwrap();
+
+        // Switching base quant (e.g. Q4 -> Q3) must refresh existing adapters' base_sha256
+        // so previously installed VELM LoRAs stay valid without manual config edits.
+        let q3_gguf = root.join("KERN-27B-Q3_K_M.gguf");
+        fs::write(&q3_gguf, b"GGUF fake compact Q3 base model bytes").unwrap();
+        let q3_sha = verify_gguf_and_hash(&q3_gguf, &cancel).unwrap();
+        let q3_pull = portal::PullResult {
+            slug: "kern-27b-q3".into(),
+            version: "0.2.0".into(),
+            base_model: "Qwen3.8-27B".into(),
+            artifact_path: q3_gguf.display().to_string(),
+            manifest_path: root.join("q3_manifest.json").display().to_string(),
+            sha256: q3_sha.clone(),
+            bytes: 37,
+            provenance_id: "prov-q3".into(),
+            downloaded_at: "2026-12-04T01:00:00Z".into(),
+            base_model_pull: None,
+            base_model_note: None,
+        };
+        register_pulled_result(&cfg_pull, &q3_pull).unwrap();
+        let raw_q3 = fs::read_to_string(&cfg_pull).unwrap();
+        assert!(raw_q3.contains(&format!("base_sha256 = \"{q3_sha}\"")));
+        assert!(raw_q3.contains("KERN-27B-Q3_K_M.gguf"));
+        let loaded_q3 = Config::load(Some(cfg_pull)).unwrap();
+        let p_q3 = &loaded_q3.profiles["kern-27b"];
+        assert_eq!(p_q3.adapters, vec!["nextjs16"]);
+        loaded_q3.backend(p_q3).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -27,7 +27,7 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
         "kern@27B",
         "Q4_K_M",
         17 * 1024 * 1024 * 1024,
-        "KERN-27B · Flagship Q4_K_M (16.6 GB · best for 32 GB+ RAM)",
+        "KERN-27B · Flagship Q4_K_M (16.6 GB · best for 36 GB+ RAM)",
     ),
     (
         "kern@27B",
@@ -39,7 +39,7 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
         "kern@14B",
         "Q4_K_M",
         9 * 1024 * 1024 * 1024,
-        "KERN-14B · Fast Q4_K_M (8.4 GB · best for 16-24 GB RAM)",
+        "KERN-14B · Fast Q4_K_M (8.4 GB · best for 16 GB RAM)",
     ),
 ];
 
@@ -51,8 +51,8 @@ fn host_ram_gb() -> Option<u64> {
 fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
     match ram_gb {
         Some(gb) if gb <= 18 => 2, // KERN-14B Q4_K_M
-        Some(gb) if gb <= 26 => 1, // KERN-27B Q3_K_M
-        _ => 0,                    // KERN-27B Q4_K_M
+        Some(gb) if gb <= 34 => 1, // KERN-27B Q3_K_M (24 GB & 32 GB M1 Max)
+        _ => 0,                    // KERN-27B Q4_K_M (36 GB+)
     }
 }
 
@@ -1449,17 +1449,24 @@ mod tests {
     fn recommends_ram_appropriate_kern_model_and_context_labels() {
         assert_eq!(recommended_kern_index(Some(16)), 2); // 14B Q4
         assert_eq!(recommended_kern_index(Some(24)), 1); // 27B Q3
-        assert_eq!(recommended_kern_index(Some(32)), 0); // 27B Q4
+        assert_eq!(recommended_kern_index(Some(32)), 1); // 27B Q3 (stays below 21.3 GB Metal wired limit)
+        assert_eq!(recommended_kern_index(Some(36)), 0); // 27B Q4
         assert_eq!(recommended_kern_index(Some(64)), 0); // 27B Q4
 
         let choices_24 = format_kern_model_choices(Some(24));
         assert!(choices_24[0].contains("16K ctx"));
         assert!(!choices_24[0].contains("[Recommended]"));
-        assert!(choices_24[1].contains("32K ctx"));
+        assert!(choices_24[1].contains("16K ctx"));
         assert!(choices_24[1].contains("[Recommended]"));
 
         let choices_32 = format_kern_model_choices(Some(32));
         assert!(choices_32[0].contains("32K ctx"));
-        assert!(choices_32[0].contains("[Recommended]"));
+        assert!(!choices_32[0].contains("[Recommended]"));
+        assert!(choices_32[1].contains("32K ctx"));
+        assert!(choices_32[1].contains("[Recommended]"));
+
+        let choices_64 = format_kern_model_choices(Some(64));
+        assert!(choices_64[0].contains("64K ctx"));
+        assert!(choices_64[0].contains("[Recommended]"));
     }
 }

@@ -1068,6 +1068,16 @@ fn resolve_base_model_release<'a>(
     base_model: &str,
     releases: &'a [CatalogRelease],
 ) -> Option<&'a CatalogRelease> {
+    let prefer_q3 = !cfg!(test) && crate::provider::daemon::prefers_compact_q3();
+    resolve_base_model_release_for_ram(requested_slug, base_model, releases, prefer_q3)
+}
+
+fn resolve_base_model_release_for_ram<'a>(
+    requested_slug: &str,
+    base_model: &str,
+    releases: &'a [CatalogRelease],
+    prefer_q3: bool,
+) -> Option<&'a CatalogRelease> {
     if is_base_model_slug(requested_slug) {
         return None;
     }
@@ -1079,13 +1089,32 @@ fn resolve_base_model_release<'a>(
     let wants_27b = bm_lower.contains("27b");
     let wants_14b = bm_lower.contains("14b");
 
-    // 1. Exact/prefix match for official KERN base models (e.g. Qwen3.8-27B -> kern-27b-*)
+    // 1. RAM-aware match for official KERN base models:
+    //    <= 34 GB RAM (24-32 GB Macs, e.g. M1 Max 32 GB) prefers `kern-27b-q3` (~13.1 GB)
+    //    >= 35 GB RAM prefers `kern-27b-v0.1` / Q4_K_M (~16.7 GB)
     if wants_27b {
-        if let Some(found) = releases.iter().find(|r| {
-            !r.slug.eq_ignore_ascii_case(requested_slug)
-                && r.slug.to_ascii_lowercase().starts_with("kern-27b")
-        }) {
-            return Some(found);
+        let candidates: Vec<&CatalogRelease> = releases
+            .iter()
+            .filter(|r| {
+                !r.slug.eq_ignore_ascii_case(requested_slug)
+                    && r.slug.to_ascii_lowercase().starts_with("kern-27b")
+            })
+            .collect();
+        if prefer_q3 {
+            if let Some(q3) = candidates
+                .iter()
+                .find(|r| r.slug.to_ascii_lowercase().contains("q3"))
+            {
+                return Some(*q3);
+            }
+        } else if let Some(q4) = candidates
+            .iter()
+            .find(|r| !r.slug.to_ascii_lowercase().contains("q3"))
+        {
+            return Some(*q4);
+        }
+        if let Some(first) = candidates.first() {
+            return Some(*first);
         }
     }
     if wants_14b {
@@ -1808,6 +1837,16 @@ mod tests {
                 scope: "global".into(),
             },
             CatalogRelease {
+                id: "1b".into(),
+                slug: "kern-27b-q3".into(),
+                name: "KERN-27B Base (Q3_K_M)".into(),
+                version: "0.2.0".into(),
+                base_model: "Qwen3.8-27B".into(),
+                sha256: "a3".into(),
+                size_mb: 13100.0,
+                scope: "global".into(),
+            },
+            CatalogRelease {
                 id: "2".into(),
                 slug: "kern-14b-compact".into(),
                 name: "KERN-14B Compact".into(),
@@ -1829,13 +1868,20 @@ mod tests {
             },
         ];
 
-        let base_27 = resolve_base_model_release("mod-nextjs16-v2", "Qwen3.8-27B", &releases);
-        assert_eq!(base_27.map(|r| r.slug.as_str()), Some("kern-27b-v0.1"));
+        // >= 35 GB RAM prefers Q4_K_M; <= 34 GB RAM prefers compact Q3_K_M
+        let base_27_q4 =
+            resolve_base_model_release_for_ram("mod-nextjs16-v2", "Qwen3.8-27B", &releases, false);
+        assert_eq!(base_27_q4.map(|r| r.slug.as_str()), Some("kern-27b-v0.1"));
+
+        let base_27_q3 =
+            resolve_base_model_release_for_ram("mod-nextjs16-v2", "Qwen3.8-27B", &releases, true);
+        assert_eq!(base_27_q3.map(|r| r.slug.as_str()), Some("kern-27b-q3"));
 
         let base_14 = resolve_base_model_release("mod-nextjs16-14b", "Qwen3-14B", &releases);
         assert_eq!(base_14.map(|r| r.slug.as_str()), Some("kern-14b-compact"));
 
         // Pulling a base model itself must never recurse into another base pull
         assert!(resolve_base_model_release("kern-27b-v0.1", "Qwen3.8-27B", &releases).is_none());
+        assert!(resolve_base_model_release("kern-27b-q3", "Qwen3.8-27B", &releases).is_none());
     }
 }

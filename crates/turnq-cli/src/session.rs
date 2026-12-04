@@ -244,7 +244,7 @@ impl Session {
         }
         ContextUsage {
             used,
-            limit: selection.profile.context_tokens() as usize,
+            limit: effective_selection_context_tokens(selection, selection.profile) as usize,
             is_estimate: true,
         }
     }
@@ -263,7 +263,7 @@ impl Session {
             .system_prompt
             .as_ref()
             .map(|text| json!({"role":"system","content":text}));
-        let available = history_budget(profile, &[], system.as_ref(), &[])?;
+        let available = history_budget(selection, profile, &[], system.as_ref(), &[])?;
         let before = compaction::history_cost(&self.history);
         let minimum = compaction::summary_overhead() + 16;
         if before <= minimum {
@@ -437,8 +437,10 @@ impl Session {
                 .values()
                 .map(|tool| context_cost(&tool.definition))
                 .sum();
+            let effective_ctx = effective_selection_context_tokens(selection, profile);
+            let max_out = profile.max_output_tokens().min(effective_ctx / 2).max(1);
             if input_cost.saturating_add(tools_cost)
-                <= (profile.context_tokens() - profile.max_output_tokens()) as usize
+                <= effective_ctx.saturating_sub(max_out) as usize
             {
                 system_prompt = Some(augmented);
                 if !profile.tools {
@@ -487,7 +489,8 @@ impl Session {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
             }
-            let budget = history_budget(profile, &current, system.as_ref(), &definitions)?;
+            let budget =
+                history_budget(selection, profile, &current, system.as_ref(), &definitions)?;
             let history = compacted_history.as_deref().unwrap_or(&self.history);
             if compaction::history_cost(history) > budget {
                 // Signed provider continuation must see the same history on every tool step.
@@ -735,13 +738,34 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
     Ok(())
 }
 
+fn effective_selection_context_tokens(selection: &Selection<'_>, profile: &Profile) -> u32 {
+    match &selection.backend {
+        Backend::Llama {
+            model_file,
+            context_tokens,
+            ..
+        } => {
+            let model_bytes = model_file.metadata().ok().map(|m| m.len());
+            provider::daemon::effective_context_tokens(
+                *context_tokens,
+                provider::daemon::host_ram_bytes(),
+                model_bytes,
+            )
+        }
+        _ => profile.context_tokens(),
+    }
+}
+
 fn history_budget(
+    selection: &Selection<'_>,
     profile: &Profile,
     current: &[Value],
     system: Option<&Value>,
     definitions: &[Value],
 ) -> Result<usize, Failure> {
-    let budget = (profile.context_tokens() - profile.max_output_tokens()) as usize;
+    let effective_ctx = effective_selection_context_tokens(selection, profile);
+    let max_out = profile.max_output_tokens().min(effective_ctx / 2).max(1);
+    let budget = effective_ctx.saturating_sub(max_out) as usize;
     let required = current
         .iter()
         .chain(system)

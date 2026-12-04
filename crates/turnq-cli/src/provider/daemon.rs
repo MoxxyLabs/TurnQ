@@ -135,23 +135,36 @@ fn parse_linux_meminfo_bytes(raw: &str) -> Option<u64> {
     None
 }
 
+/// Whether this host should automatically prefer the compact ~13.1 GB `Q3_K_M`
+/// base quant (proven parity 54/135 vs BF16 53/135) over 16.7 GB `Q4_K_M`.
+/// On 24-32 GB Apple Silicon Macs (wired GPU limit ~16-21.3 GB), Q3 leaves
+/// ~4.6 GB of Metal headroom for 32K KV cache + LoRA + DFlash 2 with zero swap.
+pub(crate) fn prefers_compact_q3_for_ram(ram_bytes: Option<u64>) -> bool {
+    if std::env::var("TURNQ_PREFER_Q4").ok().as_deref() == Some("1") {
+        return false;
+    }
+    if std::env::var("TURNQ_PREFER_Q3").ok().as_deref() == Some("1") {
+        return true;
+    }
+    ram_bytes.is_some_and(|ram| (ram / GIB) <= 34)
+}
+
+pub(crate) fn prefers_compact_q3() -> bool {
+    prefers_compact_q3_for_ram(host_ram_bytes())
+}
+
 /// Safe default context size based on physical host RAM and GGUF weight size.
 /// Avoids macOS unified-memory wired GPU limit thrashing on 24-36 GB laptops.
 pub(crate) fn recommended_context_tokens_for_ram(
     ram_bytes: Option<u64>,
-    model_size_bytes: Option<u64>,
+    _model_size_bytes: Option<u64>,
 ) -> u32 {
     let Some(ram) = ram_bytes else {
         return 32_768;
     };
     let ram_gb = ram / GIB;
-    let large_weights = model_size_bytes.is_some_and(|sz| sz >= 14 * GIB);
     if ram_gb <= 26 {
-        if large_weights {
-            16_384
-        } else {
-            32_768
-        }
+        16_384
     } else if ram_gb <= 40 {
         32_768
     } else {
@@ -165,8 +178,9 @@ pub(crate) fn recommended_context_tokens(model_size_bytes: Option<u64>) -> u32 {
 
 /// Whether the host has enough unified RAM headroom to run the ~1.1 GB DFlash 2
 /// speculative drafter alongside the base GGUF model without causing swap.
-/// - >= 27 GB RAM (32 GB+ Macs): always fits cleanly alongside 27B Q4 or Q3.
-/// - 20..=26 GB RAM (24 GB Macs): fits cleanly alongside Q3/14B (< 14.5 GiB).
+/// - >= 35 GB RAM (36-64+ GB Macs): always fits cleanly alongside 27B Q4 or Q3.
+/// - 27..=34 GB RAM (32 GB Macs, e.g. M1 Max 32 GB): fits cleanly alongside Q3 (< 14.5 GiB).
+/// - <= 26 GB RAM (24 GB Macs): off by default to stay well below Metal wired limit.
 /// - Override with `TURNQ_FORCE_DFLASH=1` or disable with `TURNQ_NO_DFLASH=1`.
 pub(crate) fn should_use_dflash_for_ram(
     ram_bytes: Option<u64>,
@@ -182,10 +196,10 @@ pub(crate) fn should_use_dflash_for_ram(
         return true;
     };
     let ram_gb = ram / GIB;
-    if ram_gb >= 27 {
+    if ram_gb >= 35 {
         return true;
     }
-    if ram_gb >= 20 {
+    if ram_gb >= 27 {
         return model_size_bytes.is_none_or(|sz| sz < 14 * GIB + (GIB / 2));
     }
     false
@@ -631,8 +645,13 @@ pub fn render_status(st: &DaemonStatus) -> String {
         out.push_str("Local Engine Daemon: stopped\n");
     }
     if let Some(ram) = st.host_ram_gb {
+        let tier = if ram <= 34 {
+            "kern-27b-q3 (13.1 GB)"
+        } else {
+            "kern-27b Q4 (16.7 GB)"
+        };
         out.push_str(&format!(
-            "  host_ram:    {ram} GB (recommended ctx for 27B Q4: {})\n",
+            "  host_ram:    {ram} GB (recommended: {tier}, {} ctx)\n",
             st.recommended_context_tokens
         ));
     }
@@ -645,19 +664,24 @@ mod tests {
 
     #[test]
     fn selects_ram_safe_context_tiers() {
-        // 24 GB Mac + 16.56 GB Q4_K_M -> 16K so macOS never swaps
+        // Multi-quant auto-selection: <= 34 GB prefers compact Q3 (~13.1 GB), >= 35 GB prefers Q4 (~16.7 GB)
+        assert!(prefers_compact_q3_for_ram(Some(24 * GIB)));
+        assert!(prefers_compact_q3_for_ram(Some(32 * GIB)));
+        assert!(!prefers_compact_q3_for_ram(Some(36 * GIB)));
+        assert!(!prefers_compact_q3_for_ram(Some(64 * GIB)));
+
+        // 24 GB Mac -> 16K so macOS never crosses Metal wired GPU limit
         assert_eq!(
             recommended_context_tokens_for_ram(Some(24 * GIB), Some(17 * GIB)),
             16_384
         );
-        // 24 GB Mac + 13.15 GB UD-Q3_K_XL -> 32K fits comfortably
         assert_eq!(
             recommended_context_tokens_for_ram(Some(24 * GIB), Some(13 * GIB)),
-            32_768
+            16_384
         );
-        // 32-36 GB Mac -> 32K
+        // 32-36 GB Mac -> 32K (with auto-compaction well below 21.3 GB Metal ceiling)
         assert_eq!(
-            recommended_context_tokens_for_ram(Some(32 * GIB), Some(17 * GIB)),
+            recommended_context_tokens_for_ram(Some(32 * GIB), Some(13 * GIB)),
             32_768
         );
         assert_eq!(
@@ -676,9 +700,14 @@ mod tests {
         // Unknown RAM -> safe 32K fallback
         assert_eq!(recommended_context_tokens_for_ram(None, None), 32_768);
 
-        // DFlash 2 RAM gating: 32GB+ always enabled, 24GB only with Q3/14B (<14.5 GiB)
-        assert!(should_use_dflash_for_ram(Some(32 * GIB), Some(17 * GIB)));
-        assert!(should_use_dflash_for_ram(Some(24 * GIB), Some(13 * GIB)));
+        // DFlash 2 RAM gating:
+        // - >= 35 GB (36-64+ GB Macs): always enabled
+        // - 27..=34 GB (32 GB M1 Max): enabled with Q3 (< 14.5 GiB), disabled with Q4
+        // - <= 26 GB (16-24 GB Macs): off by default
+        assert!(should_use_dflash_for_ram(Some(36 * GIB), Some(17 * GIB)));
+        assert!(should_use_dflash_for_ram(Some(32 * GIB), Some(13 * GIB)));
+        assert!(!should_use_dflash_for_ram(Some(32 * GIB), Some(17 * GIB)));
+        assert!(!should_use_dflash_for_ram(Some(24 * GIB), Some(13 * GIB)));
         assert!(!should_use_dflash_for_ram(Some(24 * GIB), Some(17 * GIB)));
         assert!(!should_use_dflash_for_ram(Some(16 * GIB), Some(9 * GIB)));
     }

@@ -960,6 +960,13 @@ fn build_llama_args(
         OsString::from("--offline"),
         OsString::from("--no-webui"),
     ];
+    if !has_flag(&options.extra_args, "--n-gpu-layers")
+        && !has_flag(&options.extra_args, "-ngl")
+        && !has_flag(&options.extra_args, "--gpu-layers")
+    {
+        args.push(OsString::from("--n-gpu-layers"));
+        args.push(OsString::from("99"));
+    }
     if !has_flag(&options.extra_args, "--warmup") && !has_flag(&options.extra_args, "--no-warmup") {
         args.push(OsString::from("--no-warmup"));
     }
@@ -1698,6 +1705,7 @@ mod tests {
         .collect();
         assert!(!args.iter().any(|arg| arg == "--no-cache-prompt"));
         assert!(args.iter().any(|arg| arg == "--no-warmup"));
+        assert!(args.windows(2).any(|w| w == ["--n-gpu-layers", "99"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
