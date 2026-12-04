@@ -13,11 +13,11 @@ use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
+use toml_edit::{value, Array, ArrayOfTables, Item, Table};
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -87,9 +87,9 @@ pub fn render_catalog() -> String {
 TurnQ KERN / VELM Local Model Catalog (Private MoxxyLabs Registry)
 
 Models (authenticated via `turnq login`, downloaded from private R2):
-  kern@27B             Flagship 27B coding model (16.7 GB Q4_K_M · 128K ctx · 32 GB+ RAM)
-                       Quants: --quant Q4_K_M (default), Q3_K_M (13.0 GB), Q6_K (22.1 GB)
-  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 64K ctx · 16-24 GB RAM)
+  kern@27B             Flagship 27B coding model (auto-picks Q3_K_M on <=34 GB, Q4_K_M on 36 GB+)
+                       Quants: --quant Q3_K_M (13.1 GB · 64K on 32 GB), Q4_K_M (16.7 GB · 64K on 36 GB+), Q6_K (22.1 GB)
+  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 16-32K native ctx · 16-24 GB RAM)
                        Quants: --quant Q4_K_M (default), Q6_K (11.5 GB)
 
 VELM LoRA Modules (<1 ms hot-swap):
@@ -104,8 +104,7 @@ Examples:
   turnq login
   turnq install kern@27B
   turnq install kern@27B:nextjs16
-  turnq pull mod-nextjs16-27b
-  turnq install kern@27B --from-file ./KERN-27B-Q4_K_M.gguf
+  turnq install kern@27B --from-file ./KERN-27B-Q3_K_M.gguf
 "
     .to_owned()
 }
@@ -165,9 +164,9 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             };
             let quant = normalize_quant(quant_override.or(inferred).unwrap_or("Q4_K_M"))?;
             let (filename, ram_note) = match quant.as_str() {
-                "Q4_K_M" => ("KERN-27B-Q4_K_M.gguf", "16.7 GB weights · ~22 GB RAM at 128K"),
-                "Q3_K_M" => ("KERN-27B-Q3_K_M.gguf", "13.0 GB weights · ~18 GB RAM at 128K"),
-                "Q6_K" => ("KERN-27B-Q6_K.gguf", "22.1 GB weights · 36 GB+ RAM at 128K"),
+                "Q4_K_M" => ("KERN-27B-Q4_K_M.gguf", "16.7 GB weights · ~20 GB RAM at 64K"),
+                "Q3_K_M" => ("KERN-27B-Q3_K_M.gguf", "13.1 GB weights · ~15.8 GB RAM at 64K"),
+                "Q6_K" => ("KERN-27B-Q6_K.gguf", "22.1 GB weights · 48 GB+ RAM at 64K"),
                 _ => {
                     return Err(format!(
                         "Unsupported quant {quant:?} for kern@27B. Choose Q4_K_M, Q3_K_M, or Q6_K."
@@ -194,7 +193,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 repo: "MoxxyLabsAI/KERN-27B-GGUF".into(),
                 filename: filename.into(),
                 registry_slugs,
-                context_tokens: 131_072,
+                context_tokens: 65_536,
                 max_output_tokens: 8_192,
                 ram_note: ram_note.into(),
             })
@@ -225,7 +224,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                     "kern-14b-compact".into(),
                     "kern-14b".into(),
                 ],
-                context_tokens: 65_536,
+                context_tokens: 32_768,
                 max_output_tokens: 4_096,
                 ram_note: ram_note.into(),
             })
@@ -362,31 +361,6 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
     Config::load(Some(options.config_path.clone()))
         .map_err(|e| format!("Installed artifact but configuration validation failed: {e}"))?;
 
-    // Auto-enable Apache-2.0 DFlash 2 speculative decoding on kern-27b when RAM allows.
-    if !cfg!(test) && !result.is_adapter && result.model_or_adapter == "kern-27b" {
-        let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
-        if crate::provider::daemon::should_use_dflash(model_bytes) {
-            match enable_dflash2_on_profile(
-                &options.config_path,
-                &result.profile_name,
-                options.dir.as_deref(),
-                cancel,
-            ) {
-                Ok(df) => {
-                    eprintln!(
-                        "Enabled DFlash 2 speculative decoding on '{}' (~2x faster local decode, {}).",
-                        df.profile, df.draft_path
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Note: skipped optional DFlash 2 accelerator ({err}). Using ngram-simple fallback."
-                    );
-                }
-            }
-        }
-    }
-
     Ok(result)
 }
 
@@ -400,16 +374,14 @@ pub fn is_engine_on_path(engine: &str) -> bool {
     };
     env::split_paths(&path_var).any(|dir| {
         let candidate = dir.join(engine);
-        if candidate.is_file() {
-            return true;
-        }
         #[cfg(windows)]
         {
-            if dir.join(format!("{engine}.exe")).is_file() {
-                return true;
-            }
+            candidate.is_file() || dir.join(format!("{engine}.exe")).is_file()
         }
-        false
+        #[cfg(not(windows))]
+        {
+            candidate.is_file()
+        }
     })
 }
 
@@ -422,7 +394,7 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             repo: String::new(),
             filename: filename.to_owned(),
             registry_slugs: Vec::new(),
-            context_tokens: 65_536,
+            context_tokens: 32_768,
             max_output_tokens: 4_096,
             ram_note: "KERN-14B Compact".into(),
         }
@@ -433,7 +405,7 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             repo: String::new(),
             filename: filename.to_owned(),
             registry_slugs: Vec::new(),
-            context_tokens: 131_072,
+            context_tokens: 65_536,
             max_output_tokens: 8_192,
             ram_note: "KERN-27B Flagship".into(),
         }
@@ -547,34 +519,6 @@ pub fn register_pulled_result(
             .map_err(|e| format!("Auto-configured profile failed validation: {e}"))?;
     }
 
-    // 3. Auto-enable Apache-2.0 DFlash 2 speculative decoding for kern-27b on hosts with RAM headroom.
-    if !cfg!(test) {
-        if let (Some(prof), Some(base)) = (configured_profile.as_deref(), base_target) {
-            if prof == "kern-27b" {
-                let model_bytes = Path::new(&base.artifact_path)
-                    .metadata()
-                    .ok()
-                    .map(|m| m.len());
-                if crate::provider::daemon::should_use_dflash(model_bytes) {
-                    let cancel = AtomicBool::new(false);
-                    match enable_dflash2_on_profile(config_path, prof, None, &cancel) {
-                        Ok(res) => {
-                            eprintln!(
-                                "Enabled DFlash 2 speculative decoding on '{}' (~2x faster local decode, {}).",
-                                res.profile, res.draft_path
-                            );
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "Note: skipped optional DFlash 2 accelerator ({err}). Using ngram-simple fallback."
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     Ok(configured_profile)
 }
 
@@ -648,45 +592,34 @@ fn attach_dflash2_in_config(
     draft_path: &Path,
     sha256: &str,
 ) -> Result<DFlashEnableResult, String> {
-    let raw = fs::read_to_string(config_path).map_err(|e| {
-        format!(
-            "Cannot read configuration {}: {e}. Run `turnq pull` or `turnq setup` first.",
-            config_path.display()
-        )
-    })?;
-    let mut doc: DocumentMut = raw
-        .parse()
-        .map_err(|e| format!("Existing config.toml is invalid TOML: {e}."))?;
-    let profiles = doc
-        .get_mut("profiles")
-        .and_then(Item::as_table_mut)
-        .ok_or("No [profiles] table found in config.toml.")?;
-    let prof_tbl = profiles
-        .get_mut(profile_name)
-        .and_then(Item::as_table_mut)
-        .ok_or_else(|| format!("Profile {profile_name:?} not found in config.toml."))?;
-    if prof_tbl.get("provider").and_then(Item::as_str) != Some("llama.cpp") {
+    if !config_path.is_file() {
         return Err(format!(
-            "Profile {profile_name:?} is not a managed llama.cpp profile."
+            "Cannot read configuration {}. Run `turnq pull` or `turnq setup` first.",
+            config_path.display()
         ));
     }
-
     let draft_str = draft_path.to_string_lossy().into_owned();
-    prof_tbl["spec_type"] = value("draft-dflash");
-    prof_tbl["spec_draft_model"] = value(draft_str.clone());
-    prof_tbl["spec_draft_sha256"] = value(sha256.to_owned());
-    prof_tbl["spec_draft_n_max"] = value(7_i64);
-
-    let tmp_path = config_path.with_extension("toml.tmp");
-    fs::write(&tmp_path, doc.to_string().as_bytes())
-        .map_err(|e| format!("Cannot write temporary config {}: {e}.", tmp_path.display()))?;
-    fs::rename(&tmp_path, config_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Cannot save config {}: {e}.", config_path.display())
-    })?;
-
-    Config::load(Some(config_path.to_path_buf()))
-        .map_err(|e| format!("Updated DFlash 2 profile failed validation: {e}"))?;
+    crate::config_store::update(config_path, Some(profile_name), |doc| {
+        let profiles = doc
+            .get_mut("profiles")
+            .and_then(Item::as_table_mut)
+            .ok_or("No [profiles] table found in config.toml.")?;
+        let prof_tbl = profiles
+            .get_mut(profile_name)
+            .and_then(Item::as_table_mut)
+            .ok_or_else(|| format!("Profile {profile_name:?} not found in config.toml."))?;
+        if prof_tbl.get("provider").and_then(Item::as_str) != Some("llama.cpp") {
+            return Err(format!(
+                "Profile {profile_name:?} is not a managed llama.cpp profile."
+            ));
+        }
+        prof_tbl["spec_type"] = value("draft-dflash");
+        prof_tbl["spec_draft_model"] = value(draft_str.clone());
+        prof_tbl["spec_draft_sha256"] = value(sha256.to_owned());
+        prof_tbl["spec_draft_n_max"] = value(7_i64);
+        Ok(())
+    })
+    .map_err(|e| format!("Updated DFlash 2 profile failed validation: {e}"))?;
 
     Ok(DFlashEnableResult {
         profile: profile_name.to_owned(),
@@ -764,7 +697,7 @@ fn pull_from_moxxy_registry(
     Ok((PathBuf::from(pulled.artifact_path), pulled.sha256))
 }
 
-fn default_models_dir() -> Result<PathBuf, String> {
+pub(crate) fn default_models_dir() -> Result<PathBuf, String> {
     if cfg!(windows) {
         env::var_os("LOCALAPPDATA")
             .or_else(|| env::var_os("APPDATA"))
@@ -807,7 +740,7 @@ fn verify_gguf_and_hash(path: &Path, cancel: &AtomicBool) -> Result<String, Stri
         }
         hasher.update(&buf[..n]);
     }
-    let sha = format!("{:x}", hasher.finalize());
+    let sha = crate::hex::encode(&hasher.finalize());
     crate::provider::record_verified_artifact(path, &sha);
     Ok(sha)
 }
@@ -928,7 +861,7 @@ fn download_hf_gguf(
         }
         file.flush()
             .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::hex::encode(&hasher.finalize()))
     });
 
     match download_result {
@@ -954,230 +887,210 @@ fn register_in_config(
     engine: &str,
     set_default: bool,
 ) -> Result<InstallResult, String> {
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Cannot create config directory {}: {e}.", parent.display()))?;
-    }
-    let existing = match fs::read_to_string(config_path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(format!(
-                "Cannot read configuration {}: {err}.",
-                config_path.display()
-            ));
-        }
-    };
-    let mut doc: DocumentMut = match existing.as_deref() {
-        Some(text) => text
-            .parse()
-            .map_err(|e| format!("Existing config.toml is invalid TOML: {e}."))?,
-        None => "schema = 1\n".parse().expect("valid schema header"),
-    };
-    if doc.get("schema").and_then(Item::as_integer) != Some(1) {
-        doc["schema"] = value(1);
-    }
-
     let artifact_str = artifact_path.to_string_lossy().into_owned();
-    let result = match resolved {
-        ResolvedSpec::Model {
-            id,
-            profile_name,
-            context_tokens,
-            max_output_tokens,
-            ..
-        } => {
-            let profile_key = profile_override.unwrap_or(profile_name.as_str()).to_owned();
-            if set_default || doc.get("default_profile").is_none() {
-                doc["default_profile"] = value(profile_key.clone());
-            }
-
-            let models = ensure_table(&mut doc, "models");
-            let mut model_tbl = Table::new();
-            model_tbl["file"] = value(artifact_str.clone());
-            model_tbl["sha256"] = value(sha256.to_owned());
-            models.insert(id, Item::Table(model_tbl));
-
-            // Keep previously installed VELM LoRA adapters compatible when the user
-            // switches between approved quants (e.g. Q4_K_M <-> Q3_K_M) of the same base model.
-            if let Some(adapters_tbl) = doc.get_mut("adapters").and_then(Item::as_table_mut) {
-                for (_, item) in adapters_tbl.iter_mut() {
-                    if let Some(adapter_tbl) = item.as_table_mut() {
-                        if adapter_tbl.get("base").and_then(Item::as_str) == Some(id.as_str()) {
-                            adapter_tbl["base_sha256"] = value(sha256.to_owned());
-                        }
-                    }
-                }
-            }
-
-            let profiles = ensure_table(&mut doc, "profiles");
-            let existing_adapters = profiles
-                .get(&profile_key)
-                .and_then(Item::as_table_like)
-                .and_then(|t| t.get("adapters"))
-                .cloned();
-            let existing_routing = profiles
-                .get(&profile_key)
-                .and_then(Item::as_table_like)
-                .and_then(|t| t.get("lora_routing"))
-                .cloned();
-
-            let safe_ctx = if cfg!(test) {
-                *context_tokens
-            } else {
-                let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
-                crate::provider::recommended_context_tokens(model_bytes).min(*context_tokens)
-            };
-            let mut prof = Table::new();
-            prof["provider"] = value("llama.cpp");
-            prof["engine"] = value(engine.to_owned());
-            prof["model"] = value(id.clone());
-            prof["context_tokens"] = value(safe_ctx as i64);
-            prof["max_output_tokens"] = value(*max_output_tokens as i64);
-            prof["tools"] = value(true);
-            prof["coding_tools"] = value(true);
-            prof["max_tool_output_bytes"] = value(16_384_i64);
-            prof["max_steps"] = value(40_i64);
-            prof["cache_prompt"] = value(true);
-            prof["kv_cache_type"] = value("q8_0");
-            prof["reasoning"] = value("off");
-            prof["spec_type"] = value("ngram-simple");
-            prof["spec_draft_n_max"] = value(16_i64);
-            if let Some(adapters) = existing_adapters {
-                prof.insert("adapters", adapters);
-            }
-            if let Some(routing) = existing_routing {
-                prof.insert("lora_routing", routing);
-            }
-            profiles.insert(&profile_key, Item::Table(prof));
-
-            InstallResult {
-                profile_name: profile_key,
-                model_or_adapter: id.clone(),
-                artifact_path: artifact_path.to_path_buf(),
-                sha256: sha256.to_owned(),
-                config_path: config_path.to_path_buf(),
-                is_adapter: false,
-            }
+    let validate_profile = match resolved {
+        ResolvedSpec::Model { profile_name, .. } => {
+            profile_override.unwrap_or(profile_name.as_str()).to_owned()
         }
-        ResolvedSpec::Adapter {
-            alias,
-            base_model,
-            base_profile,
-            workspace_files,
-            ..
-        } => {
-            let profile_key = profile_override.unwrap_or(base_profile.as_str()).to_owned();
-            let has_base = doc
-                .get("models")
-                .and_then(Item::as_table_like)
-                .is_some_and(|m| m.contains_key(base_model));
-            if !has_base {
-                return Err(format!(
-                    "Base model {base_model:?} is not installed yet. Install it first (e.g. `turnq install kern@27B`)."
-                ));
-            }
-            let base_sha = doc
-                .get("models")
-                .and_then(Item::as_table_like)
-                .and_then(|m| m.get(base_model))
-                .and_then(Item::as_table_like)
-                .and_then(|m| m.get("sha256"))
-                .and_then(Item::as_str)
-                .map(str::to_owned);
-
-            let adapters = ensure_table(&mut doc, "adapters");
-            let mut adapter_tbl = Table::new();
-            adapter_tbl["file"] = value(artifact_str.clone());
-            adapter_tbl["base"] = value(base_model.clone());
-            adapter_tbl["sha256"] = value(sha256.to_owned());
-            if let Some(bsha) = base_sha {
-                adapter_tbl["base_sha256"] = value(bsha);
-            }
-            adapters.insert(alias, Item::Table(adapter_tbl));
-
-            let profiles = ensure_table(&mut doc, "profiles");
-            let Some(profile_item) = profiles.get_mut(&profile_key) else {
-                return Err(format!(
-                    "Profile {profile_key:?} does not exist yet. Install its base model first."
-                ));
-            };
-            let prof_tbl = profile_item
-                .as_table_mut()
-                .ok_or_else(|| format!("Profile {profile_key:?} is not a TOML table."))?;
-
-            let mut list = prof_tbl
-                .get("adapters")
-                .and_then(Item::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if !list.iter().any(|v| v.as_str() == Some(alias.as_str())) {
-                list.push(alias.as_str());
-            }
-            prof_tbl["adapters"] = value(list);
-
-            if !workspace_files.is_empty() {
-                if !prof_tbl.contains_key("lora_routing") {
-                    let mut routing = Table::new();
-                    routing["default"] = value("off");
-                    routing["model_select"] = value(true);
-                    prof_tbl.insert("lora_routing", Item::Table(routing));
-                }
-                if let Some(routing_tbl) = prof_tbl
-                    .get_mut("lora_routing")
-                    .and_then(Item::as_table_mut)
-                {
-                    let rules = routing_tbl
-                        .entry("rules")
-                        .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
-                    if let Some(aot) = rules.as_array_of_tables_mut() {
-                        let already = aot.iter().any(|t| {
-                            t.get("adapter").and_then(Item::as_str) == Some(alias.as_str())
-                        });
-                        if !already {
-                            let mut rule = Table::new();
-                            let mut files_arr = Array::new();
-                            for pat in workspace_files {
-                                files_arr.push(pat.as_str());
-                            }
-                            rule["files"] = value(files_arr);
-                            rule["adapter"] = value(alias.as_str());
-                            rule["scale"] = value(1.0);
-                            aot.push(rule);
-                        }
-                    }
-                }
-            }
-
-            InstallResult {
-                profile_name: profile_key,
-                model_or_adapter: alias.clone(),
-                artifact_path: artifact_path.to_path_buf(),
-                sha256: sha256.to_owned(),
-                config_path: config_path.to_path_buf(),
-                is_adapter: true,
-            }
+        ResolvedSpec::Adapter { base_profile, .. } => {
+            profile_override.unwrap_or(base_profile.as_str()).to_owned()
         }
     };
+    let (result, _) = crate::config_store::update(config_path, Some(&validate_profile), |doc| {
+        let result = match resolved {
+            ResolvedSpec::Model {
+                id,
+                profile_name,
+                context_tokens,
+                max_output_tokens,
+                ..
+            } => {
+                let profile_key = profile_override.unwrap_or(profile_name.as_str()).to_owned();
+                if set_default || doc.get("default_profile").is_none() {
+                    doc["default_profile"] = value(profile_key.clone());
+                }
 
-    let tmp_path = config_path.with_extension("toml.tmp");
-    fs::write(&tmp_path, doc.to_string().as_bytes())
-        .map_err(|e| format!("Cannot write temporary config {}: {e}.", tmp_path.display()))?;
-    fs::rename(&tmp_path, config_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Cannot save config {}: {e}.", config_path.display())
+                let models = crate::config_store::ensure_table(doc, "models");
+                let mut model_tbl = Table::new();
+                model_tbl["file"] = value(artifact_str.clone());
+                model_tbl["sha256"] = value(sha256.to_owned());
+                models.insert(id, Item::Table(model_tbl));
+
+                // Keep previously installed VELM LoRA adapters compatible when the user
+                // switches between approved quants (e.g. Q4_K_M <-> Q3_K_M) of the same base model.
+                if let Some(adapters_tbl) = doc.get_mut("adapters").and_then(Item::as_table_mut) {
+                    for (_, item) in adapters_tbl.iter_mut() {
+                        if let Some(adapter_tbl) = item.as_table_mut() {
+                            if adapter_tbl.get("base").and_then(Item::as_str) == Some(id.as_str()) {
+                                adapter_tbl["base_sha256"] = value(sha256.to_owned());
+                            }
+                        }
+                    }
+                }
+
+                let profiles = crate::config_store::ensure_table(doc, "profiles");
+                let existing_adapters = profiles
+                    .get(&profile_key)
+                    .and_then(Item::as_table_like)
+                    .and_then(|t| t.get("adapters"))
+                    .cloned();
+                let existing_routing = profiles
+                    .get(&profile_key)
+                    .and_then(Item::as_table_like)
+                    .and_then(|t| t.get("lora_routing"))
+                    .cloned();
+
+                let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
+                let family = crate::hardware::ModelFamily::from_hint(id, model_bytes);
+                let safe_ctx = if cfg!(test) {
+                    (*context_tokens).min(family.native_max_context())
+                } else {
+                    crate::hardware::recommended_context_tokens(
+                        crate::provider::daemon::host_ram_bytes(),
+                        model_bytes,
+                        family,
+                    )
+                    .min(*context_tokens)
+                };
+                let (default_spec, default_n_max) =
+                    crate::hardware::default_spec_for_artifact(artifact_path);
+                let mut prof = Table::new();
+                prof["provider"] = value("llama.cpp");
+                prof["engine"] = value(engine.to_owned());
+                prof["model"] = value(id.clone());
+                prof["context_tokens"] = value(safe_ctx as i64);
+                prof["max_output_tokens"] = value(*max_output_tokens as i64);
+                prof["tools"] = value(true);
+                prof["coding_tools"] = value(true);
+                prof["max_tool_output_bytes"] = value(16_384_i64);
+                prof["max_steps"] = value(40_i64);
+                prof["cache_prompt"] = value(true);
+                prof["kv_cache_type"] = value("q8_0");
+                prof["reasoning"] = value("off");
+                prof["spec_type"] = value(default_spec);
+                if let Some(n_max) = default_n_max {
+                    prof["spec_draft_n_max"] = value(n_max as i64);
+                }
+                if let Some(adapters) = existing_adapters {
+                    prof.insert("adapters", adapters);
+                }
+                if let Some(routing) = existing_routing {
+                    prof.insert("lora_routing", routing);
+                }
+                profiles.insert(&profile_key, Item::Table(prof));
+
+                InstallResult {
+                    profile_name: profile_key,
+                    model_or_adapter: id.clone(),
+                    artifact_path: artifact_path.to_path_buf(),
+                    sha256: sha256.to_owned(),
+                    config_path: config_path.to_path_buf(),
+                    is_adapter: false,
+                }
+            }
+            ResolvedSpec::Adapter {
+                alias,
+                base_model,
+                base_profile,
+                workspace_files,
+                ..
+            } => {
+                let profile_key = profile_override.unwrap_or(base_profile.as_str()).to_owned();
+                let has_base = doc
+                    .get("models")
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|m| m.contains_key(base_model));
+                if !has_base {
+                    return Err(format!(
+                        "Base model {base_model:?} is not installed yet. Install it first (e.g. `turnq install kern@27B`)."
+                    ));
+                }
+                let base_sha = doc
+                    .get("models")
+                    .and_then(Item::as_table_like)
+                    .and_then(|m| m.get(base_model))
+                    .and_then(Item::as_table_like)
+                    .and_then(|m| m.get("sha256"))
+                    .and_then(Item::as_str)
+                    .map(str::to_owned);
+
+                let adapters = crate::config_store::ensure_table(doc, "adapters");
+                let mut adapter_tbl = Table::new();
+                adapter_tbl["file"] = value(artifact_str.clone());
+                adapter_tbl["base"] = value(base_model.clone());
+                adapter_tbl["sha256"] = value(sha256.to_owned());
+                if let Some(bsha) = base_sha {
+                    adapter_tbl["base_sha256"] = value(bsha);
+                }
+                adapters.insert(alias, Item::Table(adapter_tbl));
+
+                let profiles = crate::config_store::ensure_table(doc, "profiles");
+                let Some(profile_item) = profiles.get_mut(&profile_key) else {
+                    return Err(format!(
+                        "Profile {profile_key:?} does not exist yet. Install its base model first."
+                    ));
+                };
+                let prof_tbl = profile_item
+                    .as_table_mut()
+                    .ok_or_else(|| format!("Profile {profile_key:?} is not a TOML table."))?;
+
+                let mut list = prof_tbl
+                    .get("adapters")
+                    .and_then(Item::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !list.iter().any(|v| v.as_str() == Some(alias.as_str())) {
+                    list.push(alias.as_str());
+                }
+                prof_tbl["adapters"] = value(list);
+
+                if !workspace_files.is_empty() {
+                    if !prof_tbl.contains_key("lora_routing") {
+                        let mut routing = Table::new();
+                        routing["default"] = value("off");
+                        routing["model_select"] = value(true);
+                        prof_tbl.insert("lora_routing", Item::Table(routing));
+                    }
+                    if let Some(routing_tbl) = prof_tbl
+                        .get_mut("lora_routing")
+                        .and_then(Item::as_table_mut)
+                    {
+                        let rules = routing_tbl
+                            .entry("rules")
+                            .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
+                        if let Some(aot) = rules.as_array_of_tables_mut() {
+                            let already = aot.iter().any(|t| {
+                                t.get("adapter").and_then(Item::as_str) == Some(alias.as_str())
+                            });
+                            if !already {
+                                let mut rule = Table::new();
+                                let mut files_arr = Array::new();
+                                for pat in workspace_files {
+                                    files_arr.push(pat.as_str());
+                                }
+                                rule["files"] = value(files_arr);
+                                rule["adapter"] = value(alias.as_str());
+                                rule["scale"] = value(1.0);
+                                aot.push(rule);
+                            }
+                        }
+                    }
+                }
+
+                InstallResult {
+                    profile_name: profile_key,
+                    model_or_adapter: alias.clone(),
+                    artifact_path: artifact_path.to_path_buf(),
+                    sha256: sha256.to_owned(),
+                    config_path: config_path.to_path_buf(),
+                    is_adapter: true,
+                }
+            }
+        };
+        Ok(result)
     })?;
 
     Ok(result)
-}
-
-fn ensure_table<'a>(doc: &'a mut DocumentMut, key: &str) -> &'a mut Table {
-    if !doc.contains_key(key) || !doc[key].is_table() {
-        let mut t = Table::new();
-        t.set_implicit(true);
-        doc[key] = Item::Table(t);
-    }
-    doc[key].as_table_mut().expect("inserted table")
 }
 
 #[cfg(test)]
@@ -1196,7 +1109,7 @@ mod tests {
             } => {
                 assert_eq!(id, "kern-27b");
                 assert_eq!(filename, "KERN-27B-Q4_K_M.gguf");
-                assert_eq!(context_tokens, 131_072);
+                assert_eq!(context_tokens, 65_536);
             }
             _ => panic!("expected model"),
         }

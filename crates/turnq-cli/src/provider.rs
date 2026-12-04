@@ -12,16 +12,11 @@ use serde_json::{json, Value};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
-mod anthropic;
-mod cloud_cli;
 pub mod daemon;
 mod demo;
 mod diagnostics;
-mod external;
 mod managed;
-mod responses;
 mod sse;
-mod vision;
 
 #[cfg(test)]
 mod tests;
@@ -30,9 +25,10 @@ use managed::Managed;
 use sse::{CompletionStream, Sse};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// A local engine sends nothing while it evaluates a long prompt, which can take
+// minutes on a laptop. Ctrl+C and a dead engine both end the wait sooner.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
-pub(crate) const NATIVE_ASSISTANT: &str = "_turnq_native_assistant";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalAdapter {
@@ -46,7 +42,6 @@ pub struct LocalAdapter {
 pub struct LlamaOptions {
     pub cache_prompt: bool,
     pub kv_cache_type: Option<String>,
-    pub reasoning: Option<String>,
     pub spec_type: Option<String>,
     pub spec_draft_model: Option<PathBuf>,
     pub spec_draft_sha256: Option<String>,
@@ -59,7 +54,6 @@ impl Default for LlamaOptions {
         Self {
             cache_prompt: true,
             kv_cache_type: None,
-            reasoning: None,
             spec_type: None,
             spec_draft_model: None,
             spec_draft_sha256: None,
@@ -74,6 +68,7 @@ pub enum Backend {
     Demo,
     LocalEndpoint {
         base_url: String,
+        api_key_env: Option<String>,
     },
     Llama {
         engine: PathBuf,
@@ -83,33 +78,11 @@ pub enum Backend {
         adapters: Vec<LocalAdapter>,
         options: LlamaOptions,
     },
-    OpenAi {
-        base_url: String,
-        api_key_env: Option<String>,
-    },
-    OpenAiResponses {
-        base_url: String,
-        api_key_env: String,
-    },
-    Anthropic {
-        base_url: String,
-        api_key_env: String,
-    },
-    Plugin {
-        manifest: PathBuf,
-    },
-    CloudCli {
-        flavor: CloudFlavor,
-        executable: PathBuf,
-    },
 }
 
-pub use cloud_cli::CloudFlavor;
-pub(crate) use daemon::recommended_context_tokens;
 pub(crate) use managed::record_verified_artifact;
 
 pub struct Request<'a> {
-    pub turn_id: &'a str,
     pub messages: &'a [Value],
     pub tools: &'a [Value],
     pub adapter: Option<(&'a str, f64)>,
@@ -118,21 +91,51 @@ pub struct Request<'a> {
     pub seed: Option<u64>,
     pub include_usage: bool,
     pub include_reasoning: bool,
+    pub thinking: crate::config::Thinking,
+}
+
+/// What every turn of a conversation starts with, for the engine to read before
+/// the first message arrives.
+pub(crate) struct Opening {
+    pub messages: Vec<Value>,
+    pub tools: Vec<Value>,
+    pub adapter: Option<(String, f64)>,
+    pub thinking: crate::config::Thinking,
+}
+
+impl Opening {
+    fn request(&self) -> Request<'_> {
+        Request {
+            messages: &self.messages,
+            tools: &self.tools,
+            adapter: self
+                .adapter
+                .as_ref()
+                .map(|(alias, scale)| (alias.as_str(), *scale)),
+            // The engine reads the whole prompt before it writes a token.
+            max_tokens: Some(1),
+            temperature: None,
+            seed: None,
+            include_usage: false,
+            include_reasoning: false,
+            thinking: self.thinking,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Completion {
     pub tool_calls: Vec<Value>,
     pub usage: Option<Value>,
-    pub native_assistant: Option<Value>,
+    pub tokens_per_second: Option<f64>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamDelta<'a> {
     Text(&'a str),
-    ReasoningStarted,
     ReasoningDelta(&'a str),
-    ReasoningSummary(&'a str),
+    ToolCallProgress(&'a str),
 }
 
 #[derive(Debug)]
@@ -174,21 +177,33 @@ impl std::error::Error for Error {}
 pub struct Provider {
     direct: Connection,
     worker: Option<managed::Lease>,
+    warm_ups: Vec<WarmUp>,
+}
+
+/// A background start of an engine.
+struct WarmUp {
+    cancel: Arc<AtomicBool>,
+    stage: Arc<Mutex<Option<String>>>,
+    thread: std::thread::JoinHandle<()>,
+    // A resident engine is recorded and watched, so it may outlive TurnQ.
+    resident: bool,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        // The process ending cuts a warm-up thread off before it can stop the
+        // engine it started, and that engine would keep the model loaded.
+        self.warm_ups.retain(|warm_up| !warm_up.resident);
+        self.cancel_warm_ups();
+        for warm_up in self.warm_ups.drain(..) {
+            let _ = warm_up.thread.join();
+        }
+    }
 }
 
 impl Provider {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Retain the matching worker before a background job is handed to its thread.
-    /// The process and HTTP transport are still started lazily at the first request.
-    pub(crate) fn for_backend(backend: &Backend, model: &str) -> Self {
-        Self {
-            worker: matches!(backend, Backend::Llama { .. })
-                .then(|| managed::Lease::acquire(backend, model)),
-            ..Self::default()
-        }
     }
 
     pub fn is_ready(&mut self) -> bool {
@@ -197,15 +212,24 @@ impl Provider {
 
     pub fn stop(&mut self) {
         self.worker = None;
+        self.cancel_warm_ups();
+    }
+
+    fn cancel_warm_ups(&self) {
+        for warm_up in &self.warm_ups {
+            warm_up.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Start (or attach to) the managed local `llama-server` on a background
     /// thread so it warms up while the user reads the screen and types their
-    /// first prompt. Returns a shared status slot polled by the TUI header.
+    /// first prompt, then have it read `opening`. Returns a shared status slot
+    /// polled by the TUI header.
     pub(crate) fn prewarm_async(
         &mut self,
         backend: &Backend,
         model: &str,
+        opening: Option<Opening>,
     ) -> Option<Arc<Mutex<Option<String>>>> {
         if cfg!(test) || !matches!(backend, Backend::Llama { .. }) {
             return None;
@@ -225,27 +249,56 @@ impl Provider {
         let status_bg = Arc::clone(&status);
         let backend_owned = backend.clone();
         let model_owned = model.to_owned();
-        let _ = std::thread::Builder::new()
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
             .name("turnq-prewarm".into())
             .spawn(move || {
-                let cancel = AtomicBool::new(false);
-                if let Ok(mut conn) = lease.connection(&cancel) {
+                let cancel = &*cancel_bg;
+                if let Ok(mut conn) = lease.connection(cancel) {
                     let mut report = |stage: &str| {
                         if let Ok(mut guard) = status_bg.lock() {
                             *guard = Some(stage.to_owned());
                         }
                     };
-                    let _ = conn.ensure_managed_ready(
+                    let ready = conn.ensure_managed_ready(
                         &backend_owned,
                         &model_owned,
-                        &cancel,
+                        cancel,
                         &mut report,
                     );
+                    // A turn sent before this thread got the engine has read more
+                    // than the opening already.
+                    let unused = conn
+                        .managed
+                        .as_ref()
+                        .is_some_and(|engine| !engine.was_used());
+                    if let (Ok(()), true, Some(opening)) = (ready, unused, &opening) {
+                        report("Reading the system prompt");
+                        let _ = conn.generate(
+                            &backend_owned,
+                            &model_owned,
+                            opening.request(),
+                            cancel,
+                            None,
+                            |_| Ok(()),
+                        );
+                    }
                 }
                 if let Ok(mut guard) = status_bg.lock() {
                     *guard = None;
                 }
             });
+        if let (Ok(thread), Backend::Llama { engine, .. }) = (thread, backend) {
+            self.warm_ups
+                .retain(|warm_up| !warm_up.thread.is_finished());
+            self.warm_ups.push(WarmUp {
+                cancel,
+                stage: Arc::clone(&status),
+                thread,
+                resident: daemon::should_persist_engine(engine),
+            });
+        }
         Some(status)
     }
 
@@ -258,59 +311,13 @@ impl Provider {
         self.direct.validate_adapter(backend, alias)
     }
 
-    pub(crate) fn generate_in_profile(
-        &mut self,
-        current: &crate::session::Selection<'_>,
-        vault: Option<&crate::vault::Vault>,
-        request: Request<'_>,
-        cancel: &AtomicBool,
-        mut on_status: impl FnMut(&str),
-        mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
-    ) -> Result<Completion, Error> {
-        let Some(auth) = vault.and_then(|v| v.authorization(current)) else {
-            return self.generate_with_status(
-                &current.backend,
-                &current.profile.model,
-                request,
-                cancel,
-                Some(&mut on_status),
-                emit,
-            );
-        };
-        // The authorization is borrowed for this single request. Connection pools
-        // retain sockets, never a vault entry or an authorization header.
-        self.stop();
-        let mut guard = auth.response_guard();
-        let completion = self.direct.generate(
-            &current.backend,
-            &current.profile.model,
-            request,
-            cancel,
-            Some(&auth),
-            Some(&mut on_status),
-            |delta| guard.forward(delta, &mut emit),
-        );
-        guard.finish(completion, &mut emit)
-    }
-
-    pub fn generate(
+    pub(crate) fn generate_with_status(
         &mut self,
         backend: &Backend,
         model: &str,
         request: Request<'_>,
         cancel: &AtomicBool,
-        emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
-    ) -> Result<Completion, Error> {
-        self.generate_with_status(backend, model, request, cancel, None, emit)
-    }
-
-    fn generate_with_status(
-        &mut self,
-        backend: &Backend,
-        model: &str,
-        request: Request<'_>,
-        cancel: &AtomicBool,
-        on_status: Option<&mut dyn FnMut(&str)>,
+        mut on_status: Option<&mut dyn FnMut(&str)>,
         emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
@@ -318,7 +325,7 @@ impl Provider {
             self.stop();
             return self
                 .direct
-                .generate(backend, model, request, cancel, None, on_status, emit);
+                .generate(backend, model, request, cancel, on_status, emit);
         }
 
         if !self
@@ -328,11 +335,28 @@ impl Provider {
         {
             self.worker = Some(managed::Lease::acquire(backend, model));
         }
-        self.worker
-            .as_ref()
-            .expect("assigned managed lease")
-            .connection(cancel)?
-            .generate(backend, model, request, cancel, None, on_status, emit)
+        let worker = self.worker.as_ref().expect("assigned managed lease");
+        let mut shown = None;
+        let mut connection = loop {
+            check_cancel(cancel)?;
+            if let Some(connection) = worker.try_connection() {
+                break connection;
+            }
+            // A warm-up holds the engine. Its stage is this turn's status until
+            // it lets go.
+            let stage = self
+                .warm_ups
+                .last()
+                .and_then(|warm_up| warm_up.stage.lock().ok()?.clone());
+            if stage.is_some() && stage != shown {
+                if let (Some(report), Some(stage)) = (on_status.as_deref_mut(), &stage) {
+                    report(stage);
+                }
+                shown = stage;
+            }
+            std::thread::sleep(CANCEL_POLL);
+        };
+        connection.generate(backend, model, request, cancel, on_status, emit)
     }
 }
 
@@ -431,14 +455,12 @@ impl Connection {
         managed::validate_adapter(model_file, model_digest.as_deref(), adapter)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         backend: &Backend,
         model: &str,
         request: Request<'_>,
         cancel: &AtomicBool,
-        vault_auth: Option<&crate::vault::Authorization<'_>>,
         mut on_status: Option<&mut dyn FnMut(&str)>,
         mut emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
@@ -458,16 +480,6 @@ impl Connection {
                 ));
             }
         }
-        if let Backend::Plugin { manifest } = backend {
-            self.stop();
-            return external::generate(manifest, model, request, cancel, &mut |text: &str| {
-                emit(StreamDelta::Text(text))
-            });
-        }
-        if let Backend::CloudCli { flavor, executable } = backend {
-            self.stop();
-            return cloud_cli::generate(*flavor, executable, model, request, cancel, &mut emit);
-        }
         if matches!(backend, Backend::Demo) {
             self.stop();
             return demo::generate(request, cancel, &mut |text: &str| {
@@ -484,47 +496,16 @@ impl Connection {
             self.transport = Some(Transport::new()?);
         }
         let transport = self.transport.as_ref().expect("transport initialized");
-        let load_key = |name: &str| {
-            if vault_auth.is_some() {
-                Ok(None)
-            } else {
-                api_key_from_env(name).map(Some)
-            }
-        };
-        let (api, endpoint, key, scales) = match backend {
-            Backend::LocalEndpoint { base_url } => {
-                (HttpApi::Chat, Endpoint::new(base_url, true)?, None, None)
-            }
-            Backend::OpenAi {
+        let (endpoint, key, scales) = match backend {
+            Backend::LocalEndpoint {
                 base_url,
                 api_key_env,
             } => (
-                HttpApi::Chat,
-                Endpoint::new(base_url, false)?,
-                api_key_env.as_deref().map(load_key).transpose()?.flatten(),
+                Endpoint::new(base_url)?,
+                api_key_env.as_deref().map(api_key_from_env).transpose()?,
                 None,
             ),
-            Backend::OpenAiResponses {
-                base_url,
-                api_key_env,
-            } => (
-                HttpApi::Responses,
-                Endpoint::for_api(base_url, false, HttpApi::Responses)?,
-                load_key(api_key_env)?,
-                None,
-            ),
-            Backend::Anthropic {
-                base_url,
-                api_key_env,
-            } => (
-                HttpApi::Anthropic,
-                Endpoint::for_api(base_url, false, HttpApi::Anthropic)?,
-                load_key(api_key_env)?,
-                None,
-            ),
-            Backend::Demo | Backend::Plugin { .. } | Backend::CloudCli { .. } => {
-                unreachable!("handled without HTTP transport")
-            }
+            Backend::Demo => unreachable!("handled without HTTP transport"),
             Backend::Llama { .. } => {
                 if !self.managed.as_mut().is_some_and(|engine| {
                     engine.matches(backend) && engine.has_model(model) && engine.is_running()
@@ -544,29 +525,23 @@ impl Connection {
                     )?);
                 }
                 let engine = self.managed.as_ref().expect("managed process started");
-                engine.touch_heartbeat();
                 if let Err(error) = engine.check_files() {
                     self.managed.take();
                     return Err(error);
                 }
                 (
-                    HttpApi::Chat,
                     engine.endpoint().clone(),
                     Some(engine.key().to_owned()),
                     engine.scales(request.adapter),
                 )
             }
         };
-        let mut body = match api {
-            HttpApi::Chat => chat_body(model, &request),
-            HttpApi::Responses => responses::body(model, &request)?,
-            HttpApi::Anthropic => anthropic::body(model, &request)?,
-        };
+        let mut body = chat_body(model, &request);
         if let Some(engine) = self.managed.as_mut() {
-            // Reuse KV prefix cache across turns when the active LoRA adapter
-            // and scale are unchanged; flush on startup or any adapter switch
-            // so stale adapter activations never contaminate another request.
-            let cache_prompt = engine.should_cache_prompt(&scales);
+            // Reuse the KV prefix cache while the active LoRA adapter and scale are
+            // unchanged. Flush on any adapter switch so stale adapter activations
+            // never contaminate another request.
+            let cache_prompt = engine.begin_request(&scales);
             body["cache_prompt"] = json!(cache_prompt);
             if let Some(scales) = scales {
                 body["lora"] = scales;
@@ -576,24 +551,38 @@ impl Connection {
             cb("Processing prompt");
         }
         let wire_request = HttpRequest {
-            api,
             endpoint: &endpoint,
             key: key.as_deref(),
-            vault_auth,
             body,
             include_reasoning: request.include_reasoning,
         };
-        let result = transport.runtime.block_on(wait_or_cancel(
+        let mut result = transport.runtime.block_on(wait_or_cancel(
             stream_request(transport, wire_request, cancel, &mut emit),
             cancel,
         ));
-        if let Err(error) = &result {
-            if matches!(
+        if let Err(error) = &mut result {
+            if error.code == "engine_compute" {
+                if self.managed.is_some() && daemon::engine_logged_out_of_memory() {
+                    error.message = "The GPU ran out of memory while computing the reply.".into();
+                }
+                if let Some(note) = daemon::free_memory_note() {
+                    error.message.push_str(&note);
+                }
+                error.message.push_str(
+                    " Close apps that use a lot of memory, or pick a smaller model with /model.",
+                );
+                if let Some(engine) = self.managed.take() {
+                    engine.discard();
+                    error
+                        .message
+                        .push_str(" TurnQ stopped the engine. The next message starts it again.");
+                }
+            } else if matches!(
                 error.code,
                 "cancelled" | "output" | "stream_interrupted" | "provider_protocol" | "transport"
             ) {
                 if let Some(engine) = self.managed.take() {
-                    let client = transport.client(&endpoint).clone();
+                    let client = transport.client.clone();
                     self.recovery = Some(transport.runtime.spawn(async move {
                         engine.wait_for_idle(&client).await.then_some(engine)
                     }));
@@ -612,35 +601,15 @@ impl Drop for Connection {
 
 pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
     match backend {
-        Backend::LocalEndpoint { base_url } => {
-            Endpoint::new(base_url, true)?;
-        }
-        Backend::OpenAi {
+        Backend::LocalEndpoint {
             base_url,
             api_key_env,
         } => {
-            Endpoint::new(base_url, false)?;
+            Endpoint::new(base_url)?;
             if api_key_env
                 .as_ref()
                 .is_some_and(|name| !valid_env_name(name))
             {
-                return Err(Error::new(
-                    "configuration",
-                    "Invalid API key environment variable name.",
-                ));
-            }
-        }
-        Backend::OpenAiResponses {
-            base_url,
-            api_key_env,
-        }
-        | Backend::Anthropic {
-            base_url,
-            api_key_env,
-        } => {
-            // Both native methods share the same URL and environment key policy.
-            Endpoint::new(base_url, false)?;
-            if !valid_env_name(api_key_env) {
                 return Err(Error::new(
                     "configuration",
                     "Invalid API key environment variable name.",
@@ -654,8 +623,6 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
             ));
         }
         Backend::Demo | Backend::Llama { .. } => {}
-        Backend::Plugin { manifest } => external::validate(manifest)?,
-        Backend::CloudCli { flavor, executable } => cloud_cli::validate(*flavor, executable)?,
     }
     Ok(())
 }
@@ -663,15 +630,10 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
 #[derive(Clone)]
 struct Endpoint {
     url: Url,
-    loopback: bool,
 }
 
 impl Endpoint {
-    fn new(base_url: &str, local_only: bool) -> Result<Self, Error> {
-        Self::for_api(base_url, local_only, HttpApi::Chat)
-    }
-
-    fn for_api(base_url: &str, local_only: bool, api: HttpApi) -> Result<Self, Error> {
+    fn new(base_url: &str) -> Result<Self, Error> {
         let mut url = Url::parse(base_url)
             .map_err(|_| Error::new("configuration", "Invalid provider base URL."))?;
         let loopback = url.host_str().is_some_and(|host| {
@@ -692,66 +654,41 @@ impl Endpoint {
                 "Provider base URL must include a host and omit credentials, query, and fragment.",
             ));
         }
-        if local_only && !loopback {
+        if !loopback || !matches!(url.scheme(), "http" | "https") {
             return Err(Error::new(
                 "configuration",
-                "Local provider URLs must use a loopback address.",
+                "TurnQ runs local models only. Use a loopback URL such as http://127.0.0.1:8080/v1.",
             ));
         }
-        if !(url.scheme() == "https" || (loopback && url.scheme() == "http")) {
-            return Err(Error::new(
-                "configuration",
-                "Provider URLs require HTTPS outside loopback.",
-            ));
-        }
-        let path = format!("{}/{}", url.path().trim_end_matches('/'), api.path());
+        let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
         url.set_path(&path);
-        Ok(Self { url, loopback })
+        Ok(Self { url })
     }
 }
 
 struct Transport {
     runtime: Runtime,
-    local: Client,
-    remote: Client,
+    client: Client,
 }
 
 impl Transport {
     fn new() -> Result<Self, Error> {
-        fn builder() -> reqwest::ClientBuilder {
-            Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(STREAM_IDLE_TIMEOUT)
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-        }
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("turnq-http")
             .enable_all()
             .build()
             .map_err(|_| Error::new("transport", "Cannot start the provider I/O runtime."))?;
-        let local = builder()
+        let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(STREAM_IDLE_TIMEOUT)
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .build()
             .map_err(|_| Error::new("transport", "Cannot configure the loopback HTTP client."))?;
-        let remote = builder()
-            .build()
-            .map_err(|_| Error::new("transport", "Cannot configure the HTTPS client."))?;
-        Ok(Self {
-            runtime,
-            local,
-            remote,
-        })
-    }
-
-    fn client(&self, endpoint: &Endpoint) -> &Client {
-        if endpoint.loopback {
-            &self.local
-        } else {
-            &self.remote
-        }
+        Ok(Self { runtime, client })
     }
 }
 
@@ -804,23 +741,6 @@ async fn wait_or_cancel<T>(
     }
 }
 
-#[derive(Clone, Copy)]
-enum HttpApi {
-    Chat,
-    Responses,
-    Anthropic,
-}
-
-impl HttpApi {
-    fn path(self) -> &'static str {
-        match self {
-            Self::Chat => "chat/completions",
-            Self::Responses => "responses",
-            Self::Anthropic => "messages",
-        }
-    }
-}
-
 fn chat_body(model: &str, request: &Request<'_>) -> Value {
     let mut body = json!({"model": model, "messages": request.messages, "stream": true});
     if request.include_usage {
@@ -838,53 +758,17 @@ fn chat_body(model: &str, request: &Request<'_>) -> Value {
     if let Some(seed) = request.seed {
         body["seed"] = json!(seed);
     }
+    if let Some(kwargs) = request.thinking.template_kwargs() {
+        body["chat_template_kwargs"] = kwargs;
+    }
     body
 }
 
 struct HttpRequest<'a> {
-    api: HttpApi,
     endpoint: &'a Endpoint,
     key: Option<&'a str>,
-    vault_auth: Option<&'a crate::vault::Authorization<'a>>,
     body: Value,
     include_reasoning: bool,
-}
-
-enum Decoder {
-    Chat(CompletionStream),
-    Responses(responses::Stream),
-    Anthropic(anthropic::Stream),
-}
-
-impl Decoder {
-    fn new(api: HttpApi) -> Self {
-        match api {
-            HttpApi::Chat => Self::Chat(CompletionStream::default()),
-            HttpApi::Responses => Self::Responses(responses::Stream::default()),
-            HttpApi::Anthropic => Self::Anthropic(anthropic::Stream::default()),
-        }
-    }
-
-    fn accept(
-        &mut self,
-        frame: &[u8],
-        include_reasoning: bool,
-        emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
-    ) -> Result<bool, Error> {
-        match self {
-            Self::Chat(stream) => stream.accept(frame, include_reasoning, emit),
-            Self::Responses(stream) => stream.accept(frame, include_reasoning, emit),
-            Self::Anthropic(stream) => stream.accept(frame, include_reasoning, emit),
-        }
-    }
-
-    fn finish(self) -> Result<Completion, Error> {
-        match self {
-            Self::Chat(stream) => stream.finish(),
-            Self::Responses(stream) => stream.finish(),
-            Self::Anthropic(stream) => stream.finish(),
-        }
-    }
 }
 
 async fn stream_request(
@@ -894,24 +778,12 @@ async fn stream_request(
     emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
 ) -> Result<Completion, Error> {
     let mut request = transport
-        .client(wire.endpoint)
+        .client
         .post(wire.endpoint.url.clone())
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .json(&wire.body);
-    if matches!(wire.api, HttpApi::Anthropic) {
-        request = request.header("anthropic-version", anthropic::VERSION);
-    }
-    if let Some(auth) = wire.vault_auth {
-        request = auth.apply(request)?;
-    } else if let Some(key) = wire.key {
-        if matches!(wire.api, HttpApi::Anthropic) {
-            let mut value = reqwest::header::HeaderValue::from_str(key)
-                .map_err(|_| Error::new("auth", "Invalid Anthropic API key."))?;
-            value.set_sensitive(true);
-            request = request.header("x-api-key", value);
-        } else {
-            request = request.bearer_auth(key);
-        }
+    if let Some(key) = wire.key {
+        request = request.bearer_auth(key);
     }
     let mut response = request.send().await.map_err(|error| {
         if error.is_timeout() {
@@ -930,7 +802,7 @@ async fn stream_request(
         return Err(status_error(response).await);
     }
     let mut parser = Sse::default();
-    let mut completion = Decoder::new(wire.api);
+    let mut completion = CompletionStream::default();
     while let Some(bytes) = response.chunk().await.map_err(|_| {
         Error::new(
             "stream_interrupted",
@@ -949,36 +821,19 @@ async fn stream_request(
     completion.finish()
 }
 
-fn native_frame(frame: &[u8]) -> Result<Option<Value>, Error> {
-    let frame = std::str::from_utf8(frame)
-        .map_err(|_| Error::protocol("Provider SSE event was not valid UTF-8."))?
-        .trim();
-    if frame.is_empty() || frame == "[DONE]" {
-        return Ok(None);
-    }
-    serde_json::from_str(frame)
-        .map(Some)
-        .map_err(|_| Error::protocol("Provider SSE event was not valid JSON."))
-}
-
 fn emit_delta(
     emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     delta: StreamDelta<'_>,
 ) -> Result<(), Error> {
     let nonempty = match delta {
-        StreamDelta::ReasoningStarted => true,
         StreamDelta::Text(text)
         | StreamDelta::ReasoningDelta(text)
-        | StreamDelta::ReasoningSummary(text) => !text.is_empty(),
+        | StreamDelta::ToolCallProgress(text) => !text.is_empty(),
     };
     if nonempty {
         emit(delta).map_err(|_| Error::new("output", "Could not write model output."))?;
     }
     Ok(())
-}
-
-fn token_usage(prompt: u64, completion: u64) -> Value {
-    json!({ "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt.saturating_add(completion) })
 }
 
 async fn status_error(mut response: reqwest::Response) -> Error {
@@ -1000,7 +855,7 @@ async fn status_error(mut response: reqwest::Response) -> Error {
         ),
     };
     let mut error = Error::new(code, message);
-    if status.is_client_error() {
+    if status.is_client_error() || status.is_server_error() {
         // A broken endpoint must not keep chat waiting on a diagnostic body.
         let details = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             let mut body = Vec::new();

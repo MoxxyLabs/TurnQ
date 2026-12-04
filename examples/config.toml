@@ -7,6 +7,11 @@ engine = "llama-server"
 model = "local-model"
 context_tokens = 4096
 max_output_tokens = 512
+# Thinking: "off", "low", "medium", "high", "on" or "auto" (the model's chat
+# template decides).
+# reasoning = "off"
+# Let the model read, search and edit files in the working directory.
+# coding_tools = true
 
 [models.local-model]
 file = "./model.gguf"
@@ -26,9 +31,8 @@ file = "./model.gguf"
 # base_url = "http://127.0.0.1:8080/v1"
 # model = "local-model"
 
-# Optional remote profile. Set OPENAI_API_KEY in your environment.
-# [profiles.cloud]
-# provider = "openai-compatible"
-# base_url = "https://api.openai.com/v1"
-# api_key_env = "OPENAI_API_KEY"
-# model = "your-model-id"
+# Another OpenAI-compatible server on this machine, such as Ollama or LM Studio.
+# [profiles.ollama]
+# provider = "local-openai-compatible"
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen3:14b"

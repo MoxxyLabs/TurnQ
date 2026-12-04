@@ -1,0 +1,441 @@
+//! Read-only, offline-by-default environment and configuration diagnostics (`turnq doctor`).
+
+use crate::config::{self, Config};
+use crate::hardware::{self, ModelFamily, GIB};
+use crate::install;
+use crate::portal;
+use crate::provider::{daemon, Backend};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub status: &'static str, // "ok" | "warn" | "fail"
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub config_path: String,
+    pub state_dir: Option<String>,
+    pub host_ram_gb: Option<u64>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+fn ok(id: &str, detail: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        id: id.into(),
+        status: "ok",
+        detail: detail.into(),
+        fix: None,
+    }
+}
+
+fn warn(id: &str, detail: impl Into<String>, fix: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        id: id.into(),
+        status: "warn",
+        detail: detail.into(),
+        fix: Some(fix.into()),
+    }
+}
+
+fn fail(id: &str, detail: impl Into<String>, fix: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        id: id.into(),
+        status: "fail",
+        detail: detail.into(),
+        fix: Some(fix.into()),
+    }
+}
+
+pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> DoctorReport {
+    let mut checks = Vec::new();
+    let ram_bytes = daemon::host_ram_bytes();
+    let host_ram_gb = ram_bytes.map(|b| (b + (GIB / 2)) / GIB);
+    let state_dir = daemon::state_dir().map(|p| p.display().to_string());
+
+    let resolved_path = match config::resolve_path(explicit_config) {
+        Ok(p) => p,
+        Err(e) => {
+            checks.push(fail(
+                "config",
+                format!("Cannot resolve config path: {e}"),
+                "Set TURNQ_CONFIG=/path/to/config.toml or pass --config FILE.",
+            ));
+            return DoctorReport {
+                schema_version: 1,
+                ok: false,
+                config_path: String::new(),
+                state_dir,
+                host_ram_gb,
+                checks,
+            };
+        }
+    };
+    let config_path_str = resolved_path.display().to_string();
+
+    // 1. Hardware summary
+    let hw_rec = hardware::recommend_for_ram(ram_bytes);
+    match host_ram_gb {
+        Some(gb) => checks.push(ok(
+            "hardware",
+            format!(
+                "{gb} GB unified RAM detected · recommended: {} @ {}K ctx",
+                hw_rec.label,
+                hw_rec.default_context_tokens / 1024
+            ),
+        )),
+        None => checks.push(warn(
+            "hardware",
+            "Could not detect host RAM; using conservative 32K context fallback.",
+            "Set context_tokens explicitly in config.toml if needed.",
+        )),
+    }
+
+    // 2. Configuration schema & active profile
+    let loaded_cfg = match Config::load(Some(resolved_path.clone())) {
+        Ok(cfg) => {
+            checks.push(ok(
+                "config",
+                format!(
+                    "Valid schema=1 config at {} ({} profile(s), default={:?})",
+                    config_path_str,
+                    cfg.profiles.len(),
+                    cfg.default_profile.as_deref().unwrap_or("(none)")
+                ),
+            ));
+            Some(cfg)
+        }
+        Err(err) => {
+            checks.push(fail(
+                "config",
+                err,
+                "Run `turnq setup` or `turnq install kern@27B` to create a valid configuration.",
+            ));
+            None
+        }
+    };
+
+    if let Some(cfg) = loaded_cfg {
+        match cfg.initial_profile(profile_override) {
+            Ok(pname) => {
+                let profile = &cfg.profiles[pname];
+                match cfg.backend(profile) {
+                    Ok(backend) => {
+                        checks.push(ok(
+                            "profile_backend",
+                            format!(
+                                "Profile '{}' ({}, model '{}') validated cleanly.",
+                                pname,
+                                profile.provider.label(),
+                                profile.model
+                            ),
+                        ));
+                        inspect_backend(&mut checks, pname, &profile.model, &backend, ram_bytes);
+                    }
+                    Err(err) => {
+                        checks.push(fail(
+                            "profile_backend",
+                            format!("Profile '{pname}' failed validation: {err}"),
+                            "Fix the profile in config.toml or re-run `turnq install` / `turnq setup`.",
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                checks.push(fail(
+                    "profile_backend",
+                    err,
+                    "Pass `--profile NAME` or set `default_profile` in config.toml.",
+                ));
+            }
+        }
+        let registered = cfg.registered_adapters();
+        if !registered.is_empty() && !checks.iter().any(|c| c.id == "adapters") {
+            let missing: Vec<String> = registered
+                .iter()
+                .filter(|(_, path)| !path.exists())
+                .map(|(name, path)| format!("{name} ({})", path.display()))
+                .collect();
+            if missing.is_empty() {
+                checks.push(ok(
+                    "adapters",
+                    format!(
+                        "{} configured LoRA adapter(s) present on disk.",
+                        registered.len()
+                    ),
+                ));
+            } else {
+                checks.push(fail(
+                    "adapters",
+                    format!("Missing configured LoRA adapter(s): {}", missing.join(", ")),
+                    "Re-pull or re-train the missing adapter(s), or remove stale [adapters.*] entries.",
+                ));
+            }
+        }
+    }
+
+    // 3. Daemon status
+    let st = daemon::status();
+    if st.running {
+        checks.push(ok(
+            "daemon",
+            format!(
+                "Resident llama-server running (pid {}, port {}, model {}, ctx {}).",
+                st.pid.unwrap_or(0),
+                st.port.unwrap_or(0),
+                st.model.as_deref().unwrap_or("?"),
+                st.context_tokens.unwrap_or(0)
+            ),
+        ));
+    } else {
+        checks.push(ok(
+            "daemon",
+            "Local engine daemon stopped (will auto-start and pre-warm on next `turnq` launch).",
+        ));
+    }
+
+    // 4. Offline MoxxyLabs Portal credentials check (zero network calls)
+    match portal::whoami() {
+        Ok(who) if who.authenticated => {
+            let seat = if who.has_dev_seat {
+                "dev seat active"
+            } else {
+                "no dev seat"
+            };
+            if who.expired {
+                checks.push(warn(
+                    "auth",
+                    format!(
+                        "Cached MoxxyLabs token expired ({}, {seat}); offline local inference still works.",
+                        who.email.as_deref().unwrap_or("signed-in user")
+                    ),
+                    "Run `turnq login` before pulling new registry updates.",
+                ));
+            } else {
+                checks.push(ok(
+                    "auth",
+                    format!(
+                        "Authenticated offline token for {} (org={}, {seat}).",
+                        who.email.as_deref().unwrap_or("user"),
+                        who.org_slug.as_deref().unwrap_or("-")
+                    ),
+                ));
+            }
+        }
+        _ => {
+            checks.push(ok(
+                "auth",
+                "Not logged in to MoxxyLabs Portal (offline BYO / local models work without login).",
+            ));
+        }
+    }
+
+    let ok_all = checks.iter().all(|c| c.status != "fail");
+    DoctorReport {
+        schema_version: 1,
+        ok: ok_all,
+        config_path: config_path_str,
+        state_dir,
+        host_ram_gb,
+        checks,
+    }
+}
+
+fn inspect_backend(
+    checks: &mut Vec<DoctorCheck>,
+    profile_name: &str,
+    model_name: &str,
+    backend: &Backend,
+    ram_bytes: Option<u64>,
+) {
+    let Backend::Llama {
+        engine,
+        model_file,
+        context_tokens,
+        adapters,
+        options,
+        ..
+    } = backend
+    else {
+        return;
+    };
+
+    // Engine binary presence & version probe
+    let engine_str = engine.to_string_lossy();
+    if install::is_engine_on_path(&engine_str) {
+        let ver = Command::new(engine)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                let raw = if !o.stdout.is_empty() {
+                    String::from_utf8_lossy(&o.stdout).into_owned()
+                } else {
+                    String::from_utf8_lossy(&o.stderr).into_owned()
+                };
+                raw.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_owned())
+            })
+            .unwrap_or_else(|| "found".into());
+        checks.push(ok("engine", format!("{} ({ver})", engine.display())));
+    } else {
+        checks.push(fail(
+            "engine",
+            format!("Managed engine binary not found: {}", engine.display()),
+            "Install llama.cpp (`brew install llama.cpp`) or update `engine` in config.toml.",
+        ));
+    }
+
+    // Model file existence, size, hardware context check, and MTP tensor capability
+    match model_file.metadata() {
+        Ok(meta) if meta.is_file() => {
+            let bytes = meta.len();
+            let gb = (bytes as f64) / (GIB as f64);
+            let hint = format!("{model_name} {}", model_file.display());
+            let family = ModelFamily::from_hint(&hint, Some(bytes));
+            let has_mtp = hardware::gguf_has_mtp_tensors(model_file);
+            checks.push(ok(
+                "model_artifact",
+                format!(
+                    "{} ({gb:.2} GB, mtp_tensors={has_mtp})",
+                    model_file.display()
+                ),
+            ));
+
+            let eff_ctx =
+                hardware::effective_context_tokens(*context_tokens, ram_bytes, Some(bytes), family);
+            if eff_ctx < *context_tokens {
+                checks.push(warn(
+                    "context_sizing",
+                    format!(
+                        "Profile '{profile_name}' configures context_tokens={context_tokens}, clamped to {eff_ctx} for host RAM / native model limit."
+                    ),
+                    format!("Update context_tokens = {eff_ctx} in config.toml to match effective runtime context."),
+                ));
+            } else {
+                checks.push(ok(
+                    "context_sizing",
+                    format!("context_tokens={context_tokens} fits safely within host RAM and native model limit."),
+                ));
+            }
+
+            let configured_spec = options.spec_type.as_deref().unwrap_or("off");
+            if has_mtp && configured_spec != "draft-mtp" && !configured_spec.starts_with("draft-") {
+                checks.push(warn(
+                    "speculation",
+                    format!(
+                        "spec_type={configured_spec}, but GGUF includes built-in MTP tensors (draft-mtp gives ~2.4x faster decode)."
+                    ),
+                    "Set `spec_type = \"draft-mtp\"` on this profile to enable native MTP drafting.",
+                ));
+            } else {
+                checks.push(ok(
+                    "speculation",
+                    format!("spec_type={configured_spec} (mtp_tensors={has_mtp})."),
+                ));
+            }
+        }
+        _ => {
+            checks.push(fail(
+                "model_artifact",
+                format!(
+                    "Configured GGUF model file is missing: {}",
+                    model_file.display()
+                ),
+                "Re-run `turnq install` or point `[models.*].file` to an existing GGUF.",
+            ));
+        }
+    }
+
+    // Adapter files
+    if !adapters.is_empty() {
+        let missing: Vec<String> = adapters
+            .iter()
+            .filter(|a| !a.path.is_file())
+            .map(|a| format!("{} ({})", a.alias, a.path.display()))
+            .collect();
+        if missing.is_empty() {
+            checks.push(ok(
+                "adapters",
+                format!("{} VELM LoRA adapter(s) present on disk.", adapters.len()),
+            ));
+        } else {
+            checks.push(fail(
+                "adapters",
+                format!("Missing LoRA adapter file(s): {}", missing.join(", ")),
+                "Re-pull the missing adapter(s) with `turnq install` or `turnq pull`.",
+            ));
+        }
+    }
+}
+
+pub fn render(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "TurnQ Doctor ({})\n",
+        if report.ok { "HEALTHY" } else { "ISSUES FOUND" }
+    ));
+    out.push_str(&format!("  config: {}\n", report.config_path));
+    if let Some(sd) = &report.state_dir {
+        out.push_str(&format!("  state:  {sd}\n"));
+    }
+    out.push('\n');
+    for c in &report.checks {
+        let badge = match c.status {
+            "ok" => "OK  ",
+            "warn" => "WARN",
+            _ => "FAIL",
+        };
+        out.push_str(&format!("  [{badge}] {}: {}\n", c.id, c.detail));
+        if let Some(fix) = &c.fix {
+            out.push_str(&format!("         Fix: {fix}\n"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn doctor_reports_healthy_demo_config_and_fails_missing_config() {
+        let mut r = [0u8; 4];
+        let _ = getrandom::fill(&mut r);
+        let dir = std::env::temp_dir().join(format!("turnq-doctor-{:08x}", u32::from_ne_bytes(r)));
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = run(Some(dir.join("missing.toml")), None);
+        assert!(!missing.ok);
+        assert!(missing
+            .checks
+            .iter()
+            .any(|c| c.id == "config" && c.status == "fail"));
+
+        let cfg = dir.join("config.toml");
+        fs::write(
+            &cfg,
+            "schema = 1\ndefault_profile = \"demo\"\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n",
+        )
+        .unwrap();
+        let healthy = run(Some(cfg), None);
+        assert!(healthy.ok, "unexpected failure: {:?}", healthy.checks);
+        assert!(healthy
+            .checks
+            .iter()
+            .any(|c| c.id == "profile_backend" && c.status == "ok"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

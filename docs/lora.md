@@ -29,10 +29,6 @@ scale = 0.8
 files = ["next.config.*", "app/layout.tsx"]
 adapter = "frontend"
 scale = 1.0
-
-[[profiles.local.lora_routing.rules]]
-skill = "write-docs"
-adapter = "documentation"
 ```
 
 [Complete configuration example](../examples/lora-routing.toml)
@@ -42,12 +38,10 @@ adapter = "documentation"
 | Priority | Selection |
 | --- | --- |
 | Manual | `/adapter NAME [SCALE]` pins an adapter for the profile in the current session. `/adapter off` pins the base model. Use `/adapter auto` to return to automatic routing. For one scripted turn, use `--adapter NAME --scale 0.8` or `--adapter off`. |
-| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). If the rule also names a `skill`, the user-selected skill must match as well. Any non-empty combination of `contains`, `files`, and `skill` is valid. |
+| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). A rule needs at least one of the two. |
 | Default | The value of `default` applies when no rule matches. Omit it or use `"off"` for the base model. Set `default_scale` for an adapter default. |
 
 Adapter scales are finite numbers from 0 to 2. A named adapter defaults to scale 1. The base selection uses scale 0. Rules and defaults may refer only to adapters enabled for the profile and registered against its base model.
-
-A model can also bring a configured skill into the turn with `load_skill`. A matching skill rule can change the adapter once for the next model request. The rule uses the original user prompt and the loaded skill. A manual pin continues to apply. An explicit `select_adapter` choice takes precedence, including when both tools are called in the same model response.
 
 ## Model-assisted selection
 

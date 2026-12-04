@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::config::Thinking;
 
 struct RecordedRequest {
     line: String,
@@ -86,9 +87,28 @@ fn server(
     (format!("http://{address}/v1/"), request, handle)
 }
 
-pub(super) fn test_request(messages: &[Value]) -> Request<'_> {
+impl Provider {
+    fn generate(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<Completion, Error> {
+        self.generate_with_status(backend, model, request, cancel, None, emit)
+    }
+}
+
+fn local(base_url: String) -> Backend {
+    Backend::LocalEndpoint {
+        base_url,
+        api_key_env: None,
+    }
+}
+
+fn test_request(messages: &[Value]) -> Request<'_> {
     Request {
-        turn_id: "test",
         messages,
         tools: &[],
         adapter: None,
@@ -97,6 +117,7 @@ pub(super) fn test_request(messages: &[Value]) -> Request<'_> {
         seed: None,
         include_usage: false,
         include_reasoning: false,
+        thinking: Thinking::Auto,
     }
 }
 
@@ -142,7 +163,7 @@ fn emits_text_and_assembles_tools_usage_over_http() {
     let mut text = String::new();
     let completion = Provider::new()
         .generate(
-            &Backend::LocalEndpoint { base_url: url },
+            &local(url),
             "local",
             request,
             &AtomicBool::new(false),
@@ -170,6 +191,7 @@ fn emits_text_and_assembles_tools_usage_over_http() {
     assert_eq!(sent.body["messages"], json!(messages));
     assert_eq!(sent.body["tools"], json!(tools));
     assert!(sent.body.get("lora").is_none());
+    assert!(sent.body.get("chat_template_kwargs").is_none());
     assert_eq!(text, "Cześć");
     assert_eq!(completion.tool_calls[0]["id"], "call_1");
     assert_eq!(completion.tool_calls[0]["function"]["name"], "echo");
@@ -231,7 +253,7 @@ fn detects_interrupted_stream_and_malformed_data() {
             );
         });
         let result = Provider::new().generate(
-            &Backend::LocalEndpoint { base_url: url },
+            &local(url),
             "local",
             test_request(&[]),
             &AtomicBool::new(false),
@@ -261,10 +283,7 @@ fn maps_status_codes_and_never_uses_provider_error_body() {
             );
         });
         let result = Provider::new().generate(
-            &Backend::OpenAi {
-                base_url: url,
-                api_key_env: None,
-            },
+            &local(url),
             "remote",
             test_request(&[]),
             &AtomicBool::new(false),
@@ -292,10 +311,7 @@ fn distinguishes_exhausted_credit_from_transient_throttling_without_echoing_deta
     });
     let error = Provider::new()
         .generate(
-            &Backend::OpenAi {
-                base_url: url,
-                api_key_env: None,
-            },
+            &local(url),
             "remote",
             test_request(&[]),
             &AtomicBool::new(false),
@@ -329,19 +345,13 @@ fn cancellation_drops_an_open_response() {
     let start = Instant::now();
     let mut received = String::new();
     let mut provider = Provider::new();
-    let result = provider.generate(
-        &Backend::LocalEndpoint { base_url: url },
-        "local",
-        test_request(&[]),
-        &cancel,
-        |delta| {
-            if let StreamDelta::Text(delta) = delta {
-                received.push_str(delta);
-            }
-            cancel.store(true, Ordering::Relaxed);
-            Ok(())
-        },
-    );
+    let result = provider.generate(&local(url), "local", test_request(&[]), &cancel, |delta| {
+        if let StreamDelta::Text(delta) = delta {
+            received.push_str(delta);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    });
     assert_eq!(result.unwrap_err().code, "cancelled");
     assert_eq!(received, "first");
     assert!(start.elapsed() < Duration::from_secs(1));
@@ -350,26 +360,113 @@ fn cancellation_drops_an_open_response() {
 }
 
 #[test]
-fn normalized_urls_require_tls_or_loopback_and_reject_credentials() {
-    let url = Endpoint::new("https://example.com/encoded%20space/v1///", false).unwrap();
+fn urls_are_normalized_and_must_stay_on_this_machine() {
+    let url = Endpoint::new("http://localhost:8000/encoded%20space/v1///").unwrap();
     assert_eq!(
         url.url.as_str(),
-        "https://example.com/encoded%20space/v1/chat/completions"
+        "http://localhost:8000/encoded%20space/v1/chat/completions"
     );
-    assert!(Endpoint::new("http://[::1]:8000", true).is_ok());
-    assert!(Endpoint::new("http://localhost:8000", true).is_ok());
+    assert!(Endpoint::new("http://[::1]:8000").is_ok());
+    assert!(Endpoint::new("https://127.0.0.1:8443/v1").is_ok());
+    let local_address: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+    assert!(Endpoint::new(&format!("http://{local_address}")).is_ok());
     for bad in [
         "http://example.com/v1",
-        "https://password@example.com",
-        "https://example.com?v=1",
-        "https://example.com/v1#extra",
+        "https://example.com/v1",
+        "http://192.168.1.20:8080/v1",
+        "http://password@localhost:8000",
+        "http://localhost:8000?v=1",
+        "http://localhost:8000/v1#extra",
         "mailto:example@example.com",
     ] {
-        assert!(Endpoint::new(bad, false).is_err(), "{bad}");
+        assert!(Endpoint::new(bad).is_err(), "{bad}");
     }
-    assert!(Endpoint::new("https://example.com/v1", true).is_err());
-    let local_address: SocketAddr = "127.0.0.1:8000".parse().unwrap();
-    assert!(Endpoint::new(&format!("http://{local_address}"), true).is_ok());
+}
+
+#[test]
+fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_reply() {
+    for (thinking, include_reasoning, kwargs) in [
+        (
+            Thinking::High,
+            true,
+            json!({"enable_thinking": true, "reasoning_effort": "xhigh"}),
+        ),
+        (Thinking::On, true, json!({"enable_thinking": true})),
+        (Thinking::Off, false, json!({"enable_thinking": false})),
+        (Thinking::Auto, true, Value::Null),
+    ] {
+        let (url, recorded, server) = server(|mut stream| {
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"weigh \",\"reasoning\":\"ignored\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"options\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"42\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            reply(
+                &mut stream,
+                "200 OK",
+                "Content-Type: text/event-stream\r\n",
+                body.as_bytes(),
+            );
+        });
+        let messages = [json!({"role": "user", "content": "hello"})];
+        let request = Request {
+            thinking,
+            include_reasoning,
+            ..test_request(&messages)
+        };
+        let (mut text, mut reasoning) = (String::new(), String::new());
+        let completion = Provider::new()
+            .generate(
+                &local(url),
+                "local",
+                request,
+                &AtomicBool::new(false),
+                |delta| {
+                    match delta {
+                        StreamDelta::Text(delta) => text.push_str(delta),
+                        StreamDelta::ReasoningDelta(delta) => reasoning.push_str(delta),
+                        StreamDelta::ToolCallProgress(_) => {}
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        server.join().unwrap();
+        let sent = recorded.recv().unwrap();
+        assert_eq!(sent.body["chat_template_kwargs"], kwargs);
+        assert_eq!(text, "42");
+        assert_eq!(
+            reasoning,
+            if include_reasoning {
+                "weigh options"
+            } else {
+                ""
+            }
+        );
+        assert!(!completion.truncated);
+        assert!(completion.tokens_per_second.is_none());
+    }
+}
+
+#[test]
+fn reports_a_reply_cut_at_the_output_limit_and_the_engine_decode_speed() {
+    let mut completion = CompletionStream::default();
+    let mut emit = |_: StreamDelta<'_>| Ok(());
+    for frame in [
+        r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8},"timings":{"predicted_per_second":41.5}}"#,
+    ] {
+        completion
+            .accept(frame.as_bytes(), false, &mut emit)
+            .unwrap();
+    }
+    let completion = completion.finish().unwrap();
+    assert!(completion.truncated);
+    assert_eq!(completion.tokens_per_second, Some(41.5));
+    assert_eq!(completion.usage.unwrap()["prompt_tokens"], 12);
 }
 
 #[test]
@@ -386,10 +483,7 @@ fn rejects_redirects_before_forwarding_messages() {
         );
     });
     let result = Provider::new().generate(
-        &Backend::OpenAi {
-            base_url: url,
-            api_key_env: None,
-        },
+        &local(url),
         "remote",
         test_request(&[json!({"role": "user", "content": "private"})]),
         &AtomicBool::new(false),
@@ -402,8 +496,6 @@ fn rejects_redirects_before_forwarding_messages() {
         io::ErrorKind::WouldBlock
     );
 }
-
-mod native;
 
 #[test]
 #[cfg(unix)]
@@ -466,8 +558,8 @@ fn managed_jobs_share_one_process_and_can_cancel_while_queued() {
             .socket_addrs(|| None)
             .unwrap()[0]
     };
-    let mut child = Provider::for_backend(&backend, "base");
-    let mut sibling = Provider::for_backend(&backend, "base");
+    let mut child = Provider::new();
+    let mut sibling = Provider::new();
     thread::scope(|scope| {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (finish_tx, finish_rx) = mpsc::channel();
@@ -538,5 +630,3 @@ fn managed_jobs_share_one_process_and_can_cancel_while_queued() {
     drop(sibling);
     assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(250)).is_err());
 }
-
-mod vault_auth;

@@ -12,7 +12,7 @@ pub(super) fn classify(error: &Value) -> Option<Error> {
             "insufficient_quota" | "insufficient_credits" | "billing_hard_limit_reached"
             | "billing_error" => credits(),
             "rate_limit_exceeded" | "rate_limit_error" => Error::new("rate_limited", "Provider rate limit reached. Retry after the limit resets."),
-            "context_length_exceeded" => Error::new("context_limit", "The model context limit was reached. Use /compact or shorten the prompt."),
+            "context_length_exceeded" | "exceed_context_size_error" => Error::new("context_limit", "The model context limit was reached. Use /compact or shorten the prompt."),
             "model_not_found" => Error::new("endpoint_or_model", "Check the model ID and endpoint in the active profile."),
             "invalid_api_key" | "authentication_error" => Error::new("auth", "Provider rejected authentication. Check the credentials for the active profile."),
             "unsupported_parameter" | "unsupported_value" => detail.unwrap_or_else(|| Error::new("provider_configuration", "The provider rejected a model setting. Check the active profile's generation options.")),
@@ -29,6 +29,14 @@ fn credits() -> Error {
 
 pub(super) fn message(text: &str) -> Option<Error> {
     let lower = text.to_ascii_lowercase();
+    // llama.cpp reports a failed GPU computation this way. Its backend stays
+    // unusable afterwards, so the caller has to restart the engine.
+    if lower.trim() == "compute error." {
+        return Some(Error::new(
+            "engine_compute",
+            "The engine could not compute a reply. This usually means the GPU ran out of memory.",
+        ));
+    }
     if [
         "credit balance is too low",
         "insufficient credits",
@@ -41,18 +49,6 @@ pub(super) fn message(text: &str) -> Option<Error> {
     .any(|marker| lower.contains(marker))
     {
         Some(credits())
-    } else if [
-        "does not support image",
-        "image_url is only supported",
-        "image input is not supported",
-        "does not support vision",
-        "image inputs are not supported",
-        "image input is unsupported",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
-        Some(Error::new("images_unsupported", "The selected model does not support image input. Choose a vision-capable model or remove the images."))
     } else {
         None
     }
@@ -64,20 +60,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn provider_detail_refines_generic_parameter_errors() {
-        for (detail, code) in [
+    fn classifies_known_engine_errors_without_echoing_their_text() {
+        for (error, code) in [
             (
-                "This model does not support image inputs.",
-                "images_unsupported",
+                json!({"type":"exceed_context_size_error","message":"request (9000 tokens) exceeds the available context size (8192 tokens)"}),
+                "context_limit",
             ),
             (
-                "Bad value for the selected deployment.",
+                json!({"code":"unsupported_value","message":"Bad value for the selected deployment."}),
                 "provider_configuration",
             ),
+            (
+                json!({"code":500,"message":"Compute error.","type":"server_error"}),
+                "engine_compute",
+            ),
         ] {
-            let error = classify(&json!({"code":"unsupported_value","message":detail})).unwrap();
+            let detail = error["message"].as_str().unwrap().to_owned();
+            let error = classify(&error).unwrap();
             assert_eq!(error.code, code);
-            assert!(!error.message.contains(detail));
+            assert!(!error.message.contains(&detail));
         }
     }
 }

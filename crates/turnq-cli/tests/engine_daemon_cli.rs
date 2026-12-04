@@ -121,6 +121,8 @@ fn persistent_daemon_reuses_same_pid_across_invocations_and_stops_cleanly() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["pid"].as_u64(), Some(pid1));
     assert_eq!(rows[1]["pid"].as_u64(), Some(pid1));
+    // The second process reuses the prompt the first one left in the engine.
+    assert_eq!(rows[1]["body"]["cache_prompt"], true);
 
     // 4. `turnq engine stop --json` terminates the daemon cleanly.
     let stop_out = fixture
@@ -141,4 +143,39 @@ fn persistent_daemon_reuses_same_pid_across_invocations_and_stops_cleanly() {
     assert!(after_out.status.success());
     let after: Value = serde_json::from_slice(&after_out.stdout).unwrap();
     assert_eq!(after["running"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_engine_that_runs_out_of_gpu_memory_is_stopped_and_the_next_message_starts_a_new_one() {
+    let fixture = DaemonFixture::new();
+    let run = |prompt: &str| {
+        fixture
+            .cmd()
+            .args(["run", "--profile", "local", prompt])
+            .output()
+            .unwrap()
+    };
+    let status = || -> Value {
+        let out = fixture
+            .cmd()
+            .args(["engine", "status", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    assert!(run("hello").status.success());
+    let first = status()["pid"].as_u64().expect("live engine");
+
+    let broken = run("Exhaust the GPU");
+    assert_eq!(broken.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&broken.stderr);
+    assert!(message.contains("The GPU ran out of memory"), "{message}");
+    assert!(message.contains("stopped the engine"), "{message}");
+    assert_eq!(status()["running"], false);
+
+    assert!(run("hello again").status.success());
+    let second = status()["pid"].as_u64().expect("a new engine");
+    assert_ne!(first, second);
 }

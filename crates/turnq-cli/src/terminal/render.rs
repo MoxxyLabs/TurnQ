@@ -1,75 +1,228 @@
-use super::panel::{Panel, RAIL_MIN_WIDTH};
-use super::transcript::{format_duration, Link};
-use super::{
-    Chat, Choice, Glyphs, Header, Overlay, Phase, Role, OPENING_MARK, OPENING_MARK_COMPACT,
-};
-use crate::events::terminal_text;
-use crate::session::ContextUsage;
-use crossterm::cursor::{Hide, MoveTo, Show};
+use super::transcript::Link;
+use super::{Chat, Glyphs, Header, Overlay, Phase, Role, OPENING_MARK, OPENING_MARK_COMPACT};
+use crate::config::Thinking;
+use crossterm::cursor::{Hide, MoveTo, MoveToColumn, Show};
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
 };
-use crossterm::terminal::{Clear, ClearType};
+use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use std::io::{self, Write};
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-mod session_picker;
-pub(crate) use session_picker::matches_session_name;
 mod setup_view;
-mod tasklist;
 pub(crate) use setup_view::SetupView;
 
 const MAX_FRAME_WIDTH: usize = 108;
 const INK: Color = rgb(23, 20, 17);
+const SURFACE: Color = rgb(36, 31, 27);
+const RAISED: Color = rgb(58, 46, 37);
 const PAPER: Color = rgb(246, 239, 226);
 const SOFT: Color = rgb(190, 174, 158);
 const MUTED: Color = rgb(154, 138, 121);
-const TANGERINE: Color = rgb(255, 133, 71);
 const RULE: Color = rgb(73, 58, 48);
-const CONTEXT_CELLS: &str = "||||||||||";
+const TANGERINE: Color = rgb(255, 133, 71);
+const GOLD: Color = rgb(255, 196, 107);
+const SAGE: Color = rgb(163, 190, 140);
+const CORAL: Color = rgb(238, 108, 94);
+const IRIS: Color = rgb(165, 160, 215);
+const SELECTION: Color = rgb(70, 64, 108);
+const METER_CELLS: usize = 10;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-#[derive(Clone, Copy)]
-enum Tone {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
     Accent,
     Body,
     Soft,
     Muted,
     Rule,
+    Gold,
+    Good,
+    Bad,
+    Think,
+    /// A step on the way from ember (0) to gold (255).
+    Warm(u8),
+}
+
+impl Tone {
+    fn color(self) -> Color {
+        match self {
+            Self::Accent => TANGERINE,
+            Self::Body => PAPER,
+            Self::Soft => SOFT,
+            Self::Muted => MUTED,
+            Self::Rule => RULE,
+            Self::Gold => GOLD,
+            Self::Good => SAGE,
+            Self::Bad => CORAL,
+            Self::Think => IRIS,
+            Self::Warm(step) => {
+                let blend = |from: u8, to: u8| {
+                    (u16::from(from) + (u16::from(to) - u16::from(from)) * u16::from(step) / 255)
+                        as u8
+                };
+                rgb(255, blend(98, 196), blend(64, 107))
+            }
+        }
+    }
+}
+
+/// How a run of a row differs from the rest of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    Strong,
+    Italic,
+    Tint(Tone),
+    /// Marked by dragging the mouse over it.
+    Selected,
+}
+
+/// The background a row or a panel is drawn on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ground {
+    Ink,
+    Surface,
+    Raised,
+}
+
+impl Ground {
+    fn color(self) -> Color {
+        match self {
+            Self::Ink => INK,
+            Self::Surface => SURFACE,
+            Self::Raised => RAISED,
+        }
+    }
+}
+
+/// The linked and styled byte ranges of one row of text.
+#[derive(Clone, Copy, Default)]
+struct Spans<'a> {
+    links: &'a [Link],
+    marks: &'a [(Range<usize>, Mark)],
+}
+
+impl<'a> Spans<'a> {
+    fn of(line: &'a super::transcript::Line) -> Self {
+        Self {
+            links: &line.links,
+            marks: &line.marks,
+        }
+    }
+
+    fn marked(marks: &'a [(Range<usize>, Mark)]) -> Self {
+        Self { links: &[], marks }
+    }
+}
+
+// What the terminal shows now. A frame repaints only the rows that differ from it,
+// so a streaming reply does not clear and redraw the whole screen 30 times a second.
+static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
+
+/// Forgets what the terminal shows. Call when something else has drawn on it.
+pub(super) fn invalidate() {
+    *PAINTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+#[derive(PartialEq)]
+struct Painted {
+    size: (usize, usize),
+    color: bool,
+    lines: Vec<Vec<u8>>,
+    caret: Option<(u16, u16)>,
+}
+
+impl Painted {
+    fn repaint(&self, shown: Option<&Self>) -> io::Result<Vec<u8>> {
+        let shown = shown.filter(|shown| shown.size == self.size && shown.color == self.color);
+        let mut out = Vec::new();
+        if shown == Some(self) {
+            return Ok(out);
+        }
+        queue!(out, BeginSynchronizedUpdate, Hide)?;
+        self.base_style(&mut out)?;
+        if shown.is_none() {
+            queue!(out, Clear(ClearType::All))?;
+        }
+        for (row, line) in self.lines.iter().enumerate() {
+            match shown {
+                Some(shown) if shown.lines[row] == *line => continue,
+                Some(_) => {
+                    queue!(out, MoveTo(0, row as u16))?;
+                    self.base_style(&mut out)?;
+                    queue!(out, Clear(ClearType::CurrentLine))?;
+                }
+                None if line.is_empty() => continue,
+                None => queue!(out, MoveTo(0, row as u16))?,
+            }
+            out.extend_from_slice(line);
+        }
+        queue!(out, SetAttribute(Attribute::Reset))?;
+        if let Some((x, y)) = self.caret {
+            queue!(out, MoveTo(x, y), Show)?;
+        }
+        queue!(out, EndSynchronizedUpdate)?;
+        Ok(out)
+    }
+
+    fn base_style(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        queue!(out, SetAttribute(Attribute::Reset))?;
+        if self.color {
+            queue!(out, SetBackgroundColor(INK), SetForegroundColor(PAPER))?;
+        }
+        Ok(())
+    }
 }
 
 struct Frame {
-    out: Vec<u8>,
+    lines: Vec<Vec<u8>>,
     cols: usize,
     rows: usize,
     left: usize,
     width: usize,
     color: bool,
+    ground: Ground,
 }
 
 impl Frame {
-    fn new((cols, rows): (usize, usize), color: bool) -> io::Result<Self> {
+    fn new((cols, rows): (usize, usize), color: bool) -> Self {
         let width = frame_width(cols);
-        let left = cols.saturating_sub(width) / 2;
-        let mut out = Vec::new();
-        queue!(out, Hide, SetAttribute(Attribute::Reset))?;
-        if color {
-            queue!(out, SetBackgroundColor(INK), SetForegroundColor(PAPER))?;
-        }
-        queue!(out, Clear(ClearType::All))?;
-        Ok(Self {
-            out,
+        Self {
+            lines: vec![Vec::new(); rows],
             cols,
             rows,
-            left,
+            left: cols.saturating_sub(width) / 2,
             width,
             color,
-        })
+            ground: Ground::Ink,
+        }
+    }
+
+    /// Draws what follows on this background, until it is set again.
+    fn on(&mut self, ground: Ground) {
+        self.ground = ground;
+    }
+
+    /// Paints cells of a row with the current background.
+    fn fill(&mut self, x: usize, y: usize, cells: usize) -> io::Result<()> {
+        if !self.color || x >= self.width || y >= self.rows || self.left + x >= self.cols {
+            return Ok(());
+        }
+        let cells = cells.min(self.width - x).min(self.cols - self.left - x);
+        queue!(
+            self.lines[y],
+            MoveToColumn((self.left + x) as u16),
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(self.ground.color()),
+            Print(" ".repeat(cells))
+        )
     }
 
     fn write(
@@ -81,7 +234,7 @@ impl Frame {
         bold: bool,
         glyphs: &Glyphs,
     ) -> io::Result<()> {
-        self.write_parts((x, y), text, tone, bold, glyphs, &[])
+        self.write_parts((x, y), text, tone, bold, glyphs, Spans::default())
     }
 
     fn write_parts(
@@ -91,7 +244,7 @@ impl Frame {
         tone: Tone,
         bold: bool,
         glyphs: &Glyphs,
-        links: &[Link],
+        Spans { links, marks }: Spans,
     ) -> io::Result<()> {
         if x >= self.width || y >= self.rows || self.left + x >= self.cols || text.is_empty() {
             return Ok(());
@@ -101,114 +254,295 @@ impl Frame {
         if text.is_empty() {
             return Ok(());
         }
+        let ground = self.ground.color();
+        let out = &mut self.lines[y];
         queue!(
-            self.out,
-            MoveTo((self.left + x) as u16, y as u16),
+            out,
+            MoveToColumn((self.left + x) as u16),
             SetAttribute(Attribute::Reset)
         )?;
-        if self.color {
-            let color = match tone {
-                Tone::Accent => TANGERINE,
-                Tone::Body => PAPER,
-                Tone::Soft => SOFT,
-                Tone::Muted => MUTED,
-                Tone::Rule => RULE,
-            };
-            queue!(self.out, SetBackgroundColor(INK), SetForegroundColor(color))?;
+        let color = self.color.then_some(tone.color());
+        if let Some(color) = color {
+            queue!(out, SetBackgroundColor(ground), SetForegroundColor(color))?;
         }
         if bold {
-            queue!(self.out, SetAttribute(Attribute::Bold))?;
+            queue!(out, SetAttribute(Attribute::Bold))?;
         }
-        if links.is_empty() {
-            return queue!(self.out, Print(text));
+        if links.is_empty() && marks.is_empty() {
+            return queue!(out, Print(text));
         }
-        let mut offset = 0;
-        for link in links {
-            // The one possible over-wide grapheme is replaced by the clipping
-            // marker. Its byte offsets no longer index the visible text.
-            let Some(label) = text.get(link.bytes.clone()) else {
-                break;
+        // Clipping can replace the last grapheme, so a range may end past the text
+        // or inside the marker. Only cuts that still index the text are used.
+        let mut cuts: Vec<usize> = links
+            .iter()
+            .map(|link| &link.bytes)
+            .chain(marks.iter().map(|(bytes, _)| bytes))
+            .flat_map(|bytes| [bytes.start, bytes.end])
+            .filter(|cut| *cut < text.len() && text.is_char_boundary(*cut))
+            .chain([0, text.len()])
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let slanted = marks.iter().any(|(_, mark)| *mark == Mark::Italic);
+        let selecting = marks.iter().any(|(_, mark)| *mark == Mark::Selected);
+        for cut in cuts.windows(2) {
+            let (start, end) = (cut[0], cut[1]);
+            let within = |bytes: &Range<usize>| bytes.start <= start && end <= bytes.end;
+            let marked = |wanted| {
+                marks
+                    .iter()
+                    .any(|(bytes, mark)| *mark == wanted && within(bytes))
             };
-            queue!(self.out, Print(&text[offset..link.bytes.start]))?;
-            crate::reply_links::write_link(&mut self.out, &link.target, label)?;
-            offset = link.bytes.end;
-        }
-        queue!(self.out, Print(&text[offset..]))
-    }
-
-    fn flush(mut self, caret: Option<(usize, usize)>) -> io::Result<()> {
-        queue!(self.out, SetAttribute(Attribute::Reset))?;
-        if let Some((x, y)) = caret {
-            if self.rows > 0 && self.cols > 0 {
-                queue!(
-                    self.out,
-                    MoveTo(
-                        (self.left + x).min(self.cols - 1) as u16,
-                        y.min(self.rows - 1) as u16
-                    ),
-                    Show
-                )?;
+            if !bold {
+                let weight = if marked(Mark::Strong) {
+                    Attribute::Bold
+                } else {
+                    Attribute::NormalIntensity
+                };
+                queue!(out, SetAttribute(weight))?;
+            }
+            if slanted {
+                let slant = if marked(Mark::Italic) {
+                    Attribute::Italic
+                } else {
+                    Attribute::NoItalic
+                };
+                queue!(out, SetAttribute(slant))?;
+            }
+            if selecting {
+                let selected = marked(Mark::Selected);
+                match color {
+                    Some(_) if selected => queue!(out, SetBackgroundColor(SELECTION))?,
+                    Some(_) => queue!(out, SetBackgroundColor(ground))?,
+                    None if selected => queue!(out, SetAttribute(Attribute::Reverse))?,
+                    None => queue!(out, SetAttribute(Attribute::NoReverse))?,
+                }
+            }
+            if let Some(color) = color {
+                let tint = marks.iter().rev().find_map(|(bytes, mark)| match mark {
+                    Mark::Tint(tone) if within(bytes) => Some(tone.color()),
+                    _ => None,
+                });
+                queue!(out, SetForegroundColor(tint.unwrap_or(color)))?;
+            }
+            match links.iter().find(|link| within(&link.bytes)) {
+                Some(link) => crate::reply_links::write_link(out, &link.target, &text[start..end])?,
+                None => queue!(out, Print(&text[start..end]))?,
             }
         }
+        Ok(())
+    }
+
+    fn flush(self, caret: Option<(usize, usize)>) -> io::Result<()> {
+        let caret = caret
+            .filter(|_| self.rows > 0 && self.cols > 0)
+            .map(|(x, y)| {
+                (
+                    (self.left + x).min(self.cols - 1) as u16,
+                    y.min(self.rows - 1) as u16,
+                )
+            });
+        let next = Painted {
+            size: (self.cols, self.rows),
+            color: self.color,
+            lines: self.lines,
+            caret,
+        };
+        let mut painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = next.repaint(painted.as_ref())?;
+        *painted = Some(next);
+        if out.is_empty() {
+            return Ok(());
+        }
         let mut stdout = io::stdout().lock();
-        stdout.write_all(&self.out)?;
+        stdout.write_all(&out)?;
         stdout.flush()
     }
 
-    fn write_metadata(&mut self, row: usize, header: &Header, glyphs: &Glyphs) -> io::Result<()> {
-        let detail = HeaderDetail::new(header, self.width, glyphs);
-        queue!(
-            self.out,
-            MoveTo(self.left as u16, row as u16),
-            SetAttribute(Attribute::Reset)
-        )?;
-        if self.color {
-            queue!(self.out, SetBackgroundColor(INK), SetForegroundColor(SOFT))?;
-        }
-        queue!(self.out, Print(detail.names))?;
-        if detail.show_meter {
-            if self.color {
-                let (used, remaining) = CONTEXT_CELLS.split_at(detail.filled);
-                if !used.is_empty() {
-                    queue!(self.out, SetForegroundColor(TANGERINE), Print(used))?;
-                }
-                if !remaining.is_empty() {
-                    queue!(self.out, SetForegroundColor(MUTED), Print(remaining))?;
-                }
-                queue!(self.out, SetForegroundColor(SOFT))?;
+    fn write_header(&mut self, row: usize, chat: &Chat) -> io::Result<()> {
+        let glyphs = &chat.glyphs;
+        let stage = chat.active_stage_label().map(|label| {
+            if chat.phase == Phase::Streaming {
+                label
             } else {
-                queue!(self.out, Print(CONTEXT_CELLS))?;
+                format!("{} {label}", chat.spinner())
             }
-            queue!(self.out, Print(' '))?;
+        });
+        let detail = HeaderDetail::new(&chat.header, stage.as_deref(), self.width, glyphs);
+        let mut x = 0;
+        if detail.brand {
+            let brand = format!("{} TurnQ", glyphs.mark);
+            self.write(0, row, &brand, Tone::Accent, true, glyphs)?;
+            x = width(&brand) + 2;
         }
-        queue!(self.out, Print(detail.percent))
+        self.write(x, row, &detail.names, Tone::Soft, false, glyphs)?;
+        let mut x = self.width - detail.right_width();
+        if !detail.stage.is_empty() {
+            let spinner = chat.spinner().len();
+            let marks = [(0..spinner, Mark::Tint(Tone::Accent))];
+            let spans = match chat.phase {
+                Phase::Streaming => Spans::default(),
+                _ => Spans::marked(&marks),
+            };
+            let at = x.saturating_sub(width(&detail.stage) + 3);
+            self.write_parts((at, row), &detail.stage, Tone::Soft, false, glyphs, spans)?;
+        }
+        self.write(x, row, detail.label, Tone::Muted, false, glyphs)?;
+        x += width(detail.label);
+        if detail.show_meter {
+            let level = match chat.header.context.percent() {
+                0..=59 => Tone::Good,
+                60..=84 => Tone::Gold,
+                _ => Tone::Bad,
+            };
+            // Colour tells used from free. Without it the glyph has to.
+            let free = if self.color {
+                glyphs.filled
+            } else {
+                glyphs.empty
+            };
+            let used = glyphs.filled.repeat(detail.filled);
+            self.write(x, row, &used, level, false, glyphs)?;
+            let free = free.repeat(METER_CELLS - detail.filled);
+            self.write(x + detail.filled, row, &free, Tone::Rule, false, glyphs)?;
+            x += METER_CELLS + 1;
+        }
+        self.write(x, row, &detail.percent, Tone::Soft, false, glyphs)
     }
 }
 
 #[derive(Clone, Copy)]
 struct Layout {
-    separator: usize,
+    header: usize,
     body: usize,
     overlay: usize,
+    /// The rule above the input, or the top of its box.
+    top: usize,
     input: usize,
     footer: usize,
 }
 
 impl Layout {
-    fn new(rows: usize, draft: usize, overlay: usize) -> Self {
-        let separator = if rows >= 12 { 3 } else { 1 };
-        let body = separator + usize::from(rows >= 12) + 1;
+    fn new(rows: usize, draft: usize, overlay: usize, boxed: bool) -> Self {
+        let roomy = rows >= 12;
+        let header = usize::from(roomy);
+        let body = header + if roomy { 3 } else { 1 };
         let footer = rows.saturating_sub(1);
-        let input = footer.saturating_sub(draft.max(1));
-        let overlay = input.saturating_sub(1 + overlay);
+        let input = footer.saturating_sub(draft.max(1) + usize::from(boxed));
+        let top = input.saturating_sub(1);
         Self {
-            separator,
+            header,
             body,
-            overlay,
+            overlay: top.saturating_sub(overlay),
+            top,
             input,
             footer,
         }
     }
+}
+
+/// Where the parts of the chat screen go.
+struct Arrangement<'a> {
+    boxed: bool,
+    composer_x: usize,
+    draft: Vec<String>,
+    caret_row: usize,
+    caret_col: usize,
+    visible_draft: usize,
+    draft_start: usize,
+    palette: Option<Overlay<'a>>,
+    choices_shown: usize,
+    picker_controls: usize,
+    layout: Layout,
+}
+
+impl Arrangement<'_> {
+    /// The rows of the conversation.
+    fn body(&self) -> Range<usize> {
+        // A boxed composer keeps one empty row between itself and the transcript.
+        let end = self
+            .layout
+            .overlay
+            .min(self.layout.top - usize::from(self.boxed));
+        self.layout.body..end.max(self.layout.body)
+    }
+}
+
+fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
+    let rows = chat.dimensions.1;
+    let boxed = rows >= 14 && width >= 24;
+    let mut composer_x = match width {
+        _ if boxed => 4,
+        16.. => 3,
+        _ => 0,
+    };
+    composer_x = composer_x.min(width.saturating_sub(1));
+    let composer_width = width
+        .saturating_sub(composer_x + 1 + usize::from(boxed))
+        .max(1);
+    let (draft, caret_row, caret_col) =
+        composer(chat.editor.text(), chat.editor.cursor(), composer_width);
+    let max_draft = if rows >= 14 { 3 } else { 1 };
+    let visible_draft = draft.len().min(max_draft);
+    let draft_start = caret_row
+        .saturating_sub(visible_draft - 1)
+        .min(draft.len() - visible_draft);
+    let palette = chat.current_overlay();
+    let preliminary = Layout::new(rows, visible_draft, 0, boxed);
+    let overlay_room = preliminary.top.saturating_sub(preliminary.body);
+    let picker_controls = usize::from(overlay_room >= 3);
+    let max_choices = if rows < 6 {
+        0
+    } else {
+        (rows / 3)
+            .clamp(1, 7)
+            .min(overlay_room.saturating_sub(1 + picker_controls))
+    };
+    let choices_shown = palette
+        .as_ref()
+        .map_or(0, |view| view.choices.len().max(1).min(max_choices));
+    let overlay_height = if choices_shown == 0 {
+        0
+    } else {
+        choices_shown + 1 + picker_controls
+    };
+    Arrangement {
+        boxed,
+        composer_x,
+        draft,
+        caret_row,
+        caret_col,
+        visible_draft,
+        draft_start,
+        palette,
+        choices_shown,
+        picker_controls,
+        layout: Layout::new(rows, visible_draft, overlay_height, boxed),
+    }
+}
+
+/// Where the conversation sits on the screen.
+pub(super) struct Body {
+    /// The screen column of the first cell of every row.
+    pub left: usize,
+    pub width: usize,
+    /// The screen rows it is drawn on.
+    pub rows: Range<usize>,
+}
+
+/// `None` while there is no conversation to point at.
+pub(super) fn body(chat: &Chat) -> Option<Body> {
+    let (cols, rows) = chat.dimensions;
+    if rows < 3 || cols < 8 || chat.messages.is_empty() {
+        return None;
+    }
+    let frame = Frame::new(chat.dimensions, false);
+    let rows = arrange(chat, frame.width).body();
+    (!rows.is_empty()).then_some(Body {
+        left: frame.left,
+        width: frame.width,
+        rows,
+    })
 }
 
 pub(super) fn draw(chat: &Chat) -> io::Result<()> {
@@ -217,101 +551,43 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         return Ok(());
     }
     let glyphs = &chat.glyphs;
-    let mut frame = Frame::new(chat.dimensions, chat.color)?;
-    let mut composer_x = if frame.width >= 16 { 3 } else { 0 };
-    composer_x = composer_x.min(frame.width.saturating_sub(1));
-    let composer_width = frame.width.saturating_sub(composer_x + 1).max(1);
-    let (draft, caret_row, caret_col) =
-        composer(chat.editor.text(), chat.editor.cursor(), composer_width);
-    let max_draft = if rows >= 14 { 3 } else { 1 };
-    let visible_draft = draft.len().min(max_draft);
-    let draft_start = caret_row
-        .saturating_sub(visible_draft - 1)
-        .min(draft.len() - visible_draft);
-    let palette = if chat.panel_focused() {
-        None
-    } else {
-        chat.current_overlay()
-    };
-    let picker_rows = palette.as_ref().map_or_else(Vec::new, picker_rows);
-    let preliminary = Layout::new(rows, visible_draft, 0);
-    let overlay_room = preliminary.input.saturating_sub(preliminary.separator + 2);
-    let picker_controls = usize::from(overlay_room >= 3);
-    let note_limit = overlay_room.saturating_sub(2 + picker_controls).min(4);
-    let note_lines = palette
-        .as_ref()
-        .and_then(|view| view.note)
-        .map_or_else(Vec::new, |note| wrap(note, frame.width.saturating_sub(2)));
-    let note_count = note_lines.len().min(note_limit);
-    let max_choices = if rows < 6 {
-        0
-    } else {
-        (rows / 3)
-            .clamp(1, 7)
-            .min(overlay_room.saturating_sub(1 + note_count + picker_controls))
-    };
-    let choices_shown = palette
-        .as_ref()
-        .map_or(0, |_| picker_rows.len().max(1).min(max_choices));
-    let overlay_height = if choices_shown == 0 {
-        0
-    } else {
-        choices_shown + note_count + 1 + picker_controls
-    };
-    let layout = Layout::new(rows, visible_draft, overlay_height);
+    let mut frame = Frame::new(chat.dimensions, chat.color);
+    let arrangement = arrange(chat, frame.width);
+    let body = arrangement.body();
+    let Arrangement {
+        boxed,
+        composer_x,
+        draft,
+        caret_row,
+        caret_col,
+        visible_draft,
+        draft_start,
+        palette,
+        choices_shown,
+        picker_controls,
+        layout,
+    } = arrangement;
 
-    let title = if chat.mode != crate::session::WorkMode::Build || chat.tasklist.is_active() {
-        format!("TurnQ · {}", chat.mode.label())
-    } else {
-        "TurnQ".to_owned()
-    };
-    let header_row = usize::from(rows >= 12);
-    frame.write(0, header_row, &title, Tone::Accent, true, glyphs)?;
-    let phase = chat.active_stage_label();
-    let status = match &phase {
-        None => chat.header.identity.clone(),
-        Some(stage) => format!("{} · {stage}", chat.header.identity),
-    };
-    let room = frame.width.saturating_sub(width(&title) + 2);
-    let state = match &phase {
-        None => clip(&status, room, glyphs),
-        Some(stage) if width(&status) <= room => clip(&status, room, glyphs),
-        Some(stage) => clip(stage, room, glyphs),
-    };
-    let state_width = width(&state);
-    if state_width + width(&title) + 2 <= frame.width {
-        frame.write(
-            frame.width - state_width,
-            header_row,
-            &state,
-            Tone::Soft,
-            false,
-            glyphs,
-        )?;
-    }
-    if rows >= 7 {
-        let row = if rows >= 12 { 2 } else { 1 };
-        frame.write_metadata(row, &chat.header, glyphs)?;
-    }
+    frame.write_header(layout.header, chat)?;
     let rule = glyphs.line.repeat(frame.width);
-    if rows >= 12 && layout.separator < layout.input.saturating_sub(1) {
-        frame.write(0, layout.separator, &rule, Tone::Rule, false, glyphs)?;
+    if rows >= 12 && layout.header + 1 < layout.top {
+        frame.write(0, layout.header + 1, &rule, Tone::Rule, false, glyphs)?;
     }
 
-    let body_end = layout.overlay.min(layout.input.saturating_sub(1));
-    if body_end > layout.body {
-        draw_body(&mut frame, chat, layout.body, body_end)?;
+    if !body.is_empty() {
+        draw_body(&mut frame, chat, body.start, body.end)?;
     }
 
     if let Some(palette) = palette.filter(|_| choices_shown > 0) {
         let border_row = layout.overlay;
+        frame.on(Ground::Surface);
+        for y in border_row..layout.top {
+            frame.fill(0, y, frame.width)?;
+        }
         frame.write(0, border_row, &rule, Tone::Rule, false, glyphs)?;
         let title = format!(" {} ", palette.title);
         frame.write(1, border_row, &title, Tone::Accent, true, glyphs)?;
-        for (index, note) in note_lines.iter().take(note_count).enumerate() {
-            frame.write(1, border_row + 1 + index, note, Tone::Soft, false, glyphs)?;
-        }
-        let option_row = border_row + 1 + note_count;
+        let option_row = border_row + 1;
         if palette.choices.is_empty() {
             frame.write(
                 1,
@@ -322,53 +598,45 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
                 glyphs,
             )?;
         } else {
-            let selected_row = picker_rows
-                .iter()
-                .position(
-                    |row| matches!(row, PickerRow::Choice(index, _) if *index == palette.selected),
-                )
-                .unwrap_or(0);
-            let offset = selection_offset(selected_row, picker_rows.len(), choices_shown);
+            let offset = selection_offset(palette.selected, palette.choices.len(), choices_shown);
             let name_col = if frame.width >= 24 { 3 } else { 1 };
             let desc_col = if frame.width >= 45 {
                 (frame.width * 4 / 10).clamp(17, 33)
             } else {
                 frame.width
             };
-            for (row, item) in picker_rows
+            for (index, choice) in palette
+                .choices
                 .iter()
+                .enumerate()
                 .skip(offset)
                 .take(choices_shown)
-                .enumerate()
             {
-                let y = option_row + row;
-                match item {
-                    PickerRow::Group(group) => {
-                        frame.write(1, y, group, Tone::Muted, true, glyphs)?
-                    }
-                    PickerRow::Choice(index, choice) => {
-                        let active = *index == palette.selected;
-                        let tone = if active { Tone::Accent } else { Tone::Body };
-                        if active {
-                            frame.write(0, y, glyphs.chevron, tone, true, glyphs)?;
-                        }
-                        let name_limit = if choice.detail.is_empty() {
-                            frame.width
-                        } else {
-                            desc_col
-                        };
-                        let remaining = name_limit.saturating_sub(name_col + 1).max(1);
-                        frame.write(
-                            name_col,
-                            y,
-                            &clip(&choice.label, remaining, glyphs),
-                            tone,
-                            active,
-                            glyphs,
-                        )?;
-                        frame.write(desc_col, y, &choice.detail, Tone::Muted, false, glyphs)?;
-                    }
+                let y = option_row + index - offset;
+                let active = index == palette.selected;
+                let tone = if active { Tone::Accent } else { Tone::Body };
+                if active {
+                    frame.on(Ground::Raised);
+                    frame.fill(0, y, frame.width)?;
+                    frame.write(0, y, glyphs.chevron, tone, true, glyphs)?;
                 }
+                let name_limit = if choice.detail.is_empty() {
+                    frame.width
+                } else {
+                    desc_col
+                };
+                let remaining = name_limit.saturating_sub(name_col + 1).max(1);
+                frame.write(
+                    name_col,
+                    y,
+                    &clip(&choice.label, remaining, glyphs),
+                    tone,
+                    active,
+                    glyphs,
+                )?;
+                let detail = if active { Tone::Soft } else { Tone::Muted };
+                frame.write(desc_col, y, &choice.detail, detail, false, glyphs)?;
+                frame.on(Ground::Surface);
             }
         }
         if picker_controls != 0 {
@@ -385,38 +653,34 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             } else {
                 "Enter · Tab · Esc"
             };
-            frame.write(
-                1,
-                option_row + choices_shown,
-                controls,
-                Tone::Muted,
-                false,
-                glyphs,
-            )?;
+            write_keys(&mut frame, 1, option_row + choices_shown, controls, glyphs)?;
         }
+        frame.on(Ground::Ink);
     }
 
-    let show_statusline = chat.statusline.enabled && chat.statusline.has_fields();
-    if layout.input > 0 {
-        frame.write(0, layout.input - 1, &rule, Tone::Rule, false, glyphs)?;
-        if show_statusline && chat.phase != Phase::Ready {
-            let cancel = if frame.width >= 16 {
-                " Ctrl+C cancel "
-            } else {
-                "^C cancel"
-            };
-            frame.write(
-                frame.width.saturating_sub(width(cancel)),
-                layout.input - 1,
-                cancel,
-                Tone::Muted,
-                false,
-                glyphs,
-            )?;
+    // The box is brightest when it is the user's turn to write.
+    let edge = if chat.phase == Phase::Ready {
+        Tone::Muted
+    } else {
+        Tone::Rule
+    };
+    if boxed {
+        let [top_left, top_right, bottom_left, bottom_right] = glyphs.corners;
+        let span = glyphs.line.repeat(frame.width - 2);
+        let top = format!("{top_left}{span}{top_right}");
+        frame.write(0, layout.top, &top, edge, false, glyphs)?;
+        for y in layout.input..layout.footer - 1 {
+            frame.write(0, y, glyphs.aside, edge, false, glyphs)?;
+            frame.write(frame.width - 1, y, glyphs.aside, edge, false, glyphs)?;
         }
+        let bottom = format!("{bottom_left}{span}{bottom_right}");
+        frame.write(0, layout.footer - 1, &bottom, edge, false, glyphs)?;
+    } else if layout.input > 0 {
+        frame.write(0, layout.top, &rule, Tone::Rule, false, glyphs)?;
     }
     if composer_x > 0 {
-        frame.write(0, layout.input, glyphs.chevron, Tone::Accent, true, glyphs)?;
+        let x = if boxed { 2 } else { 0 };
+        frame.write(x, layout.input, glyphs.chevron, Tone::Accent, true, glyphs)?;
     }
     if chat.editor.text().is_empty() {
         frame.write(
@@ -444,26 +708,25 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             )?;
         }
     }
-    if show_statusline {
-        frame.write(
-            0,
-            layout.footer,
-            &statusline(chat),
-            Tone::Soft,
-            false,
-            glyphs,
-        )?;
-    } else {
-        frame.write(
-            0,
-            layout.footer,
-            keybindings(chat, frame.width),
+    let (status, status_marks) = status_fields(&chat.header);
+    let keys = keybindings(chat, frame.width);
+    let inset = usize::from(boxed);
+    let both = width(&status) + width(keys) + 3 + 2 * inset <= frame.width;
+    if both || chat.phase == Phase::Ready {
+        frame.write_parts(
+            (inset, layout.footer),
+            &status,
             Tone::Muted,
             false,
             glyphs,
+            Spans::marked(&status_marks),
         )?;
     }
-    let caret = if chat.overlay.is_some() || chat.panel_focused() {
+    if both || chat.phase != Phase::Ready {
+        let x = frame.width.saturating_sub(width(keys) + inset);
+        write_keys(&mut frame, x, layout.footer, keys, glyphs)?;
+    }
+    let caret = if chat.overlay.is_some() {
         None
     } else {
         Some((
@@ -474,31 +737,86 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     frame.flush(caret)
 }
 
+/// What the next message will run with, and the runs that hold the values. The
+/// context meter sits in the header.
+fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
+    let mut text = String::from("Thinking ");
+    let mut marks = Vec::new();
+    let mut value = |text: &mut String, value: &str, tone: Tone| {
+        let start = text.len();
+        text.push_str(value);
+        marks.push((start..text.len(), Mark::Tint(tone)));
+    };
+    let thinking = if header.thinking == Thinking::Off {
+        Tone::Soft
+    } else {
+        Tone::Think
+    };
+    value(&mut text, header.thinking.label(), thinking);
+    if let Some(speed) = header.speed {
+        text.push_str(" · ");
+        let speed = if speed < 10.0 {
+            format!("{speed:.1}")
+        } else {
+            format!("{speed:.0}")
+        };
+        value(&mut text, &speed, Tone::Gold);
+        text.push_str(" tok/s");
+    }
+    if header.adapter != "off" {
+        text.push_str(" · LoRA ");
+        value(&mut text, &header.adapter, Tone::Soft);
+    }
+    (text, marks)
+}
+
 fn keybindings(chat: &Chat, width: usize) -> &'static str {
-    if chat.phase != Phase::Ready {
+    if chat.selection.is_some() && chat.drag.is_none() {
+        "Copied to clipboard"
+    } else if chat.phase != Phase::Ready {
         if width < 16 {
             "^C cancel"
         } else {
-            "Ctrl+C cancel   PgUp/PgDn scroll"
+            "Ctrl+C cancel"
         }
-    } else if width < 10 {
-        "Enter"
-    } else if chat.rail.is_some() && !chat.panel_focused() {
-        "Enter send   / commands   Ctrl+F panel"
-    } else if chat.scroll > 0 && !chat.panel_focused() {
-        "PgUp/PgDn scroll   End latest"
-    } else if width >= 65 {
-        "Enter send   Alt+Enter newline   / commands   PgUp/PgDn scroll"
-    } else if width >= 38 {
-        "Enter send  / commands  Ctrl+P palette"
-    } else if width >= 22 {
-        "Enter send  / commands"
+    } else if chat.scroll > 0 {
+        "PgUp/PgDn scroll · End latest"
+    } else if width >= 78 {
+        "Enter send · / commands · Ctrl+T thinking"
+    } else if width >= 40 {
+        "Enter send · / commands"
     } else {
-        "Enter send"
+        "/ commands"
     }
 }
 
-fn frame_width(cols: usize) -> usize {
+/// Writes key hints with each key brighter than what it does.
+fn write_keys(
+    frame: &mut Frame,
+    x: usize,
+    y: usize,
+    hints: &str,
+    glyphs: &Glyphs,
+) -> io::Result<()> {
+    let separator = if hints.contains("   ") { "   " } else { " · " };
+    let mut marks = Vec::new();
+    let mut offset = 0;
+    for hint in hints.split(separator) {
+        let key = hint.find(' ').unwrap_or(hint.len());
+        marks.push((offset..offset + key, Mark::Tint(Tone::Soft)));
+        offset += hint.len() + separator.len();
+    }
+    frame.write_parts(
+        (x, y),
+        hints,
+        Tone::Muted,
+        false,
+        glyphs,
+        Spans::marked(&marks),
+    )
+}
+
+pub(super) fn frame_width(cols: usize) -> usize {
     let margin = match cols {
         0..=19 => 0,
         20..=59 => 1,
@@ -508,450 +826,242 @@ fn frame_width(cols: usize) -> usize {
     cols.saturating_sub(2 * margin).clamp(1, MAX_FRAME_WIDTH)
 }
 
-pub(super) fn rail_is_wide(cols: usize) -> bool {
-    frame_width(cols) >= RAIL_MIN_WIDTH
-}
-
-pub(super) fn transcript_width(chat: &Chat) -> usize {
-    let width = frame_width(chat.dimensions.0);
-    if (chat.rail.is_some() || chat.tasklist.is_active()) && rail_is_wide(chat.dimensions.0) {
-        width - rail_width(width) - 3
-    } else {
-        width
-    }
-}
-
-fn rail_width(width: usize) -> usize {
-    (width / 3).clamp(24, 35)
-}
-
-/// Keep the extension's heading, content and keyboard controls usable when it
-/// shares the right column with live tasks. The task section comes first.
-fn task_rail_rows(chat: &Chat, height: usize) -> usize {
-    if !chat.tasklist.is_active() {
-        return 0;
-    }
-    if chat.rail.is_none() {
-        return height;
-    }
-    if height < 8 {
-        return usize::from(height > 1 && !chat.rail_focused);
-    }
-    let desired = 3 + chat.tasklist.tasks.len() * 2;
-    desired.min(height / 2).min(height - 5)
-}
-
-pub(super) fn panel_space(chat: &Chat, modal: bool) -> (usize, usize) {
-    let frame_width = frame_width(chat.dimensions.0);
-    let width = if !modal && rail_is_wide(chat.dimensions.0) {
-        rail_width(frame_width)
-    } else {
-        frame_width.min(70).saturating_sub(2).max(1)
-    };
-    let rows = chat.dimensions.1;
-    let composer_x = if frame_width >= 16 { 3 } else { 0 };
-    let (draft, _, _) = composer(
-        chat.editor.text(),
-        chat.editor.cursor(),
-        frame_width.saturating_sub(composer_x + 1),
-    );
-    let visible_draft = draft.len().min(if rows >= 14 { 3 } else { 1 });
-    let layout = Layout::new(rows, visible_draft, 0);
-    let mut rows = layout.overlay.saturating_sub(layout.body);
-    if !modal && rail_is_wide(chat.dimensions.0) {
-        rows -= task_rail_rows(chat, rows);
-    }
-    (width, rows.saturating_sub(4).max(1))
-}
-
 fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Result<()> {
-    let rail_wide = rail_is_wide(chat.dimensions.0);
-    if let Some(panel) = chat.modal.as_ref().or_else(|| {
-        if chat.rail_focused && !rail_wide {
-            chat.rail.as_ref()
-        } else {
-            None
-        }
-    }) {
-        let width = frame.width.min(70).saturating_sub(2).max(1);
-        let x = frame.width.saturating_sub(width) / 2;
-        return draw_panel(
-            frame,
-            panel,
-            x,
-            start,
-            end,
-            width,
-            "Plugin view",
-            true,
-            &chat.glyphs,
-        );
-    }
-    let content_width = transcript_width(chat);
-    let transcript_end = if !rail_wide && chat.tasklist.is_active() {
-        tasklist::draw_compact(frame, chat, start, end, content_width)?
-    } else {
-        end
-    };
+    let content_width = frame.width;
     if chat.messages.is_empty() {
-        welcome(
-            frame,
-            content_width,
-            start,
-            transcript_end - start,
-            &chat.glyphs,
-        )?;
-    } else {
-        let content = chat.transcript(content_width);
-        let height = transcript_end - start;
-        let bottom = content
-            .len()
-            .saturating_sub(chat.scroll.min(content.len().saturating_sub(height)));
-        let first = bottom.saturating_sub(height);
-        for (index, line) in content[first..bottom].iter().enumerate() {
-            let tone = match (line.role, line.heading) {
-                (Role::Assistant, true) => Tone::Accent,
-                (Role::User, true) => Tone::Soft,
-                _ if line.muted || line.role == Role::Notice => Tone::Muted,
-                _ => Tone::Body,
-            };
-            let y = start + index;
-            frame.write_parts(
-                (0, y),
-                &clip(&line.left, content_width, &chat.glyphs),
-                tone,
-                line.heading,
-                &chat.glyphs,
-                &line.links,
-            )?;
-            if let Some(duration) = &line.right {
-                let duration = clip(duration, content_width, &chat.glyphs);
-                frame.write(
-                    content_width.saturating_sub(width(&duration)),
-                    y,
-                    &duration,
-                    Tone::Muted,
-                    false,
-                    &chat.glyphs,
-                )?;
-            }
-        }
+        return welcome(frame, chat, start, end - start);
     }
-    if rail_wide && (chat.rail.is_some() || chat.tasklist.is_active()) {
-        let border = if chat.glyphs.line == "-" { "|" } else { "│" };
-        for row in start..end {
+    for (index, line) in chat.visible(content_width, end - start).iter().enumerate() {
+        let y = start + index;
+        // The user's words and fenced code sit on a panel.
+        let panel = match line.role {
+            Role::User => Some(0),
+            _ if line.code => Some(2),
+            _ => None,
+        };
+        if let Some(x) = panel {
+            frame.on(Ground::Surface);
+            frame.fill(x, y, content_width.saturating_sub(x))?;
+        }
+        let tone = match (line.role, line.heading) {
+            (Role::Assistant, true) => Tone::Accent,
+            _ if line.muted || line.role == Role::Notice => Tone::Muted,
+            _ if line.code => Tone::Soft,
+            _ => Tone::Body,
+        };
+        let mut spans = Spans::of(line);
+        let marks;
+        if let Some(bytes) = chat.selected(line).filter(|bytes| !bytes.is_empty()) {
+            marks = [line.marks.as_slice(), &[(bytes, Mark::Selected)]].concat();
+            spans.marks = &marks;
+        }
+        frame.write_parts(
+            (0, y),
+            &clip(&line.left, content_width, &chat.glyphs),
+            tone,
+            line.heading,
+            &chat.glyphs,
+            spans,
+        )?;
+        if let Some(duration) = &line.right {
+            let duration = clip(duration, content_width, &chat.glyphs);
             frame.write(
-                content_width + 1,
-                row,
-                border,
-                Tone::Rule,
+                content_width.saturating_sub(width(&duration)),
+                y,
+                &duration,
+                Tone::Muted,
                 false,
                 &chat.glyphs,
             )?;
         }
-        let x = content_width + 3;
-        let width = rail_width(frame.width);
-        let task_rows = task_rail_rows(chat, end - start);
-        if task_rows > 0 {
-            let gap = usize::from(chat.rail.is_some() && task_rows > 3);
-            tasklist::draw_rail(frame, chat, x, start, width, task_rows - gap)?;
-        }
-        if let Some(panel) = &chat.rail {
-            draw_panel(
-                frame,
-                panel,
-                x,
-                start + task_rows,
-                end,
-                width,
-                "Plugin context",
-                chat.rail_focused,
-                &chat.glyphs,
-            )?;
-        }
+        frame.on(Ground::Ink);
     }
     Ok(())
 }
 
-fn draw_panel(
-    frame: &mut Frame,
-    panel: &Panel,
-    x: usize,
-    start: usize,
-    end: usize,
-    width: usize,
-    heading: &str,
-    focused: bool,
-    glyphs: &Glyphs,
-) -> io::Result<()> {
-    if heading == "Plugin view" && width > heading.len() + 4 {
-        frame.write(
-            x,
-            start,
-            &glyphs.line.repeat(width),
-            Tone::Rule,
-            false,
-            glyphs,
-        )?;
-        let label = format!(" {heading} ");
-        frame.write(x + 1, start, &label, Tone::Accent, true, glyphs)?;
-    } else {
-        frame.write(
-            x,
-            start,
-            heading,
-            if focused { Tone::Accent } else { Tone::Muted },
-            true,
-            glyphs,
-        )?;
-    }
-    if end <= start + 1 {
-        return Ok(());
-    }
-    frame.write(
-        x,
-        start + 1,
-        &clip(
-            &terminal_text(panel.title()).replace('\n', " "),
-            width,
-            glyphs,
-        ),
-        Tone::Body,
-        true,
-        glyphs,
-    )?;
-    let has_controls = focused && end > start + 2;
-    let body_start = start + 3;
-    let height = end.saturating_sub(body_start + usize::from(has_controls));
-    let lines = panel.lines(width);
-    let first = panel.scroll.min(lines.len().saturating_sub(height));
-    for (index, (text, heading)) in lines.iter().skip(first).take(height).enumerate() {
-        frame.write(
-            x,
-            body_start + index,
-            &clip(text, width, glyphs),
-            if *heading { Tone::Soft } else { Tone::Body },
-            *heading,
-            glyphs,
-        )?;
-    }
-    if has_controls {
-        let controls = if width >= 34 {
-            "↑/↓ scroll   PgUp/PgDn   Esc back"
-        } else if width >= 20 {
-            "↑/↓ scroll  Esc back"
-        } else {
-            "Esc back"
-        };
-        frame.write(
-            x,
-            end - 1,
-            &clip(controls, width, glyphs),
-            Tone::Muted,
-            false,
-            glyphs,
-        )?;
-    }
-    Ok(())
-}
-
+/// The one header row: brand and names on the left, then the stage, then the
+/// context meter. The meter and its percentage outlast everything else.
 struct HeaderDetail {
+    brand: bool,
     names: String,
-    percent: String,
-    filled: usize,
+    stage: String,
+    label: &'static str,
     show_meter: bool,
+    filled: usize,
+    percent: String,
 }
 
 impl HeaderDetail {
-    fn new(header: &Header, limit: usize, glyphs: &Glyphs) -> Self {
-        let percent = format!("{}%", header.context.percent());
-        let meter_width = CONTEXT_CELLS.len() + 1 + width(&percent);
-        let name_cells = limit.saturating_sub(meter_width + width(" ·  | "));
-        let names = match name_cells {
-            0 | 1 => String::new(),
-            _ => {
-                let model_width = width(&header.model);
-                let provider_limit = if model_width <= name_cells / 2 {
-                    name_cells - model_width
-                } else {
-                    name_cells / 2
-                };
-                let provider = clip(&header.provider, provider_limit, glyphs);
-                let model = clip(&header.model, name_cells - width(&provider), glyphs);
-                format!("{model} · {provider} | ")
-            }
+    fn new(header: &Header, stage: Option<&str>, limit: usize, glyphs: &Glyphs) -> Self {
+        let percent = clip(&format!("{}%", header.context.percent()), limit, glyphs);
+        let show_meter = METER_CELLS + 1 + width(&percent) <= limit;
+        let label = if limit >= 64 { "context " } else { "" };
+        let mut detail = Self {
+            brand: false,
+            names: String::new(),
+            stage: String::new(),
+            label,
+            show_meter,
+            filled: header.context.rounded(METER_CELLS),
+            percent,
         };
-        Self {
-            names,
-            percent: clip(&percent, limit, glyphs),
-            filled: header.context.rounded(CONTEXT_CELLS.len()),
-            show_meter: meter_width <= limit,
+        let mut room = limit.saturating_sub(detail.right_width() + 2);
+        let brand = width(glyphs.mark) + width(" TurnQ");
+        if room >= brand {
+            detail.brand = true;
+            room = room.saturating_sub(brand + 2);
         }
-    }
-}
-
-fn context_label(context: &ContextUsage) -> String {
-    let percent = context.percent();
-    let estimate = if context.is_estimate { "~" } else { "" };
-    format!("Context {estimate}{percent}%")
-}
-
-fn statusline(chat: &Chat) -> String {
-    let preferences = &chat.statusline;
-    let mut fields = Vec::new();
-    if preferences.model {
-        fields.push(format!("Model {}", chat.header.model));
-    }
-    if preferences.provider {
-        fields.push(format!("Provider {}", chat.header.provider));
-    }
-    if preferences.adapter {
-        fields.push(format!("LoRA {}", chat.header.adapter));
-    }
-    if preferences.context {
-        fields.push(context_label(&chat.header.context));
-    }
-    if preferences.duration {
-        fields.push(chat.last_duration.map_or_else(
-            || "No completed turn".to_owned(),
-            |duration| format!("Last completed {}", format_duration(duration)),
-        ));
-    }
-    for segment in &preferences.segments {
-        if let Ok(rendered) = crate::statusline::expand(segment, |key| match key {
-            "directory" => chat.directory.clone(),
-            "model" => chat.header.model.clone(),
-            "provider" => chat.header.provider.clone(),
-            "adapter" => chat.header.adapter.clone(),
-            "context.used" => chat.header.context.used.to_string(),
-            "context.limit" => chat.header.context.limit.to_string(),
-            "context.percent" => chat.header.context.percent().to_string(),
-            "usage.input" | "usage.output" | "usage.total" => {
-                let usage = &chat.header.usage;
-                let tokens = match key {
-                    "usage.input" => usage.input,
-                    "usage.output" => usage.output,
-                    _ => usage.total,
-                };
-                tokens.map_or_else(|| "—".into(), |n| n.to_string())
-            }
-            "duration" => chat
-                .last_duration
-                .map(format_duration)
-                .unwrap_or_else(|| "—".into()),
-            "branch" => chat
-                .repository
-                .info
-                .branch
-                .clone()
-                .unwrap_or_else(|| "—".into()),
-            "pr" => chat
-                .repository
-                .info
-                .pr
-                .clone()
-                .unwrap_or_else(|| "—".into()),
-            rail => chat
-                .rail
-                .as_ref()
-                .and_then(|panel| {
-                    let label = rail.strip_prefix("rail.")?;
-                    panel
-                        .content
-                        .fields
-                        .iter()
-                        .find(|field| field.label == label)
-                })
-                .map_or_else(|| "—".into(), |field| field.value.clone()),
-        }) {
-            fields.push(rendered);
+        if let Some(stage) = stage.filter(|_| room >= 11) {
+            detail.stage = clip(stage, room - 3, glyphs);
+            room -= width(&detail.stage) + 3;
         }
-    }
-    fields.join("  ·  ")
-}
-
-enum PickerRow<'a> {
-    Group(&'a str),
-    Choice(usize, &'a Choice),
-}
-
-fn picker_rows<'a>(palette: &Overlay<'a>) -> Vec<PickerRow<'a>> {
-    let mut rows = Vec::new();
-    let mut last_group = None;
-    for (index, choice) in palette.choices.iter().enumerate() {
-        if let Some(group) = choice.group().filter(|group| Some(*group) != last_group) {
-            rows.push(PickerRow::Group(group));
+        let cells = room.saturating_sub(width(" · "));
+        if cells >= 6 {
+            let model_width = width(&header.model);
+            let provider_limit = if model_width <= cells / 2 {
+                cells - model_width
+            } else {
+                cells / 2
+            };
+            let provider = clip(&header.provider, provider_limit, glyphs);
+            let model = clip(&header.model, cells - width(&provider), glyphs);
+            detail.names = format!("{model} · {provider}");
         }
-        rows.push(PickerRow::Choice(index, choice));
-        last_group = choice.group();
+        detail
     }
-    rows
+
+    fn right_width(&self) -> usize {
+        let meter = if self.show_meter { METER_CELLS + 1 } else { 0 };
+        width(self.label) + meter + width(&self.percent)
+    }
 }
 
-fn welcome(
-    frame: &mut Frame,
-    width_limit: usize,
-    start: usize,
-    height: usize,
-    glyphs: &Glyphs,
-) -> io::Result<()> {
-    let art = if width_limit >= 64 && height >= OPENING_MARK.len() + 2 {
+fn welcome(frame: &mut Frame, chat: &Chat, start: usize, height: usize) -> io::Result<()> {
+    let glyphs = &chat.glyphs;
+    let loading = chat.prewarm_last.is_some();
+    let art = if frame.width >= 64 && height >= OPENING_MARK.len() + 2 {
         OPENING_MARK
-    } else if width_limit >= 32 && height >= OPENING_MARK_COMPACT.len() {
+    } else if frame.width >= 32 && height >= OPENING_MARK_COMPACT.len() {
         OPENING_MARK_COMPACT
     } else {
         &[]
     };
     let art_width = art.iter().map(|row| width(row)).max().unwrap_or(0);
-    let top = start + height.saturating_sub(art.len().max(3)) / 3;
-    draw_mark(frame, top, art, glyphs)?;
-    let x = if art.is_empty() { 0 } else { art_width + 3 };
+    let gap = if art.is_empty() { 0 } else { art_width + 3 };
+    let room = frame.width.saturating_sub(gap);
+    let model = &chat.header.model;
+    let title = if loading {
+        format!("Loading {model}{}", glyphs.ellipsis)
+    } else {
+        format!("{model} is ready")
+    };
+    let title = clip(&title, room, glyphs);
+    let hints: &[&str] = match (loading, room >= 52) {
+        (true, true) => &[
+            "The model is loading into memory. You can type now.",
+            "/think switches reasoning · /model changes the model",
+        ],
+        (false, true) => &[
+            "Runs on this machine. Ask anything or describe a task.",
+            "/think switches reasoning · /model changes the model",
+        ],
+        (true, false) => &["You can type now.", "/help lists the commands"],
+        (false, false) => &["Runs on this machine.", "/help lists the commands"],
+    };
+    let text_width = hints
+        .iter()
+        .map(|hint| width(hint))
+        .chain([width(&title)])
+        .max()
+        .unwrap_or(0)
+        .min(room);
+    let left = frame.width.saturating_sub(gap + text_width) / 2;
+    let top = start + height.saturating_sub(art.len().max(3)) * 2 / 5;
+    let orbit = loading.then_some(chat.spinner_tick);
+    draw_mark_at(frame, (left, top), art, glyphs, orbit)?;
+    let x = left + gap;
     let y = top + art.len().saturating_sub(3) / 2;
-    frame.write(x, y, "Start a conversation", Tone::Body, true, glyphs)?;
-    if y + 1 < start + height {
-        if width_limit.saturating_sub(x) >= 48 {
-            frame.write(
-                x,
-                y + 1,
-                "Choose a local or cloud profile with /provider.",
-                Tone::Muted,
-                false,
-                glyphs,
-            )?;
-        } else {
-            frame.write(
-                x,
-                y + 1,
-                "Local and cloud profiles",
-                Tone::Muted,
-                false,
-                glyphs,
-            )?;
-            if y + 2 < start + height {
-                frame.write(x, y + 2, "/provider to switch", Tone::Muted, false, glyphs)?;
-            }
+    frame.write(x, y, &title, Tone::Body, true, glyphs)?;
+    for (index, hint) in hints.iter().enumerate() {
+        if y + 1 + index >= start + height {
+            break;
         }
+        // Commands stand out from the sentence around them.
+        let mut marks = Vec::new();
+        let mut offset = 0;
+        for word in hint.split(' ') {
+            if word.starts_with('/') {
+                marks.push((offset..offset + word.len(), Mark::Tint(Tone::Accent)));
+            }
+            offset += word.len() + 1;
+        }
+        frame.write_parts(
+            (x, y + 1 + index),
+            hint,
+            Tone::Muted,
+            false,
+            glyphs,
+            Spans::marked(&marks),
+        )?;
     }
     Ok(())
 }
 
 fn draw_mark(frame: &mut Frame, top: usize, artwork: &[&str], glyphs: &Glyphs) -> io::Result<()> {
-    for (offset, line) in artwork.iter().enumerate() {
-        for (x, cell) in line.char_indices().filter(|(_, cell)| *cell != ' ') {
-            let tone = if cell == '#' {
-                Tone::Accent
-            } else {
-                Tone::Body
+    draw_mark_at(frame, (0, top), artwork, glyphs, None)
+}
+
+/// Draws the mark. With `orbit`, a bright run circles the ring: the engine is
+/// still starting.
+fn draw_mark_at(
+    frame: &mut Frame,
+    (left, top): (usize, usize),
+    artwork: &[&str],
+    glyphs: &Glyphs,
+    orbit: Option<usize>,
+) -> io::Result<()> {
+    let cells = |wanted: char| {
+        artwork.iter().enumerate().flat_map(move |(y, row)| {
+            row.char_indices()
+                .filter(move |(_, cell)| *cell == wanted)
+                .map(move |(x, _)| (x, y))
+        })
+    };
+    let mut ring: Vec<(usize, usize)> = cells('o').collect();
+    let centre_x = ring.iter().map(|(x, _)| *x).max().unwrap_or(0) as f32 / 2.0;
+    let centre_y = artwork.len().saturating_sub(1) as f32 / 2.0;
+    // A cell is about twice as tall as it is wide.
+    let angle = |&(x, y): &(usize, usize)| ((y as f32 - centre_y) * 2.0).atan2(x as f32 - centre_x);
+    ring.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+    // Start after the ring's opening, so the colours run from one end to the other.
+    let opening = (0..ring.len())
+        .max_by(|&a, &b| {
+            let gap = |index: usize| {
+                let next = angle(&ring[(index + 1) % ring.len()]) - angle(&ring[index]);
+                next.rem_euclid(std::f32::consts::TAU)
             };
-            frame.write(
-                x,
-                top + offset,
-                cell.encode_utf8(&mut [0; 4]),
-                tone,
-                true,
-                glyphs,
-            )?;
-        }
+            gap(a).total_cmp(&gap(b))
+        })
+        .map_or(0, |index| index + 1);
+    let count = ring.len();
+    ring.rotate_left(opening % count.max(1));
+    for (index, (x, y)) in ring.into_iter().enumerate() {
+        let (glyph, tone) = match orbit {
+            None => {
+                let step = index * 255 / count.saturating_sub(1).max(1);
+                (glyphs.dot, Tone::Warm(step as u8))
+            }
+            Some(tick) => match (tick % count + count - index) % count {
+                0 => (glyphs.dot, Tone::Body),
+                1..=2 => (glyphs.dot, Tone::Gold),
+                3..=5 => (glyphs.dot, Tone::Accent),
+                _ => (glyphs.hollow, Tone::Rule),
+            },
+        };
+        frame.write(left + x, top + y, glyph, tone, true, glyphs)?;
+    }
+    for (x, y) in cells('#') {
+        frame.write(left + x, top + y, glyphs.mark, Tone::Body, true, glyphs)?;
     }
     Ok(())
 }
@@ -967,6 +1077,18 @@ pub(super) fn selection_offset(selected: usize, count: usize, visible: usize) ->
 
 pub(super) fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
+}
+
+/// The byte where the grapheme over a cell starts, or the length of the text.
+pub(super) fn byte_at(text: &str, cell: usize) -> usize {
+    let mut cells = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        cells += width(grapheme);
+        if cells > cell {
+            return index;
+        }
+    }
+    text.len()
 }
 
 pub(super) fn clip(text: &str, max_width: usize, glyphs: &Glyphs) -> String {
@@ -1082,6 +1204,7 @@ pub(super) fn composer(text: &str, cursor: usize, limit: usize) -> (Vec<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Thinking;
 
     #[test]
     fn assistant_links_survive_wrapping_and_close_before_other_cells() {
@@ -1089,7 +1212,7 @@ mod tests {
             Role::Assistant,
             "See [chart](https://example.org/a.png).",
         );
-        let mut frame = Frame::new((30, 20), false).unwrap();
+        let mut frame = Frame::new((30, 20), false);
         let mut linked_rows = 0;
         for (row, line) in message.lines(10).into_iter().enumerate() {
             if !line.links.is_empty() {
@@ -1102,11 +1225,11 @@ mod tests {
                     Tone::Body,
                     false,
                     &Glyphs::UNICODE,
-                    &line.links,
+                    Spans::of(&line),
                 )
                 .unwrap();
         }
-        let output = String::from_utf8(frame.out).unwrap();
+        let output = String::from_utf8(frame.lines.concat()).unwrap();
         assert!(linked_rows >= 3);
         assert_eq!(
             output
@@ -1117,6 +1240,150 @@ mod tests {
         assert_eq!(output.matches("\x1b]8;;\x1b\\").count(), linked_rows);
         let user = super::super::transcript::Message::new(Role::User, "https://example.org");
         assert!(user.lines(20).iter().all(|line| line.links.is_empty()));
+    }
+
+    #[test]
+    fn replies_show_markdown_as_bold_text_tinted_code_and_indented_code_blocks() {
+        let message = super::super::transcript::Message::new(
+            Role::Assistant,
+            "## Plan\nRun **cargo test** and `ls`.\n```rust\nfn main() {}\n```\nRead **[the docs](https://example.org/d)** now.",
+        );
+        let lines = message.lines(60);
+        let shown: Vec<&str> = lines.iter().map(|line| line.left.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "◆ TurnQ",
+                "  Plan",
+                "  Run cargo test and `ls`.",
+                "",
+                "    rust",
+                "    fn main() {}",
+                "    ",
+                "",
+                "  Read [the docs](https://example.org/d) now.",
+            ]
+        );
+        assert!(lines[5].code && lines[4].code && lines[4].muted && lines[6].code);
+        assert!(!lines[3].code && !lines[7].code);
+
+        let mut frame = Frame::new((80, 20), true);
+        for (row, line) in lines.iter().enumerate() {
+            frame
+                .write_parts(
+                    (0, row),
+                    &line.left,
+                    Tone::Body,
+                    false,
+                    &Glyphs::UNICODE,
+                    Spans::of(line),
+                )
+                .unwrap();
+        }
+        let row = |index: usize| String::from_utf8(frame.lines[index].clone()).unwrap();
+        let (bold, plain) = ("\x1b[1m", "\x1b[22m");
+        let tint = "\x1b[38;2;255;196;107m";
+        let body = "\x1b[38;2;246;239;226m";
+        assert!(
+            row(1).contains(&format!("{plain}{body}  {bold}{tint}Plan")),
+            "{:?}",
+            row(1)
+        );
+        assert!(
+            row(2).contains(&format!(
+                "{plain}{body}  Run {bold}{body}cargo test{plain}{body} and {plain}{tint}`ls`{plain}{body}."
+            )),
+            "{:?}",
+            row(2)
+        );
+        assert!(
+            row(8).contains(&format!(
+                "{plain}{body}  Read {bold}{body}\x1b]8;;https://example.org/d\x1b\\[the docs](https://example.org/d)\x1b]8;;\x1b\\{plain}{body} now."
+            )),
+            "{:?}",
+            row(8)
+        );
+    }
+
+    #[test]
+    fn selected_text_gets_its_own_background_or_reverse_video_without_colour() {
+        let marks = [(2..5, Mark::Selected)];
+        let draw = |color| {
+            let mut frame = Frame::new((30, 4), color);
+            frame
+                .write_parts(
+                    (0, 0),
+                    "a bcd e",
+                    Tone::Body,
+                    false,
+                    &Glyphs::UNICODE,
+                    Spans::marked(&marks),
+                )
+                .unwrap();
+            String::from_utf8(frame.lines.concat()).unwrap()
+        };
+        let plain = draw(false);
+        assert!(
+            plain.contains("\x1b[27ma \x1b[22m\x1b[7mbcd\x1b[22m\x1b[27m e"),
+            "{plain:?}"
+        );
+        let body = "\x1b[38;2;246;239;226m";
+        let coloured = draw(true);
+        assert!(
+            coloured.contains(&format!(
+                "\x1b[48;2;70;64;108m{body}bcd\x1b[22m\x1b[48;2;23;20;17m{body} e"
+            )),
+            "{coloured:?}"
+        );
+
+        // A wide character covers two cells and a cell past the text is its end.
+        assert_eq!(
+            [0, 1, 2, 3, 4, 9].map(|cell| byte_at("a界b", cell)),
+            [0, 1, 1, 4, 5, 5]
+        );
+    }
+
+    #[test]
+    fn a_frame_repaints_only_the_rows_that_changed() {
+        let paint = |rows: [&str; 3], caret| Painted {
+            size: (20, 3),
+            color: false,
+            lines: rows.iter().map(|row| row.as_bytes().to_vec()).collect(),
+            caret,
+        };
+        let first = paint(["header", "reply", ""], None);
+        let full = String::from_utf8(first.repaint(None).unwrap()).unwrap();
+        assert!(full.contains("\x1b[2J") && full.contains("header") && full.contains("reply"));
+
+        let next = paint(["header", "reply grows", ""], None);
+        let update = String::from_utf8(next.repaint(Some(&first)).unwrap()).unwrap();
+        assert!(
+            update.contains("\x1b[2;1H\x1b[0m\x1b[2Kreply grows"),
+            "{update:?}"
+        );
+        assert!(!update.contains("header") && !update.contains("\x1b[2J"));
+        assert!(update.starts_with("\x1b[?2026h") && update.ends_with("\x1b[?2026l"));
+
+        // A row that emptied is erased, and an unchanged frame writes nothing.
+        let cleared = paint(["header", "", ""], None);
+        let erase = String::from_utf8(cleared.repaint(Some(&next)).unwrap()).unwrap();
+        assert!(
+            erase.contains("\x1b[2;1H\x1b[0m\x1b[2K\x1b[0m"),
+            "{erase:?}"
+        );
+        assert!(cleared.repaint(Some(&cleared)).unwrap().is_empty());
+
+        // Moving only the caret, or resizing, is still painted.
+        let moved = paint(["header", "", ""], Some((4, 2)));
+        let caret = String::from_utf8(moved.repaint(Some(&cleared)).unwrap()).unwrap();
+        assert!(caret.contains("\x1b[3;5H") && !caret.contains("header"));
+        let resized = Painted {
+            size: (30, 3),
+            ..paint(["header", "", ""], None)
+        };
+        assert!(String::from_utf8(resized.repaint(Some(&cleared)).unwrap())
+            .unwrap()
+            .contains("\x1b[2J"));
     }
 
     #[test]
@@ -1133,38 +1400,52 @@ mod tests {
 
     #[test]
     fn compact_layout_reserves_composer_and_scrolls_choices() {
-        let layout = Layout::new(8, 1, 3);
+        let layout = Layout::new(8, 1, 3, false);
         assert!(layout.overlay < layout.input && layout.input < layout.footer);
+        let boxed = Layout::new(30, 2, 0, true);
+        assert_eq!((boxed.top, boxed.input, boxed.footer), (25, 26, 29));
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
     }
 
     fn test_header(model: &str, provider: &str, used: usize, limit: usize) -> Header {
         Header {
-            identity: "Local".into(),
             model: model.into(),
             provider: provider.into(),
             adapter: "off".into(),
-            usage: Default::default(),
-            context: ContextUsage {
+            context: crate::session::ContextUsage {
                 used,
                 limit,
                 is_estimate: true,
             },
+            thinking: Thinking::Off,
+            speed: None,
         }
     }
 
-    fn visible_detail(detail: &HeaderDetail) -> String {
-        let meter = if detail.show_meter {
-            format!("{CONTEXT_CELLS} ")
-        } else {
-            String::new()
-        };
-        format!("{}{meter}{}", detail.names, detail.percent)
+    /// The header row as a terminal without colour shows it.
+    fn header_row(detail: &HeaderDetail, limit: usize, glyphs: &Glyphs) -> String {
+        let mut left = String::new();
+        if detail.brand {
+            left = format!("{} TurnQ  ", glyphs.mark);
+        }
+        left.push_str(&detail.names);
+        let mut right = detail.label.to_owned();
+        if detail.show_meter {
+            right.push_str(&glyphs.filled.repeat(detail.filled));
+            right.push_str(&glyphs.empty.repeat(METER_CELLS - detail.filled));
+            right.push(' ');
+        }
+        right.push_str(&detail.percent);
+        if !detail.stage.is_empty() {
+            right = format!("{}   {right}", detail.stage);
+        }
+        let gap = limit.saturating_sub(width(&left) + width(&right));
+        format!("{left}{}{right}", " ".repeat(gap))
     }
 
     #[test]
-    fn compact_metadata_uses_real_names_and_exactly_ten_segments() {
+    fn header_names_the_model_and_fills_exactly_ten_meter_cells() {
         for (used, percent, cells) in [
             (0, "0%", 0),
             (200, "20%", 2),
@@ -1173,17 +1454,37 @@ mod tests {
             (2000, "100%", 10),
         ] {
             let header = test_header("qwen3", "llama.cpp", used, 1000);
-            let detail = HeaderDetail::new(&header, 80, &Glyphs::UNICODE);
+            let detail = HeaderDetail::new(&header, None, 80, &Glyphs::UNICODE);
             assert_eq!(detail.filled, cells);
-            assert_eq!(
-                visible_detail(&detail),
-                format!("qwen3 · llama.cpp | |||||||||| {percent}")
+            let row = header_row(&detail, 80, &Glyphs::UNICODE);
+            assert!(row.starts_with("◆ TurnQ  qwen3 · llama.cpp "), "{row}");
+            let meter = format!("{}{}", "━".repeat(cells), "┄".repeat(10 - cells));
+            assert!(
+                row.ends_with(&format!("context {meter} {percent}")),
+                "{row}"
             );
-            assert_eq!(
-                context_label(&header.context),
-                format!("Context ~{percent}")
-            );
+            assert_eq!(width(&row), 80);
         }
+    }
+
+    #[test]
+    fn footer_names_thinking_speed_and_an_active_adapter() {
+        let mut header = test_header("kern-27b", "llama.cpp", 0, 1000);
+        assert_eq!(status_fields(&header).0, "Thinking off");
+        header.thinking = Thinking::Low;
+        header.speed = Some(41.6);
+        header.adapter = "auto · nextjs16 @ 1".into();
+        let (text, marks) = status_fields(&header);
+        assert_eq!(text, "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1");
+        let values: Vec<_> = marks
+            .iter()
+            .map(|(bytes, _)| &text[bytes.clone()])
+            .collect();
+        assert_eq!(values, ["low", "42", "auto · nextjs16 @ 1"]);
+        header.thinking = Thinking::Auto;
+        header.speed = Some(7.3);
+        header.adapter = "off".into();
+        assert_eq!(status_fields(&header).0, "Thinking auto · 7.3 tok/s");
     }
 
     #[test]
@@ -1196,15 +1497,15 @@ mod tests {
             (1, 0, "0%", 0),
             (usize::MAX, usize::MAX, "100%", 10),
         ] {
-            let detail =
-                HeaderDetail::new(&test_header("m", "p", used, limit), 80, &Glyphs::UNICODE);
+            let header = test_header("m", "p", used, limit);
+            let detail = HeaderDetail::new(&header, None, 80, &Glyphs::UNICODE);
             assert_eq!(detail.percent, percent);
             assert_eq!(detail.filled, filled);
         }
     }
 
     #[test]
-    fn metadata_elides_both_names_by_terminal_cells_at_narrow_width() {
+    fn header_elides_both_names_by_terminal_cells_at_narrow_width() {
         let header = test_header(
             "推理模型 👩‍💻 Extended model name",
             "供應商 · OpenAI-compatible",
@@ -1212,27 +1513,45 @@ mod tests {
             1000,
         );
         let cells = frame_width(40);
-        let detail = HeaderDetail::new(&header, cells, &Glyphs::UNICODE);
-        let visible = visible_detail(&detail);
-        assert!(visible.starts_with("推理模"), "{visible}");
-        assert!(visible.contains(" · 供應商"), "{visible}");
-        assert!(visible.ends_with(" | |||||||||| 70%"), "{visible}");
-        assert!(width(&visible) <= cells, "{visible}");
+        let detail = HeaderDetail::new(&header, None, cells, &Glyphs::UNICODE);
+        let row = header_row(&detail, cells, &Glyphs::UNICODE);
+        assert!(row.starts_with("◆ TurnQ  推理… · 供應…"), "{row}");
+        assert!(row.ends_with("  ━━━━━━━┄┄┄ 70%"), "{row}");
+        assert_eq!(width(&row), cells);
 
         let header = test_header("short", "openai-compatible", 1000, 1000);
-        let detail = HeaderDetail::new(&header, frame_width(40), &Glyphs::ASCII);
-        assert_eq!(detail.names, "short · openai-co... | ");
-        assert!(visible_detail(&detail).ends_with("|||||||||| 100%"));
+        let detail = HeaderDetail::new(&header, None, frame_width(40), &Glyphs::ASCII);
+        assert_eq!(
+            header_row(&detail, frame_width(40), &Glyphs::ASCII),
+            "* TurnQ  short · o...  ########## 100%"
+        );
     }
 
     #[test]
-    fn tiny_metadata_preserves_the_percentage_and_full_meter_when_it_fits() {
+    fn tiny_header_keeps_the_percentage_and_then_the_meter_and_the_brand() {
         let header = test_header("model", "provider", 7, 10);
-        let meter = HeaderDetail::new(&header, 17, &Glyphs::UNICODE);
-        assert_eq!(visible_detail(&meter), "|||||||||| 70%");
-        let percentage = HeaderDetail::new(&header, 10, &Glyphs::UNICODE);
-        assert_eq!(visible_detail(&percentage), "70%");
-        let short = HeaderDetail::new(&test_header("m", "p", 2, 10), 25, &Glyphs::UNICODE);
-        assert_eq!(visible_detail(&short), "m · p | |||||||||| 20%");
+        let row = |limit| {
+            let detail = HeaderDetail::new(&header, None, limit, &Glyphs::UNICODE);
+            header_row(&detail, limit, &Glyphs::UNICODE)
+        };
+        assert_eq!(row(3), "70%");
+        assert_eq!(row(10), "       70%");
+        assert_eq!(row(17), "   ━━━━━━━┄┄┄ 70%");
+        assert_eq!(row(23), "◆ TurnQ  ━━━━━━━┄┄┄ 70%");
+    }
+
+    #[test]
+    fn header_gives_the_stage_room_before_the_names() {
+        let header = test_header("kern-27b", "llama.cpp", 0, 1000);
+        let stage = "⠙ Loading model weights into GPU/RAM…";
+        let wide = HeaderDetail::new(&header, Some(stage), 100, &Glyphs::UNICODE);
+        assert_eq!(wide.stage, stage);
+        assert_eq!(wide.names, "kern-27b · llama.cpp");
+        let narrow = HeaderDetail::new(&header, Some(stage), 60, &Glyphs::UNICODE);
+        assert_eq!(narrow.stage, "⠙ Loading model weights into GPU…");
+        assert!(narrow.names.is_empty());
+        assert_eq!(width(&header_row(&narrow, 60, &Glyphs::UNICODE)), 60);
+        let tiny = HeaderDetail::new(&header, Some(stage), 26, &Glyphs::UNICODE);
+        assert!(tiny.stage.is_empty() && tiny.brand);
     }
 }

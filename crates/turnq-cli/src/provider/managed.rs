@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ const ENGINE_PROBE_INTERVAL: Duration = Duration::from_millis(45);
 const MAX_ENGINE_METADATA_BYTES: usize = 1024 * 1024;
 const STDERR_RING_LIMIT: usize = 40;
 const STDERR_LINE_LIMIT: usize = 512;
+const LOG_FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 const VERIFY_REPORT_INTERVAL: Duration = Duration::from_millis(300);
 const VERIFY_CACHE_LIMIT: usize = 64;
 
@@ -118,27 +119,54 @@ struct EngineLogState {
 
 struct EngineLog {
     state: Arc<Mutex<EngineLogState>>,
+    // Ends the reader of a log file, which has no end of its own.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for EngineLog {
+    fn drop(&mut self) {
+        self.stop_following();
+    }
 }
 
 impl EngineLog {
     fn attach(stderr: Option<std::process::ChildStderr>) -> Self {
+        Self::read(stderr, false)
+    }
+
+    fn follow(log: File) -> Self {
+        Self::read(Some(log), true)
+    }
+
+    fn stop_following(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn read(source: Option<impl Read + Send + 'static>, follow: bool) -> Self {
         let state = Arc::new(Mutex::new(EngineLogState::default()));
-        if let Some(stderr) = stderr {
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(source) = source {
             let shared = Arc::clone(&state);
+            let stopped = Arc::clone(&stop);
             let _ = std::thread::Builder::new()
                 .name("turnq-llama-stderr".into())
                 .spawn(move || {
-                    let mut reader = BufReader::new(stderr);
+                    let mut reader = BufReader::new(source);
                     let mut buf = Vec::with_capacity(256);
                     loop {
-                        buf.clear();
                         match reader.read_until(b'\n', &mut buf) {
-                            Ok(0) | Err(_) => break,
+                            Err(_) => break,
+                            Ok(0) if !follow || stopped.load(Ordering::Relaxed) => break,
+                            // A followed file ends where the engine has written so far.
+                            Ok(_) if follow && !buf.ends_with(b"\n") => {
+                                std::thread::sleep(LOG_FOLLOW_INTERVAL);
+                            }
                             Ok(_) => {
                                 if buf.len() > STDERR_LINE_LIMIT {
                                     buf.truncate(STDERR_LINE_LIMIT);
                                 }
                                 let line = String::from_utf8_lossy(&buf).trim().to_owned();
+                                buf.clear();
                                 if line.is_empty() {
                                     continue;
                                 }
@@ -160,7 +188,7 @@ impl EngineLog {
                     }
                 });
         }
-        Self { state }
+        Self { state, stop }
     }
 
     fn current_stage(&self) -> Option<String> {
@@ -382,10 +410,11 @@ impl Managed {
         }
         check_cancel(cancel)?;
 
-        let effective_ctx = daemon::effective_context_tokens(
+        let effective_ctx = daemon::effective_context_tokens_for_model(
             *context_tokens,
             daemon::host_ram_bytes(),
             Some(artifacts[0].stamp.size),
+            model,
         );
         let persist = daemon::should_persist_engine(engine);
         let fingerprint = daemon::compute_fingerprint(
@@ -410,18 +439,22 @@ impl Managed {
                         effective_options.cache_prompt,
                         transport,
                         cancel,
+                        on_status,
                     ) {
                         daemon::touch_heartbeat(record.pid);
                         return Ok(attached);
                     }
-                } else if daemon::is_pid_alive(record.pid) {
-                    // Never keep two multi-GB models competing for unified RAM.
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Error::cancelled());
+                    }
+                }
+                // Never keep two multi-GB models competing for unified RAM. That
+                // includes a daemon for this model that no longer answers.
+                if daemon::is_pid_alive(record.pid) {
                     on_status("Stopping previous llama-server");
                     let _ = daemon::terminate_pid(record.pid);
-                    daemon::remove_if_pid(record.pid);
-                } else {
-                    daemon::remove_if_pid(record.pid);
                 }
+                daemon::remove_if_pid(record.pid);
             }
         }
 
@@ -523,9 +556,8 @@ impl Managed {
             })?
             .port();
         let origin = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL");
-        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), true)?;
+        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"))?;
         let key = engine_key()?;
-        let slot_save_dir = daemon::kv_cache_dir();
         let mut command = Command::new(engine);
         command.args(build_llama_args(
             port,
@@ -534,7 +566,6 @@ impl Managed {
             effective_ctx,
             adapter_files,
             options,
-            slot_save_dir.as_deref(),
         ));
         command.env_clear();
         for name in [
@@ -560,11 +591,19 @@ impl Managed {
                 command.env(name, value);
             }
         }
+        let mut log = None;
+        let stderr = match persist.then(daemon::open_engine_log).flatten() {
+            Some((writer, reader)) => {
+                log = Some(reader);
+                Stdio::from(writer)
+            }
+            None => Stdio::piped(),
+        };
         command
             .env("LLAMA_API_KEY", &key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(stderr);
         isolate_engine_signals(&mut command);
         drop(listener);
         let mut child = command.spawn().map_err(|error| {
@@ -576,7 +615,10 @@ impl Managed {
                 ),
             )
         })?;
-        let logs = EngineLog::attach(child.stderr.take());
+        let logs = match log {
+            Some(log) => EngineLog::follow(log),
+            None => EngineLog::attach(child.stderr.take()),
+        };
         let mut managed = Self {
             process: EngineProcess::Owned(child),
             config: config.clone(),
@@ -590,13 +632,9 @@ impl Managed {
             last_lora_state: None,
             logs,
         };
-        let client = transport.client(&managed.endpoint);
-        let mapping = transport.runtime.block_on(wait_or_cancel(
-            managed.wait_for_ready(client, adapter_files, on_status),
-            cancel,
-        ))?;
-        managed.adapters = mapping;
-        managed.check_files()?;
+        // The daemon is recorded and watched before it is ready. A TurnQ that exits
+        // while the model loads then leaves an engine the next start reuses and the
+        // watchdog stops, never an unreachable process holding the model in memory.
         if persist {
             let pid = managed.process.pid();
             let now = daemon::now_unix();
@@ -611,13 +649,54 @@ impl Managed {
                 started_at_unix: now,
                 last_used_unix: now,
                 idle_timeout_secs: idle_secs,
+                last_lora: None,
             };
             if daemon::write_record(&record).is_ok() {
                 managed.process.detach();
                 daemon::spawn_idle_watchdog(pid, port, idle_secs);
             }
         }
-        Ok(managed)
+        let client = &transport.client;
+        let ready = transport
+            .runtime
+            .block_on(wait_or_cancel(
+                managed.wait_for_ready(client, adapter_files, on_status),
+                cancel,
+            ))
+            .and_then(|mapping| {
+                managed.adapters = mapping;
+                managed.check_files()
+            });
+        match ready {
+            Ok(()) => {
+                // Loading stages are over. Errors after this are read from the file.
+                managed.logs.stop_following();
+                Ok(managed)
+            }
+            Err(error) => {
+                managed.discard();
+                Err(error)
+            }
+        }
+    }
+
+    /// Stops an engine that is not usable, including one already recorded.
+    pub(super) fn discard(mut self) {
+        let pid = self.process.pid();
+        match &mut self.process {
+            EngineProcess::Detached {
+                child: Some(child), ..
+            } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            EngineProcess::Detached { child: None, .. } => {
+                let _ = daemon::terminate_pid(pid);
+            }
+            // Dropping an owned engine stops it.
+            EngineProcess::Owned(_) => {}
+        }
+        daemon::remove_if_pid(pid);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,10 +709,11 @@ impl Managed {
         cache_prompt: bool,
         transport: &Transport,
         cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
     ) -> Option<Self> {
         let origin = Url::parse(&format!("http://127.0.0.1:{}/", record.port)).ok()?;
-        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{}/v1", record.port), true).ok()?;
-        let client = transport.client(&endpoint);
+        let endpoint = Endpoint::new(&format!("http://127.0.0.1:{}/v1", record.port)).ok()?;
+        let client = &transport.client;
         let mut candidate = Self {
             process: EngineProcess::Detached {
                 child: None,
@@ -656,18 +736,32 @@ impl Managed {
             .runtime
             .block_on(wait_or_cancel(
                 async {
-                    let health = client
-                        .get(health_url)
-                        .timeout(Duration::from_millis(400))
-                        .send()
-                        .await;
-                    if !health.is_ok_and(|r| r.status().is_success()) {
-                        return Err(Error::new("engine_not_ready", "daemon unhealthy"));
+                    // Another TurnQ may have started this daemon moments ago. Wait
+                    // while it loads the model instead of starting a second engine.
+                    let deadline = Instant::now() + ENGINE_START_TIMEOUT;
+                    let mut liveness_check = Instant::now() + Duration::from_secs(1);
+                    loop {
+                        let health = client
+                            .get(health_url.clone())
+                            .timeout(ENGINE_PROBE_TIMEOUT)
+                            .send()
+                            .await;
+                        if health.is_ok_and(|r| r.status().is_success()) {
+                            break;
+                        }
+                        if Instant::now() >= liveness_check {
+                            if Instant::now() >= deadline || !daemon::is_pid_alive(record.pid) {
+                                return Err(Error::new("engine_not_ready", "daemon unhealthy"));
+                            }
+                            on_status("Loading model into memory");
+                            liveness_check = Instant::now() + Duration::from_secs(1);
+                        }
+                        tokio::time::sleep(ENGINE_PROBE_INTERVAL).await;
                     }
                     let auth = client
                         .get(slots_url)
                         .bearer_auth(&candidate.key)
-                        .timeout(Duration::from_millis(800))
+                        .timeout(ENGINE_START_REQUEST_TIMEOUT)
                         .send()
                         .await;
                     if !auth.is_ok_and(|r| {
@@ -829,12 +923,6 @@ impl Managed {
         matches!(self.process.try_exited(), Ok(None))
     }
 
-    pub(super) fn touch_heartbeat(&self) {
-        if self.process.is_detached() {
-            daemon::touch_heartbeat(self.process.pid());
-        }
-    }
-
     pub(super) fn matches(&self, config: &Backend) -> bool {
         &self.config == config
     }
@@ -875,16 +963,22 @@ impl Managed {
         Some(Value::Array(scales))
     }
 
-    pub(super) fn should_cache_prompt(&mut self, scales: &Option<Value>) -> bool {
-        if !self.cache_prompt {
-            return false;
-        }
-        let same_adapter = self
-            .last_lora_state
-            .as_ref()
-            .is_some_and(|previous| previous == scales);
+    /// Whether this process has sent the engine a request.
+    pub(super) fn was_used(&self) -> bool {
+        self.last_lora_state.is_some()
+    }
+
+    /// Marks the engine as used and says whether its prompt cache may serve this request.
+    pub(super) fn begin_request(&mut self, scales: &Option<Value>) -> bool {
+        // A daemon may have served another TurnQ process since this one last asked.
+        let previous = self
+            .process
+            .is_detached()
+            .then(|| daemon::begin_request(self.process.pid(), scales))
+            .flatten()
+            .or_else(|| self.last_lora_state.take());
         self.last_lora_state = Some(scales.clone());
-        same_adapter
+        self.cache_prompt && previous.is_some_and(|previous| previous == *scales)
     }
 
     fn slot_url(&self) -> Url {
@@ -942,7 +1036,6 @@ fn build_llama_args(
     context_tokens: u32,
     adapter_files: &BTreeMap<String, PathBuf>,
     options: &LlamaOptions,
-    slot_save_path: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--host"),
@@ -983,26 +1076,6 @@ fn build_llama_args(
             args.push(OsString::from("on"));
         }
     }
-    if let Some(dir) = slot_save_path {
-        if !has_flag(&options.extra_args, "--slot-save-path") {
-            args.push(OsString::from("--slot-save-path"));
-            args.push(dir.as_os_str().to_owned());
-        }
-    }
-    match options.reasoning.as_deref() {
-        Some("off") => {
-            args.push(OsString::from("--reasoning"));
-            args.push(OsString::from("off"));
-            args.push(OsString::from("--reasoning-budget"));
-            args.push(OsString::from("0"));
-            args.push(OsString::from("--no-reasoning-preserve"));
-        }
-        Some("on") => {
-            args.push(OsString::from("--reasoning"));
-            args.push(OsString::from("on"));
-        }
-        _ => {}
-    }
     if let Some(spec_type) = &options.spec_type {
         args.push(OsString::from("--spec-type"));
         args.push(OsString::from(spec_type));
@@ -1010,18 +1083,20 @@ fn build_llama_args(
             args.push(OsString::from("--model-draft"));
             args.push(draft_model.as_os_str().to_owned());
         }
-        let default_n_max = if spec_type.starts_with("draft-dflash") {
-            7
+        let n_max = if spec_type == "draft-mtp" {
+            options.spec_draft_n_max
         } else {
-            16
+            let default_n_max = if spec_type.starts_with("draft-dflash") {
+                7
+            } else {
+                16
+            };
+            Some(options.spec_draft_n_max.unwrap_or(default_n_max))
         };
-        args.push(OsString::from("--spec-draft-n-max"));
-        args.push(OsString::from(
-            options
-                .spec_draft_n_max
-                .unwrap_or(default_n_max)
-                .to_string(),
-        ));
+        if let Some(n) = n_max {
+            args.push(OsString::from("--spec-draft-n-max"));
+            args.push(OsString::from(n.to_string()));
+        }
     }
     if !adapter_files.is_empty() {
         args.push(OsString::from("--lora-init-without-apply"));
@@ -1045,6 +1120,8 @@ fn is_unsupported_draft_error(err: &Error) -> bool {
         || lower.contains("unknown argument")
         || lower.contains("spec-type")
         || lower.contains("dflash")
+        || lower.contains("draft-mtp")
+        || lower.contains("mtp")
         || lower.contains("model-draft")
 }
 
@@ -1278,7 +1355,7 @@ impl Artifact {
                         on_status(&format_verify_progress(kind, read_bytes, total_bytes));
                     }
                 }
-                let actual = format!("{:x}", hasher.finalize());
+                let actual = crate::hex::encode(&hasher.finalize());
                 if expected_digest.is_some_and(|expected| !digest_matches(expected, &actual)) {
                     return Err(artifact_error(
                         "SHA-256 does not match the configured digest",
@@ -1377,19 +1454,7 @@ impl CachedArtifactEntry {
 }
 
 fn verified_cache_path() -> Option<PathBuf> {
-    let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-    } else {
-        std::env::var_os("HOME")
-    }?;
-    if home.is_empty() {
-        return None;
-    }
-    Some(
-        PathBuf::from(home)
-            .join(".turnq")
-            .join("verified_artifacts.json"),
-    )
+    daemon::state_dir().map(|dir| dir.join("verified_artifacts.json"))
 }
 
 fn read_verified_cache(cache_path: &Path) -> BTreeMap<String, CachedArtifactEntry> {
@@ -1419,17 +1484,17 @@ fn store_cached_digest_at(cache_path: &Path, canonical: &Path, stamp: &FileStamp
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
+    let key = canonical.to_string_lossy().into_owned();
     let mut entries = read_verified_cache(cache_path);
-    entries.insert(
-        canonical.to_string_lossy().into_owned(),
-        CachedArtifactEntry::from_stamp(stamp, sha256),
-    );
+    // Entries for deleted files would crowd out a model in use, and losing that
+    // one costs a full hash of the weights at the next engine start.
+    entries.retain(|path, _| Path::new(path).is_file());
+    entries.insert(key.clone(), CachedArtifactEntry::from_stamp(stamp, sha256));
     while entries.len() > VERIFY_CACHE_LIMIT {
-        if let Some(first) = entries.keys().next().cloned() {
-            entries.remove(&first);
-        } else {
+        let Some(other) = entries.keys().find(|path| **path != key).cloned() else {
             break;
-        }
+        };
+        entries.remove(&other);
     }
     let Ok(mut bytes) = serde_json::to_vec_pretty(&entries) else {
         return;
@@ -1521,8 +1586,8 @@ mod tests {
         let adapter = LocalAdapter {
             alias: "test".into(),
             path: fixture.file("adapter.gguf", adapter_contents),
-            digest: Some(format!("{:x}", Sha256::digest(adapter_contents))),
-            base_digest: Some(format!("{:x}", Sha256::digest(b"GGUF wrong base"))),
+            digest: Some(crate::hex::encode(&Sha256::digest(adapter_contents))),
+            base_digest: Some(crate::hex::encode(&Sha256::digest(b"GGUF wrong base"))),
         };
         assert_eq!(
             validate_adapter(&base, None, &adapter).unwrap_err().code,
@@ -1558,7 +1623,7 @@ mod tests {
         let model = fixture.file("model.gguf", b"GGUF cached payload");
         let canonical = model.canonicalize().unwrap();
         let stamp = FileStamp::new(&canonical.metadata().unwrap());
-        let expected_sha = format!("{:x}", Sha256::digest(b"GGUF cached payload"));
+        let expected_sha = crate::hex::encode(&Sha256::digest(b"GGUF cached payload"));
 
         assert_eq!(
             lookup_cached_digest_at(&cache_path, &canonical, &stamp),
@@ -1577,6 +1642,34 @@ mod tests {
             lookup_cached_digest_at(&cache_path, &canonical, &mutated_stamp),
             None
         );
+    }
+
+    #[test]
+    fn verified_artifact_cache_forgets_deleted_files_and_keeps_the_model_just_verified() {
+        let fixture = Fixture::new();
+        let cache_path = fixture.0.join("verified_artifacts.json");
+        let store = |name: &str| {
+            let path = fixture.file(name, b"GGUF payload").canonicalize().unwrap();
+            let stamp = FileStamp::new(&path.metadata().unwrap());
+            store_cached_digest_at(&cache_path, &path, &stamp, "aa");
+            (path, stamp)
+        };
+        for index in 0..VERIFY_CACHE_LIMIT - 1 {
+            store(&format!("z{index:02}.gguf"));
+        }
+        let (gone, _) = store("gone.gguf");
+        fs::remove_file(&gone).unwrap();
+        store("y.gguf");
+        // The model sorts first, where a full cache used to evict.
+        let (model, stamp) = store("a-model.gguf");
+
+        assert_eq!(
+            lookup_cached_digest_at(&cache_path, &model, &stamp).as_deref(),
+            Some("aa")
+        );
+        let entries = read_verified_cache(&cache_path);
+        assert_eq!(entries.len(), VERIFY_CACHE_LIMIT);
+        assert!(!entries.contains_key(gone.to_string_lossy().as_ref()));
     }
 
     #[test]
@@ -1681,7 +1774,6 @@ mod tests {
     fn builds_kern_ready_llama_server_arguments() {
         let model = PathBuf::from("/models/kern-27b-q4.gguf");
         let adapters = BTreeMap::from([("nextjs16".into(), PathBuf::from("/mods/nextjs16.gguf"))]);
-        let kv_dir = PathBuf::from("/tmp/turnq-kv");
         let args: Vec<String> = build_llama_args(
             8192,
             &model,
@@ -1691,14 +1783,12 @@ mod tests {
             &LlamaOptions {
                 cache_prompt: true,
                 kv_cache_type: Some("q8_0".into()),
-                reasoning: Some("off".into()),
                 spec_type: Some("ngram-simple".into()),
                 spec_draft_model: None,
                 spec_draft_sha256: None,
                 spec_draft_n_max: Some(16),
                 extra_args: vec![],
             },
-            Some(&kv_dir),
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -1709,12 +1799,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--slot-save-path", "/tmp/turnq-kv"]));
-        assert!(args.windows(2).any(|w| w == ["--reasoning", "off"]));
-        assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
-        assert!(args.iter().any(|arg| arg == "--no-reasoning-preserve"));
+        // Thinking is switched per request, so toggling it never restarts the engine.
+        assert!(!args.iter().any(|arg| arg.contains("reasoning")));
         assert!(args
             .windows(2)
             .any(|w| w == ["--spec-type", "ngram-simple"]));
@@ -1732,7 +1818,6 @@ mod tests {
                 extra_args: vec!["--warmup".into()],
                 ..LlamaOptions::default()
             },
-            None,
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -1751,14 +1836,12 @@ mod tests {
             &LlamaOptions {
                 cache_prompt: true,
                 kv_cache_type: Some("q8_0".into()),
-                reasoning: Some("off".into()),
                 spec_type: Some("draft-dflash".into()),
                 spec_draft_model: Some(draft),
                 spec_draft_sha256: None,
                 spec_draft_n_max: None,
                 extra_args: vec![],
             },
-            None,
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())

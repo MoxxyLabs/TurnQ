@@ -205,7 +205,11 @@ fn now_unix() -> u64 {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[test]
@@ -369,6 +373,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 1. Login via RFC 8628 device flow (pending -> approved)
     let login = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .env_remove("TURNQ_PORTAL_URL")
         .args(["login", "--portal", &portal.base_url, "--no-open"])
         .output()
@@ -398,6 +404,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 2. Whoami (--json and plain)
     let whoami = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["whoami", "--json"])
         .output()
         .unwrap();
@@ -419,6 +427,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 3. Adapter list (uses stored portal_url from credentials.json)
     let list = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .env_remove("TURNQ_PORTAL_URL")
         .args(["adapter", "list"])
         .output()
@@ -442,6 +452,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 4. Adapter pull with exact SHA-256 verification (case-insensitive check!)
     let pull = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .env_remove("TURNQ_PORTAL_URL")
         .args([
             "adapter",
@@ -494,6 +506,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 5. Corrupted adapter pull MUST fail cleanly and delete .part
     let bad_pull = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args([
             "adapter",
             "pull",
@@ -520,6 +534,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 6. Logout removes credentials.json cleanly and is idempotent
     let logout1 = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["logout", "--json"])
         .output()
         .unwrap();
@@ -531,6 +547,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
 
     let logout2 = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["logout", "--json"])
         .output()
         .unwrap();
@@ -542,6 +560,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
     // 7. Whoami and adapter pull after logout fail with clear guidance to run `turnq login`
     let whoami_after = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["whoami"])
         .output()
         .unwrap();
@@ -550,6 +570,8 @@ fn portal_device_login_whoami_logout_catalog_and_verified_adapter_pull() {
 
     let pull_after = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["adapter", "pull", "mod-nextjs16-v2@2.0.0"])
         .output()
         .unwrap();
@@ -581,6 +603,8 @@ fn portal_login_handles_access_denied_and_expired_token() {
 
     let deny = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .env("TURNQ_PORTAL_URL", &denied_server.base_url)
         .args(["login", "--no-open"])
         .output()
@@ -608,6 +632,8 @@ fn portal_login_handles_access_denied_and_expired_token() {
 
     let exp = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["login", "--portal", &expired_server.base_url, "--no-open"])
         .output()
         .unwrap();
@@ -650,6 +676,8 @@ fn portal_expired_jwt_and_latest_version_pull() {
 
     let whoami = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["whoami", "--json"])
         .output()
         .unwrap();
@@ -661,6 +689,8 @@ fn portal_expired_jwt_and_latest_version_pull() {
 
     let list_expired = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args(["adapter", "list"])
         .output()
         .unwrap();
@@ -738,6 +768,8 @@ fn portal_expired_jwt_and_latest_version_pull() {
 
     let pull = Command::new(turnq_bin())
         .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
         .args([
             "adapter",
             "pull",

@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 
@@ -16,6 +17,7 @@ parser.add_argument("--lora", action="append", default=[])
 args, _ = parser.parse_known_args()
 key = os.environ["LLAMA_API_KEY"]
 log = Path(__file__).with_name("requests.jsonl")
+log.with_name("engine.pid").write_text(str(os.getpid()))
 adapters = [{"id": 13 + i * 7, "path": path, "scale": 0.0} for i, path in enumerate(args.lora)]
 
 
@@ -64,7 +66,6 @@ class Server(BaseHTTPRequestHandler):
         offers_selection = "select_adapter" in names
         user_index = max(i for i, msg in enumerate(body["messages"]) if msg["role"] == "user")
         user = body["messages"][user_index]["content"]
-        first_step = not any(msg["role"] == "tool" for msg in body["messages"][user_index:])
         if offers_selection and user == "Decide with model":
             delta = {"tool_calls": [{
                 "index": 0, "id": "routing-call", "type": "function",
@@ -78,22 +79,11 @@ class Server(BaseHTTPRequestHandler):
                 for i, name in enumerate(["frontend", "documentation"])
             ]}
             reason = "tool_calls"
-        elif first_step and "load_skill" in names and user in (
-            "Load skill", "Load skill first", "Select adapter first",
-        ):
-            skill = {"id": "skill-call", "type": "function", "function": {
-                "name": "load_skill", "arguments": '{"name":"write-docs"}',
-            }}
-            adapter = {"id": "adapter-call", "type": "function", "function": {
-                "name": "select_adapter", "arguments": '{"adapter":"frontend","scale":0.6}',
-            }}
-            calls = [skill]
-            if user == "Load skill first" and offers_selection:
-                calls = [skill, adapter]
-            if user == "Select adapter first" and offers_selection:
-                calls = [adapter, skill]
-            delta = {"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}
-            reason = "tool_calls"
+        elif user == "Exhaust the GPU":
+            print("error: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)", file=sys.stderr, flush=True)
+            error = {"error": {"code": 500, "message": "Compute error.", "type": "server_error"}}
+            self.send_data(200, "text/event-stream", f"data: {json.dumps(error)}\n\n".encode())
+            return
         else:
             delta = {"content": "route complete"}
             reason = "stop"

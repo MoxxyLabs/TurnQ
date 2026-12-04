@@ -89,6 +89,8 @@ pub(super) struct CompletionStream {
     calls: BTreeMap<u64, ToolCall>,
     call_bytes: usize,
     usage: Option<Value>,
+    tokens_per_second: Option<f64>,
+    truncated: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +98,7 @@ struct ToolCall {
     id: String,
     name: String,
     arguments: String,
+    announced: bool,
 }
 
 impl CompletionStream {
@@ -131,6 +134,13 @@ impl CompletionStream {
                 return Err(Error::protocol("Provider returned invalid usage data."));
             }
             self.usage = Some(usage.clone());
+        }
+        // llama-server reports decode speed on its final chunk.
+        if let Some(speed) = event["timings"]["predicted_per_second"]
+            .as_f64()
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+        {
+            self.tokens_per_second = Some(speed);
         }
         let choices = event
             .get("choices")
@@ -186,18 +196,21 @@ impl CompletionStream {
                         Error::protocol("Provider returned invalid tool call deltas.")
                     })?;
                     for entry in entries {
-                        self.add_tool_call(entry)?;
+                        if let Some(announced_name) = self.add_tool_call(entry)? {
+                            emit_delta(emit, StreamDelta::ToolCallProgress(&announced_name))?;
+                        }
                     }
                 }
             }
             if let Some(reason) = optional_string(choice, "finish_reason")? {
                 self.finished |= !reason.is_empty();
+                self.truncated |= reason == "length";
             }
         }
         Ok(false)
     }
 
-    fn add_tool_call(&mut self, entry: &Value) -> Result<(), Error> {
+    fn add_tool_call(&mut self, entry: &Value) -> Result<Option<String>, Error> {
         let index = entry
             .get("index")
             .and_then(Value::as_u64)
@@ -225,7 +238,13 @@ impl CompletionStream {
         call.id.push_str(id);
         call.name.push_str(name);
         call.arguments.push_str(arguments);
-        Ok(())
+        let announced = if !call.announced && !call.name.is_empty() {
+            call.announced = true;
+            Some(call.name.clone())
+        } else {
+            None
+        };
+        Ok(announced)
     }
 
     pub(super) fn finish(self) -> Result<Completion, Error> {
@@ -258,7 +277,8 @@ impl CompletionStream {
         Ok(Completion {
             tool_calls,
             usage: self.usage,
-            native_assistant: None,
+            tokens_per_second: self.tokens_per_second,
+            truncated: self.truncated,
         })
     }
 }

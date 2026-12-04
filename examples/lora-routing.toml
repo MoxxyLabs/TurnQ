@@ -24,7 +24,7 @@ adapter = "frontend"
 scale = 0.8
 
 [[profiles.local.lora_routing.rules]]
-skill = "write-docs"
+files = ["docs/*.md", "README.md"]
 adapter = "documentation"
 
 [models.local-model]

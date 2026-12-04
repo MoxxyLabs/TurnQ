@@ -1420,7 +1420,7 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
             file.flush()
                 .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
             let _ = file.sync_all();
-            Ok((format!("{:x}", hasher.finalize()), total_bytes))
+            Ok((crate::hex::encode(&hasher.finalize()), total_bytes))
         }
         .await;
 

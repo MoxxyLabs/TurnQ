@@ -1,5 +1,5 @@
 class Turnq < Formula
-  desc "Terminal for local and cloud LLMs with LoRA routing, evals, and foundry"
+  desc "Local chat and coding terminal for KERN models"
   homepage "https://github.com/MoxxyLabs/TurnQ"
   license "MIT"
 

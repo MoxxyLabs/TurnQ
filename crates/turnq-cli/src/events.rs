@@ -4,15 +4,11 @@ use std::io::{self, Write};
 
 pub struct TurnOutput<'a> {
     sink: Target<'a>,
-    input: Option<&'a mut InputHandler<'a>>,
     links: Option<StreamingLinks>,
     turn_id: String,
     seq: u64,
     pub(crate) tools_started: bool,
 }
-
-type InputHandler<'a> =
-    dyn FnMut(&crate::interaction::Prompt) -> io::Result<crate::interaction::Reply> + 'a;
 
 pub(crate) type EventSink<'a> = dyn FnMut(&str, &Value) -> io::Result<()> + 'a;
 
@@ -43,35 +39,11 @@ impl<'a> TurnOutput<'a> {
         .then(StreamingLinks::new);
         Self {
             sink,
-            input: None,
             links,
             turn_id: format!("t{number}"),
             seq: 0,
             tools_started: false,
         }
-    }
-
-    pub(crate) fn with_input(mut self, handler: &'a mut InputHandler<'a>) -> Self {
-        self.input = Some(handler);
-        self
-    }
-
-    pub(crate) fn can_prompt(&self) -> bool {
-        self.input.is_some()
-    }
-
-    pub(crate) fn prompt(
-        &mut self,
-        request: &crate::interaction::Prompt,
-    ) -> io::Result<crate::interaction::Reply> {
-        match self.input.as_mut() {
-            Some(handler) => handler(request),
-            None => Ok(crate::interaction::Reply::Unavailable),
-        }
-    }
-
-    pub fn turn_id(&self) -> &str {
-        &self.turn_id
     }
 
     pub fn status(&mut self, text: &str) -> io::Result<()> {

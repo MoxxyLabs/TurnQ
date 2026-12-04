@@ -1,53 +1,30 @@
-mod actions;
 mod tools;
+pub(crate) use tools::names as tool_names;
 
-use crate::agent_jobs::AgentJobs;
-use crate::agent_plugin::TOOL_NAME as AGENT_TOOL;
 use crate::compaction;
-use crate::config::StatuslineConfig;
-use crate::config::{AdapterSelection, Config, Profile};
+use crate::config::{AdapterSelection, Config, Profile, ProviderKind, Thinking};
 use crate::events::TurnOutput;
-use crate::extensions;
-use crate::images::{self, ImageAttachment};
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
 use crate::routing;
-use crate::skills;
-use crate::tasklist;
-use actions::{could_be_control_frame, interaction_instructions, parse_control_frame, ModelAction};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tools::{plugin_error, RegisteredTool};
+use std::sync::{Arc, Mutex};
 
 const MAX_MODEL_STEPS: usize = 4;
 const MAX_TOOL_CALLS: usize = 8;
-const MAX_PARENT_STEPS: usize = 12;
-const MAX_PARENT_CALLS: usize = 16;
 const MAX_CODING_STEPS: usize = 40;
 const MAX_CODING_CALLS: usize = 80;
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum WorkMode {
-    Plan,
-    Managed,
-    #[default]
-    Build,
-}
-
-impl WorkMode {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Plan => "Plan",
-            Self::Managed => "Managed",
-            Self::Build => "Build",
-        }
-    }
-}
+// Prompt JSON bytes per token, used to size a prompt against the token budget.
+// Prose, code and JSON run at 3 to 4 bytes a token. Until the engine reports a
+// real count this is a guess: the engine rejects a prompt that is too long, and
+// the turn then retries counting every byte as a token.
+const DEFAULT_RATIO: f64 = 3.0;
+// Share of a measured ratio trusted for the next prompt, whose mix may differ.
+const RATIO_SAFETY: f64 = 0.85;
+const MAX_RATIO: f64 = 4.0;
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -55,6 +32,7 @@ pub struct Selection<'a> {
     pub backend: Backend,
     pub adapter: Option<AdapterSelection>,
     pub manual_adapter: bool,
+    pub thinking: Thinking,
 }
 
 impl<'a> Selection<'a> {
@@ -69,6 +47,7 @@ impl<'a> Selection<'a> {
             backend: config.backend(profile)?,
             adapter: None,
             manual_adapter: false,
+            thinking: profile.thinking(),
         })
     }
 }
@@ -76,48 +55,36 @@ impl<'a> Selection<'a> {
 #[derive(Default)]
 pub struct Session {
     pub provider: Provider,
-    pub(crate) vault: crate::vault::Vault,
-    worker: bool,
-    pub(crate) mode: WorkMode,
-    pub(crate) policy: Option<Arc<crate::managed_policy::Policy>>,
-    pub(crate) tasklist: tasklist::State,
-    pub(crate) tasklist_active: bool,
-    pub(crate) agent_jobs: AgentJobs,
-    pub(crate) agent_config: Option<Arc<Config>>,
     history: Vec<Vec<Value>>,
     next_turn: u64,
     pub(crate) last_usage: ReportedUsage,
     applied_adapter: Option<routing::Decision>,
-    statusline_path: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
-    pub(crate) updated_statusline: Option<StatuslineConfig>,
+    // Working bytes-per-token ratio: measured from the engine's token counts, or
+    // 1.0 after the engine rejected a prompt as too long.
+    ratio: Option<f64>,
 }
 
+/// What the engine reported for the last finished turn.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReportedUsage {
-    pub input: Option<u64>,
-    pub output: Option<u64>,
+    /// Prompt and reply tokens together: the context the next turn starts from.
     pub total: Option<u64>,
+    pub tokens_per_second: Option<f64>,
 }
 
 impl ReportedUsage {
-    fn from_response(usage: Option<&Value>) -> Self {
-        let Some(usage) = usage else {
-            return Self::default();
-        };
-        let input = usage["prompt_tokens"]
-            .as_u64()
-            .or_else(|| usage["input_tokens"].as_u64());
-        let output = usage["completion_tokens"]
-            .as_u64()
-            .or_else(|| usage["output_tokens"].as_u64());
-        let total = usage["total_tokens"]
-            .as_u64()
-            .or_else(|| input?.checked_add(output?));
+    fn from_response(usage: Option<&Value>, tokens_per_second: Option<f64>) -> Self {
+        let total = usage.and_then(|usage| {
+            usage["total_tokens"].as_u64().or_else(|| {
+                usage["prompt_tokens"]
+                    .as_u64()?
+                    .checked_add(usage["completion_tokens"].as_u64()?)
+            })
+        });
         Self {
-            input,
-            output,
             total,
+            tokens_per_second,
         }
     }
 }
@@ -138,6 +105,13 @@ impl ContextUsage {
         let capacity = self.limit.max(1) as u128;
         ((steps as u128 * self.used.min(self.limit) as u128 + capacity / 2) / capacity) as usize
     }
+}
+
+/// What a finished turn needs to tell the user beyond the reply itself.
+#[derive(Debug, Default)]
+pub struct TurnReport {
+    pub compaction: Option<compaction::Report>,
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -163,8 +137,7 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "cancelled" => 130,
-            "invalid_prompt" | "configuration" | "plugin_config" | "skill_config"
-            | "mcp_config" => 2,
+            "invalid_prompt" | "configuration" => 2,
             _ => 1,
         }
     }
@@ -194,19 +167,17 @@ impl Session {
         }
     }
 
-    pub(crate) fn worker(provider: Provider) -> Self {
-        Self {
-            provider,
-            worker: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn chat(config_path: &Path) -> Self {
-        Self {
-            statusline_path: Some(config_path.to_owned()),
-            ..Self::new()
-        }
+    /// Start the engine in the background and have it read what every turn of
+    /// this profile begins with. Returns the stage to show while it works.
+    pub(crate) fn warm_up(
+        &mut self,
+        selection: &Selection<'_>,
+    ) -> Option<Arc<Mutex<Option<String>>>> {
+        self.provider.prewarm_async(
+            &selection.backend,
+            &selection.profile.model,
+            opening(selection),
+        )
     }
 
     pub(crate) fn workspace_dir(&self) -> io::Result<PathBuf> {
@@ -225,76 +196,81 @@ impl Session {
         self.history.iter().map(Vec::len).sum()
     }
 
+    fn ratio(&self) -> f64 {
+        self.ratio.unwrap_or(DEFAULT_RATIO)
+    }
+
+    /// Bytes of prompt JSON that fit in `tokens`, by the measured ratio.
+    fn byte_budget(&self, tokens: usize) -> usize {
+        (tokens as f64 * self.ratio()) as usize
+    }
+
+    fn estimated_tokens(&self, bytes: usize) -> usize {
+        (bytes as f64 / self.ratio()).ceil() as usize
+    }
+
     pub fn context_usage(&self, selection: &Selection<'_>, draft: Option<&str>) -> ContextUsage {
+        let limit = effective_context_tokens(selection) as usize;
         let draft = draft.filter(|text| !text.trim().is_empty());
-        let mut used = self
+        let draft_cost = draft.map_or(0, |draft| {
+            self.estimated_tokens(context_cost(&json!({"role":"user", "content":draft})))
+        });
+        // The engine's count after the last turn is exact, an estimate covers the rest.
+        if let Some(total) = self.last_usage.total.filter(|_| !self.history.is_empty()) {
+            return ContextUsage {
+                used: (total as usize).saturating_add(draft_cost),
+                limit,
+                is_estimate: false,
+            };
+        }
+        let mut bytes = self
             .history
             .iter()
             .flatten()
             .map(context_cost)
             .fold(0, usize::saturating_add);
-        if used != 0 || draft.is_some() {
+        if bytes != 0 || draft.is_some() {
             if let Some(system) = &selection.profile.system_prompt {
-                used =
-                    used.saturating_add(context_cost(&json!({"role":"system", "content":system})));
+                bytes =
+                    bytes.saturating_add(context_cost(&json!({"role":"system", "content":system})));
             }
         }
-        if let Some(draft) = draft {
-            used = used.saturating_add(context_cost(&json!({"role":"user", "content":draft})));
-        }
         ContextUsage {
-            used,
-            limit: effective_selection_context_tokens(selection, selection.profile) as usize,
+            used: self.estimated_tokens(bytes).saturating_add(draft_cost),
+            limit,
             is_estimate: true,
         }
     }
 
-    pub fn compact(
-        &mut self,
-        selection: &Selection<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<String, Failure> {
+    pub fn compact(&mut self, selection: &Selection<'_>) -> Result<String, Failure> {
         if self.history.is_empty() {
             return Ok("No conversation history to compact.".into());
         }
-        let projected = self.project(selection.profile)?;
-        let profile = projected.as_ref();
-        let system = profile
-            .system_prompt
-            .as_ref()
-            .map(|text| json!({"role":"system","content":text}));
-        let available = history_budget(selection, profile, &[], system.as_ref(), &[])?;
+        let system = system_message(selection.profile);
+        let available = self.history_budget(selection, &[], system.as_ref(), &[])?;
         let before = compaction::history_cost(&self.history);
         let minimum = compaction::summary_overhead() + 16;
         if before <= minimum {
             return Ok("Conversation history is already compact.".into());
         }
         let target = available.min((before.saturating_mul(2) / 3).max(minimum).min(before - 1));
-        let reduced = compaction::reduce(profile, &self.history, target, cancel)?;
-        let report = compaction::Report::between(&self.history, &reduced);
+        let reduced = compaction::reduce(&self.history, target)?;
+        let report = compaction::Report::between(&self.history, &reduced, self.ratio());
         self.history = reduced;
+        self.last_usage = ReportedUsage::default();
         Ok(report.notice(false))
     }
 
-    pub(crate) fn retained_turns(&self) -> &[Vec<Value>] {
-        &self.history
-    }
-
-    pub(crate) fn restore_history(&mut self, history: Vec<Vec<Value>>) {
-        self.clear_history();
-        self.clear_applied_adapter();
-        self.history = history;
-    }
-
     pub fn clear_history(&mut self) {
-        self.agent_jobs.clear();
-        self.vault.clear();
-        self.mode = WorkMode::Build;
-        self.policy = None;
-        self.tasklist = tasklist::State::default();
-        self.tasklist_active = false;
         self.history.clear();
         self.last_usage = ReportedUsage::default();
+    }
+
+    /// Token counts and the measured ratio belong to one model's tokenizer.
+    pub fn model_changed(&mut self) {
+        self.last_usage = ReportedUsage::default();
+        self.ratio = None;
+        self.applied_adapter = None;
     }
 
     pub fn applied_adapter(&self) -> Option<&routing::Decision> {
@@ -309,34 +285,30 @@ impl Session {
         &mut self,
         selection: &Selection<'_>,
         prompt: &str,
-        skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<(), Failure> {
-        self.generate_with_images(selection, prompt, &[], skill, cancel, out)
-            .map(|_| ())
-    }
-
-    pub fn generate_with_images(
-        &mut self,
-        selection: &Selection<'_>,
-        prompt: &str,
-        images: &[ImageAttachment],
-        skill: Option<&str>,
-        cancel: &AtomicBool,
-        out: &mut TurnOutput<'_>,
-    ) -> Result<Option<compaction::Report>, Failure> {
+    ) -> Result<TurnReport, Failure> {
         self.clear_applied_adapter();
         out.event("turn.started", Value::Null)?;
-        match self.converse(selection, prompt, images, skill, cancel, out) {
-            Ok((usage, compaction)) => {
-                if let Some(report) = &compaction {
+        match self.converse(selection, prompt, cancel, out) {
+            Ok(turn) => {
+                if let Some(report) = &turn.report.compaction {
                     out.event("context.compacted", json!(report))?;
                 }
-                self.last_usage = ReportedUsage::from_response(usage.as_ref());
-                let fields = usage.map_or(Value::Null, |usage| json!({"usage": usage}));
+                self.last_usage =
+                    ReportedUsage::from_response(turn.usage.as_ref(), turn.tokens_per_second);
+                let mut fields = json!({});
+                if let Some(usage) = turn.usage {
+                    fields["usage"] = usage;
+                }
+                if let Some(speed) = turn.tokens_per_second {
+                    fields["tokens_per_second"] = json!(speed);
+                }
+                if turn.report.truncated {
+                    fields["truncated"] = json!(true);
+                }
                 out.event("turn.completed", fields)?;
-                Ok(compaction)
+                Ok(turn.report)
             }
             Err(error) => {
                 if error.code == "cancelled" {
@@ -357,25 +329,9 @@ impl Session {
         &mut self,
         selection: &Selection<'_>,
         prompt: &str,
-        images: &[ImageAttachment],
-        skill: Option<&str>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<(Option<Value>, Option<compaction::Report>), Failure> {
-        let projected = self.project(selection.profile)?;
-        let effective;
-        let selection = if let Cow::Owned(profile) = &projected {
-            effective = Selection {
-                name: selection.name,
-                backend: selection.backend.clone(),
-                profile,
-                adapter: selection.adapter.clone(),
-                manual_adapter: selection.manual_adapter,
-            };
-            &effective
-        } else {
-            selection
-        };
+    ) -> Result<Turn, Failure> {
         if prompt.trim().is_empty() {
             return Err(Failure::new(
                 "invalid_prompt",
@@ -384,127 +340,60 @@ impl Session {
         }
         check_cancel(cancel)?;
         let profile = selection.profile;
-        if !images.is_empty() && !profile.accepts_images() {
-            return Err(unsupported_images(profile));
-        }
-        let turn_id = out.turn_id().to_owned();
-        let allow_agents = self.has_subagents(profile);
-        let allow_tasks = self.has_tasklist(profile);
-        let ui = self.interactive_actions(profile, out.can_prompt());
-        let mut portable = Vec::new();
-        if !profile.tools {
-            if allow_agents {
-                portable.push(ModelAction::Subagent);
-            }
-            if allow_tasks {
-                portable.push(ModelAction::Tasklist);
-            }
-            if self.resource_access() {
-                portable.push(ModelAction::Resource);
-            }
-        }
-        let mut system_prompt = self.instructions(profile, skill, &portable, cancel)?;
         let workspace_dir = self.workspace_dir().ok();
         let mut routing = profile.lora_routing.as_ref().map(|settings| {
             settings.start(
                 &profile.adapters,
                 prompt,
-                skill,
                 workspace_dir.as_deref(),
                 selection.manual_adapter,
                 selection.adapter.as_ref(),
             )
         });
-        let transformed =
-            extensions::transform_prompt(profile, prompt, cancel).map_err(plugin_error)?;
-        let prompt = transformed.as_deref().unwrap_or(prompt);
-        let mut registry = self.discover_effective_tools(profile, &ui, Some(cancel))?;
-        let content = images::content(prompt, images)
-            .map_err(|error| Failure::new("invalid_prompt", error))?;
-        let mut current = vec![json!({"role": "user", "content": content})];
-        if !ui.is_empty() {
-            let mut augmented = system_prompt.clone().unwrap_or_default();
-            if !augmented.is_empty() {
-                augmented.push_str("\n\n");
-            }
-            augmented.push_str(interaction_instructions(profile.tools, &ui));
-            if !allow_agents && self.mode != WorkMode::Managed {
-                augmented.push_str(" Subagents are unavailable. If asked to delegate, say so.");
-            }
-            let instruction = json!({"role":"system","content":augmented});
-            let input_cost = context_cost(&instruction) + context_cost(&current[0]) + 8;
-            let tools_cost: usize = registry
-                .values()
-                .map(|tool| context_cost(&tool.definition))
-                .sum();
-            let effective_ctx = effective_selection_context_tokens(selection, profile);
-            let max_out = profile.max_output_tokens().min(effective_ctx / 2).max(1);
-            if input_cost.saturating_add(tools_cost)
-                <= effective_ctx.saturating_sub(max_out) as usize
-            {
-                system_prompt = Some(augmented);
-                if !profile.tools {
-                    portable.extend(&ui);
-                }
-            } else {
-                // Optional UI capabilities must not turn a previously valid prompt into a context error.
-                for action in &ui {
-                    registry.remove(action.name());
-                }
-            }
-        }
-        let has_skill_tool = registry
-            .get(skills::TOOL_NAME)
-            .is_some_and(RegisteredTool::turn_scoped);
-        let has_adapter_tool = registry
-            .get(routing::TOOL_NAME)
-            .is_some_and(RegisteredTool::is_adapter);
+        let registry = tools::discover(profile)?;
+        let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
         let mut definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
-        let system = system_prompt.map(|content| json!({"role": "system", "content": content}));
-        let mut skill_results: Vec<usize> = Vec::new();
+        let system = system_message(profile);
+        let mut current = vec![json!({"role": "user", "content": prompt})];
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
+        let mut tokens_per_second = None;
         let mut compacted_history: Option<Vec<Vec<Value>>> = None;
-        let mut clarifications = Vec::new();
-        let mut native_continuation = false;
+        let mut retried_overflow = false;
+        // llama-server always reports usage, which keeps the context meter exact.
+        let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
+        // KERN and Qwen templates render earlier replies with their reasoning. Sending
+        // it back keeps the model's plan across tool calls and keeps the prompt an
+        // exact extension of what the engine has cached.
+        let carries_reasoning = profile.provider == ProviderKind::Llama;
+        let shows_reasoning = profile.should_include_reasoning();
 
-        // Each delegated task may need a spawn and a wait before the parent answers.
-        // Coding sessions with built-in repo tools need a larger step budget.
         let (steps, calls) = if let Some(custom) = profile.max_steps {
             (custom, custom.saturating_mul(2))
         } else if profile.coding_tools {
             (MAX_CODING_STEPS, MAX_CODING_CALLS)
-        } else if allow_agents || allow_tasks {
-            (MAX_PARENT_STEPS, MAX_PARENT_CALLS)
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
         };
-        for step in 0..steps {
+        let mut step = 0;
+        while step < steps {
             check_cancel(cancel)?;
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
             }
-            let budget =
-                history_budget(selection, profile, &current, system.as_ref(), &definitions)?;
+            let budget = self.history_budget(selection, &current, system.as_ref(), &definitions)?;
             let history = compacted_history.as_deref().unwrap_or(&self.history);
             if compaction::history_cost(history) > budget {
-                // Signed provider continuation must see the same history on every tool step.
-                if native_continuation {
-                    return Err(Failure::new(
-                        "context_limit",
-                        "This tool turn's provider context cannot fit with its original history.",
-                    ));
-                }
                 // Leave room for a tool reply or a follow-up before compacting again.
                 let target = (budget - budget / 4)
                     .max(compaction::summary_overhead() + 32)
                     .min(budget);
-                compacted_history = Some(compaction::reduce(profile, history, target, cancel)?);
+                compacted_history = Some(compaction::reduce(history, target)?);
             }
             let history = compacted_history.as_deref().unwrap_or(&self.history);
             let messages: Vec<_> = system
@@ -512,6 +401,14 @@ impl Session {
                 .chain(history.iter().flatten())
                 .chain(&current)
                 .cloned()
+                .map(|mut message| {
+                    if !carries_reasoning {
+                        if let Some(fields) = message.as_object_mut() {
+                            fields.remove("reasoning_content");
+                        }
+                    }
+                    message
+                })
                 .collect();
             if let Some(decision) = routing.as_mut().and_then(routing::Turn::pending_decision) {
                 out.event("adapter.selected", decision.fields())?;
@@ -520,125 +417,101 @@ impl Session {
             let adapter = routing
                 .as_ref()
                 .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
-            if !profile.accepts_images() && messages.iter().any(images::has_images) {
-                return Err(unsupported_images(profile));
-            }
+            let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
             let mut text = String::new();
-            let mut possible_frame = !portable.is_empty();
-            let completion = {
+            let mut reasoning = String::new();
+            let result = {
                 let out_cell = std::cell::RefCell::new(&mut *out);
-                self.provider.generate_in_profile(
-                    selection,
-                    self.vault
-                        .permitted_for(selection, self.mode, self.policy.as_deref()),
+                self.provider.generate_with_status(
+                    &selection.backend,
+                    &profile.model,
                     Request {
-                        turn_id: &turn_id,
                         messages: &messages,
                         tools: &definitions,
                         adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
                         max_tokens: Some(profile.max_output_tokens()),
                         temperature: profile.temperature,
                         seed: profile.seed,
-                        include_usage: profile.include_usage,
-                        include_reasoning: profile.include_reasoning,
+                        include_usage,
+                        include_reasoning: carries_reasoning || shows_reasoning,
+                        thinking: selection.thinking,
                     },
                     cancel,
-                    |status| {
+                    Some(&mut |status: &str| {
                         let _ = out_cell.borrow_mut().status(status);
-                    },
+                    }),
                     |delta| {
                         let mut out = out_cell.borrow_mut();
                         match delta {
                             StreamDelta::Text(delta) => {
                                 text.push_str(delta);
-                                if possible_frame {
-                                    possible_frame = could_be_control_frame(&portable, &text);
-                                    if possible_frame {
-                                        Ok(())
-                                    } else {
-                                        out.text(&text)
-                                    }
-                                } else {
-                                    out.text(delta)
-                                }
-                            }
-                            StreamDelta::ReasoningStarted => {
-                                out.event("reasoning.started", Value::Null)
+                                out.text(delta)
                             }
                             StreamDelta::ReasoningDelta(delta) => {
-                                out.event("reasoning.delta", json!({"text": delta}))
+                                reasoning.push_str(delta);
+                                if shows_reasoning {
+                                    out.event("reasoning.delta", json!({"text": delta}))
+                                } else {
+                                    Ok(())
+                                }
                             }
-                            StreamDelta::ReasoningSummary(delta) => {
-                                out.event("reasoning.summary", json!({"text": delta}))
+                            StreamDelta::ToolCallProgress(name) => {
+                                out.status(&format!("Calling {name}"))
                             }
                         }
                     },
-                )?
+                )
             };
-            check_cancel(cancel)?;
-            usage = completion.usage.or(usage);
-            if possible_frame {
-                if let Some((action, args)) = parse_control_frame(&portable, &text)
-                    .filter(|_| completion.tool_calls.is_empty())
+            let completion = match result {
+                Ok(completion) => completion,
+                // The estimate was too generous. Count every byte as a token and retry once.
+                Err(error)
+                    if error.code == "context_limit"
+                        && !retried_overflow
+                        && text.is_empty()
+                        && self.ratio() > 1.0 =>
                 {
-                    if step + 1 == steps {
-                        return Err(Failure::new(
-                            "tool_budget",
-                            "This turn reached its tool call limit.",
-                        ));
-                    }
-                    out.event("tool.started", json!({"name":action.name()}))?;
-                    let question = if action == ModelAction::Ask {
-                        args["question"].as_str().map(str::to_owned)
-                    } else {
-                        None
-                    };
-                    let result = self.apply_model_action(action, selection, args, cancel, out)?;
-                    if let (Some(question), Some(answer)) = (question, result["answer"].as_str()) {
-                        clarifications.push((question, answer.to_owned()));
-                    }
-                    out.event("tool.completed", json!({"name":action.name()}))?;
-                    current.push(json!({"role":"assistant", "content":text}));
-                    current.push(json!({"role":"user", "content":format!("{}{result}", action.result_prefix())}));
+                    retried_overflow = true;
+                    self.ratio = Some(1.0);
                     continue;
                 }
-                if !text.is_empty() {
-                    out.text(&text)?;
-                }
+                Err(error) => return Err(error.into()),
+            };
+            check_cancel(cancel)?;
+            if let Some(prompt_tokens) = completion
+                .usage
+                .as_ref()
+                .and_then(|usage| usage["prompt_tokens"].as_u64())
+                .filter(|tokens| *tokens >= 256)
+            {
+                let measured = sent_bytes as f64 / prompt_tokens as f64;
+                self.ratio = Some((measured * RATIO_SAFETY).clamp(1.0, MAX_RATIO));
+            }
+            usage = completion.usage.or(usage);
+            tokens_per_second = completion.tokens_per_second.or(tokens_per_second);
+            let mut reply = json!({"role": "assistant", "content": text});
+            if !reasoning.is_empty() {
+                reply["reasoning_content"] = json!(reasoning);
             }
             if completion.tool_calls.is_empty() {
-                if !portable.is_empty() {
-                    // Keep the user's prompt and the final reply. Protocol frames
-                    // and synthetic result messages exist only inside this turn.
-                    current.truncate(1);
-                }
-                let mut exchanges = Vec::new();
-                for (question, answer) in clarifications {
-                    current.push(json!({"role":"assistant","content":question}));
-                    exchanges.push(std::mem::take(&mut current));
-                    current.push(json!({"role":"user","content":answer}));
-                }
-                current.push(json!({"role": "assistant", "content": text}));
-                for index in skill_results {
-                    current[index]["content"] =
-                        json!("These skill instructions applied to that turn.");
-                }
+                current.push(reply);
                 if let Some(routing) = &routing {
                     routing.remove_control_messages(&mut current);
                 }
-                for message in &mut current {
-                    if let Some(fields) = message.as_object_mut() {
-                        fields.remove(provider::NATIVE_ASSISTANT);
-                    }
-                }
-                let report = compacted_history.map(|history| {
-                    let report = compaction::Report::between(&self.history, &history);
+                let compaction = compacted_history.map(|history| {
+                    let report = compaction::Report::between(&self.history, &history, self.ratio());
                     self.history = history;
                     report
                 });
-                self.history.extend(exchanges);
                 self.history.push(current);
-                return Ok((usage, report));
+                return Ok(Turn {
+                    usage,
+                    tokens_per_second,
+                    report: TurnReport {
+                        compaction,
+                        truncated: completion.truncated,
+                    },
+                });
             }
 
             called += completion.tool_calls.len();
@@ -648,18 +521,13 @@ impl Session {
                     "This turn reached its model step or tool call limit.",
                 ));
             }
-            let mut assistant = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }, "tool_calls": completion.tool_calls});
-            if let Some(native_assistant) = completion.native_assistant {
-                // Preserve signed or encrypted provider continuation only until this turn ends.
-                native_continuation = true;
-                assistant[provider::NATIVE_ASSISTANT] = native_assistant;
+            if reply["content"] == "" {
+                reply["content"] = Value::Null;
             }
-            current.push(assistant);
+            reply["tool_calls"] = json!(completion.tool_calls);
+            current.push(reply);
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
-                if has_skill_tool && call["function"]["name"].as_str() == Some(skills::TOOL_NAME) {
-                    skill_results.push(current.len());
-                }
                 current.push(self.run_tool(
                     selection,
                     call,
@@ -670,65 +538,79 @@ impl Session {
                     out,
                 )?);
             }
+            step += 1;
         }
         unreachable!("every model step ends or continues to a bounded tool call")
     }
-    fn has_subagents(&self, profile: &Profile) -> bool {
-        profile.subagents && !self.worker && self.permits(AGENT_TOOL)
-    }
 
-    pub(crate) fn has_tasklist(&self, profile: &Profile) -> bool {
-        !self.worker
-            && (self.tasklist_active || profile.tasklist)
-            && self.permits(tasklist::TOOL_NAME)
-    }
-
-    pub(crate) fn permits(&self, tool: &str) -> bool {
-        self.mode != WorkMode::Managed || self.policy.as_ref().is_some_and(|p| p.permits_tool(tool))
-    }
-
-    fn resource_access(&self) -> bool {
-        self.mode == WorkMode::Managed
-            && self.permits(ModelAction::Resource.name())
-            && self.policy.as_ref().is_some_and(|p| p.has_resources())
-    }
-
-    pub(crate) fn project<'a>(&self, profile: &'a Profile) -> Result<Cow<'a, Profile>, Failure> {
-        if self.mode != WorkMode::Managed {
-            return Ok(Cow::Borrowed(profile));
+    fn history_budget(
+        &self,
+        selection: &Selection<'_>,
+        current: &[Value],
+        system: Option<&Value>,
+        definitions: &[Value],
+    ) -> Result<usize, Failure> {
+        let context = effective_context_tokens(selection);
+        let max_out = selection
+            .profile
+            .max_output_tokens()
+            .min(context / 2)
+            .max(1);
+        let budget = self.byte_budget(context.saturating_sub(max_out) as usize);
+        let required = current
+            .iter()
+            .chain(system)
+            .chain(definitions)
+            .map(context_cost)
+            .fold(8, usize::saturating_add);
+        if required > budget {
+            return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the model context. Shorten the prompt, start over with /new, or raise context_tokens."));
         }
-        let policy = self.policy.as_ref().ok_or_else(|| {
-            Failure::new(
-                "managed_policy",
-                "Load a managed policy before using this mode.",
-            )
-        })?;
-        policy
-            .project(profile)
-            .map(Cow::Owned)
-            .map_err(|error| Failure::new("managed_policy", error))
+        Ok(budget - required)
     }
 }
 
-fn unsupported_images(profile: &Profile) -> Failure {
-    Failure::new("images_unsupported", format!("Model {} in this profile does not support image input. Choose an image-capable profile or start a text-only conversation with /new.", profile.model))
+struct Turn {
+    usage: Option<Value>,
+    tokens_per_second: Option<f64>,
+    report: TurnReport,
 }
 
-fn turn_instructions(profile: &Profile, skill: Option<&str>) -> Result<Option<String>, Failure> {
-    let Some(name) = skill else {
-        return Ok(profile.system_prompt.clone());
-    };
-    let skill =
-        skills::selected(profile, name).map_err(|error| Failure::new("skill_config", error))?;
-    let mut system = profile.system_prompt.clone().unwrap_or_default();
-    if !system.is_empty() {
-        system.push_str("\n\n");
+/// The system message and tools a turn starts with, when they are known before
+/// the prompt. LoRA routing picks the adapter and its tool from the prompt.
+fn opening(selection: &Selection<'_>) -> Option<provider::Opening> {
+    let profile = selection.profile;
+    if profile.lora_routing.is_some() {
+        return None;
     }
-    system.push_str(&format!(
-        "The user selected the {name} skill for this turn.\n\n{}",
-        skill.instructions
-    ));
-    Ok(Some(system))
+    let tools: Vec<_> = tools::discover(profile)
+        .ok()?
+        .values()
+        .map(|tool| tool.definition.clone())
+        .collect();
+    let system = system_message(profile);
+    if system.is_none() && tools.is_empty() {
+        return None;
+    }
+    Some(provider::Opening {
+        messages: system
+            .into_iter()
+            .chain([json!({"role": "user", "content": "Hi"})])
+            .collect(),
+        tools,
+        adapter: selection
+            .adapter
+            .as_ref()
+            .map(|adapter| (adapter.alias.clone(), adapter.scale)),
+        thinking: selection.thinking,
+    })
+}
+
+fn system_message(profile: &Profile) -> Option<Value> {
+    profile
+        .system_prompt
+        .as_ref()
+        .map(|text| json!({"role": "system", "content": text}))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
@@ -738,7 +620,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
     Ok(())
 }
 
-fn effective_selection_context_tokens(selection: &Selection<'_>, profile: &Profile) -> u32 {
+pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
     match &selection.backend {
         Backend::Llama {
             model_file,
@@ -752,166 +634,75 @@ fn effective_selection_context_tokens(selection: &Selection<'_>, profile: &Profi
                 model_bytes,
             )
         }
-        _ => profile.context_tokens(),
+        _ => selection.profile.context_tokens(),
     }
 }
 
-fn history_budget(
-    selection: &Selection<'_>,
-    profile: &Profile,
-    current: &[Value],
-    system: Option<&Value>,
-    definitions: &[Value],
-) -> Result<usize, Failure> {
-    let effective_ctx = effective_selection_context_tokens(selection, profile);
-    let max_out = profile.max_output_tokens().min(effective_ctx / 2).max(1);
-    let budget = effective_ctx.saturating_sub(max_out) as usize;
-    let required = current
-        .iter()
-        .chain(system)
-        .chain(definitions)
-        .map(context_cost)
-        .fold(8, usize::saturating_add);
-    if required > budget {
-        return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the configured context estimate."));
-    }
-    Ok(budget - required)
-}
-
+/// Bytes a message occupies in the request. Compared with a token budget through
+/// the session's measured bytes-per-token ratio.
 pub(crate) fn context_cost(value: &Value) -> usize {
-    if images::has_images(value) {
-        return value["content"]
-            .as_array()
-            .expect("checked above")
-            .iter()
-            .fold(32, |cost: usize, part| {
-                cost.saturating_add(if part["type"] == "image_url" {
-                    images::ESTIMATED_IMAGE_TOKENS
-                } else {
-                    part.to_string().len()
-                })
-            });
-    }
-    let bytes = if value.get(provider::NATIVE_ASSISTANT).is_some() {
-        // The extra field carries opaque wire data, not another transcript message.
-        json!({"role":value["role"], "content":value["content"], "tool_calls":value["tool_calls"]})
-            .to_string()
-            .len()
-    } else {
-        value.to_string().len()
-    };
-    bytes.saturating_add(8)
+    value.to_string().len().saturating_add(8)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::OutputMode;
 
-    #[test]
-    fn plan_skips_mcp_discovery_and_worker_cannot_edit_parent_state() {
-        let profile: Profile = toml::from_str(
-            r#"
-provider="openai-compatible"
-model="test"
-tools=true
-subagents=true
-tasklist=true
-[mcp.unreachable]
-command="unused-in-plan"
-allow_tools={manage="manage"}
-"#,
-        )
-        .unwrap();
-        let mut session = Session::chat(Path::new("config.toml"));
-        session.mode = WorkMode::Plan;
-        let tools = session.discover_tools(&profile, false, None).unwrap();
-        assert_eq!(
-            tools.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["subagent", "tasklist"]
-        );
-        let mut child = Session::worker(Provider::new());
-        child.mode = WorkMode::Plan;
-        assert!(child
-            .discover_tools(&profile, false, None)
-            .unwrap()
-            .is_empty());
-        assert!(child
-            .instructions(&profile, None, &[], &AtomicBool::new(false))
-            .unwrap()
-            .unwrap()
-            .contains("Do not execute the plan"));
-        session.tasklist_active = true;
-        session.clear_history();
-        assert_eq!(session.mode, WorkMode::Build);
-        assert!(!session.tasklist_active);
+    fn selection(profile: &Profile) -> Selection<'_> {
+        Selection {
+            name: "fixture",
+            profile,
+            backend: Backend::Demo,
+            adapter: None,
+            manual_adapter: false,
+            thinking: Thinking::Auto,
+        }
     }
 
     #[test]
-    fn only_a_committed_compaction_emits_estimates_and_removed_image_count() {
-        use crate::events::OutputMode;
-        let mut profile: Profile = toml::from_str(
-            "provider='demo'\nmodel='fixture'\ncontext_tokens=600\nmax_output_tokens=64",
+    fn only_a_committed_compaction_emits_estimates() {
+        let profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=243\nmax_output_tokens=64",
         )
         .unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compactor/compactor.toml");
-        profile.compaction_plugin = Some(fixture.clone());
-        let mut selection = Selection {
-            name: "fixture",
-            profile: &profile,
-            backend: Backend::Plugin {
-                manifest: fixture.with_file_name("missing.toml"),
-            },
-            adapter: None,
-            manual_adapter: false,
-        };
+        let selection = selection(&profile);
         let mut session = Session::new();
-        let history = vec![vec![
-            json!({"role":"user","content":[{"type":"text","text":"follow up"},{"type":"image_url","image_url":{"url":"data:image/png;base64,private"}}]}),
-            json!({"role":"assistant","content":"An image of a bridge."}),
-        ]];
+        let history = vec![
+            vec![
+                json!({"role":"user","content":"first question ".repeat(12)}),
+                json!({"role":"assistant","content":"first answer ".repeat(12)}),
+            ],
+            vec![
+                json!({"role":"user","content":"second question ".repeat(8)}),
+                json!({"role":"assistant","content":"second answer ".repeat(8)}),
+            ],
+        ];
         session.history = history.clone();
         let cancel = AtomicBool::new(false);
         let mut log = Vec::new();
-        let generate = |session: &mut Session, selection: &Selection<'_>, log: &mut Vec<u8>| {
-            session.generate_with_images(
-                selection,
+        let report = session
+            .generate(
+                &selection,
                 "What color?",
-                &[],
-                None,
                 &cancel,
-                &mut TurnOutput::new(log, OutputMode::Jsonl, 1),
+                &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
             )
-        };
-        assert!(generate(&mut session, &selection, &mut log).is_err());
-        assert_eq!(session.history, history);
-        assert!(String::from_utf8_lossy(&log).contains("turn.failed"));
-        assert!(!String::from_utf8_lossy(&log).contains("context.compacted"));
-        selection.backend = Backend::Demo;
-        log.clear();
-        let report = generate(&mut session, &selection, &mut log)
-            .unwrap()
             .unwrap();
-        assert!(report
-            .notice(true)
-            .contains("Removed 1 image from model context"));
+        assert!(report.compaction.is_some());
         let events: Vec<Value> = serde_json::Deserializer::from_slice(&log)
             .into_iter()
             .map(Result::unwrap)
             .collect();
         let event = &events[events.len() - 2];
         assert_eq!(event["type"], "context.compacted");
-        assert_eq!(
-            event["before_estimated_tokens"],
-            compaction::history_cost(&history)
-        );
+        let tokens = |history| (compaction::history_cost(history) as f64 / DEFAULT_RATIO).round();
+        assert_eq!(event["before_estimated_tokens"], tokens(&history));
         assert_eq!(
             event["after_estimated_tokens"],
-            compaction::history_cost(&session.history[..session.history.len() - 1])
+            tokens(&session.history[..session.history.len() - 1])
         );
-        assert_eq!(event["images_removed"], 1);
         assert_eq!(events.last().unwrap()["type"], "turn.completed");
-        assert!(!String::from_utf8_lossy(&log).contains("base64"));
     }
 
     #[test]
@@ -926,13 +717,11 @@ system_prompt = "Instructions"
         )
         .unwrap();
         let selection = Selection {
-            name: "fixture",
-            profile: &profile,
             backend: Backend::LocalEndpoint {
                 base_url: "http://127.0.0.1:8080/v1".into(),
+                api_key_env: None,
             },
-            adapter: None,
-            manual_adapter: false,
+            ..selection(&profile)
         };
         let mut session = Session::new();
         assert_eq!(
@@ -951,5 +740,43 @@ system_prompt = "Instructions"
         assert!(session.context_usage(&selection, Some("A draft")).used > drafting.used);
         session.clear_history();
         assert_eq!(session.context_usage(&selection, Some(" ")).used, 0);
+    }
+
+    #[test]
+    fn measured_token_ratio_widens_the_budget_and_engine_counts_drive_the_meter() {
+        let profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=8192\nmax_output_tokens=1024",
+        )
+        .unwrap();
+        let selection = selection(&profile);
+        let mut session = Session::new();
+        let unmeasured = session.history_budget(&selection, &[], None, &[]).unwrap();
+        assert_eq!(unmeasured, (8192 - 1024) * 3 - 8);
+
+        session.ratio = Some(1.0);
+        let strict = session.history_budget(&selection, &[], None, &[]).unwrap();
+        assert_eq!(strict, 8192 - 1024 - 8);
+
+        session.ratio = Some(3.5);
+        let measured = session.history_budget(&selection, &[], None, &[]).unwrap();
+        assert_eq!(measured, (8192 - 1024) * 7 / 2 - 8);
+
+        session
+            .history
+            .push(vec![json!({"role":"user","content":"hello"})]);
+        session.last_usage = ReportedUsage {
+            total: Some(1500),
+            ..ReportedUsage::default()
+        };
+        assert_eq!(
+            session.context_usage(&selection, None),
+            ContextUsage {
+                used: 1500,
+                limit: 8192,
+                is_estimate: false
+            },
+        );
+        session.model_changed();
+        assert!(session.context_usage(&selection, None).is_estimate);
     }
 }

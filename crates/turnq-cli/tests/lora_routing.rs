@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const SETTINGS: &str = r#"
 [profiles.local.lora_routing]
@@ -19,13 +20,6 @@ frontend = "Use for user interface tasks."
 contains = ["css", "style sheet"]
 adapter = "frontend"
 scale = 0.8
-"#;
-
-const SKILL_RULE: &str = r#"
-[[profiles.local.lora_routing.rules]]
-skill = "write-docs"
-adapter = "documentation"
-scale = 0.4
 "#;
 
 struct Fixture(PathBuf);
@@ -84,23 +78,6 @@ base = "base"
             .arg("--config")
             .arg(self.0.join("config.toml"));
         command
-    }
-
-    fn enable_skill(&self) {
-        let config_path = self.0.join("config.toml");
-        let config = fs::read_to_string(&config_path).unwrap();
-        fs::write(
-            config_path,
-            config.replacen(
-                "tools = true",
-                "tools = true\nskills = [\"./write-docs\"]",
-                1,
-            ),
-        )
-        .unwrap();
-        let skill = self.0.join("write-docs");
-        fs::create_dir(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), "---\nname: write-docs\ndescription: Help write developer documentation.\n---\n\nUse short sentences.\n").unwrap();
     }
 
     fn enable_alternate(&self) {
@@ -285,9 +262,8 @@ fn model_selection_does_not_persist_into_the_next_turns_history() {
 fn a_profile_switch_clears_the_manual_pin_without_restarting_the_same_model() {
     let fixture = Fixture::new(SETTINGS, "base");
     fixture.enable_alternate();
-    let output = fixture.session(
-        "/adapter frontend 0.3\nFirst turn\n/provider alternate new\nSecond turn\n/exit\n",
-    );
+    let output = fixture
+        .session("/adapter frontend 0.3\nFirst turn\n/model alternate\nSecond turn\n/exit\n");
     assert!(output.status.success(), "{output:?}");
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);
@@ -296,61 +272,12 @@ fn a_profile_switch_clears_the_manual_pin_without_restarting_the_same_model() {
     assert_eq!(scales(&requests[1]), (0.0, 0.5));
     assert_eq!(
         requests[1]["body"]["messages"],
-        json!([{"role":"user","content":"Second turn"}])
+        json!([
+            {"role":"user","content":"First turn"},
+            {"role":"assistant","content":"route complete"},
+            {"role":"user","content":"Second turn"},
+        ])
     );
-}
-
-#[test]
-fn loading_a_skill_routes_the_next_request_without_selector_permission() {
-    let settings = format!(
-        "{}{SKILL_RULE}",
-        SETTINGS.replace("model_select = true", "model_select = false")
-    );
-    let fixture = Fixture::new(&settings, "base");
-    fixture.enable_skill();
-    assert_eq!(
-        selected(&fixture.run(&["Load skill"])),
-        [
-            json!({"alias":null, "scale":0.0, "reason":"default"}),
-            json!({"alias":"documentation", "scale":0.4, "reason":"rule"}),
-        ]
-    );
-    let requests = fixture.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["pid"], requests[1]["pid"]);
-    assert_eq!(scales(&requests[1]), (0.0, 0.4));
-    assert_eq!(requests[0]["body"]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        requests[0]["body"]["tools"][0]["function"]["name"],
-        "load_skill"
-    );
-
-    assert_eq!(
-        selected(&fixture.run(&["--adapter", "off", "Load skill"])),
-        [json!({"alias":null, "scale":0.0, "reason":"manual"}),]
-    );
-    let requests = fixture.requests();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(scales(&requests[3]), (0.0, 0.0));
-}
-
-#[test]
-fn a_model_adapter_choice_wins_over_the_loaded_skill_in_either_order() {
-    let settings = format!("{SETTINGS}{SKILL_RULE}");
-    for prompt in ["Load skill first", "Select adapter first"] {
-        let fixture = Fixture::new(&settings, "base");
-        fixture.enable_skill();
-        assert_eq!(
-            selected(&fixture.run(&[prompt])),
-            [
-                json!({"alias":null, "scale":0.0, "reason":"default"}),
-                json!({"alias":"frontend", "scale":0.6, "reason":"model"}),
-            ]
-        );
-        let requests = fixture.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(scales(&requests[1]), (0.6, 0.0));
-    }
 }
 
 #[test]
@@ -395,4 +322,89 @@ fn wait_for_the_authenticated_startup_slot_probe_after_health_is_ready() {
         [json!({"alias":"frontend", "scale":0.8, "reason":"rule"})]
     );
     assert_eq!(scales(&fixture.requests()[0]), (0.8, 0.0));
+}
+
+#[test]
+fn leaving_while_the_engine_warms_up_stops_the_engine() {
+    let fixture = Fixture::new(SETTINGS, "base");
+    let slow = fixture.0.join("slow-slots");
+    fs::write(&slow, []).unwrap();
+    let mut child = fixture
+        .command()
+        .args(["--profile", "local"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The engine removes the marker when the startup probe reaches it, then keeps
+    // TurnQ waiting for the answer.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while slow.exists() {
+        assert!(Instant::now() < deadline, "the engine never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let engine = fs::read_to_string(fixture.0.join("engine.pid")).unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait_with_output().unwrap().status.success());
+    let signal = |name: &str| {
+        Command::new("kill")
+            .args([name, &engine])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let outlived = signal("-0");
+    if outlived {
+        signal("-9");
+    }
+    assert!(!outlived, "the engine kept running after TurnQ exited");
+}
+
+#[test]
+fn the_engine_reads_the_system_prompt_and_tools_before_the_first_message() {
+    let fixture = Fixture::new(
+        "system_prompt = \"Answer in one line.\"\ncoding_tools = true\nreasoning = \"off\"",
+        "base",
+    );
+    let mut child = fixture
+        .command()
+        .args(["--profile", "local"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = fixture.0.join("requests.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read(&log).is_ok_and(|requests| requests.ends_with(b"\n")) {
+        assert!(Instant::now() < deadline, "the engine was never warmed up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Hello\n/exit\n")
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let (opening, turn) = (&requests[0]["body"], &requests[1]["body"]);
+    assert_eq!(opening["max_tokens"], 1);
+    assert_eq!(
+        opening["messages"][0],
+        json!({"role": "system", "content": "Answer in one line."})
+    );
+    assert_eq!(opening["messages"].as_array().unwrap().len(), 2);
+    assert!(!opening["tools"].as_array().unwrap().is_empty());
+    // The first turn starts with exactly what the engine has read, so the engine
+    // may answer it from its cache.
+    assert_eq!(turn["messages"][0], opening["messages"][0]);
+    assert_eq!(turn["messages"][1]["content"], "Hello");
+    for part in ["tools", "chat_template_kwargs", "lora"] {
+        assert_eq!(turn[part], opening[part], "{part}");
+    }
+    assert_eq!(turn["cache_prompt"], true);
 }

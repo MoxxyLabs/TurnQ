@@ -1,16 +1,32 @@
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
+
+/// Options that existed before 0.1.0-alpha.16 and are no longer read.
+const REMOVED_OPTIONS: &[&str] = &[
+    "statusline",
+    "tasklist",
+    "tasklist_plugin",
+    "vault",
+    "vault_plugin",
+    "managed_policy",
+    "image_input",
+    "manifest",
+    "compaction_plugin",
+    "subagents",
+    "subagent_profiles",
+    "subagent_plugin",
+    "plugins",
+    "skills",
+    "extensions",
+    "mcp",
+    "skill",
+];
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-
-const OPENAI_API: &str = "https://api.openai.com/v1";
-const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
-const OPENAI_KEY: &str = "OPENAI_API_KEY";
-const ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,99 +41,63 @@ pub struct Config {
     models: BTreeMap<String, ModelConfig>,
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfig>,
-    #[serde(default)]
-    pub statusline: StatuslineConfig,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(from = "StoredStatusline")]
-pub struct StatuslineConfig {
-    pub enabled: bool,
-    pub provider: bool,
-    pub model: bool,
-    pub adapter: bool,
-    pub context: bool,
-    pub duration: bool,
-    pub segments: Vec<String>,
+/// How much the model reasons before it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    /// The model's chat template decides.
+    Auto,
+    Off,
+    On,
+    Low,
+    Medium,
+    High,
 }
 
-impl Default for StatuslineConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            provider: false,
-            model: true,
-            adapter: true,
-            context: false,
-            duration: false,
-            segments: Vec::new(),
-        }
+impl Thinking {
+    pub const CHOICES: &'static str = "off, low, medium, high, on or auto";
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "auto" => Self::Auto,
+            "off" => Self::Off,
+            "on" => Self::On,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            _ => return None,
+        })
     }
-}
 
-impl StatuslineConfig {
-    pub(crate) fn has_fields(&self) -> bool {
-        self.provider
-            || self.model
-            || self.adapter
-            || self.context
-            || self.duration
-            || !self.segments.is_empty()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredStatusline {
-    enabled: Option<bool>,
-    provider: Option<bool>,
-    model: Option<bool>,
-    adapter: Option<bool>,
-    context: Option<bool>,
-    duration: Option<bool>,
-    #[serde(default)]
-    segments: Vec<String>,
-}
-
-impl From<StoredStatusline> for StatuslineConfig {
-    fn from(saved: StoredStatusline) -> Self {
-        let mut settings = Self::default();
-        let has_saved_fields = [
-            saved.provider,
-            saved.model,
-            saved.adapter,
-            saved.context,
-            saved.duration,
-        ]
-        .iter()
-        .any(Option::is_some);
-        settings.provider = saved.provider.unwrap_or(settings.provider);
-        settings.model = saved.model.unwrap_or(settings.model);
-        settings.adapter = saved.adapter.unwrap_or(settings.adapter);
-        settings.context = saved.context.unwrap_or(settings.context);
-        settings.duration = saved.duration.unwrap_or(settings.duration);
-        settings.segments = saved.segments;
-        let has_saved_fields = has_saved_fields || !settings.segments.is_empty();
-        // Alpha.3 saved fields without a mode. Keep their visible statusline.
-        settings.enabled = saved.enabled.unwrap_or(has_saved_fields) && settings.has_fields();
-        settings
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectionGroup {
-    Local,
-    Cloud,
-    Other,
-}
-
-impl ConnectionGroup {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Local => "Local",
-            Self::Cloud => "Cloud",
-            Self::Other => "Other",
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
         }
+    }
+
+    /// Arguments for the chat template. Qwen and KERN templates read
+    /// `enable_thinking`. KERN also reads `reasoning_effort` and rejects any
+    /// value other than low, medium and xhigh.
+    pub fn template_kwargs(self) -> Option<Value> {
+        let effort = match self {
+            Self::Auto => return None,
+            Self::Off => return Some(json!({"enable_thinking": false})),
+            Self::On => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("xhigh"),
+        };
+        let mut kwargs = json!({"enable_thinking": true});
+        if let Some(effort) = effort {
+            kwargs["reasoning_effort"] = json!(effort);
+        }
+        Some(kwargs)
     }
 }
 
@@ -129,16 +109,6 @@ pub enum ProviderKind {
     OpenAi,
     #[serde(rename = "local-openai-compatible")]
     LocalCompatible,
-    #[serde(rename = "openai")]
-    OpenAiResponses,
-    #[serde(rename = "anthropic")]
-    Anthropic,
-    #[serde(rename = "codex")]
-    Codex,
-    #[serde(rename = "claude-code")]
-    ClaudeCode,
-    #[serde(rename = "plugin")]
-    Plugin,
     #[serde(rename = "demo")]
     Demo,
 }
@@ -149,11 +119,6 @@ impl ProviderKind {
             Self::Llama => "llama.cpp",
             Self::OpenAi => "openai-compatible",
             Self::LocalCompatible => "local-openai-compatible",
-            Self::OpenAiResponses => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Codex => "codex",
-            Self::ClaudeCode => "claude-code",
-            Self::Plugin => "plugin",
             Self::Demo => "demo",
         }
     }
@@ -161,129 +126,20 @@ impl ProviderKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Llama => "llama.cpp",
-            Self::OpenAi => "openai-compatible",
-            Self::LocalCompatible => "openai-compatible (local)",
-            Self::OpenAiResponses => "OpenAI",
-            Self::Anthropic => "Claude",
-            Self::Codex => "Codex",
-            Self::ClaudeCode => "Claude Code",
-            Self::Plugin => "plugin",
+            Self::OpenAi | Self::LocalCompatible => "local server",
             Self::Demo => "demo",
         }
     }
-
-    pub(crate) fn cli(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::Codex => Some(("codex", "Run codex login or codex login --device-auth in your shell.")),
-            Self::ClaudeCode => Some(("claude", "Run claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN in your shell before starting TurnQ.")),
-            _ => None,
-        }
-    }
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct Preset {
-    pub kind: ProviderKind,
-    pub label: &'static str,
-    pub name: &'static str,
-    pub model: &'static str,
-    pub endpoint: &'static str,
-    pub api_key_env: &'static str,
-}
-
-pub(crate) const LOCAL_PRESETS: &[Preset] = &[
-    Preset {
-        kind: ProviderKind::Llama,
-        label: "Managed GGUF · llama.cpp",
-        name: "local",
-        model: "",
-        endpoint: "",
-        api_key_env: "",
-    },
-    Preset {
-        kind: ProviderKind::LocalCompatible,
-        label: "Existing local server · Ollama, LM Studio, or compatible",
-        name: "local-server",
-        model: "",
-        endpoint: "",
-        api_key_env: "",
-    },
-    Preset {
-        kind: ProviderKind::Demo,
-        label: "Offline demo · ready immediately",
-        name: "demo",
-        model: "offline-demo",
-        endpoint: "",
-        api_key_env: "",
-    },
-];
-
-pub(crate) const CLOUD_PRESETS: &[Preset] = &[
-    Preset {
-        kind: ProviderKind::ClaudeCode,
-        label: "Claude Code · official CLI token or login",
-        name: "claude-code",
-        model: "default",
-        endpoint: "",
-        api_key_env: "",
-    },
-    Preset {
-        kind: ProviderKind::Codex,
-        label: "Codex · official CLI OAuth",
-        name: "codex",
-        model: "default",
-        endpoint: "",
-        api_key_env: "",
-    },
-    Preset {
-        kind: ProviderKind::OpenAiResponses,
-        label: "ChatGPT / OpenAI · API key",
-        name: "openai",
-        model: "gpt-6-luna",
-        endpoint: OPENAI_API,
-        api_key_env: OPENAI_KEY,
-    },
-    Preset {
-        kind: ProviderKind::Anthropic,
-        label: "Claude · API key",
-        name: "claude",
-        model: "claude-haiku-5-5",
-        endpoint: ANTHROPIC_API,
-        api_key_env: ANTHROPIC_KEY,
-    },
-    Preset {
-        kind: ProviderKind::OpenAi,
-        label: "Custom remote · OpenAI-compatible",
-        name: "endpoint",
-        model: "",
-        endpoint: "",
-        api_key_env: "",
-    },
-];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    #[serde(default)]
-    pub tasklist: bool,
-    pub tasklist_plugin: Option<PathBuf>,
-    #[serde(default = "vault_enabled")]
-    pub vault: bool,
-    pub vault_plugin: Option<PathBuf>,
-    pub managed_policy: Option<PathBuf>,
     pub provider: ProviderKind,
     pub model: String,
-    pub image_input: Option<bool>,
     engine: Option<PathBuf>,
     base_url: Option<String>,
     api_key_env: Option<String>,
-    manifest: Option<PathBuf>,
-    pub compaction_plugin: Option<PathBuf>,
-    #[serde(default)]
-    pub subagents: bool,
-    #[serde(default)]
-    pub subagent_profiles: Vec<String>,
-    pub subagent_plugin: Option<PathBuf>,
     #[serde(default)]
     pub adapters: Vec<String>,
     #[serde(default)]
@@ -292,21 +148,13 @@ pub struct Profile {
     max_output_tokens: Option<u32>,
     #[serde(default)]
     pub tools: bool,
-    #[serde(default)]
-    pub plugins: Vec<PathBuf>,
-    #[serde(default)]
-    pub skills: Vec<PathBuf>,
-    #[serde(default)]
-    pub extensions: Vec<ExtensionConfig>,
-    #[serde(default)]
-    pub mcp: BTreeMap<String, crate::mcp::ServerConfig>,
     pub system_prompt: Option<String>,
     pub seed: Option<u64>,
     pub temperature: Option<f64>,
     #[serde(default)]
     pub include_usage: bool,
     #[serde(default)]
-    pub include_reasoning: bool,
+    pub include_reasoning: Option<bool>,
     pub cache_prompt: Option<bool>,
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
@@ -320,16 +168,6 @@ pub struct Profile {
     pub coding_tools: bool,
     pub max_tool_output_bytes: Option<usize>,
     pub max_steps: Option<usize>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExtensionConfig {
-    pub manifest: PathBuf,
-    #[serde(default)]
-    pub actions: bool,
-    #[serde(default)]
-    pub prompt_hook: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,6 +184,9 @@ struct AdapterConfig {
     base: String,
     sha256: Option<String>,
     base_sha256: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -385,24 +226,26 @@ impl Config {
                 Some(line) => format!("{} line {line}", path.display()),
                 None => path.display().to_string(),
             };
-            format!("Invalid configuration at {location} ({})", error.message())
+            let message = error.message();
+            let removed = REMOVED_OPTIONS
+                .iter()
+                .find(|name| message.contains(&format!("unknown field `{name}`")));
+            match removed {
+                Some(name) => format!(
+                    "Invalid configuration at {location}: `{name}` was removed in this version of TurnQ. Delete it from the file."
+                ),
+                None if message.contains("unknown variant") && message.contains("`llama.cpp`") => format!(
+                    "Invalid configuration at {location}: this provider was removed. TurnQ now runs local models only (llama.cpp or a loopback OpenAI-compatible server). Run turnq setup to add one."
+                ),
+                None => format!("Invalid configuration at {location} ({message})"),
+            }
         })?;
-        crate::statusline::validate(&config.statusline.segments)?;
         if config.schema != 1 {
             return Err("Unsupported configuration schema. Set schema = 1.".into());
         }
         let directory = path
             .parent()
             .ok_or("The config path has no parent directory.")?;
-        for (name, profile) in &config.profiles {
-            for target in &profile.subagent_profiles {
-                if !config.profiles.contains_key(target) {
-                    return Err(format!(
-                        "Profile {name:?} lists unknown subagent profile {target:?}."
-                    ));
-                }
-            }
-        }
         for profile in config.profiles.values_mut() {
             if let Some(engine) = &mut profile.engine {
                 // A bare command uses PATH. A relative filename with a slash
@@ -413,35 +256,6 @@ impl Config {
                 {
                     *engine = directory.join(&*engine);
                 }
-            }
-            for path in [
-                &mut profile.subagent_plugin,
-                &mut profile.tasklist_plugin,
-                &mut profile.vault_plugin,
-                &mut profile.managed_policy,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                *path = directory.join(&*path);
-            }
-            if let Some(path) = &mut profile.compaction_plugin {
-                *path = directory.join(&*path);
-            }
-            for plugin in &mut profile.plugins {
-                *plugin = directory.join(&*plugin);
-            }
-            for path in &mut profile.skills {
-                *path = directory.join(&*path);
-            }
-            for extension in &mut profile.extensions {
-                extension.manifest = directory.join(&extension.manifest);
-            }
-            for (name, server) in &mut profile.mcp {
-                server.resolve(name, directory)?;
-            }
-            if let Some(manifest) = &mut profile.manifest {
-                *manifest = directory.join(&*manifest);
             }
             if let Some(draft) = &mut profile.spec_draft_model {
                 *draft = directory.join(&*draft);
@@ -461,13 +275,6 @@ impl Config {
         &self.path
     }
 
-    pub fn update_statusline(
-        &self,
-        update: impl FnOnce(StatuslineConfig) -> Result<(StatuslineConfig, String), String>,
-    ) -> Result<(StatuslineConfig, String), String> {
-        crate::setup::update_statusline(&self.path, update)
-    }
-
     pub fn initial_profile(&self, explicit: Option<&str>) -> Result<&str, String> {
         let from_env = env::var("TURNQ_PROFILE").ok();
         let name = explicit
@@ -485,9 +292,10 @@ impl Config {
         let backend = match profile.provider {
             ProviderKind::Llama => match (&profile.engine, &profile.base_url) {
                 (Some(engine), None) => self.managed_backend(profile, engine)?,
-                (None, Some(base_url)) if profile.adapters.is_empty() => {
-                    Backend::LocalEndpoint { base_url: base_url.clone() }
-                }
+                (None, Some(base_url)) if profile.adapters.is_empty() => Backend::LocalEndpoint {
+                    base_url: base_url.clone(),
+                    api_key_env: None,
+                },
                 (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
             },
@@ -495,52 +303,14 @@ impl Config {
                 if profile.engine.is_some() || !profile.adapters.is_empty() {
                     return Err("OpenAI-compatible profiles support base_url and api_key_env. Local engines and LoRA require a llama.cpp profile.".into());
                 }
-                let base_url = profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?;
-                if profile.provider == ProviderKind::LocalCompatible && !loopback_url(&base_url) {
-                    return Err("The local OpenAI-compatible profile requires a loopback URL.".into());
-                }
-                Backend::OpenAi {
-                    base_url,
+                Backend::LocalEndpoint {
+                    base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
                     api_key_env: profile.api_key_env.clone(),
                 }
             }
-            ProviderKind::OpenAiResponses | ProviderKind::Anthropic => {
-                if profile.engine.is_some() || !profile.adapters.is_empty() {
-                    return Err("API profiles support base_url and api_key_env. Managed engines and LoRA require a llama.cpp profile.".into());
-                }
-                if profile.seed.is_some() || profile.temperature.is_some() && (profile.provider == ProviderKind::Anthropic || profile.include_reasoning) {
-                    return Err("The selected API does not support these temperature or seed settings.".into());
-                }
-                let (base_url, api_key_env) = profile.endpoint();
-                let base_url = base_url.expect("native API base URL");
-                let default_endpoint = if profile.provider == ProviderKind::Anthropic { ANTHROPIC_API } else { OPENAI_API };
-                if base_url.trim_end_matches('/') != default_endpoint && profile.api_key_env.is_none() {
-                    return Err("Set api_key_env explicitly when overriding a native API's base URL.".into());
-                }
-                let base_url = base_url.to_owned();
-                let api_key_env = api_key_env.expect("native API environment variable").to_owned();
-                if profile.provider == ProviderKind::Anthropic {
-                    Backend::Anthropic { base_url, api_key_env }
-                } else {
-                    Backend::OpenAiResponses { base_url, api_key_env }
-                }
-            }
-            ProviderKind::ClaudeCode | ProviderKind::Codex => {
-                if profile.base_url.is_some() || profile.api_key_env.is_some() || !profile.adapters.is_empty() || profile.tools || !profile.mcp.is_empty() || profile.temperature.is_some() || profile.seed.is_some() {
-                    return Err("Official CLI profiles use their own authentication and generation settings. Choose an API or managed profile for TurnQ endpoints, LoRA, model-callable tools, temperature, or seed.".into());
-                }
-                let flavor = if profile.provider == ProviderKind::Codex { provider::CloudFlavor::Codex } else { provider::CloudFlavor::ClaudeCode };
-                Backend::CloudCli { flavor, executable: profile.cli_executable().expect("official CLI profile").to_path_buf() }
-            }
-            ProviderKind::Plugin => {
-                if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some() || !profile.adapters.is_empty() || profile.tools {
-                    return Err("Provider plugins support text profiles with a manifest and model. Local engines, endpoint settings, LoRA and tool calls require a built-in provider.".into());
-                }
-                Backend::Plugin { manifest: profile.manifest.clone().ok_or("Set manifest on the plugin profile.")? }
-            }
             ProviderKind::Demo => {
                 if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some()
-                    || !profile.adapters.is_empty() || profile.tools || !profile.plugins.is_empty() || !profile.mcp.is_empty() {
+                    || !profile.adapters.is_empty() || profile.tools {
                     return Err("The offline demo uses the built-in provider without an engine, endpoint, adapters, or tools.".into());
                 }
                 Backend::Demo
@@ -551,6 +321,43 @@ impl Config {
             routing.validate(profile, &backend)?;
         }
         Ok(backend)
+    }
+
+    pub(crate) fn registered_models(&self) -> Vec<(String, PathBuf)> {
+        self.models
+            .iter()
+            .map(|(name, model)| (name.clone(), model.file.clone()))
+            .collect()
+    }
+
+    pub(crate) fn registered_adapters(&self) -> Vec<(String, PathBuf)> {
+        self.adapters
+            .iter()
+            .map(|(name, adapter)| (name.clone(), adapter.file.clone()))
+            .collect()
+    }
+
+    pub(crate) fn registered_adapters_with_base(&self) -> Vec<(String, String, PathBuf)> {
+        self.adapters
+            .iter()
+            .map(|(name, adapter)| (name.clone(), adapter.base.clone(), adapter.file.clone()))
+            .collect()
+    }
+
+    pub(crate) fn referenced_artifact_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for model in self.models.values() {
+            paths.push(model.file.clone());
+        }
+        for adapter in self.adapters.values() {
+            paths.push(adapter.file.clone());
+        }
+        for profile in self.profiles.values() {
+            if let Some(draft) = &profile.spec_draft_model {
+                paths.push(draft.clone());
+            }
+        }
+        paths
     }
 
     fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
@@ -594,7 +401,6 @@ impl Config {
             options: LlamaOptions {
                 cache_prompt: profile.cache_prompt.unwrap_or(true),
                 kv_cache_type: profile.kv_cache_type.clone(),
-                reasoning: profile.reasoning.clone(),
                 spec_type: profile.spec_type.clone(),
                 spec_draft_model: profile.spec_draft_model.clone(),
                 spec_draft_sha256: profile.spec_draft_sha256.clone(),
@@ -605,22 +411,9 @@ impl Config {
     }
 }
 
-fn vault_enabled() -> bool {
-    true
-}
-
 impl Profile {
-    pub fn plugin_manifests(&self) -> Vec<PathBuf> {
-        self.plugins
-            .iter()
-            .chain(self.manifest.iter())
-            .chain(self.compaction_plugin.iter())
-            .chain(self.tasklist_plugin.iter())
-            .chain(self.vault_plugin.iter().filter(|_| self.vault))
-            .chain(self.subagent_plugin.iter().filter(|_| self.subagents))
-            .chain(self.extensions.iter().map(|extension| &extension.manifest))
-            .cloned()
-            .collect()
+    pub fn should_include_reasoning(&self) -> bool {
+        self.include_reasoning.unwrap_or(true)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -642,9 +435,6 @@ impl Profile {
         if self.provider == ProviderKind::Llama && self.api_key_env.is_some() {
             return Err("api_key_env is available on OpenAI-compatible profiles.".into());
         }
-        if self.provider != ProviderKind::Plugin && self.manifest.is_some() {
-            return Err("manifest is available on plugin profiles.".into());
-        }
         if self.api_key_env.as_ref().is_some_and(|key| {
             key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         }) {
@@ -657,14 +447,13 @@ impl Profile {
         }
         let has_llama_options = self.cache_prompt.is_some()
             || self.kv_cache_type.is_some()
-            || self.reasoning.is_some()
             || self.spec_type.is_some()
             || self.spec_draft_model.is_some()
             || self.spec_draft_sha256.is_some()
             || self.spec_draft_n_max.is_some()
             || !self.extra_args.is_empty();
         if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
-            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, reasoning, spec_type, spec_draft_model, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
+            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
         }
         if let Some(kv) = self.kv_cache_type.as_deref() {
             if !matches!(
@@ -678,8 +467,8 @@ impl Profile {
             }
         }
         if let Some(reasoning) = self.reasoning.as_deref() {
-            if !matches!(reasoning, "off" | "on" | "auto") {
-                return Err("reasoning must be one of off, on, or auto.".into());
+            if Thinking::parse(reasoning).is_none() {
+                return Err(format!("reasoning must be one of {}.", Thinking::CHOICES));
             }
         }
         if let Some(spec) = self.spec_type.as_deref() {
@@ -767,20 +556,6 @@ impl Profile {
         Ok(())
     }
 
-    pub(crate) fn accepts_images(&self) -> bool {
-        let transport_supports_images = match self.provider {
-            ProviderKind::Llama => self.base_url.is_some(),
-            ProviderKind::Demo | ProviderKind::Plugin => false,
-            ProviderKind::OpenAi
-            | ProviderKind::OpenAiResponses
-            | ProviderKind::Anthropic
-            | ProviderKind::LocalCompatible
-            | ProviderKind::Codex
-            | ProviderKind::ClaudeCode => true,
-        };
-        transport_supports_images && self.image_input != Some(false)
-    }
-
     pub fn context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(match self.provider {
             ProviderKind::Llama | ProviderKind::Demo => 4096,
@@ -793,103 +568,33 @@ impl Profile {
             .unwrap_or_else(|| 1024.min(self.context_tokens() / 4))
     }
 
-    pub fn remote(&self) -> bool {
-        !matches!(
-            self.provider,
-            ProviderKind::Llama | ProviderKind::LocalCompatible | ProviderKind::Demo
-        )
-    }
-
-    pub fn connection_group(&self) -> ConnectionGroup {
-        match self.provider {
-            ProviderKind::Llama | ProviderKind::LocalCompatible | ProviderKind::Demo => {
-                ConnectionGroup::Local
-            }
-            ProviderKind::Plugin => ConnectionGroup::Other,
-            ProviderKind::OpenAi if self.base_url.as_deref().is_some_and(loopback_url) => {
-                ConnectionGroup::Local
-            }
-            _ => ConnectionGroup::Cloud,
-        }
-    }
-
-    fn endpoint(&self) -> (Option<&str>, Option<&str>) {
-        let defaults = match self.provider {
-            ProviderKind::OpenAiResponses => (Some(OPENAI_API), Some(OPENAI_KEY)),
-            ProviderKind::Anthropic => (Some(ANTHROPIC_API), Some(ANTHROPIC_KEY)),
-            _ => (None, None),
-        };
-        (
-            self.base_url.as_deref().or(defaults.0),
-            self.api_key_env.as_deref().or(defaults.1),
-        )
-    }
-
-    fn cli_executable(&self) -> Option<&Path> {
-        let (command, _) = self.provider.cli()?;
-        Some(self.engine.as_deref().unwrap_or_else(|| Path::new(command)))
-    }
-
-    pub fn same_destination(&self, other: &Self) -> bool {
-        self.provider == other.provider
-            && match self.provider {
-                ProviderKind::Llama | ProviderKind::Demo => true,
-                ProviderKind::OpenAi
-                | ProviderKind::LocalCompatible
-                | ProviderKind::OpenAiResponses
-                | ProviderKind::Anthropic => {
-                    let (current, key) = self.endpoint();
-                    let (next, next_key) = other.endpoint();
-                    current.map(|url| url.trim_end_matches('/'))
-                        == next.map(|url| url.trim_end_matches('/'))
-                        && key == next_key
-                }
-                ProviderKind::Codex | ProviderKind::ClaudeCode => {
-                    self.cli_executable() == other.cli_executable()
-                }
-                ProviderKind::Plugin => {
-                    self.manifest == other.manifest && self.model == other.model
-                }
-            }
+    /// The thinking level this profile starts with.
+    pub fn thinking(&self) -> Thinking {
+        self.reasoning
+            .as_deref()
+            .and_then(Thinking::parse)
+            .unwrap_or(Thinking::Auto)
     }
 
     pub fn destination(&self) -> String {
         if self.provider == ProviderKind::Demo {
             return "built-in offline demo".into();
         }
-        if let Some(manifest) = &self.manifest {
-            return format!("plugin {}", manifest.display());
-        }
-        if self.provider.cli().is_some() {
-            return format!("official {} CLI", self.provider.label());
-        }
-        if let Some(url) = self
-            .endpoint()
-            .0
+        match self
+            .base_url
+            .as_deref()
             .and_then(|url| reqwest::Url::parse(url).ok())
         {
-            let host = url.host_str().unwrap_or("unknown host");
-            let origin = match url.port() {
-                Some(port) => format!("{}://{host}:{port}", url.scheme()),
-                None => format!("{}://{host}", url.scheme()),
-            };
-            format!("{origin}{}", url.path().trim_end_matches('/'))
-        } else {
-            "managed local process".into()
+            Some(url) => {
+                let host = url.host_str().unwrap_or("unknown host");
+                match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                }
+            }
+            None => "managed llama-server".into(),
         }
     }
-}
-
-pub(crate) fn loopback_url(value: &str) -> bool {
-    reqwest::Url::parse(value).is_ok_and(|url| {
-        url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        })
-    })
 }
 
 pub fn resolve_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -920,5 +625,25 @@ fn default_path() -> Option<PathBuf> {
                     .map(|home| home.join(".config"))
             })
             .map(|path| path.join("turnq").join("config.toml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_example_configurations_load() {
+        for (name, content) in [
+            ("config.toml", include_str!("../../../examples/config.toml")),
+            (
+                "lora-routing.toml",
+                include_str!("../../../examples/lora-routing.toml"),
+            ),
+        ] {
+            if let Err(error) = Config::from_toml(PathBuf::from(name), content) {
+                panic!("{name}: {error}");
+            }
+        }
     }
 }

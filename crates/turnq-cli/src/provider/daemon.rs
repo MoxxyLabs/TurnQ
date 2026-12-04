@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::LlamaOptions;
@@ -28,6 +29,10 @@ pub(crate) struct DaemonRecord {
     pub started_at_unix: u64,
     pub last_used_unix: u64,
     pub idle_timeout_secs: u64,
+    // LoRA scales of the last request this engine served. Its prompt cache is only
+    // valid for a request with the same scales, also from another TurnQ process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lora: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,16 +84,49 @@ pub(crate) fn daemon_file_path() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("daemon.json"))
 }
 
-pub(crate) fn kv_cache_dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
+pub(crate) fn engine_log_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("engine.log"))
+}
+
+/// A fresh log for a new engine: a handle for its stderr and one to read it back.
+/// A persistent engine outlives the TurnQ that started it, so its output cannot
+/// go to a pipe that TurnQ holds.
+pub(crate) fn open_engine_log() -> Option<(fs::File, fs::File)> {
+    let path = engine_log_path()?;
+    fs::create_dir_all(path.parent()?).ok()?;
+    // An engine that is still shutting down keeps its own, now unnamed, file.
+    let _ = fs::remove_file(&path);
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    let dir = state_dir()?.join("kv_cache");
-    if fs::create_dir_all(&dir).is_ok() {
-        Some(dir)
-    } else {
-        None
+    let writer = opts.open(&path).ok()?;
+    let reader = fs::File::open(&path).ok()?;
+    Some((writer, reader))
+}
+
+/// Whether the engine's GPU backend reported that it ran out of memory.
+pub(crate) fn engine_logged_out_of_memory() -> bool {
+    const TAIL: u64 = 16 * 1024;
+    let Some(mut file) = engine_log_path().and_then(|path| fs::File::open(path).ok()) else {
+        return false;
+    };
+    let length = file.metadata().map_or(0, |metadata| metadata.len());
+    let mut tail = Vec::new();
+    if file
+        .seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .and_then(|_| file.take(TAIL).read_to_end(&mut tail))
+        .is_err()
+    {
+        return false;
     }
+    let tail = String::from_utf8_lossy(&tail).to_ascii_lowercase();
+    ["insufficient memory", "out of memory", "outofmemory"]
+        .iter()
+        .any(|marker| tail.contains(marker))
 }
 
 pub(crate) fn host_ram_bytes() -> Option<u64> {
@@ -116,7 +154,7 @@ fn detect_host_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let raw = fs::read_to_string("/proc/meminfo").ok()?;
-        parse_linux_meminfo_bytes(&raw)
+        parse_linux_meminfo_bytes(&raw, "MemTotal:")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -125,9 +163,9 @@ fn detect_host_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_meminfo_bytes(raw: &str) -> Option<u64> {
+fn parse_linux_meminfo_bytes(raw: &str, field: &str) -> Option<u64> {
     for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
+        if let Some(rest) = line.strip_prefix(field) {
             let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
             return Some(kib.saturating_mul(1024));
         }
@@ -135,18 +173,47 @@ fn parse_linux_meminfo_bytes(raw: &str) -> Option<u64> {
     None
 }
 
+/// Memory the system can hand out now without swapping. `None` when unknown.
+pub(crate) fn available_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl")
+            .args(["-n", "kern.memorystatus_level"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let percent = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|percent| *percent <= 100)?;
+        Some(host_ram_bytes()? / 100 * percent)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/proc/meminfo").ok()?;
+        parse_linux_meminfo_bytes(&raw, "MemAvailable:")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub(crate) fn free_memory_note() -> Option<String> {
+    let gib = |bytes: u64| bytes as f64 / GIB as f64;
+    Some(format!(
+        " About {:.1} GB of {:.0} GB memory is free right now.",
+        gib(available_ram_bytes()?),
+        gib(host_ram_bytes()?)
+    ))
+}
+
 /// Whether this host should automatically prefer the compact ~13.1 GB `Q3_K_M`
 /// base quant (proven parity 54/135 vs BF16 53/135) over 16.7 GB `Q4_K_M`.
-/// On 24-32 GB Apple Silicon Macs (wired GPU limit ~16-21.3 GB), Q3 leaves
-/// ~4.6 GB of Metal headroom for 32K KV cache + LoRA + DFlash 2 with zero swap.
 pub(crate) fn prefers_compact_q3_for_ram(ram_bytes: Option<u64>) -> bool {
-    if std::env::var("TURNQ_PREFER_Q4").ok().as_deref() == Some("1") {
-        return false;
-    }
-    if std::env::var("TURNQ_PREFER_Q3").ok().as_deref() == Some("1") {
-        return true;
-    }
-    ram_bytes.is_some_and(|ram| (ram / GIB) <= 34)
+    crate::hardware::prefers_compact_q3(ram_bytes)
 }
 
 pub(crate) fn prefers_compact_q3() -> bool {
@@ -154,22 +221,12 @@ pub(crate) fn prefers_compact_q3() -> bool {
 }
 
 /// Safe default context size based on physical host RAM and GGUF weight size.
-/// Avoids macOS unified-memory wired GPU limit thrashing on 24-36 GB laptops.
 pub(crate) fn recommended_context_tokens_for_ram(
     ram_bytes: Option<u64>,
-    _model_size_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
 ) -> u32 {
-    let Some(ram) = ram_bytes else {
-        return 32_768;
-    };
-    let ram_gb = ram / GIB;
-    if ram_gb <= 26 {
-        16_384
-    } else if ram_gb <= 40 {
-        32_768
-    } else {
-        65_536
-    }
+    let family = crate::hardware::ModelFamily::from_hint("", model_size_bytes);
+    crate::hardware::recommended_context_tokens(ram_bytes, model_size_bytes, family)
 }
 
 pub(crate) fn recommended_context_tokens(model_size_bytes: Option<u64>) -> u32 {
@@ -205,30 +262,24 @@ pub(crate) fn should_use_dflash_for_ram(
     false
 }
 
-pub(crate) fn should_use_dflash(model_size_bytes: Option<u64>) -> bool {
-    should_use_dflash_for_ram(host_ram_bytes(), model_size_bytes)
+/// Clamp overly large configured contexts (e.g. legacy 131072 or unscaled 64K 14B configs)
+/// to hardware-safe and model-native limits. Set `TURNQ_ALLOW_UNSAFE_CTX=1` to bypass explicitly.
+pub(crate) fn effective_context_tokens_for_model(
+    configured: u32,
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    model_hint: &str,
+) -> u32 {
+    let family = crate::hardware::ModelFamily::from_hint(model_hint, model_size_bytes);
+    crate::hardware::effective_context_tokens(configured, ram_bytes, model_size_bytes, family)
 }
 
-/// Clamp overly large configured contexts (e.g. legacy 131072 configs) on laptops
-/// where pre-allocating a 128K KV cache + 16.6 GB weights triggers OS swap thrashing.
-/// Set `TURNQ_ALLOW_UNSAFE_CTX=1` to bypass clamping explicitly.
 pub(crate) fn effective_context_tokens(
     configured: u32,
     ram_bytes: Option<u64>,
     model_size_bytes: Option<u64>,
 ) -> u32 {
-    if cfg!(test) || std::env::var("TURNQ_ALLOW_UNSAFE_CTX").ok().as_deref() == Some("1") {
-        return configured;
-    }
-    let Some(ram) = ram_bytes else {
-        return configured;
-    };
-    let ram_gb = ram / GIB;
-    if ram_gb >= 57 {
-        return configured;
-    }
-    let cap = recommended_context_tokens_for_ram(Some(ram), model_size_bytes);
-    configured.min(cap)
+    effective_context_tokens_for_model(configured, ram_bytes, model_size_bytes, "")
 }
 
 pub(crate) fn idle_timeout_secs() -> u64 {
@@ -292,11 +343,6 @@ pub(crate) fn compute_fingerprint(
     );
     update(
         &mut hasher,
-        "reasoning",
-        options.reasoning.as_deref().unwrap_or(""),
-    );
-    update(
-        &mut hasher,
         "spec_type",
         options.spec_type.as_deref().unwrap_or(""),
     );
@@ -325,7 +371,7 @@ pub(crate) fn compute_fingerprint(
             &format!("{alias}:{}", path.to_string_lossy()),
         );
     }
-    format!("{:x}", hasher.finalize())
+    crate::hex::encode(&hasher.finalize())
 }
 
 pub(crate) fn read_record() -> Option<DaemonRecord> {
@@ -395,6 +441,27 @@ pub(crate) fn touch_heartbeat(pid: u32) {
     let _ = write_record_at(&path, &record);
 }
 
+/// Notes a request about to reach the daemon and returns the LoRA scales of the
+/// request before it. `None` means the record is gone or describes another engine.
+pub(crate) fn begin_request(pid: u32, lora: &Option<Value>) -> Option<Option<Value>> {
+    begin_request_at(&daemon_file_path()?, pid, lora)
+}
+
+fn begin_request_at(path: &Path, pid: u32, lora: &Option<Value>) -> Option<Option<Value>> {
+    let mut record = read_record_at(path)?;
+    if record.pid != pid {
+        return None;
+    }
+    let previous = record.last_lora.take();
+    let now = now_unix();
+    if previous != *lora || now.saturating_sub(record.last_used_unix) >= 10 {
+        record.last_used_unix = now;
+        record.last_lora.clone_from(lora);
+        let _ = write_record_at(path, &record);
+    }
+    Some(previous)
+}
+
 pub(crate) fn remove_if_pid(pid: u32) {
     let Some(path) = daemon_file_path() else {
         return;
@@ -410,13 +477,15 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        // A system too short of memory to run `kill` says nothing about the engine.
+        // Calling it dead would drop its record and let a second engine start.
         Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success())
+            .map_or(true, |status| status.success())
     }
     #[cfg(windows)]
     {
@@ -517,12 +586,11 @@ pub fn run_watchdog(pid: u32, port: u16, idle_secs: u64) {
             remove_if_pid(pid);
             return;
         }
-        let Some(record) = read_record() else {
+        let Some(record) = read_record().filter(|record| record.pid == pid) else {
+            // No TurnQ can reach an engine the record no longer names.
+            let _ = terminate_pid(pid);
             return;
         };
-        if record.pid != pid {
-            return;
-        }
         let idle = now_unix().saturating_sub(record.last_used_unix);
         if idle < idle_secs {
             continue;
@@ -645,14 +713,10 @@ pub fn render_status(st: &DaemonStatus) -> String {
         out.push_str("Local Engine Daemon: stopped\n");
     }
     if let Some(ram) = st.host_ram_gb {
-        let tier = if ram <= 34 {
-            "kern-27b-q3 (13.1 GB)"
-        } else {
-            "kern-27b Q4 (16.7 GB)"
-        };
+        let rec = crate::hardware::recommend_for_ram(Some(ram * GIB));
         out.push_str(&format!(
-            "  host_ram:    {ram} GB (recommended: {tier}, {} ctx)\n",
-            st.recommended_context_tokens
+            "  host_ram:    {ram} GB (recommended: {}, {} ctx)\n",
+            rec.label, rec.default_context_tokens
         ));
     }
     out
@@ -670,23 +734,27 @@ mod tests {
         assert!(!prefers_compact_q3_for_ram(Some(36 * GIB)));
         assert!(!prefers_compact_q3_for_ram(Some(64 * GIB)));
 
-        // 24 GB Mac -> 16K so macOS never crosses Metal wired GPU limit
+        // 24 GB Mac -> Q4 (17 GB) stays at 16K; compact Q3 (13 GB) fits 32K safely
         assert_eq!(
             recommended_context_tokens_for_ram(Some(24 * GIB), Some(17 * GIB)),
             16_384
         );
         assert_eq!(
             recommended_context_tokens_for_ram(Some(24 * GIB), Some(13 * GIB)),
-            16_384
+            32_768
         );
-        // 32-36 GB Mac -> 32K (with auto-compaction well below 21.3 GB Metal ceiling)
+        // 32 GB Mac (M1/M2 Max) -> Q3 (13 GB) fits 64K (~15.8 GB total!); 36 GB Q4 fits 64K
         assert_eq!(
             recommended_context_tokens_for_ram(Some(32 * GIB), Some(13 * GIB)),
+            65_536
+        );
+        assert_eq!(
+            recommended_context_tokens_for_ram(Some(32 * GIB), Some(17 * GIB)),
             32_768
         );
         assert_eq!(
             recommended_context_tokens_for_ram(Some(36 * GIB), Some(17 * GIB)),
-            32_768
+            65_536
         );
         // 48-64 GB Mac -> 64K default
         assert_eq!(
@@ -715,7 +783,10 @@ mod tests {
     #[test]
     fn parses_linux_meminfo_and_computes_distinct_fingerprints() {
         let meminfo = "MemTotal:       32768000 kB\nMemFree:        123456 kB\n";
-        assert_eq!(parse_linux_meminfo_bytes(meminfo), Some(32_768_000 * 1024));
+        assert_eq!(
+            parse_linux_meminfo_bytes(meminfo, "MemTotal:"),
+            Some(32_768_000 * 1024)
+        );
 
         let opts = LlamaOptions::default();
         let adapters = BTreeMap::from([("nextjs16".into(), PathBuf::from("/mods/nextjs16.gguf"))]);
@@ -757,9 +828,21 @@ mod tests {
             started_at_unix: 1000,
             last_used_unix: 1050,
             idle_timeout_secs: 1800,
+            last_lora: None,
         };
         write_record_at(&path, &rec).unwrap();
         assert_eq!(read_record_at(&path).as_ref(), Some(&rec));
+
+        // Each request learns the adapter state the one before it left behind.
+        let scales = Some(serde_json::json!([{"id": 0, "scale": 0.5}]));
+        assert_eq!(begin_request_at(&path, 99999, &None), Some(None));
+        assert_eq!(begin_request_at(&path, 99999, &scales), Some(None));
+        assert_eq!(
+            begin_request_at(&path, 99999, &scales),
+            Some(scales.clone())
+        );
+        assert_eq!(begin_request_at(&path, 99999, &None), Some(scales));
+        assert_eq!(begin_request_at(&path, 1, &None), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

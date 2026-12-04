@@ -55,10 +55,6 @@ impl BuiltinTool {
         }
     }
 
-    pub(crate) fn is_read_only(self) -> bool {
-        matches!(self, Self::ReadFile | Self::GlobFiles | Self::GrepFiles)
-    }
-
     pub(crate) fn definition(self) -> Value {
         match self {
             Self::ReadFile => json!({
@@ -165,10 +161,6 @@ impl BuiltinTool {
             }),
         }
     }
-}
-
-pub(crate) fn is_reserved_name(name: &str) -> bool {
-    BuiltinTool::ALL.iter().any(|tool| tool.name() == name)
 }
 
 pub(crate) fn execute(

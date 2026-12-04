@@ -17,11 +17,11 @@ const STREAM: &str = concat!(
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\r\n\r\n",
     "data: [DONE]\r\n\r\n",
 );
-const LOAD_SKILL_STREAM: &str = concat!(
-    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"skill1\",\"type\":\"function\",\"function\":{\"name\":\"load_skill\",\"arguments\":\"{\\\"name\\\":\\\"release-notes\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+const READ_FILE_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
     "data: [DONE]\r\n\r\n"
 );
-const SKILL_TEXT: &str = "Start with a short summary of user-visible changes.";
+const NOTES: &str = "The release ships on Friday.";
 
 struct ConfigFile {
     root: PathBuf,
@@ -60,6 +60,8 @@ fn binary() -> Command {
 
 fn run(config: &Path, args: &[&str], input: Option<&str>) -> Output {
     let mut cmd = binary();
+    // Coding tools work in the current directory. Keep them inside the fixture.
+    cmd.current_dir(config.parent().expect("fixture directory"));
     cmd.arg("--config").arg(config).args(args);
     match input {
         Some(input) => {
@@ -167,137 +169,10 @@ fn local_config(url: &str) -> String {
     format!("schema = 1\ndefault_profile = 'local'\n[profiles.local]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'fixture'\nseed = 1\ntemperature = 0.0\ninclude_usage = true\n")
 }
 
-fn skill_config(url: &str, paths: &[&str], with_tools: bool) -> ConfigFile {
-    let paths = toml::Value::Array(
-        paths
-            .iter()
-            .map(|path| toml::Value::String((*path).into()))
-            .collect(),
-    );
-    let config = ConfigFile::new(&format!(
-        "{}\nskills = {paths}\ntools = {with_tools}\n",
-        local_config(url),
-    ));
-    let dir = config.root.join("skills/release-notes");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("SKILL.md"),
-        include_str!("../../../examples/skills/release-notes/SKILL.md"),
-    )
-    .unwrap();
+fn coding_config(url: &str) -> ConfigFile {
+    let config = ConfigFile::new(&format!("{}coding_tools = true\n", local_config(url)));
+    fs::write(config.root.join("notes.txt"), NOTES).unwrap();
     config
-}
-
-#[test]
-fn configured_skill_is_listed_and_sent_with_an_explicit_prompt() {
-    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
-    let config = skill_config(&url, &["skills"], false);
-    let listed = run(&config.path(), &["skills", "list"], None);
-    assert!(listed.status.success(), "{listed:?}");
-    let listing = std::str::from_utf8(&listed.stdout).unwrap();
-    assert!(listing.contains("release-notes"));
-    assert!(listing.contains("Turn a list of changes into concise release notes"));
-    let output = run(
-        &config.path(),
-        &[
-            "run",
-            "--skill",
-            "release-notes",
-            "Draft notes for the menu fix",
-        ],
-        None,
-    );
-    assert!(output.status.success(), "{output:?}");
-    let requests = server.join().unwrap();
-    let messages = requests[0]["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["role"], "system");
-    assert!(messages[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains(SKILL_TEXT));
-    assert_eq!(
-        messages[1],
-        json!({"role": "user", "content": "Draft notes for the menu fix"})
-    );
-}
-
-#[test]
-fn the_model_can_read_a_skill_without_retaining_its_instructions() {
-    let (url, server) = mocked_endpoint("200 OK", vec![LOAD_SKILL_STREAM, STREAM, STREAM]);
-    let config = skill_config(&url, &["skills/release-notes/SKILL.md"], true);
-    let output = run(
-        &config.path(),
-        &[],
-        Some("Draft the release notes\nNext question\n/exit\n"),
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, "Héllo\nHéllo\n".as_bytes());
-    let requests = server.join().unwrap();
-    let function = requests[0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| &tool["function"])
-        .find(|function| function["name"] == "load_skill")
-        .unwrap();
-    assert_eq!(
-        function["parameters"]["properties"]["name"]["enum"],
-        json!(["release-notes"])
-    );
-    assert!(!requests[0].to_string().contains(SKILL_TEXT));
-    let tool_result = &requests[1]["messages"][2];
-    assert_eq!(tool_result["role"], "tool");
-    assert_eq!(tool_result["tool_call_id"], "skill1");
-    assert!(tool_result["content"]
-        .as_str()
-        .unwrap()
-        .contains(SKILL_TEXT));
-    assert!(!requests[2].to_string().contains(SKILL_TEXT));
-    assert_eq!(requests[2]["messages"][2]["tool_call_id"], "skill1");
-}
-
-#[test]
-fn duplicate_skill_names_across_explicit_paths_are_rejected() {
-    let config = skill_config(
-        "http://127.0.0.1:8080/v1",
-        &["skills", "skills/release-notes"],
-        false,
-    );
-    let output = run(&config.path(), &["skills", "list"], None);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(std::str::from_utf8(&output.stderr)
-        .unwrap()
-        .contains("Duplicate skill name"));
-}
-
-#[test]
-fn trusted_slash_action_writes_locally_and_prompt_hook_reaches_the_provider() {
-    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
-    let manifest =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/prompt-style/turnq-plugin.toml");
-    let quoted = toml::Value::String(manifest.to_str().unwrap().to_owned());
-    let config = ConfigFile::new(&format!(
-        "{}\n[[profiles.local.extensions]]\nmanifest = {quoted}\nactions = true\nprompt_hook = true\n",
-        local_config(&url),
-    ));
-    let output = run(
-        &config.path(),
-        &[],
-        Some("/style Show   this\nDraft a heading\n/exit\n"),
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, "Héllo\n".as_bytes());
-    let console = std::str::from_utf8(&output.stderr).unwrap();
-    assert!(
-        console.contains("Answer concisely. Preview: Show   this"),
-        "{console}"
-    );
-    let requests = server.join().unwrap();
-    assert_eq!(
-        requests[0]["messages"][0]["content"],
-        "Answer concisely.\n\nDraft a heading"
-    );
 }
 
 #[test]
@@ -397,25 +272,18 @@ fn provider_failure_closes_jsonl_once() {
 }
 
 #[test]
-fn model_can_invoke_the_public_echo_tool_and_continue_its_turn() {
-    const TOOL_CALL: &str = concat!(
-        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{\"text\":"}}]}}]}"#,
-        "\n\n",
-        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"tool input\"}"}}]},"finish_reason":"tool_calls"}]}"#,
-        "\n\ndata: [DONE]\n\n",
+fn model_can_read_a_workspace_file_and_continue_its_turn() {
+    let (url, server) = mocked_endpoint("200 OK", vec![READ_FILE_STREAM, STREAM]);
+    let config = coding_config(&url);
+    let result = run(
+        &config.path(),
+        &["run", "--jsonl", "What do the notes say?"],
+        None,
     );
-    let (url, server) = mocked_endpoint("200 OK", vec![TOOL_CALL, STREAM]);
-    let manifest =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/echo/turnq-plugin.toml");
-    let manifest = serde_json::to_string(manifest.to_str().expect("UTF-8 manifest path")).unwrap();
-    let config = ConfigFile::new(&format!(
-        "{}tools = true\nplugins = [{manifest}]\n",
-        local_config(&url)
-    ));
-    let result = run(&config.path(), &["run", "--jsonl", "Try echo"], None);
     assert!(result.status.success(), "{result:?}");
+    let events = events(&result);
     assert_event_order(
-        &events(&result),
+        &events,
         &[
             "turn.started",
             "tool.started",
@@ -425,37 +293,186 @@ fn model_can_invoke_the_public_echo_tool_and_continue_its_turn() {
             "turn.completed",
         ],
     );
+    assert_eq!(events[1]["detail"], "notes.txt");
+    assert_eq!(events[2]["ok"], true);
     let requests = server.join().unwrap();
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "echo");
+    let offered: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(offered.contains(&"read_file") && offered.contains(&"edit_file"));
     let continuation = &requests[1]["messages"];
-    assert_eq!(continuation[1]["tool_calls"][0]["id"], "call_echo");
+    assert_eq!(continuation[1]["tool_calls"][0]["id"], "read1");
     assert_eq!(continuation[2]["role"], "tool");
-    assert_eq!(continuation[2]["tool_call_id"], "call_echo");
-    let echo_result: Value =
-        serde_json::from_str(continuation[2]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        echo_result,
-        json!({"content":[{"type":"text","text":"tool input"}]})
-    );
+    assert_eq!(continuation[2]["tool_call_id"], "read1");
+    assert!(continuation[2]["content"].as_str().unwrap().contains(NOTES));
 }
 
 #[test]
-fn remote_stdin_requires_explicit_profile_when_default_selects_cloud() {
-    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
-    let config = ConfigFile::new(&format!("schema = 1\ndefault_profile = 'cloud'\n[profiles.cloud]\nprovider = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'remote-fixture'\n"));
-    let implicit = run(&config.path(), &["run", "-"], None);
-    assert_eq!(implicit.status.code(), Some(2));
-    assert!(implicit.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&implicit.stderr).contains("Specify --profile"));
-    let explicit = run(
-        &config.path(),
-        &["run", "--profile", "cloud", "-"],
-        Some("remote only"),
+fn an_invented_tool_or_broken_arguments_are_reported_to_the_model_and_the_turn_goes_on() {
+    const BAD_CALLS: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad1","type":"function","function":{"name":"search_web","arguments":"{}"}},{"index":1,"id":"bad2","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
     );
-    assert!(explicit.status.success(), "{explicit:?}");
+    let (url, server) = mocked_endpoint("200 OK", vec![BAD_CALLS, STREAM]);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "Look it up"], None);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, "Héllo".as_bytes());
     let requests = server.join().unwrap();
-    assert_eq!(requests[0]["model"], "remote-fixture");
-    assert_eq!(requests[0]["messages"][0]["content"], "remote only");
+    let messages = &requests[1]["messages"];
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown tool"));
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("read_file"));
+    assert_eq!(messages[3]["tool_call_id"], "bad2");
+    assert!(messages[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("valid JSON object"));
+}
+
+#[test]
+fn thinking_follows_the_profile_the_flag_and_the_chat_command_which_is_saved() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 5]);
+    let config = ConfigFile::new(&local_config(&url));
+    let unset = run(&config.path(), &["run", "one"], None);
+    assert!(unset.status.success(), "{unset:?}");
+    let flagged = run(&config.path(), &["run", "--think", "on", "two"], None);
+    assert!(flagged.status.success(), "{flagged:?}");
+    let chat = run(
+        &config.path(),
+        &[],
+        Some("/think low\nthree\n/think\nfour\n/status\n/think\n/think sometimes\n/exit\n"),
+    );
+    assert!(chat.status.success(), "{chat:?}");
+    let console = String::from_utf8_lossy(&chat.stderr);
+    assert!(console.contains("Thinking low."), "{console}");
+    assert!(console.contains("off, low, medium, high"), "{console}");
+    assert!(console.contains("Thinking off."), "{console}");
+    assert!(console.contains("Thinking off\n"), "{console}");
+    assert!(console.contains("Thinking medium."), "{console}");
+    let saved: toml::Value = fs::read_to_string(config.path()).unwrap().parse().unwrap();
+    assert_eq!(
+        saved["profiles"]["local"]["reasoning"].as_str(),
+        Some("medium")
+    );
+    let later = run(&config.path(), &["run", "five"], None);
+    assert!(later.status.success(), "{later:?}");
+    let requests = server.join().unwrap();
+    assert!(requests[0].get("chat_template_kwargs").is_none());
+    for (request, kwargs) in [
+        (1, json!({"enable_thinking": true})),
+        (
+            2,
+            json!({"enable_thinking": true, "reasoning_effort": "low"}),
+        ),
+        (3, json!({"enable_thinking": false})),
+        (
+            4,
+            json!({"enable_thinking": true, "reasoning_effort": "medium"}),
+        ),
+    ] {
+        assert_eq!(
+            requests[request]["chat_template_kwargs"], kwargs,
+            "request {request}"
+        );
+    }
+    let invalid = run(&config.path(), &["run", "--think", "maybe", "six"], None);
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn reasoning_returns_to_the_model_with_the_reply_it_belongs_to() {
+    const PLAN: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Open the notes.\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    );
+    const ANSWER: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"It names a day.\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Friday\"},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    );
+    for (provider, carried) in [("llama.cpp", true), ("local-openai-compatible", false)] {
+        let (url, server) = mocked_endpoint("200 OK", vec![PLAN, ANSWER, STREAM]);
+        let config = coding_config(&url);
+        let text = fs::read_to_string(config.path()).unwrap();
+        fs::write(config.path(), text.replace("llama.cpp", provider)).unwrap();
+        let chat = run(
+            &config.path(),
+            &[],
+            Some("What do the notes say?\nThanks\n/exit\n"),
+        );
+        assert!(chat.status.success(), "{chat:?}");
+        let requests = server.join().unwrap();
+        let during = &requests[1]["messages"];
+        let after = &requests[2]["messages"];
+        assert_eq!(during[1]["tool_calls"][0]["id"], "read1");
+        assert_eq!(after[3]["content"], "Friday");
+        if carried {
+            assert_eq!(during[1]["reasoning_content"], "Open the notes.");
+            assert_eq!(after[1]["reasoning_content"], "Open the notes.");
+            assert_eq!(after[3]["reasoning_content"], "It names a day.");
+        } else {
+            for message in [&during[1], &after[1], &after[3]] {
+                assert!(message.get("reasoning_content").is_none(), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reply_cut_at_the_output_limit_says_how_to_get_the_rest() {
+    const CUT: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Half an ans\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![CUT]);
+    let config = ConfigFile::new(&format!("{}max_output_tokens = 64\n", local_config(&url)));
+    let output = run(&config.path(), &[], Some("Explain everything\n/exit\n"));
+    assert!(output.status.success(), "{output:?}");
+    let console = String::from_utf8_lossy(&output.stderr);
+    assert!(console.contains("output limit (64 tokens)"), "{console}");
+    assert!(console.contains("continue"), "{console}");
+    assert_eq!(server.join().unwrap()[0]["max_tokens"], 64);
+}
+
+#[test]
+fn only_local_servers_are_accepted_and_removed_options_name_themselves() {
+    for (config, expected) in [
+        (
+            "schema = 1\ndefault_profile = 'far'\n[profiles.far]\nprovider = 'openai-compatible'\nbase_url = 'https://api.example.com/v1'\nmodel = 'm'\n",
+            "local models only",
+        ),
+        (
+            "schema = 1\ndefault_profile = 'old'\n[profiles.old]\nprovider = 'anthropic'\nmodel = 'm'\n",
+            "this provider was removed",
+        ),
+        (
+            "schema = 1\ndefault_profile = 'old'\n[profiles.old]\nprovider = 'demo'\nmodel = 'm'\nskills = ['skills']\n",
+            "`skills` was removed",
+        ),
+        (
+            "schema = 1\ndefault_profile = 'old'\n[statusline]\nenabled = true\n[profiles.old]\nprovider = 'demo'\nmodel = 'm'\n",
+            "`statusline` was removed",
+        ),
+    ] {
+        let config = ConfigFile::new(config);
+        let output = run(&config.path(), &["run", "Hello"], None);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(expected), "{message}");
+    }
+    let removed = binary().args(["verify", "x"]).output().unwrap();
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("was removed"));
 }
 
 #[test]
@@ -469,7 +486,10 @@ fn clear_keeps_model_history_and_new_starts_fresh_on_the_same_profile() {
     );
     assert!(output.status.success(), "{output:?}");
     let console = String::from_utf8_lossy(&output.stderr);
-    assert!(console.contains("Conversation context kept"), "{console}");
+    assert!(
+        console.contains("The model still has the conversation"),
+        "{console}"
+    );
     assert!(console.contains("New conversation started"), "{console}");
     assert!(!console.contains('\x1b'), "plain pipes must stay plain");
     let requests = server.join().unwrap();
@@ -488,36 +508,34 @@ fn clear_keeps_model_history_and_new_starts_fresh_on_the_same_profile() {
 }
 
 #[test]
-fn piped_session_preserves_local_history_and_starts_remote_fresh() {
-    let (local_url, local_server) = mocked_endpoint("200 OK", vec![STREAM, STREAM]);
-    let (cloud_url, cloud_server) = mocked_endpoint("200 OK", vec![STREAM]);
-    let config = ConfigFile::new(&format!("{}\n[profiles.cloud]\nprovider = 'openai-compatible'\nbase_url = '{cloud_url}'\nmodel = 'remote-fixture'\n", local_config(&local_url)));
-    let result = run(&config.path(), &[], Some("/status\nprivate local prompt\n/provider cloud\nsecond local prompt\n/provider cloud new\nnew remote prompt\n/exit\n"));
+fn switching_models_keeps_the_conversation() {
+    let (first_url, first_server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let (second_url, second_server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = ConfigFile::new(&format!(
+        "{}\n[profiles.other]\nprovider = 'local-openai-compatible'\nbase_url = '{second_url}'\nmodel = 'second-fixture'\n",
+        local_config(&first_url)
+    ));
+    let result = run(
+        &config.path(),
+        &[],
+        Some("/status\nfirst prompt\n/model other\nsecond prompt\n/model nowhere\n/exit\n"),
+    );
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, "Héllo\nHéllo\nHéllo\n".as_bytes());
+    assert_eq!(result.stdout, "Héllo\nHéllo\n".as_bytes());
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("Local · local (llama.cpp)"), "{stderr}");
-    assert!(
-        stderr.contains("Carrying history requires a terminal confirmation"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("Local · cloud (openai-compatible)"),
-        "{stderr}"
-    );
-    let locals = local_server.join().unwrap();
+    assert!(stderr.contains("local (llama.cpp)"), "{stderr}");
+    assert!(stderr.contains("other (local server)"), "{stderr}");
+    assert!(stderr.contains("No model named \"nowhere\""), "{stderr}");
+    assert_eq!(first_server.join().unwrap().len(), 1);
+    let second = second_server.join().unwrap();
+    assert_eq!(second[0]["model"], "second-fixture");
     assert_eq!(
-        locals[1]["messages"],
+        second[0]["messages"],
         json!([
-            {"role":"user","content":"private local prompt"},
+            {"role":"user","content":"first prompt"},
             {"role":"assistant","content":"Héllo"},
-            {"role":"user","content":"second local prompt"},
+            {"role":"user","content":"second prompt"},
         ])
-    );
-    let remote = cloud_server.join().unwrap();
-    assert_eq!(
-        remote[0]["messages"],
-        json!([{"role":"user","content":"new remote prompt"}])
     );
 }
 
@@ -525,9 +543,9 @@ fn piped_session_preserves_local_history_and_starts_remote_fresh() {
 fn revised_piped_prompt_after_failure_does_not_replay_tools() {
     let (url, server) = mocked_endpoint(
         "200 OK",
-        vec![LOAD_SKILL_STREAM, "data: invalid\n\n", STREAM],
+        vec![READ_FILE_STREAM, "data: invalid\n\n", STREAM],
     );
-    let config = skill_config(&url, &["skills"], true);
+    let config = coding_config(&url);
     let output = run(
         &config.path(),
         &[],
@@ -535,7 +553,7 @@ fn revised_piped_prompt_after_failure_does_not_replay_tools() {
     );
     assert!(output.status.success(), "{output:?}");
     let ui = String::from_utf8_lossy(&output.stderr);
-    assert!(ui.contains("A tool already started"), "{ui}");
+    assert!(ui.contains("A tool already ran"), "{ui}");
     assert!(ui.contains("/send to retry"), "{ui}");
     let requests = server.join().unwrap();
     assert_eq!(requests[1]["messages"][2]["role"], "tool");
@@ -546,23 +564,23 @@ fn revised_piped_prompt_after_failure_does_not_replay_tools() {
 }
 
 #[test]
-fn switching_to_new_remote_preserves_a_failed_draft_until_explicit_send() {
-    let (local_url, local_server) = mocked_endpoint("429 Too Many Requests", vec!["{}"]);
-    let (remote_url, remote_server) = mocked_endpoint("200 OK", vec![STREAM]);
+fn a_failed_message_can_be_sent_again_after_switching_models() {
+    let (first_url, first_server) = mocked_endpoint("429 Too Many Requests", vec!["{}"]);
+    let (second_url, second_server) = mocked_endpoint("200 OK", vec![STREAM]);
     let config = ConfigFile::new(&format!(
-        "{}\n[profiles.remote]\nprovider='openai-compatible'\nbase_url='{remote_url}'\nmodel='remote'\n",
-        local_config(&local_url)
+        "{}\n[profiles.other]\nprovider='local-openai-compatible'\nbase_url='{second_url}'\nmodel='other'\n",
+        local_config(&first_url)
     ));
     let output = run(
         &config.path(),
         &[],
-        Some("saved draft\n/provider remote new\n/send\n/exit\n"),
+        Some("saved draft\n/model other\n/send\n/exit\n"),
     );
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("/send to retry"));
-    assert_eq!(local_server.join().unwrap().len(), 1);
+    assert_eq!(first_server.join().unwrap().len(), 1);
     assert_eq!(
-        remote_server.join().unwrap()[0]["messages"],
+        second_server.join().unwrap()[0]["messages"],
         json!([{"role":"user","content":"saved draft"}])
     );
 }
@@ -615,11 +633,12 @@ fn ctrl_c_cancels_the_active_stream() {
 }
 
 #[test]
-fn compact_plugin_runs_manually_and_before_an_overflowing_request() {
+fn compaction_runs_manually_and_before_an_overflowing_request() {
     for manual in [true, false] {
         let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 2]);
+        // Prompt bytes are budgeted at three per token until the engine reports counts.
         let config = ConfigFile::new(&format!(
-            "{}context_tokens = 430\nmax_output_tokens = 50\n",
+            "{}context_tokens = 177\nmax_output_tokens = 50\n",
             local_config(&url)
         ));
         let first = format!("SQLite is required. {}", "A".repeat(165));
@@ -655,75 +674,68 @@ fn compact_plugin_runs_manually_and_before_an_overflowing_request() {
             .iter()
             .map(|message| message.to_string().len() + 8)
             .sum();
-        assert!(estimate + 8 + 50 <= 430);
+        assert!(estimate + 8 <= (177 - 50) * 3);
     }
 }
 
 #[test]
-fn replacement_compaction_plugin_preserves_history_on_failure_and_can_retry() {
-    let (url, server) = mocked_endpoint("200 OK", vec![STREAM; 3]);
-    let config = ConfigFile::new(&format!(
-        "{}compaction_plugin = 'compactor.toml'\n",
-        local_config(&url)
-    ));
-    fs::write(
-        config.root.join("compactor.toml"),
-        include_str!("fixtures/compactor/compactor.toml"),
-    )
-    .unwrap();
-    let script = config.root.join("compact.py");
-    fs::write(&script, include_str!("fixtures/compactor/compact.py")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let output = run(
-        &config.path(),
-        &[],
-        Some("keep my goal and project requirements intact during this conversation\n/compact\nfollow up\n/compact\ncheck again\n/exit\n"),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("compaction_error"), "{stderr}");
-    assert!(stderr.contains("empty or invalid summary"), "{stderr}");
-    let requests = server.join().unwrap();
-    assert_eq!(
-        requests[1]["messages"][0]["content"],
-        "keep my goal and project requirements intact during this conversation"
-    );
-    assert_eq!(requests[1]["messages"][1]["content"], "Héllo");
-    assert_eq!(
-        requests[2]["messages"][0]["content"],
-        "Earlier conversation:\nKeep goal"
-    );
-}
+fn grouped_help_subcommand_help_and_doctor_json_work_offline() {
+    let primary = binary().arg("--help").output().unwrap();
+    assert!(primary.status.success());
+    let primary_text = String::from_utf8_lossy(&primary.stdout);
+    assert!(primary_text.contains("turnq doctor"));
+    assert!(primary_text.contains("--help-all"));
 
-#[test]
-fn an_agent_can_append_a_persistent_statusline_segment_from_chat() {
-    const EDIT_LINE: &str = concat!(
-        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"status1","type":"function","function":{"name":"configure_statusline","arguments":"{\"operation\":\"add\",\"segments\":[\"Branch {branch}\",\"PR #{pr}\"]}"}}]},"finish_reason":"tool_calls"}]}"#,
-        "\n\ndata: [DONE]\n\n",
+    let full = binary().arg("--help-all").output().unwrap();
+    assert!(full.status.success());
+    let full_text = String::from_utf8_lossy(&full.stdout);
+    assert!(full_text.contains("engine dflash"));
+    assert!(full_text.contains("turnq pull"));
+
+    for (cmd, expected) in [
+        ("install", "Usage: turnq install"),
+        ("doctor", "Usage: turnq doctor"),
+        ("engine", "Usage: turnq engine"),
+        ("run", "--think MODE"),
+    ] {
+        let out = binary().args([cmd, "--help"]).output().unwrap();
+        assert!(out.status.success(), "{cmd} --help failed");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(expected),
+            "{cmd} --help missing {expected}"
+        );
+    }
+
+    let missing_dir = ConfigFile::new("");
+    let missing_cfg = missing_dir.root.join("does-not-exist.toml");
+    let bad = binary()
+        .args([
+            "doctor",
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stderr.is_empty());
+    let bad_json: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_json["schema_version"], 1);
+    assert_eq!(bad_json["ok"], false);
+
+    let ok_cfg = ConfigFile::new(
+        "schema = 1\ndefault_profile = \"demo\"\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n",
     );
-    let (url, server) = mocked_endpoint("200 OK", vec![EDIT_LINE, STREAM]);
-    let config = ConfigFile::new(&format!("{}tools = true\n", local_config(&url)));
-    let output = run(
-        &config.path(),
-        &[],
-        Some("Show my branch and PR in the footer\n/statusline\n/exit\n"),
-    );
-    assert!(output.status.success(), "{output:?}");
-    let requests = server.join().unwrap();
-    assert!(requests[0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tool| tool["function"]["name"] == "configure_statusline"));
-    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "status1");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("PR #{pr}"));
-    let saved: toml::Value = fs::read_to_string(config.path()).unwrap().parse().unwrap();
-    assert_eq!(
-        saved["statusline"]["segments"][0].as_str(),
-        Some("Branch {branch}")
-    );
-    assert_eq!(saved["statusline"]["enabled"].as_bool(), Some(true));
+    let good = binary()
+        .args([
+            "doctor",
+            "--config",
+            ok_cfg.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(good.status.success(), "{good:?}");
+    let good_json: Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(good_json["ok"], true);
 }

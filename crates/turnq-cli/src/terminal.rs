@@ -2,42 +2,40 @@
 
 mod clipboard;
 mod editor;
-mod interaction;
-pub(crate) use interaction::read_prompt;
-mod panel;
+mod markdown;
 pub(crate) mod recovery_line;
 mod render;
 mod transcript;
-pub(crate) use render::{matches_session_name, SetupView};
+pub(crate) use render::SetupView;
 
-use crate::config::StatuslineConfig;
+use crate::config::Thinking;
 use crate::events::{terminal_text, TurnOutput};
-use crate::extensions::{Placement, Presentation};
 use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use editor::Editor;
-use panel::Panel;
+use render::{Mark, Tone};
 use std::collections::VecDeque;
 use std::env;
 use std::io::{self, IsTerminal};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use transcript::{Line, Message};
-pub(crate) use transcript::{Message as SavedMessage, Role};
+use transcript::{Line, Message, Role};
 
-pub(crate) const MAX_MESSAGES: usize = 160;
+const MAX_MESSAGES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
+const WHEEL_ROWS: usize = 3;
 const UNICODE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ASCII_SPINNER: &[&str] = &["|", "/", "-", "\\"];
 
@@ -68,24 +66,42 @@ fn color_enabled() -> bool {
 
 struct RawTerminal {
     alternate: bool,
+    mouse: bool,
 }
 
 impl RawTerminal {
     fn open(alternate: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let guard = Self { alternate };
+        let guard = Self {
+            alternate,
+            mouse: false,
+        };
         let stdout = io::stdout();
         if alternate {
             execute!(stdout.lock(), EnterAlternateScreen, Hide)?;
+            render::invalidate();
         }
         execute!(stdout.lock(), EnableBracketedPaste)?;
         Ok(guard)
+    }
+
+    /// Has the terminal report the wheel and drags. Its own selection then needs
+    /// the terminal's modifier key, so `TURNQ_MOUSE=0` leaves the mouse alone.
+    fn with_mouse(mut self) -> io::Result<Self> {
+        if env::var_os("TURNQ_MOUSE").is_none_or(|value| value != "0") {
+            execute!(io::stdout().lock(), EnableMouseCapture)?;
+            self.mouse = true;
+        }
+        Ok(self)
     }
 }
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         let stdout = io::stdout();
+        if self.mouse {
+            let _ = execute!(stdout.lock(), DisableMouseCapture);
+        }
         let _ = execute!(
             stdout.lock(),
             SetAttribute(Attribute::Reset),
@@ -105,6 +121,17 @@ struct Glyphs {
     chevron: &'static str,
     line: &'static str,
     ellipsis: &'static str,
+    mark: &'static str,
+    bar: &'static str,
+    aside: &'static str,
+    bullet: &'static str,
+    dot: &'static str,
+    hollow: &'static str,
+    caret: &'static str,
+    filled: &'static str,
+    empty: &'static str,
+    /// Top left, top right, bottom left, bottom right.
+    corners: [&'static str; 4],
 }
 
 impl Glyphs {
@@ -112,11 +139,31 @@ impl Glyphs {
         chevron: "›",
         line: "─",
         ellipsis: "…",
+        mark: "◆",
+        bar: "▌",
+        aside: "│",
+        bullet: "•",
+        dot: "●",
+        hollow: "○",
+        caret: "▍",
+        filled: "━",
+        empty: "┄",
+        corners: ["╭", "╮", "╰", "╯"],
     };
     const ASCII: Self = Self {
         chevron: ">",
         line: "-",
         ellipsis: "...",
+        mark: "*",
+        bar: ">",
+        aside: "|",
+        bullet: "-",
+        dot: "o",
+        hollow: ".",
+        caret: "_",
+        filled: "#",
+        empty: ".",
+        corners: ["+", "+", "+", "+"],
     };
 
     fn current() -> Self {
@@ -138,8 +185,6 @@ pub(crate) struct Choice {
     label: String,
     detail: String,
     value: String,
-    edit_only: bool,
-    group: Option<String>,
 }
 
 impl Choice {
@@ -149,24 +194,7 @@ impl Choice {
             value: label.clone(),
             label: display_line(&label),
             detail: display_line(&detail.into()),
-            edit_only: false,
-            group: None,
         }
-    }
-
-    pub(crate) fn edit(mut self, value: impl Into<String>) -> Self {
-        self.value = value.into();
-        self.edit_only = true;
-        self
-    }
-
-    pub(crate) fn grouped(mut self, name: &str) -> Self {
-        self.group = Some(display_line(name));
-        self
-    }
-
-    pub(crate) fn group(&self) -> Option<&str> {
-        self.group.as_deref()
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -182,23 +210,23 @@ fn display_line(text: &str) -> String {
 }
 
 pub(crate) struct Header {
-    pub(crate) identity: String,
     pub(crate) model: String,
     pub(crate) provider: String,
     pub(crate) adapter: String,
     pub(crate) context: ContextUsage,
-    pub(crate) usage: crate::session::ReportedUsage,
+    pub(crate) thinking: Thinking,
+    pub(crate) speed: Option<f64>,
 }
 
 impl Header {
     fn cleaned(self) -> Self {
         Self {
-            identity: display_line(&self.identity),
             model: display_line(&self.model),
             provider: display_line(&self.provider),
             adapter: display_line(&self.adapter),
             context: self.context,
-            usage: self.usage,
+            thinking: self.thinking,
+            speed: self.speed,
         }
     }
 }
@@ -213,33 +241,31 @@ enum Phase {
     Cancelling,
 }
 
+/// A cell of the conversation: a message, a row of its wrapped text and a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Spot {
+    message: usize,
+    row: usize,
+    column: usize,
+}
+
+/// Text marked with the mouse, from where the button went down to the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    anchor: Spot,
+    head: Spot,
+}
+
 struct Menu {
     title: String,
-    note: Option<String>,
     choices: Vec<Choice>,
     selected: usize,
 }
 
 struct Overlay<'a> {
     title: &'a str,
-    note: Option<&'a str>,
     choices: Vec<&'a Choice>,
     selected: usize,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ChatInput {
-    pub(crate) text: String,
-    pub(crate) images: Vec<crate::images::ImageAttachment>,
-}
-
-impl From<String> for ChatInput {
-    fn from(text: String) -> Self {
-        Self {
-            text,
-            images: Vec::new(),
-        }
-    }
 }
 
 pub(crate) struct Chat {
@@ -248,54 +274,37 @@ pub(crate) struct Chat {
     color: bool,
     glyphs: Glyphs,
     header: Header,
-    statusline: StatuslineConfig,
-    repository: crate::statusline::RepositoryStatus,
-    directory: String,
-    last_duration: Option<Duration>,
-    rail: Option<Panel>,
-    rail_focused: bool,
-    modal: Option<Panel>,
     messages: VecDeque<Message>,
     editor: Editor,
     overlay: Option<Menu>,
     palette: Vec<Choice>,
     palette_index: usize,
     dismissed: bool,
-    saved_draft: Option<ChatInput>,
-    pending_input: Option<ChatInput>,
-    paste_error: Option<String>,
-    pub(crate) failed_input: Option<ChatInput>,
+    saved_draft: Option<String>,
+    pending_input: Option<String>,
+    pub(crate) failed_input: Option<String>,
     scroll: usize,
+    selection: Option<Selection>,
+    /// Where the button went down, while it is held.
+    drag: Option<Spot>,
     phase: Phase,
     turn_started: Option<Instant>,
     status_detail: Option<String>,
     spinner_tick: usize,
     prewarm: Option<Arc<Mutex<Option<String>>>>,
     prewarm_last: Option<String>,
-    mode: crate::session::WorkMode,
-    tasklist: crate::tasklist::State,
 }
 
 impl Chat {
-    pub(crate) fn open(header: Header, statusline: StatuslineConfig) -> io::Result<Self> {
+    pub(crate) fn open(header: Header) -> io::Result<Self> {
         let dimensions = terminal_size();
-        let raw = RawTerminal::open(true)?;
+        let raw = RawTerminal::open(true)?.with_mouse()?;
         Ok(Self {
             terminal: Some(raw),
             dimensions,
             color: color_enabled(),
             glyphs: Glyphs::current(),
             header: header.cleaned(),
-            statusline,
-            repository: Default::default(),
-            directory: env::current_dir().ok().map_or_else(
-                || "—".into(),
-                |path| display_line(&path.display().to_string()),
-            ),
-            last_duration: None,
-            rail: None,
-            rail_focused: false,
-            modal: None,
             messages: VecDeque::new(),
             editor: Editor::default(),
             overlay: None,
@@ -304,17 +313,16 @@ impl Chat {
             dismissed: false,
             saved_draft: None,
             pending_input: None,
-            paste_error: None,
             failed_input: None,
             scroll: 0,
+            selection: None,
+            drag: None,
             phase: Phase::Ready,
             turn_started: None,
             status_detail: None,
             spinner_tick: 0,
             prewarm: None,
             prewarm_last: None,
-            mode: crate::session::WorkMode::Build,
-            tasklist: Default::default(),
         })
     }
 
@@ -331,48 +339,13 @@ impl Chat {
     }
 
     pub(crate) fn resume(&mut self) -> io::Result<()> {
-        self.terminal = Some(RawTerminal::open(true)?);
+        self.terminal = Some(RawTerminal::open(true)?.with_mouse()?);
         self.dimensions = terminal_size();
         Ok(())
     }
 
-    pub(crate) fn statusline(&self) -> StatuslineConfig {
-        self.statusline.clone()
-    }
-    pub(crate) fn set_tasklist(&mut self, state: &crate::tasklist::State) {
-        self.tasklist.clone_from(state);
-    }
-
-    pub(crate) fn set_mode(&mut self, mode: crate::session::WorkMode) {
-        self.mode = mode;
-    }
-
-    pub(crate) fn set_statusline(&mut self, statusline: StatuslineConfig) {
-        self.statusline = statusline;
-    }
-
-    pub(crate) fn clear_panels(&mut self) {
-        self.rail = None;
-        self.rail_focused = false;
-        self.modal = None;
-    }
-
-    pub(crate) fn present(&mut self, content: Presentation) {
-        match content.placement {
-            Placement::Inline => self.notice(content.plain_text()),
-            Placement::Rail => {
-                self.rail = Some(Panel::new(content));
-                self.rail_focused = !render::rail_is_wide(self.dimensions.0);
-            }
-            Placement::Modal => self.modal = Some(Panel::new(content)),
-        }
-    }
-
     pub(crate) fn header(&mut self, header: Header) {
         self.header = header.cleaned();
-        for panel in self.rail.iter_mut().chain(self.modal.iter_mut()) {
-            panel.content.refresh(&self.header);
-        }
     }
     pub(crate) fn set_palette(&mut self, entries: Vec<Choice>) {
         self.palette = entries;
@@ -384,29 +357,9 @@ impl Chat {
         self.push(Role::User, text);
     }
 
-    pub(crate) fn prefill(&mut self, text: &str) {
-        self.editor.replace(text.to_owned().into());
-        self.refresh_palette();
-    }
-
-    pub(crate) fn saved_messages(&self) -> Vec<SavedMessage> {
-        self.messages.iter().cloned().collect()
-    }
-
-    pub(crate) fn restore_transcript(&mut self, messages: Vec<SavedMessage>) {
-        self.messages = messages.into();
-        self.last_duration = self
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| message.elapsed);
-    }
-
     pub(crate) fn clear(&mut self) {
         self.clear_view();
-        self.last_duration = None;
         self.editor = Editor::default();
-        self.paste_error = None;
         self.failed_input = None;
         self.saved_draft = None;
         self.pending_input = None;
@@ -414,68 +367,50 @@ impl Chat {
 
     pub(crate) fn clear_view(&mut self) {
         self.messages.clear();
-        self.clear_panels();
         self.scroll = 0;
+        self.deselect();
     }
 
-    pub(crate) fn read(
-        &mut self,
-        jobs: &mut crate::agent_jobs::AgentJobs,
-    ) -> io::Result<Option<ChatInput>> {
-        if let Some(error) = self.paste_error.take() {
-            self.notice(error);
-        }
+    pub(crate) fn read(&mut self) -> io::Result<Option<String>> {
         render::draw(self)?;
         loop {
-            if !self.panel_focused() {
-                if let Some(line) = self.pending_input.take() {
-                    return Ok(Some(line));
-                }
-            }
-            let notices = jobs.take_notices();
-            let mut redraw = !notices.is_empty();
-            for notice in notices {
-                self.notice(notice);
+            if let Some(line) = self.pending_input.take() {
+                return Ok(Some(line));
             }
             if let Some(slot) = &self.prewarm {
                 let current = slot.lock().ok().and_then(|g| g.clone());
-                if current != self.prewarm_last {
-                    self.prewarm_last = current.clone();
-                    redraw = true;
-                }
+                let changed = current != self.prewarm_last;
                 if current.is_none() {
                     self.prewarm = None;
                 }
-            }
-            if self.repository.refresh(&self.statusline) || redraw {
-                render::draw(self)?;
-            }
-            let mut timeout = self.repository.poll_interval();
-            if jobs.has_pending_notices() {
-                let interval = Duration::from_millis(200);
-                timeout = Some(timeout.unwrap_or(interval).min(interval));
-            }
-            if self.prewarm.is_some() {
-                let interval = Duration::from_millis(150);
-                timeout = Some(timeout.unwrap_or(interval).min(interval));
-            }
-            if let Some(timeout) = timeout {
-                if !event::poll(timeout)? {
-                    continue;
+                if changed {
+                    self.prewarm_last = current;
+                    render::draw(self)?;
                 }
+            }
+            if self.prewarm.is_some() && !event::poll(SPINNER_INTERVAL)? {
+                self.spinner_tick = self.spinner_tick.wrapping_add(1);
+                render::draw(self)?;
+                continue;
             }
             match event::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
-                Event::Paste(text) if !self.panel_focused() => {
-                    self.paste(&text);
+                Event::Paste(text) => self.paste(&text),
+                Event::Key(key) if active(key) => {
+                    let deselected = self.selection.take().is_some();
+                    match self.key(key, false) {
+                        KeyResult::Exit => return Ok(None),
+                        KeyResult::Submit(line) => return Ok(Some(line)),
+                        KeyResult::Ignore if !deselected => continue,
+                        KeyResult::Ignore | KeyResult::Redraw => {}
+                        KeyResult::Reasoning => self.toggle_reasoning()?,
+                    }
                 }
-                Event::Key(key) if active(key) => match self.key(key, false) {
-                    KeyResult::Exit => return Ok(None),
-                    KeyResult::Submit(line) => return Ok(Some(line)),
-                    KeyResult::Ignore => continue,
-                    KeyResult::Redraw => {}
-                    KeyResult::Reasoning => self.toggle_reasoning()?,
-                },
+                Event::Mouse(mouse) => {
+                    if !self.mouse(mouse)? {
+                        continue;
+                    }
+                }
                 _ => continue,
             }
             render::draw(self)?;
@@ -488,22 +423,11 @@ impl Chat {
         choices: &[Choice],
         initial: usize,
     ) -> io::Result<Option<usize>> {
-        self.select_with_note(title, None, choices, initial)
-    }
-
-    pub(crate) fn select_with_note(
-        &mut self,
-        title: &str,
-        note: Option<&str>,
-        choices: &[Choice],
-        initial: usize,
-    ) -> io::Result<Option<usize>> {
         if choices.is_empty() {
             return Ok(None);
         }
         self.overlay = Some(Menu {
             title: display_line(title),
-            note: note.map(display_line),
             choices: choices.to_vec(),
             selected: initial.min(choices.len() - 1),
         });
@@ -554,29 +478,7 @@ impl Chat {
                 }
                 Ok(())
             };
-            let mut input = |prompt: &crate::interaction::Prompt| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(crate::interaction::Reply::Declined);
-                }
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                sender
-                    .send(TurnChunk::Input(prompt.clone(), reply_tx))
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                loop {
-                    match reply_rx.recv_timeout(FRAME_INTERVAL) {
-                        Ok(reply) => return Ok(reply),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return Ok(crate::interaction::Reply::Unavailable)
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => {
-                            return Ok(crate::interaction::Reply::Declined)
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => (),
-                    }
-                }
-            };
-            let result =
-                work(&mut TurnOutput::observe(number, &mut observer).with_input(&mut input));
+            let result = work(&mut TurnOutput::observe(number, &mut observer));
             (start.elapsed(), result)
         })
     }
@@ -588,9 +490,7 @@ impl Chat {
             .filter(|message| message.role == Role::Assistant)
         {
             message.elapsed = elapsed;
-            if let Some(elapsed) = elapsed {
-                self.last_duration = Some(elapsed);
-            } else if message.is_empty() {
+            if elapsed.is_none() && message.is_empty() {
                 self.messages.pop_back();
             }
         }
@@ -635,11 +535,6 @@ impl Chat {
                     let mut changed = false;
                     for _ in 0..96 {
                         match receiver.try_recv() {
-                            Ok(TurnChunk::Input(prompt, responder)) => {
-                                let reply = interaction::read_prompt_until(&prompt, cancel)?;
-                                let _ = responder.send(reply);
-                                changed = true;
-                            }
                             Ok(chunk) => {
                                 self.delta(chunk);
                                 changed = true;
@@ -665,10 +560,14 @@ impl Chat {
                     if event::poll(FRAME_INTERVAL)? {
                         match event::read()? {
                             Event::Resize(cols, rows) => self.resize(cols, rows),
-                            Event::Paste(text) if !self.panel_focused() => {
-                                self.paste(&text);
+                            Event::Paste(text) => self.paste(&text),
+                            Event::Mouse(mouse) => {
+                                if !self.mouse(mouse)? {
+                                    continue;
+                                }
                             }
                             Event::Key(key) if active(key) => {
+                                self.selection = None;
                                 if key.code == KeyCode::Char('c') && control(key) {
                                     cancel.store(true, Ordering::Relaxed);
                                     self.phase = Phase::Cancelling;
@@ -702,6 +601,16 @@ impl Chat {
         self.turn_started = None;
         self.status_detail = None;
         self.spinner_tick = 0;
+        // A finished reply folds its reasoning away, which moves the rows under a
+        // highlight that was already copied.
+        let last = self.messages.len().saturating_sub(1);
+        if self.drag.is_none()
+            && self
+                .selection
+                .is_some_and(|picked| picked.anchor.message.max(picked.head.message) >= last)
+        {
+            self.selection = None;
+        }
         result
     }
 
@@ -709,45 +618,206 @@ impl Chat {
         self.messages.push_back(Message::new(role, text));
         if self.messages.len() > MAX_MESSAGES {
             self.messages.pop_front();
+            self.deselect();
         }
         self.scroll = 0;
     }
 
+    fn deselect(&mut self) {
+        self.selection = None;
+        self.drag = None;
+    }
+
+    /// Handles the wheel and the left button. Returns whether the screen changed.
+    fn mouse(&mut self, mouse: MouseEvent) -> io::Result<bool> {
+        let row = usize::from(mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_rows(true, WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.scroll_rows(false, WHEEL_ROWS),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
+                self.drag = render::body(self)
+                    .filter(|body| body.rows.contains(&row))
+                    .and_then(|_| self.spot(mouse.column, mouse.row));
+                return Ok(true);
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
+                // Past an edge of the conversation a drag scrolls it by a row.
+                match render::body(self) {
+                    Some(body) if row < body.rows.start => self.scroll_rows(true, 1),
+                    Some(body) if row >= body.rows.end => self.scroll_rows(false, 1),
+                    _ => {}
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.drag.is_some() => {
+                self.drag = None;
+                match self.selected_text() {
+                    Some(text) => clipboard::copy(&text)?,
+                    None => self.selection = None,
+                }
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+        // The wheel can turn while the button is held, so both move the far end.
+        if let Some(anchor) = self.drag {
+            if let Some(head) = self.spot(mouse.column, mouse.row) {
+                self.selection = Some(Selection { anchor, head });
+            }
+        }
+        Ok(true)
+    }
+
+    fn scroll_rows(&mut self, up: bool, rows: usize) {
+        let Some(body) = render::body(self) else {
+            return;
+        };
+        if up {
+            self.scroll = self.scroll.saturating_add(rows);
+        }
+        // Page Up can leave the offset past the first row.
+        let total = self.transcript(body.width).len();
+        self.scroll = self.scroll.min(total.saturating_sub(body.rows.len()));
+        if !up {
+            self.scroll = self.scroll.saturating_sub(rows);
+        }
+    }
+
+    /// The cell of the conversation at a screen position. A position outside its
+    /// rows counts as the nearest of them.
+    fn spot(&self, column: u16, row: u16) -> Option<Spot> {
+        let body = render::body(self)?;
+        let lines = self.visible(body.width, body.rows.len());
+        let row = usize::from(row).clamp(body.rows.start, body.rows.end - 1) - body.rows.start;
+        let column = usize::from(column).saturating_sub(body.left);
+        let at = |line: &Line, column| {
+            line.origin.map(|(message, row)| Spot {
+                message,
+                row,
+                column,
+            })
+        };
+        // Between two messages: the start of what follows, else the end of what
+        // came before.
+        lines
+            .get(row)
+            .and_then(|line| at(line, column))
+            .or_else(|| lines.iter().skip(row).find_map(|line| at(line, 0)))
+            .or_else(|| {
+                let mut above = lines.iter().take(row).rev();
+                above.find_map(|line| at(line, usize::MAX))
+            })
+    }
+
+    /// The bytes of a row that the selection covers. The cells at both of its
+    /// ends are part of it.
+    fn selected(&self, line: &Line) -> Option<Range<usize>> {
+        let Selection { anchor, head } = self.selection?;
+        let (first, last) = (anchor.min(head), anchor.max(head));
+        let origin = line.origin?;
+        let text = line.text_start()?;
+        if origin < (first.message, first.row) || origin > (last.message, last.row) {
+            return None;
+        }
+        let from = if origin == (first.message, first.row) {
+            first.column
+        } else {
+            0
+        };
+        let to = if origin == (last.message, last.row) {
+            last.column.saturating_add(1)
+        } else {
+            usize::MAX
+        };
+        let start = render::byte_at(&line.left, from).max(text);
+        Some(start..render::byte_at(&line.left, to).max(start))
+    }
+
+    /// The selected text without the gutter, the bars and the insets of panels.
+    fn selected_text(&self) -> Option<String> {
+        let Selection { anchor, head } = self.selection?;
+        let (first, last) = (
+            anchor.message.min(head.message),
+            anchor.message.max(head.message),
+        );
+        let width = render::frame_width(self.dimensions.0);
+        let mut rows = Vec::new();
+        for (index, message) in self.messages.iter().enumerate().take(last + 1).skip(first) {
+            let lines = message.lines_with_mode(width, self.is_live(index), &self.glyphs);
+            for (row, mut line) in lines.into_iter().enumerate() {
+                line.origin = Some((index, row));
+                if let Some(bytes) = self.selected(&line) {
+                    rows.push(line.left[bytes].trim_end().to_owned());
+                }
+            }
+            rows.push(String::new());
+        }
+        let text = rows.join("\n");
+        let text = text.trim_matches('\n');
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// The reply that is being written now.
+    fn is_live(&self, index: usize) -> bool {
+        index + 1 == self.messages.len()
+            && self.messages[index].role == Role::Assistant
+            && self.phase != Phase::Ready
+    }
+
     fn delta(&mut self, chunk: TurnChunk) {
         let message = self.messages.back_mut();
-        let phase = match (chunk, message) {
-            (TurnChunk::Tasklist(state), _) => {
-                self.tasklist = state;
+        let (phase, force_phase) = match (chunk, message) {
+            (TurnChunk::Status(text), _) => {
+                let clean = display_line(&text);
+                let is_tool_prep = clean.starts_with("Calling ");
+                self.status_detail = Some(clean);
+                if is_tool_prep && self.phase != Phase::Cancelling {
+                    self.phase = Phase::Working;
+                }
                 return;
             }
-            (TurnChunk::Status(text), _) => {
-                self.status_detail = Some(display_line(&text));
-                return;
+            (TurnChunk::ToolStarted { name, detail }, Some(reply)) => {
+                reply.start_tool(&name, detail.as_deref());
+                let label = match detail {
+                    Some(d) => format!("Running {name} {d}"),
+                    None => format!("Running {name}"),
+                };
+                self.status_detail = Some(display_line(&label));
+                (Phase::Working, true)
+            }
+            (
+                TurnChunk::ToolCompleted {
+                    name,
+                    detail,
+                    ok,
+                    duration_ms,
+                    summary,
+                },
+                Some(reply),
+            ) => {
+                reply.complete_tool(
+                    &name,
+                    detail.as_deref(),
+                    ok,
+                    duration_ms,
+                    summary.as_deref(),
+                );
+                self.status_detail = None;
+                (Phase::Thinking, true)
             }
             (TurnChunk::Text(text), Some(reply)) => {
                 reply.append(&text);
                 self.status_detail = None;
-                Phase::Streaming
+                (Phase::Streaming, true)
             }
             (TurnChunk::Reasoning(text), Some(reply)) => {
-                reply.append_reasoning(&text, false);
+                reply.append_reasoning(&text);
                 self.status_detail = None;
-                Phase::Reasoning
-            }
-            (TurnChunk::Summary(text), Some(reply)) => {
-                reply.append_reasoning(&text, true);
-                self.status_detail = None;
-                Phase::Reasoning
-            }
-            (TurnChunk::ReasoningStarted, _) => {
-                self.status_detail = None;
-                Phase::Reasoning
+                (Phase::Reasoning, true)
             }
             _ => return,
         };
-        if self.phase != Phase::Cancelling
-            && (phase == Phase::Streaming || self.phase != Phase::Streaming)
-        {
+        if self.phase != Phase::Cancelling && (force_phase || self.phase != Phase::Streaming) {
             self.phase = phase;
         }
     }
@@ -775,7 +845,9 @@ impl Chat {
             .collect();
         let index = match responses.as_slice() {
             [] => {
-                self.notice("No provider reasoning is available in this conversation.");
+                self.notice(
+                    "No reply in this conversation has reasoning. Turn thinking on with /think on.",
+                );
                 return Ok(());
             }
             [(index, _)] => *index,
@@ -788,7 +860,7 @@ impl Chat {
             }
         };
         self.messages[index].expanded = !self.messages[index].expanded;
-        let width = render::transcript_width(self);
+        let width = render::frame_width(self.dimensions.0);
         self.scroll = self
             .messages
             .iter()
@@ -798,54 +870,9 @@ impl Chat {
         Ok(())
     }
 
-    fn panel_focused(&self) -> bool {
-        self.modal.is_some() || self.rail_focused
-    }
-
-    fn panel_key(&mut self, key: KeyEvent) -> Option<KeyResult> {
-        let focus_key = key.code == KeyCode::Char('f') && control(key);
-        if self.panel_focused() {
-            if key.code == KeyCode::Esc || focus_key {
-                if self.modal.take().is_none() {
-                    self.rail_focused = false;
-                }
-                return Some(KeyResult::Redraw);
-            }
-            if matches!(
-                key.code,
-                KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::PageUp
-                    | KeyCode::PageDown
-                    | KeyCode::Home
-                    | KeyCode::End
-            ) {
-                let (width, height) = render::panel_space(self, self.modal.is_some());
-                if let Some(panel) = self.modal.as_mut().or(self.rail.as_mut()) {
-                    panel.key(key.code, width, height);
-                }
-                return Some(KeyResult::Redraw);
-            }
-            return Some(KeyResult::Ignore);
-        }
-        if self.rail.is_some() {
-            if focus_key {
-                self.rail_focused = true;
-                return Some(KeyResult::Redraw);
-            }
-            if key.code == KeyCode::Esc
-                && self.current_overlay().is_none()
-                && self.saved_draft.is_none()
-            {
-                self.rail = None;
-                return Some(KeyResult::Redraw);
-            }
-        }
-        None
-    }
-
     fn resize(&mut self, cols: u16, rows: u16) {
         self.dimensions = nonzero_size(cols, rows);
+        self.deselect();
     }
 
     fn palette_items(&self) -> Vec<&Choice> {
@@ -871,7 +898,6 @@ impl Chat {
         if let Some(menu) = &self.overlay {
             return Some(Overlay {
                 title: &menu.title,
-                note: menu.note.as_deref(),
                 choices: menu.choices.iter().collect(),
                 selected: menu.selected,
             });
@@ -887,7 +913,6 @@ impl Chat {
         let selected = self.palette_index.min(choices.len().saturating_sub(1));
         Some(Overlay {
             title: "Commands",
-            note: None,
             choices,
             selected,
         })
@@ -899,29 +924,11 @@ impl Chat {
     }
 
     fn paste(&mut self, text: &str) {
-        let image = if text.is_empty() {
-            Some(clipboard::read_image())
-        } else {
-            clipboard::pasted_image_file(text)
-        };
-        if let Some(result) = image {
-            if let Err(error) = result.and_then(|(mime, bytes)| self.editor.attach(mime, bytes)) {
-                if self.phase == Phase::Ready {
-                    self.notice(error);
-                } else {
-                    self.paste_error = Some(error);
-                }
-            }
-        } else {
-            self.editor.paste(text);
-        }
+        self.editor.paste(text);
         self.refresh_palette();
     }
 
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
-        if let Some(result) = self.panel_key(key) {
-            return result;
-        }
         if !busy
             && key.code == KeyCode::Up
             && key.modifiers.is_empty()
@@ -930,7 +937,7 @@ impl Chat {
             if let Some(input) = &self.failed_input {
                 self.editor.replace(input.clone());
                 self.refresh_palette();
-                self.notice("Message restored. Edit it and press Enter to send a new turn.");
+                self.notice("Message restored. Edit it and press Enter to send it again.");
                 return KeyResult::Redraw;
             }
         }
@@ -939,10 +946,10 @@ impl Chat {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Char('v' | 'V') if control || key.modifiers.contains(KeyModifiers::SUPER) => {
-                self.paste("");
-            }
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
+            KeyCode::Char('t') if control && !busy => {
+                return KeyResult::Submit("/think".to_owned())
+            }
             KeyCode::Char('d') if control && !busy && self.editor.text().is_empty() => {
                 return KeyResult::Exit
             }
@@ -954,10 +961,11 @@ impl Chat {
                 self.saved_draft = None;
                 self.refresh_palette();
             }
+            KeyCode::Char('l') if control => render::invalidate(),
             KeyCode::Char('p') if control => {
                 if !self.editor.text().starts_with('/') {
                     self.saved_draft = Some(self.editor.take(false));
-                    self.editor.replace("/".to_owned().into());
+                    self.editor.replace("/".to_owned());
                 }
                 self.refresh_palette();
             }
@@ -993,7 +1001,7 @@ impl Chat {
             KeyCode::Enter if !shifted => return self.submit_input(),
             KeyCode::Tab if self.selected_choice().is_some() => {
                 let choice = self.selected_choice().expect("choice exists");
-                self.editor.replace(choice.value.into());
+                self.editor.replace(choice.value);
                 self.refresh_palette();
             }
             KeyCode::Up | KeyCode::Down | KeyCode::BackTab if !self.palette_items().is_empty() => {
@@ -1012,13 +1020,8 @@ impl Chat {
 
     fn submit_input(&mut self) -> KeyResult {
         let line = if let Some(choice) = self.selected_choice() {
-            if choice.edit_only {
-                self.editor.replace(choice.value.into());
-                self.refresh_palette();
-                return KeyResult::Redraw;
-            }
             self.editor.take(false);
-            choice.value.into()
+            choice.value
         } else {
             if self.editor.text().trim().is_empty() {
                 return KeyResult::Ignore;
@@ -1036,6 +1039,15 @@ impl Chat {
         self.palette_items()
             .get(self.palette_index)
             .map(|&choice| choice.clone())
+    }
+
+    fn spinner(&self) -> &'static str {
+        let frames = if self.glyphs.line == "-" {
+            ASCII_SPINNER
+        } else {
+            UNICODE_SPINNER
+        };
+        frames[self.spinner_tick % frames.len()]
     }
 
     fn active_stage_label(&self) -> Option<String> {
@@ -1065,24 +1077,39 @@ impl Chat {
         if self.phase == Phase::Ready || self.phase == Phase::Streaming {
             return None;
         }
-        let frames = if self.glyphs.line == "-" {
-            ASCII_SPINNER
-        } else {
-            UNICODE_SPINNER
-        };
-        let spinner = frames[self.spinner_tick % frames.len()];
+        let spinner = self.spinner();
         let label = self.active_stage_label()?;
-        let left = format!("{spinner} {label}");
+        let left = format!("  {spinner} {label}");
         let hint = "Ctrl+C to cancel";
         let right =
             (render::width(&left) + render::width(hint) + 3 <= width).then(|| hint.to_owned());
+        let tone = match self.phase {
+            Phase::Cancelling => Tone::Bad,
+            Phase::Thinking | Phase::Reasoning => Tone::Think,
+            _ => Tone::Accent,
+        };
+        let text = 2 + spinner.len() + 1;
+        let mut marks = vec![(2..2 + spinner.len(), Mark::Tint(tone))];
+        // A short bright run that travels along the label while the model works.
+        let cells: Vec<_> = label
+            .char_indices()
+            .map(|(index, _)| text + index)
+            .collect();
+        let head = self.spinner_tick % (cells.len() + 8);
+        if let Some(&start) = cells.get(head.saturating_sub(2)) {
+            let end = cells.get(head + 1).copied().unwrap_or(left.len());
+            marks.push((start..end, Mark::Tint(Tone::Body)));
+        }
         Some(Line {
             links: Vec::new(),
+            marks,
+            code: false,
             left,
             right,
             role: Role::Assistant,
             heading: false,
             muted: true,
+            origin: None,
         })
     }
 
@@ -1094,15 +1121,26 @@ impl Chat {
             .1
             .saturating_add(self.scroll)
             .saturating_add(4);
-        let last_index = self.messages.len().saturating_sub(1);
         for (index, message) in self.messages.iter().enumerate().rev() {
             if !lines.is_empty() {
                 lines.push(Line::blank());
             }
-            let mut rendered = message.lines(width);
-            if index == last_index && message.role == Role::Assistant && message.is_empty() {
+            let is_active_turn = self.is_live(index);
+            let mut rendered = message.lines_with_mode(width, is_active_turn, &self.glyphs);
+            for (row, line) in rendered.iter_mut().enumerate() {
+                line.origin = Some((index, row));
+            }
+            if is_active_turn {
                 if let Some(status_line) = self.loading_indicator_line(width) {
                     rendered.push(status_line);
+                } else if let Some(last) = rendered
+                    .last_mut()
+                    .filter(|last| render::width(&last.left) < width && !last.heading)
+                {
+                    let start = last.left.len();
+                    last.left.push_str(self.glyphs.caret);
+                    last.marks
+                        .push((start..last.left.len(), Mark::Tint(Tone::Accent)));
                 }
             }
             lines.extend(rendered.into_iter().rev());
@@ -1113,30 +1151,80 @@ impl Chat {
         lines.reverse();
         lines
     }
+
+    /// The rows of the conversation that fit `height` at the current scroll offset.
+    fn visible(&self, width: usize, height: usize) -> Vec<Line> {
+        let mut lines = self.transcript(width);
+        let bottom = lines
+            .len()
+            .saturating_sub(self.scroll.min(lines.len().saturating_sub(height)));
+        lines.truncate(bottom);
+        lines.drain(..bottom.saturating_sub(height));
+        lines
+    }
 }
 
 enum TurnChunk {
-    Input(
-        crate::interaction::Prompt,
-        SyncSender<crate::interaction::Reply>,
-    ),
-    Tasklist(crate::tasklist::State),
     Status(String),
     Text(String),
-    ReasoningStarted,
     Reasoning(String),
-    Summary(String),
+    ToolStarted {
+        name: String,
+        detail: Option<String>,
+    },
+    ToolCompleted {
+        name: String,
+        detail: Option<String>,
+        ok: bool,
+        duration_ms: Option<u64>,
+        summary: Option<String>,
+    },
 }
 
 impl TurnChunk {
     fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
-        if kind == "tasklist.updated" {
-            return serde_json::from_value(fields.clone())
-                .ok()
-                .map(Self::Tasklist);
+        if kind == "tool.started" {
+            let name = fields.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let detail = fields
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            return Some(Self::ToolStarted {
+                name: name.to_owned(),
+                detail,
+            });
         }
-        if kind == "reasoning.started" {
-            return Some(Self::ReasoningStarted);
+        if kind == "tool.completed" {
+            let name = fields.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let detail = fields
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let ok = fields.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            let duration_ms = fields.get("duration_ms").and_then(|v| v.as_u64());
+            let summary = fields
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            return Some(Self::ToolCompleted {
+                name: name.to_owned(),
+                detail,
+                ok,
+                duration_ms,
+                summary,
+            });
         }
         let text = fields
             .get("text")?
@@ -1146,7 +1234,6 @@ impl TurnChunk {
             "status.updated" => Some(Self::Status(text.into())),
             "text.delta" => Some(Self::Text(text.into())),
             "reasoning.delta" => Some(Self::Reasoning(text.into())),
-            "reasoning.summary" => Some(Self::Summary(text.into())),
             _ => None,
         }
     }
@@ -1156,7 +1243,7 @@ enum KeyResult {
     Reasoning,
     Ignore,
     Redraw,
-    Submit(ChatInput),
+    Submit(String),
     Exit,
 }
 
@@ -1199,24 +1286,17 @@ mod tests {
             color: false,
             glyphs: Glyphs::UNICODE,
             header: Header {
-                identity: "kern-27b".into(),
                 model: "kern-27b".into(),
                 provider: "llama.cpp".into(),
                 adapter: "nextjs16".into(),
-                usage: Default::default(),
                 context: ContextUsage {
                     used: 0,
                     limit: 131_072,
                     is_estimate: true,
                 },
+                thinking: Thinking::Off,
+                speed: None,
             },
-            statusline: StatuslineConfig::default(),
-            repository: Default::default(),
-            directory: ".".into(),
-            last_duration: None,
-            rail: None,
-            rail_focused: false,
-            modal: None,
             messages: VecDeque::new(),
             editor: Editor::default(),
             overlay: None,
@@ -1225,17 +1305,16 @@ mod tests {
             dismissed: false,
             saved_draft: None,
             pending_input: None,
-            paste_error: None,
             failed_input: None,
             scroll: 0,
+            selection: None,
+            drag: None,
             phase: Phase::Ready,
             turn_started: None,
             status_detail: None,
             spinner_tick: 0,
             prewarm: None,
             prewarm_last: None,
-            mode: crate::session::WorkMode::Build,
-            tasklist: Default::default(),
         }
     }
 
@@ -1269,7 +1348,7 @@ mod tests {
         assert_eq!(chat.phase, Phase::Streaming);
         assert!(chat.status_detail.is_none());
         let streamed = chat.transcript(80);
-        assert_eq!(streamed.last().unwrap().left, "Hi there!");
+        assert_eq!(streamed.last().unwrap().left, "  Hi there!▍");
     }
 
     #[test]
@@ -1288,5 +1367,254 @@ mod tests {
 
         chat.set_prewarm(None);
         assert_eq!(chat.active_stage_label(), None);
+    }
+
+    #[test]
+    fn renders_live_tool_calls_and_spinner_across_multi_step_turns() {
+        let mut chat = test_chat();
+        chat.user("Fix auth.ts");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Thinking;
+        chat.turn_started = Some(Instant::now() - Duration::from_secs(4));
+        chat.spinner_tick = 1;
+
+        // Step 1: inline planning text arrives -> enters Streaming
+        chat.delta(TurnChunk::Text("Checking auth.ts".into()));
+        assert_eq!(chat.phase, Phase::Streaming);
+
+        // Model starts streaming a tool call -> reactivates Working spinner!
+        let prep = TurnChunk::read(
+            "status.updated",
+            &serde_json::json!({ "text": "Calling read_file" }),
+        )
+        .unwrap();
+        chat.delta(prep);
+        assert_eq!(chat.phase, Phase::Working);
+        let prep_lines = chat.transcript(80);
+        assert!(prep_lines
+            .iter()
+            .any(|l| l.left.contains("Calling read_file")));
+
+        // Tool begins executing -> renders running row + live spinner below non-empty message
+        let started = TurnChunk::read(
+            "tool.started",
+            &serde_json::json!({ "name": "read_file", "detail": "src/auth.ts" }),
+        )
+        .unwrap();
+        chat.delta(started);
+        let mid_lines = chat.transcript(80);
+        assert!(mid_lines
+            .iter()
+            .any(|l| l.left.contains("▸ read_file src/auth.ts")));
+        assert!(mid_lines
+            .iter()
+            .any(|l| l.left.contains("Running read_file src/auth.ts")));
+
+        // Tool completes -> updates row to checkmark + reactivates Thinking spinner for step 2
+        let done = TurnChunk::read(
+            "tool.completed",
+            &serde_json::json!({
+                "name": "read_file",
+                "detail": "src/auth.ts",
+                "ok": true,
+                "duration_ms": 14,
+                "summary": "42 lines"
+            }),
+        )
+        .unwrap();
+        chat.delta(done);
+        assert_eq!(chat.phase, Phase::Thinking);
+        let after_tool = chat.transcript(80);
+        assert!(after_tool.iter().any(|l| l
+            .left
+            .contains("✓ read_file src/auth.ts (42 lines · 14 ms)")));
+        assert!(after_tool.iter().any(|l| l.left.contains("Generating…")));
+
+        // Step 2 final reply arrives and turn finishes
+        chat.delta(TurnChunk::Text("Fixed the condition.".into()));
+        chat.phase = Phase::Ready;
+        chat.finish_response(Some(Duration::from_secs(5)));
+        let final_lines = chat.transcript(80);
+        assert!(final_lines.iter().any(|l| l
+            .left
+            .contains("✓ read_file src/auth.ts (42 lines · 14 ms)")));
+        assert!(final_lines.iter().any(|l| l.left == "  Checking auth.ts"));
+        assert!(final_lines
+            .iter()
+            .any(|l| l.left == "  Fixed the condition."));
+    }
+
+    #[test]
+    fn renders_live_thinking_stream_during_turn_and_collapses_after_finish() {
+        let mut chat = test_chat();
+        chat.user("Explain ownership");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Thinking;
+        chat.turn_started = Some(Instant::now() - Duration::from_secs(2));
+
+        chat.delta(TurnChunk::Reasoning(
+            "Step 1: inspect borrow checker\nStep 2: write example".into(),
+        ));
+        assert_eq!(chat.phase, Phase::Reasoning);
+
+        let live = chat.transcript(80);
+        assert!(live.iter().any(|l| l.left == "  Thinking"));
+        assert!(live
+            .iter()
+            .any(|l| l.left.contains("Step 1: inspect borrow checker")));
+        assert!(live
+            .iter()
+            .any(|l| l.left.contains("Step 2: write example")));
+        assert!(live.iter().any(|l| l.left.contains("Thinking…")));
+
+        // Final answer completes -> reasoning collapses to Ctrl+R toggle cleanly
+        chat.delta(TurnChunk::Text("Ownership ensures memory safety.".into()));
+        chat.phase = Phase::Ready;
+        chat.finish_response(Some(Duration::from_secs(3)));
+        let settled = chat.transcript(80);
+        let label = settled.iter().find(|l| l.heading).expect("reply label");
+        assert_eq!(label.right.as_deref(), Some("Ctrl+R reasoning · 3.00 s"));
+        assert!(!settled.iter().any(|l| l.left.contains("Step 1")));
+        assert!(settled
+            .iter()
+            .any(|l| l.left == "  Ownership ensures memory safety."));
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_drag_selects_text_without_the_gutter_the_bars_or_the_edges_of_a_code_panel() {
+        let (down, drag) = (
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+        );
+        let mut chat = test_chat();
+        chat.user("Fix the check");
+        chat.push(
+            Role::Assistant,
+            "Change it:\n```rust\nlet a = 1;\nlet b = 2;\n```\nDone.",
+        );
+        // 80 columns leave a margin of 2 and the conversation starts on row 4.
+        let shown = |chat: &Chat| -> Vec<(String, Option<String>)> {
+            chat.visible(76, 15)
+                .into_iter()
+                .map(|line| {
+                    let picked = chat
+                        .selected(&line)
+                        .map(|bytes| line.left[bytes].to_owned());
+                    (line.left, picked)
+                })
+                .collect()
+        };
+        let rows: Vec<_> = shown(&chat).into_iter().map(|(row, _)| row).collect();
+        assert_eq!(
+            rows,
+            [
+                "▌ Fix the check",
+                "",
+                "◆ TurnQ",
+                "  Change it:",
+                "",
+                "    rust",
+                "    let a = 1;",
+                "    let b = 2;",
+                "    ",
+                "",
+                "  Done.",
+            ]
+        );
+
+        assert!(chat.mouse(mouse(down, 4, 4)).unwrap());
+        assert_eq!(chat.selected_text(), None);
+        chat.mouse(mouse(drag, 8, 14)).unwrap();
+        let everything = "Fix the check\n\nChange it:\n\nlet a = 1;\nlet b = 2;\n\nDone.";
+        assert_eq!(chat.selected_text().as_deref(), Some(everything));
+        let picked: Vec<_> = shown(&chat).into_iter().map(|(_, picked)| picked).collect();
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            picked,
+            [
+                text("Fix the check"),
+                None,
+                None,
+                text("Change it:"),
+                text(""),
+                None,
+                text("let a = 1;"),
+                text("let b = 2;"),
+                None,
+                text(""),
+                text("Done."),
+            ]
+        );
+
+        // Dragging upwards selects the same cells.
+        chat.mouse(mouse(down, 8, 14)).unwrap();
+        chat.mouse(mouse(drag, 4, 4)).unwrap();
+        assert_eq!(chat.selected_text().as_deref(), Some(everything));
+
+        chat.mouse(mouse(down, 10, 10)).unwrap();
+        chat.mouse(mouse(drag, 14, 10)).unwrap();
+        assert_eq!(chat.selected_text().as_deref(), Some("a = 1"));
+
+        // The gap under the user's message stands for the start of the reply.
+        chat.mouse(mouse(down, 30, 5)).unwrap();
+        chat.mouse(mouse(drag, 70, 10)).unwrap();
+        assert_eq!(
+            chat.selected_text().as_deref(),
+            Some("Change it:\n\nlet a = 1;")
+        );
+
+        // The inset of the code panel is never part of the text.
+        chat.mouse(mouse(down, 2, 10)).unwrap();
+        chat.mouse(mouse(drag, 3, 11)).unwrap();
+        assert_eq!(chat.selected_text().as_deref(), Some("let a = 1;"));
+
+        // A press outside the conversation starts nothing.
+        chat.mouse(mouse(down, 10, 1)).unwrap();
+        assert!(!chat.mouse(mouse(drag, 20, 10)).unwrap());
+        assert_eq!(chat.selection, None);
+    }
+
+    #[test]
+    fn the_wheel_and_a_drag_past_an_edge_scroll_and_stop_at_both_ends() {
+        let mut chat = test_chat();
+        for index in 0..30 {
+            chat.notice(format!("note {index}"));
+        }
+        let turn = |chat: &mut Chat, kind, times| {
+            for _ in 0..times {
+                chat.mouse(mouse(kind, 10, 10)).unwrap();
+            }
+            chat.scroll
+        };
+        assert_eq!(turn(&mut chat, MouseEventKind::ScrollUp, 1), WHEEL_ROWS);
+        // 59 rows of notes and gaps, 15 of them on screen.
+        assert_eq!(turn(&mut chat, MouseEventKind::ScrollUp, 30), 44);
+        chat.scroll = 500;
+        assert_eq!(turn(&mut chat, MouseEventKind::ScrollDown, 1), 41);
+        assert_eq!(turn(&mut chat, MouseEventKind::ScrollDown, 30), 0);
+
+        // The last row on screen is note 29 and the first is note 22. Each drag
+        // above the conversation brings one more row in: a gap, then note 21.
+        chat.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 18))
+            .unwrap();
+        for _ in 0..2 {
+            chat.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 2, 0))
+                .unwrap();
+        }
+        assert_eq!(chat.scroll, 2);
+        let text = chat.selected_text().expect("selected notes");
+        assert!(
+            text.starts_with("note 21\n\nnote 22") && text.ends_with("note 28\n\nnote 29"),
+            "{text:?}"
+        );
     }
 }

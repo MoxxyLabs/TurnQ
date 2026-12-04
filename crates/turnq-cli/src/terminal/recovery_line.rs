@@ -1,7 +1,5 @@
 //! A single editable row for recovering failed input in a linear terminal.
-use super::{
-    active, control, editor::Editor, render::width, terminal_size, ChatInput, RawTerminal,
-};
+use super::{active, control, editor::Editor, render::width, terminal_size, RawTerminal};
 use crate::events::terminal_text;
 use crossterm::cursor::MoveToColumn;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -10,7 +8,7 @@ use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) fn read(failed: &ChatInput, ui: &mut impl Write) -> io::Result<Option<ChatInput>> {
+pub(crate) fn read(failed: &str, ui: &mut impl Write) -> io::Result<Option<String>> {
     let _raw = RawTerminal::open(false)?;
     let mut editor = Editor::default();
     let mut columns = terminal_size().0;
@@ -23,10 +21,10 @@ pub(crate) fn read(failed: &ChatInput, ui: &mut impl Write) -> io::Result<Option
         ui.flush()?;
         match event::read() {
             Ok(Event::Key(key)) if active(key) => match key.code {
-                KeyCode::Up if editor.text().is_empty() => editor.replace(failed.clone()),
+                KeyCode::Up if editor.text().is_empty() => editor.replace(failed.to_owned()),
                 KeyCode::Char('c') if control(key) => {
                     write!(ui, "\r\n")?;
-                    return Ok(Some(ChatInput::default()));
+                    return Ok(Some(String::new()));
                 }
                 KeyCode::Char('d') if control(key) && editor.text().is_empty() => {
                     write!(ui, "\r\n")?;
@@ -42,7 +40,7 @@ pub(crate) fn read(failed: &ChatInput, ui: &mut impl Write) -> io::Result<Option
                     write!(
                         ui,
                         "turnq > {}\r\n",
-                        terminal_text(&line.text).replace('\n', "\r\n")
+                        terminal_text(&line).replace('\n', "\r\n")
                     )?;
                     ui.flush()?;
                     return Ok(Some(line));

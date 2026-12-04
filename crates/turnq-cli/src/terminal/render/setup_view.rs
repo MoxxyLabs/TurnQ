@@ -128,7 +128,7 @@ impl SetupView {
             match event::read()? {
                 Event::Paste(text) => editor.paste(&text.replace(['\n', '\r'], " ")),
                 Event::Key(key) if active(key) => match key.code {
-                    KeyCode::Enter => return Ok(Some(editor.take(false).text)),
+                    KeyCode::Enter => return Ok(Some(editor.take(false))),
                     KeyCode::Esc => return Ok(None),
                     KeyCode::Char('c') if control(key) => {
                         return Err(io::ErrorKind::Interrupted.into())
@@ -143,7 +143,7 @@ impl SetupView {
     }
 
     fn page(&self, title: &str, hint: &str) -> io::Result<(Frame, Glyphs, usize, usize)> {
-        let mut frame = Frame::new(terminal_size(), color_enabled())?;
+        let mut frame = Frame::new(terminal_size(), color_enabled());
         let glyphs = Glyphs::current();
         let footer = frame.rows.saturating_sub(1);
         let heading = if frame.rows >= 16 {

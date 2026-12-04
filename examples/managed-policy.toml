@@ -1,5 +1,0 @@
-schema = 1
-
-# Ask a question, maintain a checklist, or read the guide below.
-tools = ["ask_user", "tasklist", "read_resource"]
-read_files = { guide = "echo/README.md" }

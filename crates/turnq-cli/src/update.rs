@@ -481,7 +481,7 @@ fn upgrade_standalone_unix(
             file.flush()
                 .map_err(|e| format!("Failed flushing archive: {e}."))?;
 
-            let actual_sha = format!("{:x}", hasher.finalize());
+            let actual_sha = crate::hex::encode(&hasher.finalize());
             if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
                 return Err(format!(
                     "SHA-256 verification failed for {asset_name}: expected {expected_sha}, got {actual_sha}."

@@ -1,33 +1,29 @@
-use crate::config::{
-    loopback_url, Config, ConnectionGroup, Preset, ProviderKind, StatuslineConfig, CLOUD_PRESETS,
-    LOCAL_PRESETS,
-};
+use crate::config::{Config, ProviderKind};
 use crate::events::terminal_text;
 use crate::install::{self, InstallOptions};
 use crate::portal;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
-const GROUPS: &[&str] = &[
-    "Local · Private on-device AI (KERN-27B/14B, custom GGUF, local server, or demo)",
-    "Cloud · Official CLIs (Claude Code, Codex) or API keys",
+const SOURCES: &[&str] = &[
+    "KERN · Recommended coding model, sized for this machine's memory",
+    "GGUF file · A model file already on this computer",
+    "Local server · Ollama, LM Studio or another OpenAI-compatible server",
     "Cancel setup",
 ];
-
-const KERN_LOCAL_CHOICE: &str = "KERN · Recommended local coding model (auto-tuned for your RAM)";
 
 const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
     (
         "kern@27B",
         "Q4_K_M",
         17 * 1024 * 1024 * 1024,
-        "KERN-27B · Flagship Q4_K_M (16.6 GB · best for 36 GB+ RAM)",
+        "KERN-27B · Flagship Q4_K_M (16.7 GB · best for 36 GB+ RAM)",
     ),
     (
         "kern@27B",
@@ -59,8 +55,12 @@ fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
 fn hardware_readiness_lines(engine: &str) -> Vec<String> {
     let ram_note = match host_ram_gb() {
         Some(gb) => {
-            let ctx = provider::daemon::recommended_context_tokens(Some(17 * 1024 * 1024 * 1024));
-            format!("Detected machine: {gb} GB RAM · safe default context for 27B Q4: {ctx} tokens")
+            let rec = crate::hardware::recommend_for_ram(Some(gb * crate::hardware::GIB));
+            format!(
+                "Detected machine: {gb} GB RAM · recommended: {} @ {}K ctx",
+                rec.label,
+                rec.default_context_tokens / 1024
+            )
         }
         None => "Safe default context: auto-sized for your laptop to prevent swapping".into(),
     };
@@ -82,10 +82,12 @@ fn format_kern_model_choices(ram_gb: Option<u64>) -> Vec<String> {
     KERN_MODELS
         .iter()
         .enumerate()
-        .map(|(i, (_, _, size_bytes, base))| {
-            let ctx = provider::daemon::recommended_context_tokens_for_ram(
-                ram_gb.map(|g| g * 1024 * 1024 * 1024),
+        .map(|(i, (spec, _, size_bytes, base))| {
+            let family = crate::hardware::ModelFamily::from_hint(spec, Some(*size_bytes));
+            let ctx = crate::hardware::recommended_context_tokens(
+                ram_gb.map(|g| g * crate::hardware::GIB),
                 Some(*size_bytes),
+                family,
             );
             let ctx_k = ctx / 1024;
             if i == rec {
@@ -98,20 +100,17 @@ fn format_kern_model_choices(ram_gb: Option<u64>) -> Vec<String> {
 }
 
 enum Step {
-    Group,
+    Source,
     KernModel,
     KernSource,
     KernFile,
     KernEngine,
     KernReview,
-    Presets,
     Engine,
     Gguf,
-    Adapter,
     Endpoint,
     Model,
     KeyVariable,
-    Reasoning,
     Review,
 }
 
@@ -142,38 +141,37 @@ enum SetupOutcome {
     KernInstall(KernSetup),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Gguf,
+    Server,
+}
+
 struct Answers {
-    preset: Preset,
+    source: Source,
     engine: String,
     gguf: String,
-    adapter: String,
     base_url: String,
     model: String,
     key_variable: String,
-    include_reasoning: bool,
 }
 
 impl Answers {
-    fn for_preset(preset: Preset) -> Self {
+    fn new(source: Source) -> Self {
         Self {
-            preset,
-            engine: preset
-                .kind
-                .cli()
-                .map_or_else(|| "llama-server".to_owned(), |(name, _)| name.to_owned()),
+            source,
+            engine: "llama-server".into(),
             gguf: String::new(),
-            adapter: String::new(),
-            base_url: preset.endpoint.to_owned(),
-            model: preset.model.to_owned(),
-            key_variable: preset.api_key_env.to_owned(),
-            include_reasoning: matches!(
-                preset.kind,
-                ProviderKind::Llama
-                    | ProviderKind::LocalCompatible
-                    | ProviderKind::OpenAi
-                    | ProviderKind::Codex
-                    | ProviderKind::ClaudeCode
-            ),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: String::new(),
+            key_variable: String::new(),
+        }
+    }
+
+    fn base_name(&self) -> &'static str {
+        match self.source {
+            Source::Gguf => "local",
+            Source::Server => "local-server",
         }
     }
 }
@@ -186,20 +184,17 @@ pub(crate) fn run(
     path: PathBuf,
     requested: Option<&str>,
 ) -> Result<Option<(Config, String)>, CliError> {
-    run_wizard(path, requested, None)
+    run_wizard(path, requested)
 }
 
-pub(crate) fn run_group(
-    path: PathBuf,
-    group: ConnectionGroup,
-) -> Result<Option<(Config, String)>, CliError> {
-    run_wizard(path, None, Some(group))
+/// Add a model from inside a running chat.
+pub(crate) fn run_add(path: PathBuf) -> Result<Option<(Config, String)>, CliError> {
+    run_wizard(path, None)
 }
 
 fn run_wizard(
     path: PathBuf,
     requested: Option<&str>,
-    group: Option<ConnectionGroup>,
 ) -> Result<Option<(Config, String)>, CliError> {
     if !has_terminal() {
         return Err(CliError::usage("turnq setup requires an interactive terminal. See docs/setup.md for manual configuration."));
@@ -234,7 +229,7 @@ fn run_wizard(
     }
 
     let action = if original.is_some() {
-        "Add a profile"
+        "Add a model"
     } else {
         "First-run setup"
     };
@@ -248,7 +243,7 @@ fn run_wizard(
         eprintln!("Enter :back to go back or :cancel to leave setup.");
         None
     };
-    let guidance = guide(view.as_ref(), &path, &document, requested, group);
+    let guidance = guide(view.as_ref(), &path, &document, requested);
     drop(view);
     let outcome = match guidance {
         Ok(Some(outcome)) => outcome,
@@ -279,15 +274,8 @@ fn run_wizard(
                 "\nInstalled KERN profile {name:?} in {}.",
                 terminal_text(&path.display().to_string())
             );
-            eprintln!("How your local engine works:");
-            eprintln!(
-                "  • Pre-warms automatically when TurnQ opens (live progress shown in chat)."
-            );
-            eprintln!(
-                "  • Stays resident between sessions (<1s reopen) and auto-stops after 30m idle."
-            );
-            eprintln!("  • Manage RAM anytime with `/engine status`, `/engine stop`, or `turnq engine stop`.");
-            eprintln!("  • Add domain VELM adapters anytime with `turnq pull mod-nextjs16-27b` (or `turnq adapter list`).");
+            eprintln!("The model loads when TurnQ opens and stays in memory for 30 minutes after the last use.");
+            eprintln!("Free the memory sooner with /engine stop. Switch thinking with /think.");
             if !install::is_engine_on_path(&kern.engine) {
                 eprintln!(
                     "\nOne last step before chatting: `{}` was not found on PATH.\nInstall llama.cpp once with:\n  brew install llama.cpp\nThen start TurnQ with:\n  turnq",
@@ -350,36 +338,40 @@ fn guide(
     path: &Path,
     document: &DocumentMut,
     requested: Option<&str>,
-    initial_group: Option<ConnectionGroup>,
 ) -> io::Result<Option<SetupOutcome>> {
-    let mut answers = Answers::for_preset(LOCAL_PRESETS[0]);
+    let mut answers = Answers::new(Source::Gguf);
     let mut kern = KernSetup::default();
-    let mut group = initial_group.unwrap_or(ConnectionGroup::Local);
-    let mut step = if initial_group.is_some() {
-        Step::Presets
-    } else {
-        Step::Group
-    };
+    // An engine found on PATH is used as is. Only a missing one is asked about.
+    let ask_engine = !install::is_engine_on_path(&answers.engine);
+    let mut step = Step::Source;
     loop {
         step = match step {
-            Step::Group => {
+            Step::Source => {
                 let details = hardware_readiness_lines("llama-server");
-                match choose(
+                let source = match choose(
                     view,
-                    "1 · Choose a connection",
-                    "Run 100% locally on your laptop with KERN, or connect a cloud CLI / API.",
+                    "1 · Choose a model",
+                    "Everything runs on this machine. Nothing you type leaves it.",
                     &details,
-                    GROUPS,
+                    SOURCES,
                 )? {
-                    Some(0) => {
-                        group = ConnectionGroup::Local;
-                        Step::Presets
-                    }
-                    Some(1) => {
-                        group = ConnectionGroup::Cloud;
-                        Step::Presets
-                    }
+                    Some(0) => None,
+                    Some(1) => Some(Source::Gguf),
+                    Some(2) => Some(Source::Server),
                     _ => return Ok(None),
+                };
+                match source {
+                    None => Step::KernModel,
+                    Some(source) => {
+                        if answers.source != source {
+                            answers = Answers::new(source);
+                        }
+                        match source {
+                            Source::Gguf if ask_engine => Step::Engine,
+                            Source::Gguf => Step::Gguf,
+                            Source::Server => Step::Endpoint,
+                        }
+                    }
                 }
             }
             Step::KernModel => {
@@ -420,7 +412,7 @@ fn guide(
                         kern.label = label;
                         Step::KernSource
                     }
-                    _ => Step::Presets,
+                    _ => Step::Source,
                 }
             }
             Step::KernSource => match choose(
@@ -557,221 +549,78 @@ fn guide(
                     }
                 }
             }
-            Step::Presets => {
-                let (title, hint, presets) = if group == ConnectionGroup::Cloud {
-                    (
-                        "Cloud connections",
-                        "Choose an official CLI or an API connection. Your provider handles plan usage or API charges.",
-                        CLOUD_PRESETS,
-                    )
-                } else {
-                    (
-                        "Local connections",
-                        "Choose KERN for one-click tuned local coding, or connect a custom GGUF / local server.",
-                        LOCAL_PRESETS,
-                    )
-                };
-                let mut choices: Vec<&str> = Vec::new();
-                let kern_choice_idx = if group == ConnectionGroup::Local {
-                    choices.push(KERN_LOCAL_CHOICE);
-                    Some(0)
-                } else {
-                    None
-                };
-                let preset_offset = choices.len();
-                choices.extend(presets.iter().map(|preset| preset.label));
-                choices.push("Back");
-                let details = if group == ConnectionGroup::Local {
-                    hardware_readiness_lines("llama-server")
-                } else {
-                    Vec::new()
-                };
-                let picked = choose(view, title, hint, &details, &choices)?;
-                if picked.is_some() && picked == kern_choice_idx {
-                    Step::KernModel
-                } else if let Some(preset) = picked
-                    .and_then(|index| index.checked_sub(preset_offset))
-                    .and_then(|index| presets.get(index))
-                {
-                    if answers.preset.kind != preset.kind {
-                        answers = Answers::for_preset(*preset);
-                    }
-                    match preset.kind {
-                        ProviderKind::Llama | ProviderKind::ClaudeCode | ProviderKind::Codex => {
-                            Step::Engine
-                        }
-                        ProviderKind::LocalCompatible | ProviderKind::OpenAi => Step::Endpoint,
-                        ProviderKind::Demo => Step::Review,
-                        ProviderKind::OpenAiResponses | ProviderKind::Anthropic => Step::Model,
-                        ProviderKind::Plugin => {
-                            unreachable!("plugin profiles are configured separately")
-                        }
-                    }
-                } else if initial_group.is_some() {
-                    return Ok(None);
-                } else {
-                    Step::Group
+            Step::Engine => match field(
+                view,
+                "2 · Local engine (llama-server)",
+                "llama-server was not found on PATH. Install it with `brew install llama.cpp`, or enter the path to the executable.",
+                &answers.engine,
+                engine_path,
+            )? {
+                Some(engine) => {
+                    answers.engine = engine;
+                    Step::Gguf
                 }
-            }
-            Step::Engine => {
-                let kind = answers.preset.kind;
-                let (label, hint) = match kind.cli() {
-                    Some((_, login)) => ("2 · Official CLI path or command", login),
-                    None => (
-                        "2 · llama-server path or command",
-                        "Use an executable path or press Enter for llama-server on PATH.",
-                    ),
-                };
-                match field(view, label, hint, &answers.engine, engine_path)? {
-                    Some(engine) => {
-                        answers.engine = engine;
-                        if kind.cli().is_some() {
-                            Step::Model
-                        } else {
-                            Step::Gguf
-                        }
-                    }
-                    None => Step::Presets,
-                }
-            }
+                None => Step::Source,
+            },
             Step::Gguf => match field(
                 view,
-                "3 · GGUF model path",
-                "Choose an existing GGUF chat model file.",
+                if ask_engine {
+                    "3 · GGUF model file"
+                } else {
+                    "2 · GGUF model file"
+                },
+                "Type or paste the path to a GGUF chat model on this computer.",
                 &answers.gguf,
                 gguf_path,
             )? {
                 Some(gguf) => {
                     answers.gguf = gguf;
-                    Step::Adapter
-                }
-                None => Step::Engine,
-            },
-            Step::Adapter => match field(
-                view,
-                "4 · Optional GGUF LoRA path",
-                "Enter a compatible adapter for automatic use. Leave blank to skip.",
-                &answers.adapter,
-                |path| {
-                    if path.is_empty() || path == "-" {
-                        return Ok(String::new());
-                    }
-                    let adapter = gguf_path(path)?;
-                    if adapter == answers.gguf {
-                        return Err(
-                            "Choose an adapter file separate from the base GGUF model.".into()
-                        );
-                    }
-                    Ok(adapter)
-                },
-            )? {
-                Some(adapter) => {
-                    answers.adapter = adapter;
                     Step::Review
                 }
-                None => Step::Gguf,
+                None if ask_engine => Step::Engine,
+                None => Step::Source,
             },
             Step::Endpoint => match field(
                 view,
-                "2 · API base URL",
-                if group == ConnectionGroup::Local {
-                    "Use a loopback URL such as http://127.0.0.1:1234/v1."
-                } else {
-                    "Use the provider's HTTPS API base URL."
-                },
+                "2 · Server URL",
+                "Use a loopback URL such as http://127.0.0.1:11434/v1 (Ollama) or http://127.0.0.1:1234/v1 (LM Studio).",
                 &answers.base_url,
-                |url| {
-                    let url = validate_url(url)?;
-                    if group == ConnectionGroup::Local && !loopback_url(&url) {
-                        return Err("The local server URL must use loopback, such as localhost or 127.0.0.1.".into());
-                    }
-                    if group == ConnectionGroup::Cloud
-                        && reqwest::Url::parse(&url).is_ok_and(|url| url.scheme() != "https")
-                    {
-                        return Err("Use an HTTPS URL for Cloud connections.".into());
-                    }
-                    Ok(url)
-                },
+                validate_url,
             )? {
                 Some(url) => {
                     answers.base_url = url;
                     Step::Model
                 }
-                None => Step::Presets,
+                None => Step::Source,
             },
             Step::Model => match field(
                 view,
-                "3 · Model or deployment ID",
-                if answers.preset.kind.cli().is_some() {
-                    "Press Enter to let the official CLI choose its default model."
-                } else {
-                    "Enter a model ID available to your API account."
-                },
+                "3 · Model name",
+                "Enter the model name the server uses, for example qwen3:14b.",
                 &answers.model,
                 nonempty,
             )? {
                 Some(model) => {
                     answers.model = model;
-                    if answers.preset.kind.cli().is_some() {
-                        Step::Review
-                    } else {
-                        Step::KeyVariable
-                    }
+                    Step::KeyVariable
                 }
-                None if answers.preset.kind.cli().is_some() => Step::Engine,
-                None if !answers.preset.endpoint.is_empty() => Step::Presets,
                 None => Step::Endpoint,
             },
             Step::KeyVariable => match field(
                 view,
-                "4 · API key variable name",
-                if answers.preset.api_key_env.is_empty() {
-                    "Enter a set environment variable name, or leave blank for no key."
-                } else {
-                    "Enter the name of the environment variable holding the API key."
-                },
+                "4 · API key variable (optional)",
+                "Most local servers need no key. Press Enter to skip, or name an environment variable that holds one.",
                 &answers.key_variable,
-                |name| {
-                    let name = key_variable(name)?;
-                    if name.is_empty() && !answers.preset.api_key_env.is_empty() {
-                        return Err("Set the API key in your shell and enter its environment variable name.".into());
-                    }
-                    Ok(name)
-                },
+                key_variable,
             )? {
                 Some(variable) => {
                     answers.key_variable = variable;
-                    if answers.preset.api_key_env.is_empty() {
-                        Step::Review
-                    } else {
-                        Step::Reasoning
-                    }
+                    Step::Review
                 }
                 None => Step::Model,
             },
-            Step::Reasoning => match choose(
-                view,
-                "5 · Provider reasoning summaries",
-                "Requesting a summary may use more billable output tokens.",
-                &[],
-                &[
-                    "Use standard provider settings",
-                    "Request reasoning summaries",
-                    "Back",
-                ],
-            )? {
-                Some(0) => {
-                    answers.include_reasoning = false;
-                    Step::Review
-                }
-                Some(1) => {
-                    answers.include_reasoning = true;
-                    Step::Review
-                }
-                _ => Step::KeyVariable,
-            },
             Step::Review => {
-                let name = profile_name(document, requested, answers.preset);
+                let name = profile_name(document, requested, &answers);
                 let mut details = vec![
                     format!(
                         "Configuration: {}",
@@ -779,69 +628,30 @@ fn guide(
                     ),
                     format!("Default profile: {name}"),
                 ];
-                match answers.preset.kind {
-                    ProviderKind::Llama => {
-                        details.push("Provider: Local GGUF (llama.cpp)".into());
+                match answers.source {
+                    Source::Gguf => {
+                        details.push("Engine: managed llama-server".into());
                         details.push(format!("Model: {}", terminal_text(&answers.gguf)));
-                        if !answers.adapter.is_empty() {
-                            details.push(format!(
-                                "Automatic LoRA: {}",
-                                terminal_text(&answers.adapter)
-                            ));
-                        }
                     }
-                    ProviderKind::Codex | ProviderKind::ClaudeCode => {
-                        let kind = answers.preset.kind;
-                        details.push(format!("Provider: {} (official CLI)", kind.label()));
-                        details.push(format!("Model: {}", terminal_text(&answers.model)));
-                        details.push(format!("Executable: {}", terminal_text(&answers.engine)));
-                        if kind == ProviderKind::Codex {
-                            details.push("Codex runs in an isolated directory and a read-only sandbox. Native read-only abilities may remain.".into());
-                        }
-                        details.push(kind.cli().expect("official CLI profile").1.into());
-                    }
-                    ProviderKind::Demo => {
-                        details.push("Provider: Offline demo".into());
-                        details.push("Model: Built-in deterministic replies".into());
-                    }
-                    kind => {
-                        details.push(format!("Provider: {}", kind.label()));
-                        details.push(format!("Endpoint: {}", terminal_text(&answers.base_url)));
+                    Source::Server => {
+                        details.push(format!("Server: {}", terminal_text(&answers.base_url)));
                         details.push(format!("Model: {}", terminal_text(&answers.model)));
                         if !answers.key_variable.is_empty() {
                             details.push(format!("Key variable: {}", answers.key_variable));
                         }
                     }
                 }
-                if answers.include_reasoning {
-                    details.push(if answers.preset.kind == ProviderKind::ClaudeCode {
-                        "Reasoning: show provider activity".into()
-                    } else if answers.preset.api_key_env.is_empty() {
-                        "Reasoning: show provider-supplied summaries".into()
-                    } else {
-                        "Reasoning: request provider summaries".into()
-                    });
-                }
                 match choose(
                     view,
                     "Review setup",
-                    if group == ConnectionGroup::Cloud {
-                        "Prompts will go to this provider. Your plan or API account covers usage."
-                    } else {
-                        "Save this profile to open a chat."
-                    },
+                    "Save this profile to open a chat.",
                     &details,
                     &["Save and start chat", "Back", "Cancel setup"],
                 )? {
                     Some(0) => return Ok(Some(SetupOutcome::Standard(answers))),
                     Some(2) => return Ok(None),
-                    _ => match answers.preset.kind {
-                        ProviderKind::Llama => Step::Adapter,
-                        ProviderKind::Codex | ProviderKind::ClaudeCode => Step::Model,
-                        ProviderKind::Demo => Step::Presets,
-                        ProviderKind::OpenAiResponses | ProviderKind::Anthropic => Step::Reasoning,
-                        _ => Step::KeyVariable,
-                    },
+                    _ if answers.source == Source::Gguf => Step::Gguf,
+                    _ => Step::KeyVariable,
                 }
             }
         };
@@ -932,7 +742,7 @@ fn nonempty(value: &str) -> Result<String, String> {
 }
 
 fn validate_url(value: &str) -> Result<String, String> {
-    provider::validate_backend(&Backend::OpenAi {
+    provider::validate_backend(&Backend::LocalEndpoint {
         base_url: value.to_owned(),
         api_key_env: None,
     })
@@ -1037,11 +847,11 @@ fn canonical_text(path: &Path) -> Result<String, String> {
         .map_err(|_| "Choose a path that can be stored as UTF-8.".into())
 }
 
-fn profile_name(document: &DocumentMut, explicit: Option<&str>, preset: Preset) -> String {
+fn profile_name(document: &DocumentMut, explicit: Option<&str>, answers: &Answers) -> String {
     explicit.map(str::to_owned).unwrap_or_else(|| {
         free_name(
             document.get("profiles").and_then(Item::as_table_like),
-            preset.name,
+            answers.base_name(),
         )
     })
 }
@@ -1070,15 +880,12 @@ fn add_profile(
     requested: Option<&str>,
     answers: Answers,
 ) -> Result<String, String> {
-    let name = profile_name(document, requested, answers.preset);
-    let kind = answers.preset.kind;
+    let name = profile_name(document, requested, &answers);
     let mut profile = Table::new();
-    profile.insert("provider", value(kind.config_id()));
-    if answers.include_reasoning {
-        profile.insert("include_reasoning", value(true));
-    }
-    match kind {
-        ProviderKind::Llama => {
+    profile.insert("include_reasoning", value(true));
+    match answers.source {
+        Source::Gguf => {
+            profile.insert("provider", value(ProviderKind::Llama.config_id()));
             let models = table(document, "models")?;
             let alias = free_name(Some(models), &format!("{name}-model"));
             let mut model = Table::new();
@@ -1086,29 +893,9 @@ fn add_profile(
             models.insert(&alias, Item::Table(model));
             profile.insert("model", value(&alias));
             profile.insert("engine", value(answers.engine));
-            if !answers.adapter.is_empty() {
-                let adapters = table(document, "adapters")?;
-                let adapter_alias = free_name(Some(adapters), &format!("{name}-adapter"));
-                let mut adapter = Table::new();
-                adapter.insert("file", value(answers.adapter));
-                adapter.insert("base", value(alias));
-                adapters.insert(&adapter_alias, Item::Table(adapter));
-                let mut aliases = Array::new();
-                aliases.push(&adapter_alias);
-                profile.insert("adapters", value(aliases));
-                let mut routing = Table::new();
-                routing.insert("default", value(adapter_alias));
-                profile.insert("lora_routing", Item::Table(routing));
-            }
         }
-        ProviderKind::Codex | ProviderKind::ClaudeCode => {
-            profile.insert("engine", value(answers.engine));
-            profile.insert("model", value(answers.model));
-        }
-        ProviderKind::Demo => {
-            profile.insert("model", value(answers.model));
-        }
-        _ => {
+        Source::Server => {
+            profile.insert("provider", value(ProviderKind::LocalCompatible.config_id()));
             profile.insert("model", value(answers.model));
             profile.insert("base_url", value(answers.base_url));
             if !answers.key_variable.is_empty() {
@@ -1132,68 +919,8 @@ fn replace_value(table: &mut dyn TableLike, key: &str, mut item: Item) {
     table.insert(key, item);
 }
 
-pub(crate) fn update_statusline(
-    path: &Path,
-    update: impl FnOnce(StatuslineConfig) -> Result<(StatuslineConfig, String), String>,
-) -> Result<(StatuslineConfig, String), String> {
-    let original = read_target(path)
-        .map_err(|error| error.to_string())?
-        .ok_or("The configuration file is missing.")?;
-    let mut document = original
-        .parse::<DocumentMut>()
-        .map_err(|_| "Fix the configuration TOML before updating the statusline.")?;
-    let current = Config::from_toml(path.to_path_buf(), &original)?.statusline;
-    let (prefs, notice) = update(current)?;
-    let statusline = table(&mut document, "statusline")?;
-    for (name, enabled) in [
-        ("enabled", prefs.enabled && prefs.has_fields()),
-        ("provider", prefs.provider),
-        ("model", prefs.model),
-        ("adapter", prefs.adapter),
-        ("context", prefs.context),
-        ("duration", prefs.duration),
-    ] {
-        replace_value(statusline, name, value(enabled));
-    }
-    if !prefs.segments.is_empty() || statusline.contains_key("segments") {
-        let segments: toml_edit::Array = prefs.segments.iter().map(String::as_str).collect();
-        replace_value(statusline, "segments", value(segments));
-    }
-    let content = document.to_string();
-    Config::from_toml(path.to_path_buf(), &content)?;
-    write_config(path, Some(&original), &content).map_err(|error| error.message)?;
-    Ok((prefs, notice))
-}
-
 fn read_target(path: &Path) -> io::Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => fs::read_to_string(path).map(Some),
-        Ok(_) => Err(io::Error::other(
-            "Choose a regular configuration file for setup, without a symlink.",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) struct CleanupPath(PathBuf);
-
-impl Drop for CleanupPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-pub(crate) fn exclusive_file(path: PathBuf) -> io::Result<(File, CleanupPath)> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path)?;
-    Ok((file, CleanupPath(path)))
+    crate::config_store::read_regular(path)
 }
 
 fn save(
@@ -1212,49 +939,7 @@ fn save(
 }
 
 fn write_config(path: &Path, original: Option<&str>, content: &str) -> Result<(), CliError> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| CliError::usage("Choose a configuration file path."))?;
-    let mut lock_name = path
-        .file_name()
-        .ok_or_else(|| CliError::usage("Choose a configuration file name."))?
-        .to_os_string();
-    lock_name.push(".setup.lock");
-    fs::create_dir_all(directory)?;
-    let mut random = [0; 8];
-    getrandom::fill(&mut random).map_err(|error| {
-        CliError::runtime(format!("Cannot prepare a configuration file ({error})."))
-    })?;
-    let temporary_path = directory.join(format!(
-        ".turnq-setup-{:016x}.tmp",
-        u64::from_ne_bytes(random)
-    ));
-    let (mut file, temporary) = exclusive_file(temporary_path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-
-    let lock_path = directory.join(lock_name);
-    let (lock_file, _lock) = exclusive_file(lock_path.clone()).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            CliError::runtime(format!("Another TurnQ process may be writing this configuration. If it ended, remove {} and retry.", lock_path.display()))
-        } else {
-            error.into()
-        }
-    })?;
-    drop(lock_file);
-    if read_target(path)?.as_deref() != original {
-        return Err(CliError::runtime(
-            "The configuration changed during the update. Retry the configuration change.",
-        ));
-    }
-    if original.is_some() {
-        fs::set_permissions(&temporary.0, fs::metadata(path)?.permissions())?;
-        fs::rename(&temporary.0, path)?;
-    } else {
-        fs::hard_link(&temporary.0, path)?;
-    }
-    Ok(())
+    crate::config_store::write_atomic(path, original, content).map_err(CliError::runtime)
 }
 
 #[cfg(test)]
@@ -1263,115 +948,42 @@ mod tests {
 
     const ORIGINAL: &str = "# Keep this note.\nschema = 1\ndefault_profile = \"demo\" # active\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n";
 
-    fn demo() -> Answers {
-        Answers::for_preset(LOCAL_PRESETS[2])
+    fn server() -> Answers {
+        Answers {
+            model: "qwen3:14b".into(),
+            ..Answers::new(Source::Server)
+        }
     }
 
     #[test]
     fn adds_a_distinct_default_while_preserving_profile_and_comments() {
-        let mut document = ORIGINAL.parse().unwrap();
-        assert_eq!(add_profile(&mut document, None, demo()).unwrap(), "demo-2");
+        let mut document: DocumentMut = ORIGINAL.parse().unwrap();
+        assert_eq!(
+            add_profile(&mut document, None, server()).unwrap(),
+            "local-server"
+        );
+        assert_eq!(
+            add_profile(&mut document, None, server()).unwrap(),
+            "local-server-2"
+        );
         let serialized = document.to_string();
         assert!(serialized.contains("# Keep this note."));
-        assert!(serialized.contains("default_profile = \"demo-2\" # active"));
+        assert!(serialized.contains("default_profile = \"local-server-2\" # active"));
         assert!(serialized.contains("[profiles.demo]\n"));
-        assert!(serialized.contains("[profiles.demo-2]\n"));
+        assert!(serialized.contains("provider = \"local-openai-compatible\""));
+        assert!(Config::from_toml("config.toml".into(), &serialized).is_ok());
     }
 
     #[test]
-    fn accepts_local_http_and_cloud_https_and_discards_embedded_secrets() {
+    fn accepts_only_loopback_servers_and_never_echoes_a_pasted_key() {
         assert!(validate_url("http://127.0.0.1:1234/v1").is_ok());
-        assert!(validate_url("https://api.openai.com/v1").is_ok());
-        assert!(validate_url("http://api.openai.com/v1").is_err());
-        assert!(validate_url("https://example.com/v1?secret=token").is_err());
+        assert!(validate_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_url("https://api.openai.com/v1").is_err());
+        assert!(validate_url("http://192.168.1.20:8080/v1").is_err());
         assert!(!key_variable("sk-test-secret")
             .unwrap_err()
             .contains("sk-test-secret"));
-        assert!(valid_variable_name("OPENAI_API_KEY"));
-    }
-
-    #[test]
-    fn optional_adapter_links_to_the_model_and_routes_automatically() {
-        let mut document = "schema = 1\n".parse().unwrap();
-        add_profile(
-            &mut document,
-            Some("studio"),
-            Answers {
-                engine: "llama-server".into(),
-                gguf: "base.gguf".into(),
-                adapter: "adapter.gguf".into(),
-                ..Answers::for_preset(LOCAL_PRESETS[0])
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            document["adapters"]["studio-adapter"]["base"].as_str(),
-            Some("studio-model")
-        );
-        assert_eq!(
-            document["profiles"]["studio"]["lora_routing"]["default"].as_str(),
-            Some("studio-adapter")
-        );
-    }
-
-    #[test]
-    fn new_connection_presets_only_automatically_enable_display_only_reasoning() {
-        for (preset, enabled) in [
-            (LOCAL_PRESETS[0], true),
-            (LOCAL_PRESETS[1], true),
-            (LOCAL_PRESETS[2], false),
-            (CLOUD_PRESETS[0], true),
-            (CLOUD_PRESETS[1], true),
-            (CLOUD_PRESETS[2], false),
-            (CLOUD_PRESETS[3], false),
-            (CLOUD_PRESETS[4], true),
-        ] {
-            assert_eq!(
-                Answers::for_preset(preset).include_reasoning,
-                enabled,
-                "{}",
-                preset.name
-            );
-        }
-        let mut document = "schema = 1\n".parse().unwrap();
-        let mut answers = Answers::for_preset(CLOUD_PRESETS[1]);
-        answers.key_variable = "not-stored".into();
-        add_profile(&mut document, None, answers).unwrap();
-        let text = document.to_string();
-        assert!(text.contains("provider = \"codex\""));
-        assert!(text.contains("model = \"default\""));
-        assert!(!text.contains("api_key_env") && !text.contains("not-stored"));
-    }
-
-    #[test]
-    fn older_loopback_profiles_keep_remote_consent_while_local_preset_requires_loopback() {
-        let path = env::temp_dir().join("turnq-config-test.toml");
-        let source = |kind, endpoint| {
-            format!("schema=1\n[profiles.test]\nprovider=\"{kind}\"\nmodel=\"model\"\nbase_url=\"{endpoint}\"\n")
-        };
-        let old = Config::from_toml(
-            path.clone(),
-            &source("openai-compatible", "http://127.0.0.1:8080/v1"),
-        )
-        .unwrap();
-        assert!(old.profiles["test"].remote());
-        assert_eq!(
-            old.profiles["test"].connection_group(),
-            ConnectionGroup::Local
-        );
-        let local = Config::from_toml(
-            path.clone(),
-            &source("local-openai-compatible", "http://127.0.0.1:8080/v1"),
-        )
-        .unwrap();
-        assert!(!local.profiles["test"].remote());
-        assert!(local.backend(&local.profiles["test"]).is_ok());
-        let outside = Config::from_toml(
-            path,
-            &source("local-openai-compatible", "https://example.net/v1"),
-        )
-        .unwrap();
-        assert!(outside.backend(&outside.profiles["test"]).is_err());
+        assert!(valid_variable_name("LOCAL_API_KEY"));
     }
 
     #[test]
@@ -1385,7 +997,7 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("config.toml");
         let mut document = ORIGINAL.parse().unwrap();
-        let name = add_profile(&mut document, None, demo()).unwrap();
+        let name = add_profile(&mut document, None, server()).unwrap();
         let changed = format!("{ORIGINAL}# Changed while setup was open.\n");
         fs::write(&path, &changed).unwrap();
         assert!(save(&path, Some(ORIGINAL), &document, &name).is_err());
@@ -1393,26 +1005,6 @@ mod tests {
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         let current = Config::load(Some(path.clone())).unwrap();
         assert_eq!(current.path(), path);
-        let prefs = StatuslineConfig {
-            context: true,
-            model: false,
-            ..StatuslineConfig::default()
-        };
-        current
-            .update_statusline(|_| Ok((prefs, String::new())))
-            .unwrap();
-        let (prefs, _) = current
-            .update_statusline(|mut saved| {
-                assert!(saved.context);
-                assert!(!saved.model);
-                saved.enabled = true;
-                Ok((saved, String::new()))
-            })
-            .unwrap();
-        assert_eq!(Config::load(Some(path.clone())).unwrap().statusline, prefs);
-        assert!(fs::read_to_string(&path)
-            .unwrap()
-            .contains("# Changed while setup was open."));
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1456,17 +1048,20 @@ mod tests {
         let choices_24 = format_kern_model_choices(Some(24));
         assert!(choices_24[0].contains("16K ctx"));
         assert!(!choices_24[0].contains("[Recommended]"));
-        assert!(choices_24[1].contains("16K ctx"));
+        assert!(choices_24[1].contains("32K ctx"));
         assert!(choices_24[1].contains("[Recommended]"));
+        assert!(choices_24[2].contains("32K ctx"));
 
         let choices_32 = format_kern_model_choices(Some(32));
         assert!(choices_32[0].contains("32K ctx"));
         assert!(!choices_32[0].contains("[Recommended]"));
-        assert!(choices_32[1].contains("32K ctx"));
+        assert!(choices_32[1].contains("64K ctx"));
         assert!(choices_32[1].contains("[Recommended]"));
+        assert!(choices_32[2].contains("32K ctx"));
 
         let choices_64 = format_kern_model_choices(Some(64));
         assert!(choices_64[0].contains("64K ctx"));
         assert!(choices_64[0].contains("[Recommended]"));
+        assert!(choices_64[2].contains("32K ctx"));
     }
 }

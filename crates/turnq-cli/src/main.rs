@@ -1,18 +1,14 @@
-mod agent_jobs;
-mod agent_plugin;
+mod cli_help;
 mod coding_tools;
 mod compaction;
 mod config;
-mod eval;
+mod config_store;
+mod doctor;
 mod events;
-mod extensions;
-mod foundry;
-mod images;
+mod hardware;
+mod hex;
 mod install;
-mod interaction;
-mod managed_policy;
-mod mcp;
-mod plugins;
+mod models;
 mod portal;
 mod provider;
 mod repl;
@@ -20,21 +16,12 @@ mod reply_links;
 mod routing;
 mod session;
 mod setup;
-mod skills;
-mod snapshots;
-mod statusline;
-mod tasklist;
 mod terminal;
 mod update;
-mod vault;
-mod vault_plugin;
-mod verify;
-mod work_mode;
 
 use config::{AdapterSelection, Config};
 use events::{terminal_text, OutputMode, TurnOutput};
-use serde_json::Value;
-use session::{Selection, Session, WorkMode};
+use session::{Selection, Session};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -45,126 +32,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
-const HELP: &str = "\
-TurnQ | Terminal for local and cloud language models
-
-Usage: turnq [--config FILE] [--profile NAME]
-       turnq resume [NAME] [--config FILE] [--profile NAME]
-       turnq setup [--config FILE] [--profile NAME]
-       turnq install [--list] [SPEC] [--quant Q] [--from-file FILE] [--dir DIR] [--engine PATH] [--no-default]
-       turnq run [--config FILE] [--profile NAME] [--jsonl] [--adapter NAME [--scale N]] [--skill NAME] PROMPT
-       turnq verify [--config FILE] [--profile NAME] [--k N] [--check CMD]... [--allow-test-edits] [--apply] [--jsonl] PROMPT
-       turnq eval --suite FILE [--config FILE] [--profile NAME] [--k N] [--out FILE] [--baseline FILE] [--export-traces FILE] [--min-net N] [--no-regressions] [--jsonl]
-       turnq foundry init|status|install|train|promote|register-backend [OPTIONS]
-       turnq login [--portal URL] [--no-open] [--json]
-       turnq logout [--json]
-       turnq whoami [--json]
-       turnq pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
-       turnq adapter list [--portal URL] [--json]
-       turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
-       turnq update [check] [--check-only] [--json]
-       turnq engine status|stop|dflash [--profile NAME] [--json]
-       turnq skills list [--config FILE] [--profile NAME]
-       turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
-       turnq tool list --plugin MANIFEST
-       turnq tool call --plugin MANIFEST TOOL JSON_ARGS
-
-Start an interactive session with turnq. First use opens setup in a terminal.
-Choose a local connection, cloud CLI, or API. Use turnq setup to add a profile.
-Use turnq resume to search saved sessions in the current directory.
-Use turnq verify to run best-of-k isolated worktree attempts with cand_gate and symmetric A/B+B/A local ranking.
-Use /help during a session.
-Use - as PROMPT to read UTF-8 from stdin. Use -- before a prompt beginning with -.
-Use --profile NAME explicitly when sending stdin to a remote profile.
-
-Options
-  --config FILE       Configuration path (or TURNQ_CONFIG)
-  --profile NAME      Select a profile (or TURNQ_PROFILE or default_profile)
-  --mode MODE         Start a chat or run in build, plan or managed mode
-  --jsonl             Write one versioned event per line (or JSON report for verify)
-  --adapter NAME      Select a registered LoRA adapter for a single turn
-  --scale N           Set the adapter scale to a number from 0 to 2 (default 1)
-  --skill NAME        Apply a configured prompt skill to a single turn
-  --k N               Candidate count for turnq verify (1-8, default 4)
-  --check CMD         Deterministic verification command for turnq verify (repeatable)
-  --allow-test-edits  Allow candidates to modify test files during turnq verify
-  --apply             Apply the winning verified patch to the current working tree
-  --list              List built-in KERN models and VELM adapters for turnq install
-  --quant NAME        Quantization variant for turnq install (e.g. Q4_K_M, Q3_K_M, Q6_K)
-  --from-file PATH    Install and register a local GGUF artifact without downloading
-  --dir PATH          Target storage directory for turnq install, foundry, or adapter pull
-  --engine PATH       llama-server binary path recorded in the installed profile
-  --no-default        Do not set the installed profile as default_profile
-  --suite FILE        Task suite JSONL/JSON for turnq eval
-  --out PATH          Output report file (eval) or output directory (foundry train)
-  --baseline FILE     Baseline eval_report.json for paired McNemar comparison
-  --export-traces FILE Export verified passing trajectories to traces.jsonl
-  --min-net N         Fail eval/promote if paired net delta is below N
-  --no-regressions    Fail eval/promote if any baseline-passing task regresses
-  --backend NAME      Backend for foundry (mlx-lm|cuda-trl|mock|sglang|sglang-mlx|mlx)
-  --model ID          Base model ID for foundry init / register-backend
-  --endpoint URL      Server endpoint URL for foundry register-backend
-  --rank N            LoRA rank for foundry init (default 32)
-  --recipe FILE       Path to foundry.yaml for foundry train
-  --traces FILE       Path to verified traces.jsonl for foundry train
-  --plugin-dir PATH   Explicit kern-foundry plugin directory
-  --from-dir PATH     Install kern-foundry plugin from local directory
-  --from-archive PATH Install kern-foundry plugin from offline tar archive
-  --bootstrap-python  Install standalone uv (if missing) and managed Python 3.12 during foundry install
-  --run-dir PATH      Completed foundry run directory for foundry promote
-  --eval-report FILE  Evaluation report JSON for foundry promote
-  --adapter-name NAME Adapter alias to register in config.toml on promote
-  --workspace-file F  Workspace routing glob for promoted adapter (repeatable)
-  --dry-run           Validate foundry recipe & traces without training
-  --portal URL        MoxxyLabs Portal URL (default https://app.moxxylabs.com or TURNQ_PORTAL_URL)
-  --no-open           Do not open the browser automatically during turnq login
-  --no-base           Skip automatically pulling the matching base model during turnq pull
-  --check-only        Check for a newer TurnQ release without installing (turnq update)
-  --json              Write machine-readable JSON output (login, logout, whoami, pull, adapter, update)
-  -h, --help          Show this help
-  -V, --version       Print the CLI version";
 
 #[derive(Default)]
 struct Args {
-    mode: Option<WorkMode>,
     config: Option<PathBuf>,
     profile: Option<String>,
     jsonl: bool,
     adapter: Option<String>,
     scale: Option<f64>,
-    skill: Option<String>,
-    plugin: Option<PathBuf>,
-    k: Option<usize>,
-    checks: Vec<String>,
-    allow_test_edits: bool,
-    apply: bool,
+    think: Option<config::Thinking>,
     list: bool,
     quant: Option<String>,
     from_file: Option<PathBuf>,
     dir: Option<PathBuf>,
     engine: Option<String>,
     no_default: bool,
-    suite: Option<PathBuf>,
-    out: Option<PathBuf>,
-    baseline: Option<PathBuf>,
-    export_traces: Option<PathBuf>,
-    min_net: Option<i64>,
-    no_regressions: bool,
-    backend: Option<String>,
-    model: Option<String>,
-    endpoint: Option<String>,
-    rank: Option<u32>,
-    recipe: Option<PathBuf>,
-    traces: Option<PathBuf>,
-    plugin_dir: Option<PathBuf>,
-    from_dir: Option<PathBuf>,
-    from_archive: Option<PathBuf>,
-    bootstrap_python: bool,
-    run_dir: Option<PathBuf>,
-    eval_report: Option<PathBuf>,
-    adapter_name: Option<String>,
-    workspace_files: Vec<String>,
     dry_run: bool,
+    keep_files: bool,
+    yes: bool,
     portal: Option<String>,
     no_open: bool,
     no_base: bool,
@@ -220,14 +105,37 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["-h" | "--help"]
-        | ["setup" | "install" | "run" | "verify" | "eval" | "foundry" | "resume" | "skills"
-        | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter" | "update"
-        | "engine", "-h" | "--help"]
-        | ["adapter", "list" | "pull", "-h" | "--help"]
-        | ["engine", "status" | "stop" | "dflash", "-h" | "--help"] => {
-            println!("{HELP}");
+        ["-h" | "--help"] => {
+            println!("{}", cli_help::PRIMARY_HELP);
             return Ok(());
+        }
+        ["--help-all"] => {
+            println!("{}", cli_help::FULL_HELP);
+            return Ok(());
+        }
+        [cmd, "-h" | "--help"] => {
+            if let Some(help) = cli_help::command_help(cmd) {
+                println!("{help}");
+                return Ok(());
+            }
+        }
+        ["adapter", "list" | "pull", "-h" | "--help"] => {
+            if let Some(help) = cli_help::command_help("adapter") {
+                println!("{help}");
+                return Ok(());
+            }
+        }
+        ["engine", "status" | "stop" | "dflash", "-h" | "--help"] => {
+            if let Some(help) = cli_help::command_help("engine") {
+                println!("{help}");
+                return Ok(());
+            }
+        }
+        ["models", "list" | "rm" | "delete" | "prune", "-h" | "--help"] => {
+            if let Some(help) = cli_help::command_help("models") {
+                println!("{help}");
+                return Ok(());
+            }
         }
         ["__daemon-watch", "--pid", pid, "--port", port, "--idle-secs", idle] => {
             let pid = pid
@@ -242,10 +150,6 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             provider::daemon::run_watchdog(pid, port, idle);
             return Ok(());
         }
-        ["--stdio-tasklist"] => return tasklist::stdio().map_err(CliError::runtime),
-        ["--stdio-vault"] => return vault_plugin::stdio().map_err(CliError::runtime),
-        ["--stdio-subagents"] => return agent_plugin::stdio().map_err(CliError::runtime),
-        ["--stdio-compactor"] => return compaction::serve().map_err(CliError::runtime),
         ["-V" | "--version"] => {
             println!("turnq {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -253,32 +157,14 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         _ => {}
     }
     let args = parse_args(raw_args)?;
-    if args.mode.is_some()
-        && !matches!(
-            args.positionals.first().map(String::as_str),
-            None | Some("run")
-        )
-    {
-        return Err(CliError::usage(
-            "--mode is available when starting a chat or a run. Resume uses the saved mode.",
-        ));
-    }
-    let run_or_verify = matches!(
-        args.positionals.first().map(String::as_str),
-        Some("run" | "verify" | "eval")
-    );
-    let is_verify_or_eval = matches!(
-        args.positionals.first().map(String::as_str),
-        Some("verify" | "eval")
-    );
+    let is_run = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "run");
     let is_install = args
         .positionals
         .first()
         .is_some_and(|command| command == "install");
-    let is_foundry = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "foundry");
     let is_login = args
         .positionals
         .first()
@@ -295,26 +181,32 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "update");
-    let is_portal_cmd = matches!(
+    let is_models = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "models");
+    let is_json_cmd = matches!(
         args.positionals.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "pull" | "adapter" | "update" | "engine")
+        Some(
+            "login"
+                | "logout"
+                | "whoami"
+                | "pull"
+                | "adapter"
+                | "update"
+                | "engine"
+                | "doctor"
+                | "models"
+        )
     );
-    if !run_or_verify
-        && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.skill.is_some())
+    if !is_run
+        && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.think.is_some())
     {
         return Err(CliError::usage(
-            "--jsonl, --adapter, --scale and --skill require turnq run, turnq verify, or turnq eval.",
-        ));
-    }
-    if !is_verify_or_eval
-        && (args.k.is_some() || !args.checks.is_empty() || args.allow_test_edits || args.apply)
-    {
-        return Err(CliError::usage(
-            "--k, --check, --allow-test-edits and --apply require turnq verify or turnq eval.",
+            "--jsonl, --adapter, --scale and --think require turnq run.",
         ));
     }
     if !is_install
-        && !is_foundry
         && (args.list
             || args.quant.is_some()
             || args.from_file.is_some()
@@ -329,9 +221,9 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "engine");
-    if args.dir.is_some() && !is_install && !is_foundry && !is_adapter && !is_pull && !is_engine {
+    if args.dir.is_some() && !is_install && !is_adapter && !is_pull && !is_engine {
         return Err(CliError::usage(
-            "--dir requires turnq install, turnq foundry, turnq pull, turnq adapter pull, or turnq engine dflash.",
+            "--dir requires turnq install, turnq pull, turnq adapter pull, or turnq engine dflash.",
         ));
     }
     if args.portal.is_some() && !is_login && !is_adapter && !is_pull {
@@ -350,44 +242,27 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     if args.check_only && !is_update {
         return Err(CliError::usage("--check-only requires turnq update."));
     }
-    if args.json && !is_portal_cmd {
+    if (args.keep_files || args.yes) && !is_models {
         return Err(CliError::usage(
-            "--json requires turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
+            "--keep-files and --yes require turnq models.",
         ));
     }
-    if matches!(
-        args.positionals.first().map(String::as_str),
-        Some("plugin" | "tool")
-    ) {
-        return plugin_command(args);
+    if args.dry_run && !is_models {
+        return Err(CliError::usage("--dry-run requires turnq models prune."));
     }
-    if args.plugin.is_some() {
+    if args.json && !is_json_cmd {
         return Err(CliError::usage(
-            "--plugin is available on plugin and tool commands.",
+            "--json requires turnq models, turnq doctor, turnq engine, turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
         ));
     }
     match args.positionals.as_slice() {
         [] => interactive(args),
-        [command, rest @ ..] if command == "resume" => {
-            if rest.len() > 1 {
-                return Err(CliError::usage("Use turnq resume [NAME]."));
-            }
-            let config = Config::load(args.config).map_err(CliError::usage)?;
-            repl::run(
-                config,
-                args.profile.as_deref(),
-                repl::Start::Resume(rest.first().map(String::as_str)),
-            )
-        }
         [command] if command == "setup" => {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            setup_and_chat(path, args.profile.as_deref(), args.mode.unwrap_or_default())
+            setup_and_chat(path, args.profile.as_deref())
         }
         [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" => run_once(args),
-        [command, ..] if command == "verify" => run_verify(args),
-        [command, ..] if command == "eval" => run_eval(args),
-        [command, ..] if command == "foundry" => run_foundry(args),
         [command, ..] if command == "login" => run_login(args),
         [command, ..] if command == "logout" => run_logout(args),
         [command, ..] if command == "whoami" => run_whoami(args),
@@ -395,8 +270,11 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "adapter" => run_adapter(args),
         [command, ..] if command == "update" => run_update(args),
         [command, ..] if command == "engine" => run_engine(args),
-        [command, action] if command == "skills" && action == "list" => list_skills(args),
-        _ => Err(CliError::usage("Unrecognized command. Use turnq --help.")),
+        [command, ..] if command == "doctor" => run_doctor(args),
+        [command, ..] if command == "models" => run_models(args),
+        [command, ..] => Err(CliError::usage(removed_command(command).unwrap_or_else(
+            || format!("Unknown command {command:?}. Use turnq --help."),
+        ))),
     }
 }
 
@@ -405,36 +283,32 @@ fn interactive(args: Args) -> Result<(), CliError> {
     if setup::has_terminal()
         && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        return setup_and_chat(path, args.profile.as_deref(), args.mode.unwrap_or_default());
+        return setup_and_chat(path, args.profile.as_deref());
     }
     let config = Config::load(Some(path)).map_err(CliError::usage)?;
-    repl::run(
-        config,
-        args.profile.as_deref(),
-        repl::Start::Chat(args.mode.unwrap_or_default()),
-    )
+    repl::run(config, args.profile.as_deref())
 }
 
-fn setup_and_chat(path: PathBuf, profile: Option<&str>, mode: WorkMode) -> Result<(), CliError> {
+fn setup_and_chat(path: PathBuf, profile: Option<&str>) -> Result<(), CliError> {
     if let Some((config, name)) = setup::run(path, profile)? {
-        repl::run(config, Some(&name), repl::Start::Chat(mode))?;
+        repl::run(config, Some(&name))?;
     }
     Ok(())
 }
 
-fn list_skills(args: Args) -> Result<(), CliError> {
-    let config = Config::load(args.config).map_err(CliError::usage)?;
-    let name = config
-        .initial_profile(args.profile.as_deref())
-        .map_err(CliError::usage)?;
-    for (name, skill) in skills::inventory(&config.profiles[name]).map_err(CliError::usage)? {
-        println!(
-            "{}\t{}",
-            terminal_text(&name),
-            terminal_text(&skill.description)
-        );
-    }
-    Ok(())
+/// Commands that existed before 0.1.0-alpha.16, with what to use now.
+fn removed_command(command: &str) -> Option<String> {
+    let instead = match command {
+        "resume" => "Saved sessions were removed. Start a chat with turnq.",
+        "verify" | "eval" | "foundry" => {
+            "This command was removed. TurnQ now covers chat, models and login."
+        }
+        "skills" | "plugin" | "tool" => {
+            "Plugins and skills were removed. The built-in coding tools need no setup."
+        }
+        _ => return None,
+    };
+    Some(format!("turnq {command}: {instead}"))
 }
 
 fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
@@ -450,21 +324,12 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
             let missing = |option: &str| CliError::usage(format!("{option} requires a value."));
             let mut value = |option: &str| raw.next().ok_or_else(|| missing(option));
             match arg.to_str() {
-                Some("--mode") if args.mode.is_none() => {
-                    let mode = utf8(value("--mode")?, "Mode")?;
-                    args.mode = Some(WorkMode::parse(&mode).map_err(CliError::usage)?);
-                    continue;
-                }
                 Some("--config") if args.config.is_none() => {
                     args.config = Some(value("--config")?.into());
                     continue;
                 }
                 Some("--profile") if args.profile.is_none() => {
                     args.profile = Some(utf8(value("--profile")?, "Profile name")?);
-                    continue;
-                }
-                Some("--plugin") if args.plugin.is_none() => {
-                    args.plugin = Some(value("--plugin")?.into());
                     continue;
                 }
                 Some("--jsonl") if !args.jsonl => {
@@ -475,8 +340,11 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.adapter = Some(utf8(value("--adapter")?, "Adapter name")?);
                     continue;
                 }
-                Some("--skill") if args.skill.is_none() => {
-                    args.skill = Some(utf8(value("--skill")?, "Skill name")?);
+                Some("--think") if args.think.is_none() => {
+                    let name = utf8(value("--think")?, "Thinking")?;
+                    args.think = Some(config::Thinking::parse(&name).ok_or_else(|| {
+                        CliError::usage(format!("--think takes {}.", config::Thinking::CHOICES))
+                    })?);
                     continue;
                 }
                 Some("--scale") if args.scale.is_none() => {
@@ -484,26 +352,6 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                         adapter_scale(&utf8(value("--scale")?, "Adapter scale")?)
                             .map_err(CliError::usage)?,
                     );
-                    continue;
-                }
-                Some("--k") if args.k.is_none() => {
-                    let raw_k = utf8(value("--k")?, "Candidate count")?;
-                    let parsed = raw_k
-                        .parse::<usize>()
-                        .map_err(|_| CliError::usage("--k must be an integer between 1 and 8."))?;
-                    args.k = Some(parsed);
-                    continue;
-                }
-                Some("--check") => {
-                    args.checks.push(utf8(value("--check")?, "Check command")?);
-                    continue;
-                }
-                Some("--allow-test-edits") if !args.allow_test_edits => {
-                    args.allow_test_edits = true;
-                    continue;
-                }
-                Some("--apply") if !args.apply => {
-                    args.apply = true;
                     continue;
                 }
                 Some("--list") if !args.list => {
@@ -530,97 +378,16 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.no_default = true;
                     continue;
                 }
-                Some("--suite") if args.suite.is_none() => {
-                    args.suite = Some(value("--suite")?.into());
-                    continue;
-                }
-                Some("--out") if args.out.is_none() => {
-                    args.out = Some(value("--out")?.into());
-                    continue;
-                }
-                Some("--baseline") if args.baseline.is_none() => {
-                    args.baseline = Some(value("--baseline")?.into());
-                    continue;
-                }
-                Some("--export-traces") if args.export_traces.is_none() => {
-                    args.export_traces = Some(value("--export-traces")?.into());
-                    continue;
-                }
-                Some("--min-net") if args.min_net.is_none() => {
-                    let raw_n = utf8(value("--min-net")?, "Minimum net delta")?;
-                    let parsed = raw_n
-                        .parse::<i64>()
-                        .map_err(|_| CliError::usage("--min-net must be an integer."))?;
-                    args.min_net = Some(parsed);
-                    continue;
-                }
-                Some("--no-regressions") if !args.no_regressions => {
-                    args.no_regressions = true;
-                    continue;
-                }
-                Some("--backend") if args.backend.is_none() => {
-                    args.backend = Some(utf8(value("--backend")?, "Backend")?);
-                    continue;
-                }
-                Some("--model") if args.model.is_none() => {
-                    args.model = Some(utf8(value("--model")?, "Model")?);
-                    continue;
-                }
-                Some("--endpoint") if args.endpoint.is_none() => {
-                    args.endpoint = Some(utf8(value("--endpoint")?, "Endpoint")?);
-                    continue;
-                }
-                Some("--rank") if args.rank.is_none() => {
-                    let raw_r = utf8(value("--rank")?, "LoRA rank")?;
-                    let parsed = raw_r
-                        .parse::<u32>()
-                        .map_err(|_| CliError::usage("--rank must be a positive integer."))?;
-                    args.rank = Some(parsed);
-                    continue;
-                }
-                Some("--recipe") if args.recipe.is_none() => {
-                    args.recipe = Some(value("--recipe")?.into());
-                    continue;
-                }
-                Some("--traces") if args.traces.is_none() => {
-                    args.traces = Some(value("--traces")?.into());
-                    continue;
-                }
-                Some("--plugin-dir") if args.plugin_dir.is_none() => {
-                    args.plugin_dir = Some(value("--plugin-dir")?.into());
-                    continue;
-                }
-                Some("--from-dir") if args.from_dir.is_none() => {
-                    args.from_dir = Some(value("--from-dir")?.into());
-                    continue;
-                }
-                Some("--from-archive") if args.from_archive.is_none() => {
-                    args.from_archive = Some(value("--from-archive")?.into());
-                    continue;
-                }
-                Some("--bootstrap-python") if !args.bootstrap_python => {
-                    args.bootstrap_python = true;
-                    continue;
-                }
-                Some("--run-dir") if args.run_dir.is_none() => {
-                    args.run_dir = Some(value("--run-dir")?.into());
-                    continue;
-                }
-                Some("--eval-report") if args.eval_report.is_none() => {
-                    args.eval_report = Some(value("--eval-report")?.into());
-                    continue;
-                }
-                Some("--adapter-name") if args.adapter_name.is_none() => {
-                    args.adapter_name = Some(utf8(value("--adapter-name")?, "Adapter name")?);
-                    continue;
-                }
-                Some("--workspace-file") => {
-                    args.workspace_files
-                        .push(utf8(value("--workspace-file")?, "Workspace file")?);
-                    continue;
-                }
                 Some("--dry-run") if !args.dry_run => {
                     args.dry_run = true;
+                    continue;
+                }
+                Some("--keep-files") if !args.keep_files => {
+                    args.keep_files = true;
+                    continue;
+                }
+                Some("--yes" | "-y") if !args.yes => {
+                    args.yes = true;
                     continue;
                 }
                 Some("--portal") if args.portal.is_none() => {
@@ -662,58 +429,6 @@ fn utf8(value: OsString, subject: &str) -> Result<String, CliError> {
         .map_err(|_| CliError::usage(format!("{subject} must be UTF-8.")))
 }
 
-fn plugin_command(args: Args) -> Result<(), CliError> {
-    let required = || {
-        args.plugin
-            .as_deref()
-            .ok_or_else(|| CliError::usage("Select an explicit plugin with --plugin MANIFEST."))
-    };
-    let result = match args.positionals.as_slice() {
-        [command, action] if command == "plugin" && action == "list" => {
-            let (paths, bundled) = match args.plugin {
-                Some(path) => (vec![path], plugins::Bundled::default()),
-                None => {
-                    let config = Config::load(args.config).map_err(CliError::usage)?;
-                    let selected = config
-                        .initial_profile(args.profile.as_deref())
-                        .map_err(CliError::usage)?;
-                    let profile = &config.profiles[selected];
-                    (
-                        profile.plugin_manifests(),
-                        plugins::Bundled {
-                            compactor: profile.compaction_plugin.is_none(),
-                            subagents: profile.subagents && profile.subagent_plugin.is_none(),
-                            tasklist: profile.tasklist_plugin.is_none(),
-                            vault: profile.vault && profile.vault_plugin.is_none(),
-                        },
-                    )
-                }
-            };
-            plugins::list_manifests(&paths, bundled)
-        }
-        [command, action] if command == "tool" && action == "list" => {
-            plugins::list_tools(required()?)
-        }
-        [command, action, name, arguments] if command == "tool" && action == "call" => {
-            let path = required()?;
-            let arguments: Value = serde_json::from_str(arguments)
-                .map_err(|error| CliError::usage(format!("Invalid JSON arguments ({error}).")))?;
-            plugins::call_tool(path, name, arguments)
-        }
-        _ => {
-            return Err(CliError::usage(
-                "Use turnq plugin list or turnq tool list/call. See turnq --help.",
-            ))
-        }
-    }
-    .map_err(CliError::runtime)?;
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &result)
-        .map_err(|error| CliError::runtime(error.to_string()))?;
-    out.write_all(b"\n")?;
-    Ok(())
-}
-
 fn cancel_token() -> Result<Arc<AtomicBool>, CliError> {
     let flag = Arc::new(AtomicBool::new(false));
     let handler = flag.clone();
@@ -726,21 +441,19 @@ fn cancel_token() -> Result<Arc<AtomicBool>, CliError> {
 fn run_once(args: Args) -> Result<(), CliError> {
     let [_, prompt] = args.positionals.as_slice() else {
         return Err(CliError::usage(
-            "Use turnq run [--profile NAME] [--jsonl] PROMPT.",
+            "Use turnq run [--profile NAME] [--think on|off] [--jsonl] PROMPT.",
         ));
     };
     if args.scale.is_some() && args.adapter.is_none() {
         return Err(CliError::usage("--scale requires --adapter NAME."));
     }
-    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
+    let config = Config::load(args.config).map_err(CliError::usage)?;
     let name = config
         .initial_profile(args.profile.as_deref())
         .map_err(CliError::usage)?;
     let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
-    if prompt == "-" && selection.profile.remote() && args.profile.is_none() {
-        return Err(CliError::usage(
-            "Specify --profile NAME explicitly to send stdin to a remote profile.",
-        ));
+    if let Some(thinking) = args.think {
+        selection.thinking = thinking;
     }
     let prompt = if prompt == "-" {
         let mut bytes = Vec::new();
@@ -757,10 +470,6 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
-    session.agent_config = Some(Arc::clone(&config));
-    session
-        .enter_mode(args.mode.unwrap_or_default(), selection.profile)
-        .map_err(CliError::usage)?;
     if let Some(adapter) = args.adapter {
         if adapter == "off" {
             if args.scale.is_some_and(|scale| scale != 0.0) {
@@ -790,13 +499,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
     let mut out = stdout.lock();
     let mut events = TurnOutput::new(&mut out, mode, session.next_turn());
     session
-        .generate(
-            &selection,
-            &prompt,
-            args.skill.as_deref(),
-            &cancel,
-            &mut events,
-        )
+        .generate(&selection, &prompt, &cancel, &mut events)
         .map_err(|error| CliError {
             code: error.exit_code(),
             message: if args.jsonl && error.code != "output" {
@@ -854,262 +557,6 @@ fn run_install(args: Args) -> Result<(), CliError> {
             res.profile_name
         );
     }
-    Ok(())
-}
-
-fn run_verify(args: Args) -> Result<(), CliError> {
-    let [_, prompt] = args.positionals.as_slice() else {
-        return Err(CliError::usage(
-            "Use turnq verify [--profile NAME] [--k N] [--check CMD]... [--apply] PROMPT.",
-        ));
-    };
-    if args.scale.is_some() && args.adapter.is_none() {
-        return Err(CliError::usage("--scale requires --adapter NAME."));
-    }
-    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
-    let name = config
-        .initial_profile(args.profile.as_deref())
-        .map_err(CliError::usage)?;
-    let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
-    let prompt = if prompt == "-" {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
-            .take(MAX_STDIN_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_STDIN_BYTES {
-            return Err(CliError::usage("The stdin prompt exceeds 4 MiB."));
-        }
-        String::from_utf8(bytes).map_err(|_| CliError::usage("The stdin prompt must be UTF-8."))?
-    } else {
-        prompt.clone()
-    };
-    let session = Session::new();
-    if let Some(adapter) = args.adapter {
-        if adapter == "off" {
-            if args.scale.is_some_and(|scale| scale != 0.0) {
-                return Err(CliError::usage(
-                    "Use scale 0 or omit the scale when the adapter is off.",
-                ));
-            }
-        } else {
-            select_adapter(
-                &mut selection,
-                &session,
-                &adapter,
-                args.scale.unwrap_or(1.0),
-            )
-            .map_err(CliError::usage)?;
-        }
-        selection.manual_adapter = true;
-    }
-    let cancel = cancel_token()?;
-    let options = verify::VerifyOptions {
-        k: args.k.unwrap_or(4),
-        checks: args.checks,
-        allow_test_edits: args.allow_test_edits,
-        apply: args.apply,
-        jsonl: args.jsonl,
-        skill: args.skill,
-    };
-    let report = verify::run(Arc::clone(&config), &selection, &prompt, &options, &cancel)
-        .map_err(CliError::runtime)?;
-    let mut out = io::stdout().lock();
-    if options.jsonl {
-        serde_json::to_writer(&mut out, &report)
-            .map_err(|error| CliError::runtime(error.to_string()))?;
-        out.write_all(b"\n")?;
-    } else {
-        out.write_all(verify::render_summary(&report).as_bytes())?;
-    }
-    if report.winner_id.is_none() {
-        return Err(CliError::runtime("No candidate passed cand_gate."));
-    }
-    Ok(())
-}
-
-fn run_eval(args: Args) -> Result<(), CliError> {
-    let suite_path = args
-        .suite
-        .or_else(|| args.positionals.get(1).map(PathBuf::from))
-        .ok_or_else(|| {
-            CliError::usage(
-                "Use turnq eval --suite FILE [--profile NAME] [--k N] [--out FILE] [--baseline FILE].",
-            )
-        })?;
-    if args.scale.is_some() && args.adapter.is_none() {
-        return Err(CliError::usage("--scale requires --adapter NAME."));
-    }
-    let config = Arc::new(Config::load(args.config).map_err(CliError::usage)?);
-    let name = config
-        .initial_profile(args.profile.as_deref())
-        .map_err(CliError::usage)?;
-    let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
-    let session = Session::new();
-    if let Some(adapter) = args.adapter {
-        if adapter != "off" {
-            select_adapter(
-                &mut selection,
-                &session,
-                &adapter,
-                args.scale.unwrap_or(1.0),
-            )
-            .map_err(CliError::usage)?;
-        }
-        selection.manual_adapter = true;
-    }
-    let cancel = cancel_token()?;
-    let options = eval::EvalOptions {
-        suite_path,
-        k: args.k.unwrap_or(1),
-        extra_checks: args.checks,
-        allow_test_edits: args.allow_test_edits,
-        jsonl: args.jsonl,
-        skill: args.skill,
-        out_path: args.out,
-        baseline_path: args.baseline,
-        export_traces_path: args.export_traces,
-        min_net: args.min_net,
-        no_regressions: args.no_regressions,
-        ..eval::EvalOptions::default()
-    };
-    let report =
-        eval::run(Arc::clone(&config), &selection, &options, &cancel).map_err(CliError::runtime)?;
-    let mut out = io::stdout().lock();
-    if options.jsonl {
-        serde_json::to_writer(&mut out, &report)
-            .map_err(|error| CliError::runtime(error.to_string()))?;
-        out.write_all(b"\n")?;
-    } else {
-        out.write_all(eval::render_summary(&report).as_bytes())?;
-    }
-    eval::check_gates(&report, options.min_net, options.no_regressions)
-        .map_err(CliError::runtime)?;
-    Ok(())
-}
-
-fn run_foundry(args: Args) -> Result<(), CliError> {
-    let sub = args.positionals.get(1).map(String::as_str).unwrap_or("");
-    let json_out = match sub {
-        "init" => {
-            let dir = args
-                .dir
-                .unwrap_or_else(|| PathBuf::from(".turnq").join("foundry").join("run-01"));
-            let path = foundry::init_recipe(
-                &dir,
-                args.model.as_deref(),
-                args.backend.as_deref(),
-                args.rank,
-            )
-            .map_err(CliError::runtime)?;
-            serde_json::json!({
-                "ok": true,
-                "recipe_path": path.display().to_string(),
-            })
-        }
-        "status" => {
-            let st = foundry::status(args.dir.as_deref(), args.plugin_dir.as_deref());
-            serde_json::to_value(st).map_err(|e| CliError::runtime(e.to_string()))?
-        }
-        "install" => {
-            let dest = foundry::install_plugin(
-                args.from_dir.as_deref(),
-                args.from_archive.as_deref(),
-                args.dir.as_deref(),
-            )
-            .map_err(CliError::runtime)?;
-            let runtime = if args.bootstrap_python {
-                Some(foundry::bootstrap_python_runtime(true).map_err(CliError::runtime)?)
-            } else {
-                None
-            };
-            serde_json::json!({
-                "ok": true,
-                "installed_plugin_dir": dest.display().to_string(),
-                "managed_python_version": foundry::MANAGED_PYTHON_VERSION,
-                "runtime_bootstrap": runtime,
-            })
-        }
-        "train" => {
-            let recipe_path = args.recipe.ok_or_else(|| {
-                CliError::usage(
-                    "Use turnq foundry train --recipe foundry.yaml --traces traces.jsonl [--out DIR] [--backend mlx-lm|cuda-trl|mock].",
-                )
-            })?;
-            let traces_path = args.traces.ok_or_else(|| {
-                CliError::usage("turnq foundry train requires --traces traces.jsonl.")
-            })?;
-            let out_dir = args.out.unwrap_or_else(|| {
-                recipe_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .join("out")
-            });
-            foundry::run_train(&foundry::TrainOptions {
-                recipe_path,
-                traces_path,
-                out_dir,
-                backend_override: args.backend,
-                plugin_dir: args.plugin_dir,
-                dry_run: args.dry_run,
-            })
-            .map_err(CliError::runtime)?
-        }
-        "promote" => {
-            let run_dir = args.run_dir.ok_or_else(|| {
-                CliError::usage(
-                    "Use turnq foundry promote --run-dir DIR --eval-report eval_report.json --adapter-name NAME [--baseline FILE] [--min-net N] [--no-regressions].",
-                )
-            })?;
-            let eval_report_path = args.eval_report.ok_or_else(|| {
-                CliError::usage("turnq foundry promote requires --eval-report FILE.")
-            })?;
-            let adapter_name = args.adapter_name.ok_or_else(|| {
-                CliError::usage("turnq foundry promote requires --adapter-name NAME.")
-            })?;
-            let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            let profile_name = args.profile.unwrap_or_else(|| "kern-27b".to_owned());
-            let res = foundry::promote_adapter(&foundry::PromoteOptions {
-                run_dir,
-                eval_report_path,
-                baseline_report_path: args.baseline,
-                min_net: args.min_net,
-                no_regressions: args.no_regressions,
-                config_path,
-                profile_name,
-                adapter_name,
-                workspace_files: args.workspace_files,
-            })
-            .map_err(CliError::runtime)?;
-            serde_json::to_value(res).map_err(|e| CliError::runtime(e.to_string()))?
-        }
-        "register-backend" => {
-            let backend = args.backend.ok_or_else(|| {
-                CliError::usage(
-                    "Use turnq foundry register-backend --backend sglang|sglang-mlx|mlx [--endpoint URL] [--model ID] [--profile NAME].",
-                )
-            })?;
-            let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            foundry::register_inference_backend(
-                &config_path,
-                &backend,
-                args.profile.as_deref(),
-                args.endpoint.as_deref(),
-                args.model.as_deref(),
-                !args.no_default,
-            )
-            .map_err(CliError::runtime)?
-        }
-        _ => {
-            return Err(CliError::usage(
-                "Use turnq foundry init|status|install|train|promote|register-backend. See turnq --help.",
-            ));
-        }
-    };
-    let mut out = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, &json_out)
-        .map_err(|error| CliError::runtime(error.to_string()))?;
-    out.write_all(b"\n")?;
     Ok(())
 }
 
@@ -1345,6 +792,122 @@ fn run_engine(args: Args) -> Result<(), CliError> {
         }
         _ => Err(CliError::usage(
             "Use `turnq engine status|stop|dflash [--profile NAME] [--json]`.",
+        )),
+    }
+}
+
+fn run_doctor(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage(
+            "Use `turnq doctor [--config FILE] [--profile NAME] [--json]`.",
+        ));
+    }
+    let report = doctor::run(args.config, args.profile.as_deref());
+    if args.json {
+        write_pretty_json(&report)?;
+    } else {
+        print!("{}", doctor::render(&report));
+    }
+    if report.ok {
+        Ok(())
+    } else {
+        Err(CliError::runtime(""))
+    }
+}
+
+fn run_models(args: Args) -> Result<(), CliError> {
+    let sub: Vec<&str> = args
+        .positionals
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .collect();
+    match sub.as_slice() {
+        [] | ["list"] => {
+            if args.keep_files || args.yes || args.dry_run {
+                return Err(CliError::usage(
+                    "Use `turnq models [list] [--config FILE] [--json]`.",
+                ));
+            }
+            let report = models::list(args.config).map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&report)?;
+            } else {
+                print!("{}", models::render_list(&report));
+            }
+            Ok(())
+        }
+        ["rm" | "delete", name] => {
+            if args.yes || args.dry_run {
+                return Err(CliError::usage(
+                    "Use `turnq models rm NAME [--keep-files] [--config FILE] [--json]`.",
+                ));
+            }
+            let res =
+                models::remove(args.config, name, args.keep_files).map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", models::render_remove(&res));
+            }
+            Ok(())
+        }
+        ["prune"] => {
+            if args.keep_files {
+                return Err(CliError::usage(
+                    "Use `turnq models prune [--dry-run] [--yes] [--config FILE] [--json]`.",
+                ));
+            }
+            if args.dry_run {
+                let res = models::prune(args.config, true).map_err(CliError::runtime)?;
+                if args.json {
+                    write_pretty_json(&res)?;
+                } else {
+                    print!("{}", models::render_prune(&res));
+                }
+                return Ok(());
+            }
+            if !args.yes {
+                let preview =
+                    models::prune(args.config.clone(), true).map_err(CliError::runtime)?;
+                if preview.files.is_empty() {
+                    if args.json {
+                        write_pretty_json(&preview)?;
+                    } else {
+                        print!("{}", models::render_prune(&preview));
+                    }
+                    return Ok(());
+                }
+                if args.json || !io::stdin().is_terminal() {
+                    return Err(CliError::usage(
+                        "Refusing to prune without --yes in non-interactive or --json mode. Pass --dry-run to preview or --yes to delete.",
+                    ));
+                }
+                print!("{}", models::render_prune(&preview));
+                print!(
+                    "Delete {} file(s) and free {}? [y/N]: ",
+                    preview.files.len(),
+                    models::format_bytes(preview.freed_bytes)
+                );
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                let ans = answer.trim().to_ascii_lowercase();
+                if ans != "y" && ans != "yes" {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
+            let res = models::prune(args.config, false).map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", models::render_prune(&res));
+            }
+            Ok(())
+        }
+        _ => Err(CliError::usage(
+            "Use `turnq models [list]`, `turnq models rm NAME [--keep-files]`, or `turnq models prune [--dry-run] [--yes]`.",
         )),
     }
 }
