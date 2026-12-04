@@ -1,0 +1,291 @@
+#![cfg(unix)]
+
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const ASK: &str = "The conversation above is about to be removed";
+const DROPPED: &str = "[Result removed to free context. Call the tool again if you need it.]";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(settings: &str) -> Self {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "turnq-context-{:032x}",
+            u128::from_ne_bytes(random)
+        ));
+        fs::create_dir(&root).unwrap();
+        let fixture = Self(root);
+        let executable =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/llama_context.py");
+        // A sibling fork may inherit a temporary executable's write handle and make exec fail.
+        symlink(executable, fixture.0.join("mock-llama.py")).unwrap();
+        fs::write(fixture.0.join("base.gguf"), b"GGUF fixture").unwrap();
+        let config = format!(
+            r#"schema = 1
+default_profile = "local"
+
+[profiles.local]
+provider = "llama.cpp"
+engine = "./mock-llama.py"
+model = "base"
+context_tokens = 8192
+max_output_tokens = 2048
+reasoning = "off"
+{settings}
+
+[models.base]
+file = "base.gguf"
+"#
+        );
+        fs::write(fixture.0.join("config.toml"), config).unwrap();
+        fixture
+    }
+
+    /// Sends one message per line. Returns the output and what the engine was
+    /// asked, without the warm-up.
+    fn session(&self, lines: &[String]) -> (Output, Vec<Value>) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_turnq"))
+            .env_remove("TURNQ_PROFILE")
+            .env("TURNQ_STATE_DIR", self.0.join("state"))
+            .arg("--config")
+            .arg(self.0.join("config.toml"))
+            .current_dir(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = lines.join("\n") + "\n";
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let requests = fs::read_to_string(self.0.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|request| request["body"]["messages"][0]["content"] != "Hi")
+            .collect();
+        (output, requests)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn messages(request: &Value) -> &[Value] {
+    request["body"]["messages"].as_array().unwrap()
+}
+
+fn asks_for_summary(request: &Value) -> bool {
+    messages(request)
+        .last()
+        .and_then(|message| message["content"].as_str())
+        .is_some_and(|text| text.starts_with(ASK))
+}
+
+fn prompt(n: usize) -> String {
+    format!(
+        "Use port {} for service {n}. {}",
+        7000 + n,
+        "Explain how it is validated and logged. ".repeat(16)
+    )
+}
+
+#[test]
+fn the_model_writes_the_summary_that_replaces_older_turns() {
+    let fixture = Fixture::new("");
+    let prompts: Vec<_> = (1..=20).map(prompt).collect();
+    let (output, requests) = fixture.session(&prompts);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Automatically compacted conversation history from"),
+        "{stderr}"
+    );
+    assert!(requests.iter().all(|request| request["outcome"] == "stop"));
+    let asked: Vec<_> = (0..requests.len())
+        .filter(|&index| asks_for_summary(&requests[index]))
+        .collect();
+    assert_eq!(asked.len(), 1, "one compaction in twenty turns");
+    let at = asked[0];
+
+    // The request starts as the one before it did, so the engine reads only the question.
+    let ask = messages(&requests[at]);
+    let covered = ask.len() - 1;
+    assert_eq!(ask[..covered], messages(&requests[at - 1])[..covered]);
+    let body = &requests[at]["body"];
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(body["max_tokens"].as_u64().unwrap() < 2048);
+
+    // The summary names what the replaced turns held. Newer turns stay word for word.
+    let replaced = covered / 2;
+    let kept = messages(&requests[at + 1]);
+    let summary = kept[0]["content"].as_str().unwrap();
+    assert!(
+        summary.starts_with("Earlier conversation:\nModel summary. The user chose port 7001"),
+        "{summary}"
+    );
+    assert!(summary.contains(&format!("port {}", 7000 + replaced)));
+    assert!(!summary.contains(&format!("port {}", 7001 + replaced)));
+    assert_eq!(kept[1]["content"], "Understood.");
+    assert_eq!(kept[2]["content"], prompt(replaced + 1));
+    let asked_turn = at + 1;
+    assert_eq!(kept.last().unwrap()["content"], prompt(asked_turn));
+    assert!(replaced > 1 && replaced + 1 < asked_turn);
+    assert_eq!(kept.len(), 2 + 2 * (asked_turn - 1 - replaced) + 1);
+    // What is left takes about a quarter of the window.
+    let after = requests[at + 1]["prompt_tokens"].as_u64().unwrap();
+    assert!(after <= 8192 / 4, "{after}");
+}
+
+#[test]
+fn a_turn_that_reads_many_files_drops_old_results_and_finishes() {
+    let fixture = Fixture::new("coding_tools = true");
+    let mut names = Vec::new();
+    for n in 1..=8 {
+        let name = format!("f{n}.txt");
+        let text: String = (0..100)
+            .map(|line| format!("f{n} line {line:03} {}\n", "-".repeat(30)))
+            .collect();
+        fs::write(fixture.0.join(&name), text).unwrap();
+        names.push(name);
+    }
+    let (output, requests) = fixture.session(&[format!("READ {}", names.join(" "))]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("context_limit"), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("All files read."));
+    assert!(requests
+        .iter()
+        .all(|request| request["outcome"] != "rejected"));
+    assert_eq!(requests.len(), 9);
+
+    let results: Vec<_> = messages(requests.last().unwrap())
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), 8);
+    let dropped = results.iter().filter(|text| **text == DROPPED).count();
+    assert!((3..8).contains(&dropped), "{dropped}");
+    assert!(results[..dropped].iter().all(|text| *text == DROPPED));
+    assert!(results[7].contains("f8 line 099"));
+    // Each call still names the file it read.
+    let calls = messages(requests.last().unwrap())
+        .iter()
+        .filter(|message| message["tool_calls"].is_array())
+        .count();
+    assert_eq!(calls, 8);
+}
+
+#[test]
+fn a_prompt_the_engine_turns_down_is_resized_by_its_count() {
+    let fixture = Fixture::new("");
+    let mut prompts: Vec<_> = (1..=9).map(prompt).collect();
+    // Denser than anything the estimate allows for.
+    let dense = format!("DENSE {}", "ab ".repeat(1535));
+    prompts.push(dense.clone());
+    prompts.push(prompt(11));
+    let (output, requests) = fixture.session(&prompts);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("context_limit"), "{stderr}");
+    let outcomes: Vec<_> = requests
+        .iter()
+        .map(|request| request["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes[9], "rejected", "{outcomes:?}");
+    assert_eq!(outcomes.iter().filter(|o| **o == "rejected").count(), 1);
+    assert!(asks_for_summary(&requests[10]));
+
+    // The same message goes again with the earlier turns summarized.
+    let retried = messages(&requests[11]);
+    let summary = retried[0]["content"].as_str().unwrap();
+    assert!(summary.contains("port 7001") && summary.contains("port 7009"));
+    assert_eq!(retried[2]["content"], dense);
+    assert_eq!(retried.len(), 3);
+    // The next turn rests on the engine's count and compacts nothing.
+    assert_eq!(messages(&requests[12]).len(), 5);
+    assert_eq!(requests.len(), 13);
+}
+
+#[test]
+fn a_compaction_is_reported_when_the_turn_then_fails() {
+    let fixture = Fixture::new("");
+    let mut prompts: Vec<_> = (1..=9).map(prompt).collect();
+    // Fits by every estimate and is larger than the window by the engine's count.
+    prompts.push(format!("DENSE {}", "ab ".repeat(3000)));
+    let (output, requests) = fixture.session(&prompts);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("context_limit"), "{stderr}");
+    assert!(requests.iter().any(asks_for_summary));
+    assert!(
+        stderr.contains("Automatically compacted conversation history from"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_long_prompt_is_refused_only_when_plain_text_would_not_fit() {
+    let fixture = Fixture::new("");
+    let prose = |bytes: usize| "Explain how it is validated and logged. ".repeat(bytes / 40);
+    // 20000 bytes of prose cannot fit beside a reply. 15000 bytes can, though
+    // not if they were as dense as a lock file.
+    let (output, requests) = fixture.session(&[prose(20_000), prose(15_000)]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("context_limit").count(), 1, "{stderr}");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["outcome"], "stop");
+    assert_eq!(messages(&requests[0])[0]["content"], prose(15_000));
+}
+
+#[test]
+fn a_turn_that_hits_the_step_limit_stays_in_the_conversation() {
+    let fixture = Fixture::new("coding_tools = true\nmax_steps = 3");
+    fs::write(fixture.0.join("f1.txt"), "the only line\n").unwrap();
+    let (output, requests) = fixture.session(&["LOOP".to_owned(), "What did you read?".to_owned()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("tool_budget"), "{stderr}");
+    assert_eq!(requests.len(), 4);
+    let roles: Vec<_> = messages(&requests[3])
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+            "user"
+        ]
+    );
+    let kept = messages(&requests[3]);
+    assert!(kept[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("the only line"));
+    assert_eq!(
+        kept[5]["content"],
+        "[Turn interrupted. This turn reached its model step or tool call limit.]"
+    );
+    assert_eq!(kept[6]["content"], "What did you read?");
+}

@@ -195,7 +195,7 @@ fn handle_command<'a>(
             )?;
         }
         ("compact", []) => {
-            let result = console.task(cancel, || session.compact(current))?;
+            let result = console.task(cancel, || session.compact(current, cancel))?;
             console.update(current, session);
             match result {
                 Ok(notice) => console.notice(&notice)?,
@@ -847,8 +847,11 @@ impl Console {
                 } else {
                     self.notice(&failure_text(&error))?;
                 }
+                if let Some(compaction) = session.take_compaction() {
+                    self.notice(&compaction.notice(true))?;
+                }
                 if tools_started {
-                    self.notice("A tool already ran during this turn. Sending the message again can repeat its actions.")?;
+                    self.notice("A tool already ran during this turn. The conversation keeps what it did, so the model can go on from there.")?;
                 }
                 let hint = match self {
                     Self::Plain { tty, .. } if !*tty || !linear_key_input() => {

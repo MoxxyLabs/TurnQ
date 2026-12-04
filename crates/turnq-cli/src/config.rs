@@ -81,6 +81,16 @@ impl Thinking {
         }
     }
 
+    /// The level for a request whose reasoning nobody reads. KERN's template
+    /// starts the prompt the same way for off and medium, so the engine keeps
+    /// what it has read of the conversation.
+    pub fn quiet(self) -> Self {
+        match self {
+            Self::Medium => Self::Off,
+            level => level,
+        }
+    }
+
     /// Arguments for the chat template. Qwen and KERN templates read
     /// `enable_thinking`. KERN also reads `reasoning_effort` and rejects any
     /// value other than low, medium and xhigh.

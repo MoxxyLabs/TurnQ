@@ -70,9 +70,13 @@ For one scripted turn use `turnq run --think low PROMPT`.
 
 `context_tokens` in the profile is the size of the model's context window. The header meter and `/status` show how much of it the conversation uses. After the first reply the numbers come from the engine's own token count. Before that they are an estimate.
 
-TurnQ keeps room for the reply (`max_output_tokens`). When the conversation no longer fits, it replaces the oldest turns with a short summary and tells you after the reply. `/compact` does the same on request. When a reply stops at the output limit, TurnQ says so. Send `continue` to get the rest, or raise `max_output_tokens`.
+TurnQ keeps room for the reply (`max_output_tokens`). When the conversation no longer fits, it asks the model for a short summary of the oldest turns, puts the summary in their place and tells you after the reply. Each summary carries the one before it. What is left takes about a quarter of the window: the engine reads a compacted conversation again from the start, so TurnQ compacts rarely and deeply. If the model cannot write the summary, TurnQ builds one from excerpts. `/compact` does the same on request.
 
-If one message is larger than the context, TurnQ reports it and keeps the conversation as it was. Shorten the message or raise `context_tokens`.
+During a turn that uses tools, TurnQ first drops the oldest tool results of that turn. The model sees a one-line note in their place and can call the tool again. A turn that fails after a tool ran stays in the conversation with a note on why it stopped, so the next message can go on from it.
+
+When a reply stops at the output limit, TurnQ says so. Send `continue` to get the rest, or raise `max_output_tokens`.
+
+If one message is larger than the context, TurnQ reports it. Shorten the message or raise `context_tokens`.
 
 ## The engine
 

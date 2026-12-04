@@ -7,7 +7,7 @@ use crate::events::TurnOutput;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
 use crate::routing;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,23 @@ const DEFAULT_RATIO: f64 = 3.0;
 // Share of a measured ratio trusted for the next prompt, whose mix may differ.
 const RATIO_SAFETY: f64 = 0.85;
 const MAX_RATIO: f64 = 4.0;
+// A reported count that puts more bytes than this in a token left part of the
+// prompt out, as a server that counts only what it did not have cached does.
+const MAX_COUNTED_RATIO: f64 = 8.0;
+// Bytes per token assumed for messages the engine has not read yet. Lock files
+// and hex run this dense while prose runs near four, and a pasted file or a
+// tool result need not look like the conversation before it.
+const UNREAD_RATIO: f64 = 2.2;
+// Share of the context window a compaction leaves in use. Rewriting the start
+// of the prompt makes the engine read all of it again, so compaction is rare
+// and deep.
+const COMPACT_TO: usize = 4;
+// Tokens a summary may take: a sixteenth of the window, within these bounds.
+const SUMMARY_TOKENS: (usize, usize) = (64, 768);
+// Below this many words a summary is not worth asking the model for.
+const MIN_SUMMARY_WORDS: usize = 40;
+const DROPPED_RESULT: &str =
+    "[Result removed to free context. Call the tool again if you need it.]";
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -63,6 +80,46 @@ pub struct Session {
     // Working bytes-per-token ratio: measured from the engine's token counts, or
     // 1.0 after the engine rejected a prompt as too long.
     ratio: Option<f64>,
+    // Valid while the messages it covers are sent unchanged.
+    anchor: Option<Anchor>,
+    // A compaction the user has not been told about yet.
+    compacted: Option<compaction::Report>,
+}
+
+/// The engine's own count for the first messages of the conversation.
+#[derive(Clone, Copy)]
+struct Anchor {
+    /// Messages of the history and the running turn that the count covers.
+    messages: usize,
+    /// Their tokens, together with the system message and the tools.
+    tokens: usize,
+}
+
+/// Token budgets for the next request.
+#[derive(Clone, Copy)]
+struct Window {
+    context: usize,
+    /// The most a prompt may take, which leaves room for the reply.
+    limit: usize,
+    /// What a compaction brings the prompt down to.
+    target: usize,
+    summary: usize,
+}
+
+impl Window {
+    fn of(selection: &Selection<'_>) -> Self {
+        let context = effective_context_tokens(selection) as usize;
+        let max_out = (selection.profile.max_output_tokens() as usize)
+            .min(context / 2)
+            .max(1);
+        let limit = context.saturating_sub(max_out);
+        Self {
+            context,
+            limit,
+            target: (context / COMPACT_TO).min(limit),
+            summary: (context / 16).clamp(SUMMARY_TOKENS.0, SUMMARY_TOKENS.1),
+        }
+    }
 }
 
 /// What the engine reported for the last finished turn.
@@ -192,6 +249,11 @@ impl Session {
         self.next_turn
     }
 
+    /// A compaction stays in place when its turn fails, so the caller reports it then too.
+    pub fn take_compaction(&mut self) -> Option<compaction::Report> {
+        self.compacted.take()
+    }
+
     pub fn history_count(&self) -> usize {
         self.history.iter().map(Vec::len).sum()
     }
@@ -207,6 +269,50 @@ impl Session {
 
     fn estimated_tokens(&self, bytes: usize) -> usize {
         (bytes as f64 / self.ratio()).ceil() as usize
+    }
+
+    /// Tokens of a request with these messages: the engine's count for the
+    /// part it has counted and an estimate for the rest. `fixed` is the cost
+    /// of the system message and the tools.
+    fn prompt_tokens(&self, fixed: usize, history: &[Vec<Value>], current: &[Value]) -> usize {
+        self.estimate(self.anchor, true, fixed, history, current)
+    }
+
+    /// `cautious` counts what the engine has not read as dense text. That is
+    /// the estimate to compact by. Refusing a prompt takes the plain one.
+    fn estimate(
+        &self,
+        anchor: Option<Anchor>,
+        cautious: bool,
+        fixed: usize,
+        history: &[Vec<Value>],
+        current: &[Value],
+    ) -> usize {
+        // The engine has read the turn up to its own last reply. What came
+        // after is new to it.
+        let read = history.iter().map(Vec::len).sum::<usize>()
+            + current
+                .iter()
+                .rposition(|message| message["role"] == "assistant")
+                .map_or(0, |last| last + 1);
+        let counted = anchor.map_or(0, |anchor| anchor.messages);
+        let (mut known, mut unread) = (0_usize, 0_usize);
+        let messages = history.iter().flatten().chain(current);
+        for (index, message) in messages.enumerate().skip(counted) {
+            let part = if index < read {
+                &mut known
+            } else {
+                &mut unread
+            };
+            *part = part.saturating_add(context_cost(message));
+        }
+        let dense = if cautious { UNREAD_RATIO } else { MAX_RATIO };
+        let unread = (unread as f64 / self.ratio().min(dense)).ceil() as usize;
+        let known = match anchor {
+            Some(anchor) => anchor.tokens.saturating_add(self.estimated_tokens(known)),
+            None => self.estimated_tokens(known.saturating_add(fixed)),
+        };
+        known.saturating_add(unread)
     }
 
     pub fn context_usage(&self, selection: &Selection<'_>, draft: Option<&str>) -> ContextUsage {
@@ -242,34 +348,63 @@ impl Session {
         }
     }
 
-    pub fn compact(&mut self, selection: &Selection<'_>) -> Result<String, Failure> {
+    pub fn compact(
+        &mut self,
+        selection: &Selection<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<String, Failure> {
+        const COMPACT: &str = "Conversation history is already compact.";
         if self.history.is_empty() {
             return Ok("No conversation history to compact.".into());
         }
-        let system = system_message(selection.profile);
-        let available = self.history_budget(selection, &[], system.as_ref(), &[])?;
-        let before = compaction::history_cost(&self.history);
-        let minimum = compaction::summary_overhead() + 16;
-        if before <= minimum {
-            return Ok("Conversation history is already compact.".into());
+        if !compaction::can_reduce(&self.history) {
+            return Ok(COMPACT.into());
         }
-        let target = available.min((before.saturating_mul(2) / 3).max(minimum).min(before - 1));
-        let reduced = compaction::reduce(&self.history, target)?;
-        let report = compaction::Report::between(&self.history, &reduced, self.ratio());
+        let system = system_message(selection.profile);
+        let definitions: Vec<_> = tools::discover(selection.profile)?
+            .values()
+            .map(|tool| tool.definition.clone())
+            .collect();
+        let adapter = self
+            .applied_adapter
+            .as_ref()
+            .and_then(|decision| decision.adapter.clone())
+            .or_else(|| selection.adapter.clone());
+        let fixed = fixed_cost(system.as_ref(), &definitions);
+        let before = self.prompt_tokens(fixed, &self.history, &[]);
+        let mut window = Window::of(selection);
+        // Asked for by hand, a compaction at least halves the conversation.
+        window.target = window.target.min(before / 2);
+        let reduced = self.reduce_history(
+            selection,
+            system.as_ref(),
+            &definitions,
+            adapter.as_ref(),
+            self.estimated_tokens(fixed),
+            window,
+            cancel,
+        )?;
+        if compaction::history_cost(&reduced) >= compaction::history_cost(&self.history) {
+            return Ok(COMPACT.into());
+        }
         self.history = reduced;
+        self.anchor = None;
         self.last_usage = ReportedUsage::default();
-        Ok(report.notice(false))
+        let after = self.prompt_tokens(fixed, &self.history, &[]);
+        Ok(compaction::Report::new(before, after).notice(false))
     }
 
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.last_usage = ReportedUsage::default();
+        self.anchor = None;
     }
 
     /// Token counts and the measured ratio belong to one model's tokenizer.
     pub fn model_changed(&mut self) {
         self.last_usage = ReportedUsage::default();
         self.ratio = None;
+        self.anchor = None;
         self.applied_adapter = None;
     }
 
@@ -292,9 +427,6 @@ impl Session {
         out.event("turn.started", Value::Null)?;
         match self.converse(selection, prompt, cancel, out) {
             Ok(turn) => {
-                if let Some(report) = &turn.report.compaction {
-                    out.event("context.compacted", json!(report))?;
-                }
                 self.last_usage =
                     ReportedUsage::from_response(turn.usage.as_ref(), turn.tokens_per_second);
                 let mut fields = json!({});
@@ -351,19 +483,63 @@ impl Session {
             )
         });
         let registry = tools::discover(profile)?;
-        let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
-        let mut definitions: Vec<_> = registry
+        let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
         let system = system_message(profile);
         let mut current = vec![json!({"role": "user", "content": prompt})];
+        let outcome = self.steps(
+            selection,
+            &mut routing,
+            &registry,
+            definitions,
+            system.as_ref(),
+            &mut current,
+            cancel,
+            out,
+        );
+        if let Some(routing) = &routing {
+            let cost = |messages: &[Value]| messages.iter().map(context_cost).sum::<usize>();
+            let before = cost(&current);
+            routing.remove_control_messages(&mut current);
+            if cost(&current) != before {
+                self.anchor = None;
+            }
+        }
+        match outcome {
+            Ok(turn) => {
+                self.history.push(current);
+                Ok(turn)
+            }
+            Err(error) => {
+                self.keep_interrupted(current, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Run the model and its tools until it answers. `current` is the turn so
+    /// far and ends with the reply.
+    #[allow(clippy::too_many_arguments)]
+    fn steps(
+        &mut self,
+        selection: &Selection<'_>,
+        routing: &mut Option<routing::Turn<'_>>,
+        registry: &BTreeMap<String, tools::RegisteredTool>,
+        mut definitions: Vec<Value>,
+        system: Option<&Value>,
+        current: &mut Vec<Value>,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<Turn, Failure> {
+        let profile = selection.profile;
+        let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
         let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
         let mut tokens_per_second = None;
-        let mut compacted_history: Option<Vec<Vec<Value>>> = None;
-        let mut retried_overflow = false;
+        let mut overflows = 0;
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
         // KERN and Qwen templates render earlier replies with their reasoning. Sending
@@ -386,30 +562,6 @@ impl Session {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
             }
-            let budget = self.history_budget(selection, &current, system.as_ref(), &definitions)?;
-            let history = compacted_history.as_deref().unwrap_or(&self.history);
-            if compaction::history_cost(history) > budget {
-                // Leave room for a tool reply or a follow-up before compacting again.
-                let target = (budget - budget / 4)
-                    .max(compaction::summary_overhead() + 32)
-                    .min(budget);
-                compacted_history = Some(compaction::reduce(history, target)?);
-            }
-            let history = compacted_history.as_deref().unwrap_or(&self.history);
-            let messages: Vec<_> = system
-                .iter()
-                .chain(history.iter().flatten())
-                .chain(&current)
-                .cloned()
-                .map(|mut message| {
-                    if !carries_reasoning {
-                        if let Some(fields) = message.as_object_mut() {
-                            fields.remove("reasoning_content");
-                        }
-                    }
-                    message
-                })
-                .collect();
             if let Some(decision) = routing.as_mut().and_then(routing::Turn::pending_decision) {
                 out.event("adapter.selected", decision.fields())?;
                 self.applied_adapter = Some(decision.clone());
@@ -417,6 +569,23 @@ impl Session {
             let adapter = routing
                 .as_ref()
                 .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
+            let compacted = self.fit(
+                selection,
+                system,
+                &definitions,
+                adapter,
+                current,
+                cancel,
+                out,
+            )?;
+            self.compacted = compacted.or(self.compacted);
+            let messages: Vec<_> = system
+                .into_iter()
+                .chain(self.history.iter().flatten())
+                .chain(current.iter())
+                .map(|message| outgoing(message, carries_reasoning))
+                .collect();
+            let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
             let mut text = String::new();
             let mut reasoning = String::new();
@@ -438,6 +607,12 @@ impl Session {
                     },
                     cancel,
                     Some(&mut |status: &str| {
+                        // The engine reads the compacted conversation from the start.
+                        let status = if compacted.is_some() {
+                            "Reading the compacted conversation"
+                        } else {
+                            status
+                        };
                         let _ = out_cell.borrow_mut().status(status);
                     }),
                     |delta| {
@@ -464,15 +639,28 @@ impl Session {
             };
             let completion = match result {
                 Ok(completion) => completion,
-                // The estimate was too generous. Count every byte as a token and retry once.
-                Err(error)
-                    if error.code == "context_limit"
-                        && !retried_overflow
-                        && text.is_empty()
-                        && self.ratio() > 1.0 =>
-                {
-                    retried_overflow = true;
-                    self.ratio = Some(1.0);
+                // The estimate was too generous. The engine's count of the prompt
+                // it turned down settles it. Without one, or when that was not
+                // enough, count every byte as a token.
+                Err(error) if error.code == "context_limit" && overflows < 2 && text.is_empty() => {
+                    let counted = error.prompt_tokens.filter(|_| overflows == 0);
+                    overflows = if counted.is_some() { 1 } else { 2 };
+                    match counted {
+                        Some(tokens) => {
+                            let tokens = tokens.max(1) as usize;
+                            self.anchor = Some(Anchor {
+                                messages: sent_messages,
+                                tokens,
+                            });
+                            let measured = sent_bytes as f64 / tokens as f64;
+                            self.ratio = Some((measured * RATIO_SAFETY).clamp(1.0, MAX_RATIO));
+                        }
+                        None if self.ratio() > 1.0 => {
+                            self.anchor = None;
+                            self.ratio = Some(1.0);
+                        }
+                        None => return Err(error.into()),
+                    }
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -487,6 +675,19 @@ impl Session {
                 let measured = sent_bytes as f64 / prompt_tokens as f64;
                 self.ratio = Some((measured * RATIO_SAFETY).clamp(1.0, MAX_RATIO));
             }
+            let counted = completion.usage.as_ref().and_then(|usage| {
+                let prompt = usage["prompt_tokens"].as_u64()?;
+                let whole = sent_bytes as f64 <= prompt as f64 * MAX_COUNTED_RATIO;
+                prompt
+                    .checked_add(usage["completion_tokens"].as_u64()?)
+                    .filter(|_| whole)
+            });
+            if let Some(tokens) = counted {
+                self.anchor = Some(Anchor {
+                    messages: sent_messages + 1,
+                    tokens: tokens as usize,
+                });
+            }
             usage = completion.usage.or(usage);
             tokens_per_second = completion.tokens_per_second.or(tokens_per_second);
             let mut reply = json!({"role": "assistant", "content": text});
@@ -495,20 +696,11 @@ impl Session {
             }
             if completion.tool_calls.is_empty() {
                 current.push(reply);
-                if let Some(routing) = &routing {
-                    routing.remove_control_messages(&mut current);
-                }
-                let compaction = compacted_history.map(|history| {
-                    let report = compaction::Report::between(&self.history, &history, self.ratio());
-                    self.history = history;
-                    report
-                });
-                self.history.push(current);
                 return Ok(Turn {
                     usage,
                     tokens_per_second,
                     report: TurnReport {
-                        compaction,
+                        compaction: self.compacted.take(),
                         truncated: completion.truncated,
                     },
                 });
@@ -531,7 +723,7 @@ impl Session {
                 current.push(self.run_tool(
                     selection,
                     call,
-                    &registry,
+                    registry,
                     &mut ids,
                     routing.as_mut(),
                     cancel,
@@ -543,30 +735,250 @@ impl Session {
         unreachable!("every model step ends or continues to a bounded tool call")
     }
 
-    fn history_budget(
-        &self,
+    /// Make the next request fit the context. Old tool results of the running
+    /// turn go first, which costs nothing. Earlier turns are summarized when
+    /// that leaves too little room.
+    #[allow(clippy::too_many_arguments)]
+    fn fit(
+        &mut self,
         selection: &Selection<'_>,
-        current: &[Value],
         system: Option<&Value>,
         definitions: &[Value],
-    ) -> Result<usize, Failure> {
-        let context = effective_context_tokens(selection);
-        let max_out = selection
-            .profile
-            .max_output_tokens()
-            .min(context / 2)
-            .max(1);
-        let budget = self.byte_budget(context.saturating_sub(max_out) as usize);
-        let required = current
+        adapter: Option<&AdapterSelection>,
+        current: &mut [Value],
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<Option<compaction::Report>, Failure> {
+        let window = Window::of(selection);
+        let fixed = fixed_cost(system, definitions);
+        let before = self.prompt_tokens(fixed, &self.history, current);
+        if before <= window.limit {
+            return Ok(None);
+        }
+        let mut now = before;
+        // The model has not answered the newest results yet, so they stay.
+        let newest = current
             .iter()
-            .chain(system)
-            .chain(definitions)
-            .map(context_cost)
-            .fold(8, usize::saturating_add);
-        if required > budget {
+            .rposition(|message| message["role"] == "assistant")
+            .unwrap_or(0);
+        for index in 0..newest {
+            if now <= window.target {
+                break;
+            }
+            let message = &mut current[index];
+            let large = message["content"]
+                .as_str()
+                .is_some_and(|text| text.len() > DROPPED_RESULT.len());
+            if message["role"] == "tool" && large {
+                message["content"] = json!(DROPPED_RESULT);
+                self.anchor = None;
+                now = self.prompt_tokens(fixed, &self.history, current);
+            }
+        }
+        let overhead = self.estimated_tokens(compaction::summary_overhead());
+        let kept = Some(self.estimate(None, true, fixed, &[], current))
+            .filter(|kept| kept + overhead <= window.limit)
+            .unwrap_or_else(|| self.estimate(None, false, fixed, &[], current));
+        // Dropping results that freed less than half of the way to the target
+        // would come back within a few steps. A lone summary shrinks only when
+        // nothing else makes the request fit, and never on the cautious
+        // estimate alone: that would repeat on every step of the turn.
+        let worthwhile =
+            now > (window.limit + window.target) / 2 && compaction::can_reduce(&self.history);
+        let last_resort = !self.history.is_empty()
+            && self.estimate(self.anchor, false, fixed, &self.history, current) > window.limit;
+        if (worthwhile || last_resort) && kept + overhead <= window.limit {
+            out.status("Compacting the conversation")?;
+            let reduced = self.reduce_history(
+                selection,
+                system,
+                definitions,
+                adapter,
+                kept,
+                window,
+                cancel,
+            );
+            match reduced {
+                Ok(reduced) => {
+                    if compaction::history_cost(&reduced) < compaction::history_cost(&self.history)
+                    {
+                        self.history = reduced;
+                        self.anchor = None;
+                        now = self.prompt_tokens(fixed, &self.history, current);
+                    }
+                }
+                // The request fits as it is, so the turn goes on without a summary.
+                Err(error) if now <= window.limit && error.code != "cancelled" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Past the limit only by the cautious estimate, the engine decides: it
+        // turns down what does not fit and names the count.
+        if now > window.limit
+            && self.estimate(self.anchor, false, fixed, &self.history, current) > window.limit
+        {
             return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the model context. Shorten the prompt, start over with /new, or raise context_tokens."));
         }
-        Ok(budget - required)
+        if now >= before {
+            return Ok(None);
+        }
+        let report = compaction::Report::new(before, now);
+        out.event("context.compacted", json!(report))?;
+        Ok(Some(report))
+    }
+
+    /// The earlier turns with their oldest part replaced by a summary. `kept`
+    /// is the tokens everything else in the request takes.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_history(
+        &mut self,
+        selection: &Selection<'_>,
+        system: Option<&Value>,
+        definitions: &[Value],
+        adapter: Option<&AdapterSelection>,
+        kept: usize,
+        window: Window,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec<Value>>, Failure> {
+        let room = self.byte_budget(window.limit.saturating_sub(kept));
+        let aim = self.byte_budget(window.target.saturating_sub(kept));
+        let plan = compaction::plan(&self.history, aim, room, self.byte_budget(window.summary))?;
+        let written = self.model_summary(
+            selection,
+            system,
+            definitions,
+            adapter,
+            &plan,
+            window.context,
+            cancel,
+        )?;
+        let summary = match written {
+            Some(summary) => summary,
+            None => compaction::digest(&self.history[..plan.split], plan.summary)?,
+        };
+        Ok(compaction::replace(&self.history, plan.split, &summary))
+    }
+
+    /// Ask the model to summarize the turns a compaction removes. `None` when
+    /// it cannot be asked or returns nothing usable.
+    #[allow(clippy::too_many_arguments)]
+    fn model_summary(
+        &mut self,
+        selection: &Selection<'_>,
+        system: Option<&Value>,
+        definitions: &[Value],
+        adapter: Option<&AdapterSelection>,
+        plan: &compaction::Plan,
+        context: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, Failure> {
+        let words = plan.summary / 8;
+        if matches!(selection.backend, Backend::Demo) || words < MIN_SUMMARY_WORDS {
+            return Ok(None);
+        }
+        let profile = selection.profile;
+        let ask = compaction::request(words);
+        let covered = &self.history[..plan.split];
+        let reply = self.estimated_tokens(plan.summary);
+        let fixed = fixed_cost(system, definitions);
+        // The engine's count may reach past the turns this request carries, so
+        // their bytes bound it too.
+        let bytes = covered
+            .iter()
+            .flatten()
+            .chain([&ask])
+            .map(context_cost)
+            .fold(fixed, usize::saturating_add);
+        let prompt = self
+            .prompt_tokens(fixed, covered, std::slice::from_ref(&ask))
+            .min(self.estimated_tokens(bytes));
+        if prompt + reply > context {
+            return Ok(None);
+        }
+        // The request starts exactly as the turn's own requests do, so the
+        // engine reads only the question.
+        let carries_reasoning = profile.provider == ProviderKind::Llama;
+        let messages: Vec<_> = system
+            .into_iter()
+            .chain(covered.iter().flatten())
+            .chain([&ask])
+            .map(|message| outgoing(message, carries_reasoning))
+            .collect();
+        let thinking = selection.thinking.quiet();
+        let max_tokens = if thinking == Thinking::Off {
+            reply as u32
+        } else {
+            profile.max_output_tokens()
+        };
+        let mut text = String::new();
+        let result = self.provider.generate_with_status(
+            &selection.backend,
+            &profile.model,
+            Request {
+                messages: &messages,
+                tools: definitions,
+                adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
+                max_tokens: Some(max_tokens),
+                temperature: profile.temperature,
+                seed: profile.seed,
+                include_usage: false,
+                include_reasoning: false,
+                thinking,
+            },
+            cancel,
+            None,
+            |delta| {
+                if let StreamDelta::Text(delta) = delta {
+                    text.push_str(delta);
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(completion) if completion.tool_calls.is_empty() && !text.trim().is_empty() => {
+                Ok(Some(compaction::squeeze(text.trim(), plan.summary)))
+            }
+            Err(error) if error.code == "cancelled" => Err(error.into()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Keep what an unfinished turn did, so the model knows which tools ran.
+    fn keep_interrupted(&mut self, mut current: Vec<Value>, error: &Failure) {
+        // A call the model wrote badly cannot be answered.
+        if error.code == "tool_call" {
+            if let Some(index) = current
+                .iter()
+                .rposition(|message| message["tool_calls"].is_array())
+            {
+                current.truncate(index);
+            }
+        }
+        if current.len() < 2 {
+            return;
+        }
+        let answered: BTreeSet<_> = current
+            .iter()
+            .filter_map(|message| message["tool_call_id"].as_str())
+            .collect();
+        let unanswered: Vec<_> = current
+            .iter()
+            .filter_map(|message| message["tool_calls"].as_array())
+            .flatten()
+            .filter_map(|call| call["id"].as_str())
+            .filter(|id| !answered.contains(id))
+            .map(|id| {
+                let content = json!({"error": "Not run. The turn was interrupted."}).to_string();
+                json!({"role": "tool", "tool_call_id": id, "content": content})
+            })
+            .collect();
+        current.extend(unanswered);
+        current.push(json!({
+            "role": "assistant",
+            "content": format!("[Turn interrupted. {}]", error.message),
+        }));
+        self.history.push(current);
+        self.last_usage.total = None;
     }
 }
 
@@ -604,6 +1016,26 @@ fn opening(selection: &Selection<'_>) -> Option<provider::Opening> {
             .map(|adapter| (adapter.alias.clone(), adapter.scale)),
         thinking: selection.thinking,
     })
+}
+
+/// Bytes of what every request of a turn starts with.
+fn fixed_cost(system: Option<&Value>, definitions: &[Value]) -> usize {
+    system
+        .into_iter()
+        .chain(definitions)
+        .map(context_cost)
+        .fold(8, usize::saturating_add)
+}
+
+/// A message as the engine gets it.
+fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
+    let mut message = message.clone();
+    if !carries_reasoning {
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("reasoning_content");
+        }
+    }
+    message
 }
 
 fn system_message(profile: &Profile) -> Option<Value> {
@@ -661,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_committed_compaction_emits_estimates() {
+    fn a_compaction_is_reported_with_estimates_before_the_reply() {
         let profile: Profile = toml::from_str(
             "provider='demo'\nmodel='fixture'\ncontext_tokens=243\nmax_output_tokens=64",
         )
@@ -679,6 +1111,8 @@ mod tests {
             ],
         ];
         session.history = history.clone();
+        let prompt = [json!({"role":"user","content":"What color?"})];
+        let before = session.prompt_tokens(8, &history, &prompt);
         let cancel = AtomicBool::new(false);
         let mut log = Vec::new();
         let report = session
@@ -694,13 +1128,19 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        let event = &events[events.len() - 2];
-        assert_eq!(event["type"], "context.compacted");
-        let tokens = |history| (compaction::history_cost(history) as f64 / DEFAULT_RATIO).round();
-        assert_eq!(event["before_estimated_tokens"], tokens(&history));
+        let kinds: Vec<_> = events.iter().map(|event| &event["type"]).collect();
         assert_eq!(
-            event["after_estimated_tokens"],
-            tokens(&session.history[..session.history.len() - 1])
+            kinds[..3],
+            ["turn.started", "context.compacted", "text.delta"]
+        );
+        assert_eq!(events[1]["before_estimated_tokens"], before);
+        let compacted = &session.history[..session.history.len() - 1];
+        assert_eq!(
+            events[1]["after_estimated_tokens"],
+            session.prompt_tokens(8, compacted, &prompt)
+        );
+        assert!(
+            before > 243 - 64 && events[1]["after_estimated_tokens"].as_u64() <= Some(243 - 64)
         );
         assert_eq!(events.last().unwrap()["type"], "turn.completed");
     }
@@ -743,23 +1183,36 @@ system_prompt = "Instructions"
     }
 
     #[test]
-    fn measured_token_ratio_widens_the_budget_and_engine_counts_drive_the_meter() {
+    fn the_engines_count_covers_what_it_has_seen_and_the_ratio_the_rest() {
         let profile: Profile = toml::from_str(
             "provider='demo'\nmodel='fixture'\ncontext_tokens=8192\nmax_output_tokens=1024",
         )
         .unwrap();
         let selection = selection(&profile);
         let mut session = Session::new();
-        let unmeasured = session.history_budget(&selection, &[], None, &[]).unwrap();
-        assert_eq!(unmeasured, (8192 - 1024) * 3 - 8);
+        let seen = vec![vec![
+            json!({"role":"user","content":"x".repeat(300)}),
+            json!({"role":"assistant","content":"y".repeat(300)}),
+        ]];
+        let next = [json!({"role":"user","content":"z".repeat(300)})];
+        // The message the engine has not read counts as dense text.
+        let later = context_cost(&next[0]);
+        let unread = (later as f64 / UNREAD_RATIO).ceil() as usize;
+        let read = compaction::history_cost(&seen) + 8;
+        assert_eq!(
+            session.prompt_tokens(8, &seen, &next),
+            read.div_ceil(3) + unread
+        );
 
+        session.anchor = Some(Anchor {
+            messages: 2,
+            tokens: 1500,
+        });
+        assert_eq!(session.prompt_tokens(8, &seen, &next), 1500 + unread);
         session.ratio = Some(1.0);
-        let strict = session.history_budget(&selection, &[], None, &[]).unwrap();
-        assert_eq!(strict, 8192 - 1024 - 8);
-
-        session.ratio = Some(3.5);
-        let measured = session.history_budget(&selection, &[], None, &[]).unwrap();
-        assert_eq!(measured, (8192 - 1024) * 7 / 2 - 8);
+        assert_eq!(session.prompt_tokens(8, &seen, &next), 1500 + later);
+        session.anchor = None;
+        assert_eq!(session.prompt_tokens(8, &seen, &next), read + later);
 
         session
             .history
@@ -776,7 +1229,137 @@ system_prompt = "Instructions"
                 is_estimate: false
             },
         );
+        session.anchor = Some(Anchor {
+            messages: 1,
+            tokens: 1500,
+        });
         session.model_changed();
         assert!(session.context_usage(&selection, None).is_estimate);
+        assert!(session.anchor.is_none());
+    }
+
+    fn step(id: &str, result: &str) -> [Value; 2] {
+        [
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":id,"content":result}),
+        ]
+    }
+
+    #[test]
+    fn old_tool_results_of_the_running_turn_make_room_and_the_newest_stay() {
+        let profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=4000\nmax_output_tokens=1000",
+        )
+        .unwrap();
+        let selection = selection(&profile);
+        let mut session = Session::new();
+        let earlier = vec![vec![
+            json!({"role":"user","content":"Remember the port 7013."}),
+            json!({"role":"assistant","content":"Noted."}),
+        ]];
+        session.history = earlier.clone();
+        let result = "r".repeat(3000);
+        let mut current = vec![json!({"role":"user","content":"Read the files."})];
+        for id in ["a", "b", "c"] {
+            current.extend(step(id, &result));
+        }
+        let cancel = AtomicBool::new(false);
+        let mut log = Vec::new();
+        let mut out = TurnOutput::new(&mut log, OutputMode::Jsonl, 1);
+        let before = session.prompt_tokens(8, &earlier, &current);
+        assert!(before > 3000);
+        let report = session
+            .fit(&selection, None, &[], None, &mut current, &cancel, &mut out)
+            .unwrap();
+        assert!(report.is_some());
+        assert_eq!(current[2]["content"], DROPPED_RESULT);
+        assert_eq!(current[4]["content"], DROPPED_RESULT);
+        assert_eq!(current[6]["content"], result);
+        assert_eq!(session.history, earlier);
+        assert!(session.prompt_tokens(8, &earlier, &current) <= 2000);
+        // Nothing is left to drop, so a second look changes nothing.
+        let settled = current.clone();
+        let again = session.fit(&selection, None, &[], None, &mut current, &cancel, &mut out);
+        assert!(again.unwrap().is_none());
+        assert_eq!(current, settled);
+    }
+
+    #[test]
+    fn the_engines_count_decides_when_earlier_turns_are_summarized() {
+        let profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=4000\nmax_output_tokens=1000",
+        )
+        .unwrap();
+        let selection = selection(&profile);
+        let mut session = Session::new();
+        let turn = |n: usize| {
+            vec![
+                json!({"role":"user","content":format!("question {n} {}", "x".repeat(700))}),
+                json!({"role":"assistant","content":format!("answer {n} {}", "y".repeat(700))}),
+            ]
+        };
+        session.history = (0..6).map(turn).collect();
+        let mut current = vec![json!({"role":"user","content":"And now?"})];
+        let cancel = AtomicBool::new(false);
+        let mut log = Vec::new();
+        let mut out = TurnOutput::new(&mut log, OutputMode::Jsonl, 1);
+        // By bytes the request looks 3000 tokens long. The engine counted 2400.
+        session.anchor = Some(Anchor {
+            messages: 12,
+            tokens: 2400,
+        });
+        let fits = session.fit(&selection, None, &[], None, &mut current, &cancel, &mut out);
+        assert!(fits.unwrap().is_none());
+        assert_eq!(session.history.len(), 6);
+
+        session.anchor = Some(Anchor {
+            messages: 12,
+            tokens: 3100,
+        });
+        let report = session
+            .fit(&selection, None, &[], None, &mut current, &cancel, &mut out)
+            .unwrap();
+        assert!(report.is_some() && session.anchor.is_none());
+        let summary = session.history[0][0]["content"].as_str().unwrap();
+        assert!(summary.starts_with("Earlier conversation:\n") && summary.contains("question 0"));
+        assert_eq!(session.history.last(), Some(&turn(5)));
+        assert!(session.prompt_tokens(8, &session.history, &current) <= 1000);
+    }
+
+    #[test]
+    fn an_interrupted_turn_stays_with_every_tool_call_answered() {
+        let mut session = Session::new();
+        let mut current = vec![json!({"role":"user","content":"Fix it."})];
+        current.extend(step("a", "done"));
+        current.push(json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":"b","type":"function","function":{"name":"edit_file","arguments":"{}"}},
+            {"id":"c","type":"function","function":{"name":"read_file","arguments":"{}"}},
+        ]}));
+        current.push(json!({"role":"tool","tool_call_id":"b","content":"edited"}));
+        session.last_usage.total = Some(900);
+        session.keep_interrupted(current.clone(), &Failure::cancelled());
+        let kept = &session.history[0];
+        assert_eq!(kept[..5], current[..]);
+        assert_eq!(kept[5]["tool_call_id"], "c");
+        assert!(kept[5]["content"].as_str().unwrap().contains("Not run"));
+        assert_eq!(
+            kept[6],
+            json!({"role":"assistant","content":"[Turn interrupted. Generation cancelled.]"})
+        );
+        assert_eq!(kept.len(), 7);
+        assert!(session.last_usage.total.is_none());
+
+        // A call the model wrote badly goes, the work before it stays.
+        let broken = Failure::new("tool_call", "A proposed tool call is missing its ID.");
+        session.keep_interrupted(current, &broken);
+        assert_eq!(session.history[1].len(), 4);
+        assert_eq!(session.history[1][2]["tool_call_id"], "a");
+
+        // A turn that only asked leaves nothing behind.
+        session.keep_interrupted(
+            vec![json!({"role":"user","content":"Hi"})],
+            &Failure::cancelled(),
+        );
+        assert_eq!(session.history.len(), 2);
     }
 }

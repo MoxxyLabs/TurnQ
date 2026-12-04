@@ -540,7 +540,7 @@ fn switching_models_keeps_the_conversation() {
 }
 
 #[test]
-fn revised_piped_prompt_after_failure_does_not_replay_tools() {
+fn a_revised_prompt_after_a_failure_keeps_what_the_tools_did() {
     let (url, server) = mocked_endpoint(
         "200 OK",
         vec![READ_FILE_STREAM, "data: invalid\n\n", STREAM],
@@ -557,10 +557,16 @@ fn revised_piped_prompt_after_failure_does_not_replay_tools() {
     assert!(ui.contains("/send to retry"), "{ui}");
     let requests = server.join().unwrap();
     assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    let revised = requests[2]["messages"].as_array().unwrap();
     assert_eq!(
-        requests[2]["messages"],
-        json!([{"role":"user","content":"revised task"}])
+        revised[..3],
+        requests[1]["messages"].as_array().unwrap()[..]
     );
+    assert_eq!(revised[3]["role"], "assistant");
+    let note = revised[3]["content"].as_str().unwrap();
+    assert!(note.starts_with("[Turn interrupted."), "{note}");
+    assert_eq!(revised[4], json!({"role":"user","content":"revised task"}));
+    assert_eq!(revised.len(), 5);
 }
 
 #[test]

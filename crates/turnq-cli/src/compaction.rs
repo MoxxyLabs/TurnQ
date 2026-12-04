@@ -3,7 +3,6 @@ use crate::session::{context_cost, Failure};
 use serde_json::{json, Value};
 
 const PREFIX: &str = "Earlier conversation:\n";
-const SUMMARY_LIMIT: usize = 16 * 1024;
 const INPUT_BYTES: usize = 128 * 1024;
 const INPUT_MESSAGES: usize = 512;
 
@@ -11,22 +10,18 @@ pub(crate) fn history_cost(turns: &[Vec<Value>]) -> usize {
     turns.iter().flatten().map(context_cost).sum()
 }
 
-#[derive(Debug, serde::Serialize)]
+/// The size of the prompt before and after a compaction.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(crate) struct Report {
     before_estimated_tokens: usize,
     after_estimated_tokens: usize,
 }
 
 impl Report {
-    pub(crate) fn between(
-        before: &[Vec<Value>],
-        after: &[Vec<Value>],
-        bytes_per_token: f64,
-    ) -> Self {
-        let tokens = |history| (history_cost(history) as f64 / bytes_per_token).round() as usize;
+    pub(crate) fn new(before: usize, after: usize) -> Self {
         Self {
-            before_estimated_tokens: tokens(before),
-            after_estimated_tokens: tokens(after),
+            before_estimated_tokens: before,
+            after_estimated_tokens: after,
         }
     }
 
@@ -63,10 +58,36 @@ pub(crate) fn summary_overhead() -> usize {
     summary_turn("").iter().map(context_cost).sum()
 }
 
-/// Summarize a prefix of complete turns and preserve recent turns verbatim.
-pub(crate) fn reduce(history: &[Vec<Value>], target: usize) -> Result<Vec<Vec<Value>>, Failure> {
+/// Whether the history holds more than the summary of an earlier compaction.
+pub(crate) fn can_reduce(history: &[Vec<Value>]) -> bool {
+    history.len() > 1 || history.first().is_some_and(|turn| previous(turn).is_none())
+}
+
+fn previous(turn: &[Value]) -> Option<&str> {
+    turn.first()?["content"].as_str()?.strip_prefix(PREFIX)
+}
+
+/// Which turns a summary replaces and how many bytes it may take.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub split: usize,
+    pub summary: usize,
+}
+
+/// Keep the recent turns that fit `aim` bytes beside a summary of `summary`
+/// bytes. `room` is all the history may take.
+pub(crate) fn plan(
+    history: &[Vec<Value>],
+    aim: usize,
+    room: usize,
+    summary: usize,
+) -> Result<Plan, Failure> {
     let overhead = summary_overhead();
-    let recent_budget = (target / 2).min(target.saturating_sub(overhead + 32));
+    let summary = summary.min(room.saturating_sub(overhead));
+    if summary == 0 {
+        return Err(error("There is no room for a summary. Shorten the prompt, start a new chat, or increase context_tokens."));
+    }
+    let recent_budget = aim.saturating_sub(overhead + summary);
     let mut split = history.len();
     let mut retained_cost = 0;
     for turn in history.iter().skip(1).rev() {
@@ -77,16 +98,54 @@ pub(crate) fn reduce(history: &[Vec<Value>], target: usize) -> Result<Vec<Vec<Va
         retained_cost += cost;
         split -= 1;
     }
-    let allowance = (target - retained_cost).saturating_sub(overhead);
-    if allowance == 0 {
-        return Err(error("There is no room for a summary. Shorten the prompt, start a new chat, or increase context_tokens."));
-    }
-    let limit = allowance.min(SUMMARY_LIMIT);
-    let text = summarize(&excerpts(&history[..split]), limit).map_err(error)?;
+    // A summary longer than half of what it replaces frees too little.
+    let replaced = history_cost(&history[..split]);
+    Ok(Plan {
+        split,
+        summary: summary.min(replaced / 2).max(1),
+    })
+}
+
+/// The message that asks the model for the summary. It follows the turns it
+/// covers, so the engine has already read everything before it.
+pub(crate) fn request(words: usize) -> Value {
+    json!({"role": "user", "content": format!(
+        "The conversation above is about to be removed from your context. Write the summary that \
+         will replace it, for your own later use, in the language of the conversation and in at \
+         most {words} words. Keep the user's goals and instructions, the decisions made, the \
+         facts, names, numbers, file paths and code identifiers that later work depends on, what \
+         is done and what is still open. Include what an earlier summary at the start already \
+         holds. Reply with the summary only and do not call a tool."
+    )})
+}
+
+/// The history with its first `split` turns replaced by `summary`.
+pub(crate) fn replace(history: &[Vec<Value>], split: usize, summary: &str) -> Vec<Vec<Value>> {
     let mut result = Vec::with_capacity(1 + history.len() - split);
-    result.push(summary_turn(&text));
+    result.push(summary_turn(summary));
     result.extend_from_slice(&history[split..]);
-    Ok(result)
+    result
+}
+
+/// A summary made without the model: what the previous summary held, then
+/// the start and end of each newer message.
+pub(crate) fn digest(history: &[Vec<Value>], limit: usize) -> Result<String, Failure> {
+    let Some(carried) = history.first().and_then(|turn| previous(turn)) else {
+        return summarize(&excerpts(history), limit).map_err(error);
+    };
+    let newer = excerpts(&history[1..]);
+    if newer.is_empty() {
+        return Ok(squeeze(carried, limit));
+    }
+    // Everything older lives only in the previous summary, so it keeps half the room.
+    let carried = squeeze(carried, limit / 2);
+    let room = limit.saturating_sub(encoded_len(&carried) + encoded_len("\n"));
+    match summarize(&newer, room) {
+        Ok(newer) if !carried.is_empty() => Ok(format!("{carried}\n{newer}")),
+        Ok(newer) => Ok(newer),
+        Err(_) if !carried.is_empty() => Ok(carried),
+        Err(message) => Err(error(message)),
+    }
 }
 
 // Keep the original goal and the most recent messages when the history is long.
@@ -152,6 +211,18 @@ fn clip(text: &str, limit: usize) -> String {
     format!("{}…{}", &text[..end], &text[start..])
 }
 
+/// Both ends of `text` in at most `budget` bytes of JSON.
+pub(crate) fn squeeze(text: &str, budget: usize) -> String {
+    let mut excerpt = clip(text, budget);
+    loop {
+        let encoded = encoded_len(&excerpt);
+        if encoded <= budget {
+            return excerpt;
+        }
+        excerpt = clip(&excerpt, excerpt.len() * budget / encoded);
+    }
+}
+
 struct Message {
     role: String,
     text: String,
@@ -178,14 +249,7 @@ fn summarize(messages: &[Message], limit: usize) -> Result<String, &'static str>
         let line = format!("{}: {}", msg.role, text);
         let budget = limit.saturating_sub(bytes + 2 * usize::from(!lines.is_empty()))
             / (count - lines.len()).max(1);
-        let mut excerpt = clip(&line, budget);
-        loop {
-            let encoded = encoded_len(&excerpt);
-            if encoded <= budget {
-                break;
-            }
-            excerpt = clip(&excerpt, excerpt.len() * budget / encoded);
-        }
+        let excerpt = squeeze(&line, budget);
         if !excerpt.is_empty() {
             bytes += encoded_len(&excerpt) + 2 * usize::from(!lines.is_empty());
             lines.push(excerpt);
@@ -220,22 +284,61 @@ mod tests {
         }
     }
 
+    fn turn(n: usize) -> Vec<Value> {
+        vec![
+            json!({"role":"user","content":format!("question {n} {}", "x".repeat(200))}),
+            json!({"role":"assistant","content":format!("answer {n} {}", "y".repeat(200))}),
+        ]
+    }
+
     #[test]
-    fn reduce_keeps_recent_turns_and_replaces_older_ones_with_a_summary() {
-        let turn = |n: usize| {
-            vec![
-                json!({"role":"user","content":format!("question {n} {}", "x".repeat(200))}),
-                json!({"role":"assistant","content":format!("answer {n} {}", "y".repeat(200))}),
-            ]
-        };
+    fn a_plan_keeps_recent_turns_and_a_summary_replaces_the_older_ones() {
         let history: Vec<_> = (0..8).map(turn).collect();
         let before = history_cost(&history);
-        let reduced = reduce(&history, before / 2).unwrap();
+        let plan = plan(&history, before / 2, before, 400).unwrap();
+        assert!(0 < plan.split && plan.split < history.len());
+        let summary = digest(&history[..plan.split], plan.summary).unwrap();
+        let reduced = replace(&history, plan.split, &summary);
         assert!(history_cost(&reduced) <= before / 2);
         assert!(reduced[0][0]["content"]
             .as_str()
             .unwrap()
             .starts_with(PREFIX));
         assert_eq!(reduced.last(), history.last());
+        assert!(can_reduce(&reduced));
+        assert!(!can_reduce(&reduced[..1]));
+        assert!(!can_reduce(&[]));
+    }
+
+    #[test]
+    fn a_summary_is_at_most_half_of_what_it_replaces_and_needs_room() {
+        let history = vec![turn(0)];
+        let replaced = history_cost(&history);
+        assert_eq!(plan(&history, 0, 4096, 4096).unwrap().summary, replaced / 2);
+        assert_eq!(
+            plan(&history, 0, summary_overhead(), 4096)
+                .unwrap_err()
+                .code,
+            "compaction_error"
+        );
+    }
+
+    #[test]
+    fn a_later_digest_carries_both_ends_of_the_one_before() {
+        let first: Vec<_> = (0..6).map(turn).collect();
+        let summary = digest(&first, 600).unwrap();
+        let mut history = replace(&first, first.len(), &summary);
+        history.extend((6..12).map(turn));
+        let later = digest(&history, 600).unwrap();
+        assert!(encoded_len(&later) <= 600);
+        for kept in ["question 0", "answer 5", "question 6", "question 11"] {
+            assert!(later.contains(kept), "{kept} is missing from {later}");
+        }
+        assert!(!later.contains("Understood."));
+
+        // A summary on its own shrinks to the room it is given.
+        let alone = replace(&history, history.len(), &later);
+        let smaller = digest(&alone, 200).unwrap();
+        assert!(encoded_len(&smaller) <= 200 && smaller.contains("question 0"));
     }
 }

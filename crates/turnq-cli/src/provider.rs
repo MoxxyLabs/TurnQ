@@ -143,6 +143,8 @@ pub struct Error {
     pub code: &'static str,
     pub message: String,
     pub retry_after: Option<String>,
+    /// Tokens the engine counted in a prompt it rejected as too long.
+    pub prompt_tokens: Option<u64>,
 }
 
 impl Error {
@@ -151,6 +153,7 @@ impl Error {
             code,
             message: message.into(),
             retry_after: None,
+            prompt_tokens: None,
         }
     }
 
