@@ -28,7 +28,7 @@ turnq install kern@27B --from-file ./KERN-27B-Q3_K_M.gguf
 turnq install kern@27B:nextjs16
 ```
 
-`turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
+`turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. Pulling an adapter also downloads the base model it needs and adds a profile for it. A base published in two parts, such as Qwen4, comes with both. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
 
 ## GGUF file
 

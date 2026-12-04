@@ -366,6 +366,7 @@ impl Config {
             if let Some(draft) = &profile.spec_draft_model {
                 paths.push(draft.clone());
             }
+            paths.extend(profile.shard_paths());
         }
         paths
     }
@@ -422,6 +423,28 @@ impl Config {
 }
 
 impl Profile {
+    /// Extra shards of a split model, which only `extra_args` name.
+    pub(crate) fn shard_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut args = self.extra_args.iter();
+        while let Some(arg) = args.next() {
+            let listed = match arg.split_once('=') {
+                Some(("--ple" | "--shard", listed)) => Some(listed),
+                None if matches!(arg.as_str(), "--ple" | "--shard") => {
+                    args.next().map(String::as_str)
+                }
+                _ => None,
+            };
+            paths.extend(
+                listed
+                    .into_iter()
+                    .flat_map(|l| l.split(','))
+                    .map(PathBuf::from),
+            );
+        }
+        paths
+    }
+
     pub fn should_include_reasoning(&self) -> bool {
         self.include_reasoning.unwrap_or(true)
     }

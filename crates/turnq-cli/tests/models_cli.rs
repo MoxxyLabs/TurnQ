@@ -294,3 +294,56 @@ fn models_prune_refuses_corrupt_config_without_deleting_weights() {
         "prune must never delete files when config.toml is invalid"
     );
 }
+
+#[test]
+fn a_split_model_keeps_its_second_shard_until_the_model_is_removed() {
+    let sb = Sandbox::new("shards");
+    let core = sb
+        .adapters_dir()
+        .join("kern-qwen4-iq4xs-core/0.1.0/adapter.gguf");
+    let engram = sb
+        .adapters_dir()
+        .join("kern-qwen4-iq4xs-engram/0.1.0/adapter.gguf");
+    write_bytes(&core, 2048);
+    write_bytes(&engram, 1024);
+    for shard in [&core, &engram] {
+        fs::write(shard.with_file_name("manifest.json"), "{}").unwrap();
+    }
+    let toml = format!(
+        r#"schema = 1
+default_profile = "kern-qwen4"
+
+[models.kern-qwen4]
+file = '{}'
+
+[profiles.kern-qwen4]
+provider = "llama.cpp"
+engine = "llama-server"
+model = "kern-qwen4"
+context_tokens = 24576
+extra_args = ["--ple", '{}', "-ot", "per_layer_token_embd=CPU"]
+"#,
+        core.display(),
+        engram.display()
+    );
+    fs::write(&sb.cfg, toml).unwrap();
+
+    // Only the profile's engine arguments name the second shard.
+    let pruned = sb
+        .cmd(&["models", "prune", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(pruned.status.success(), "{pruned:?}");
+    let pruned: Value = serde_json::from_slice(&pruned.stdout).unwrap();
+    assert_eq!(pruned["freed_bytes"], 0);
+    assert!(core.exists() && engram.exists());
+
+    let removed = sb
+        .cmd(&["models", "rm", "kern-qwen4", "--json"])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    let removed: Value = serde_json::from_slice(&removed.stdout).unwrap();
+    assert_eq!(removed["freed_bytes"], 2048 + 1024);
+    assert!(!core.exists() && !engram.exists());
+}

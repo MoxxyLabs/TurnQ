@@ -355,6 +355,7 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         options.profile_override.as_deref(),
         options.engine.as_deref().unwrap_or("llama-server"),
         options.set_default,
+        &[],
     )?;
 
     // Validate the resulting config through TurnQ's real Config parser.
@@ -387,7 +388,19 @@ pub fn is_engine_on_path(engine: &str) -> bool {
 
 fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> ResolvedSpec {
     let hint = format!("{slug} {base_model}").to_ascii_lowercase();
-    if hint.contains("14b") {
+    if hint.contains("qwen4") {
+        ResolvedSpec::Model {
+            id: "kern-qwen4".into(),
+            profile_name: "kern-qwen4".into(),
+            repo: String::new(),
+            filename: filename.to_owned(),
+            registry_slugs: Vec::new(),
+            // The registry measured this base on a 32 GB Mac at 24K context.
+            context_tokens: 24_576,
+            max_output_tokens: 8_192,
+            ram_note: "KERN Qwen4-35B".into(),
+        }
+    } else if hint.contains("14b") {
         ResolvedSpec::Model {
             id: "kern-14b".into(),
             profile_name: "kern-14b".into(),
@@ -415,8 +428,15 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
 fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedSpec {
     let lower = slug.to_ascii_lowercase();
     let is_14b = lower.contains("14b") || base_model.to_ascii_lowercase().contains("14b");
-    let base_id = if is_14b { "kern-14b" } else { "kern-27b" };
-    let (alias, workspace_files) = if lower.contains("nextjs") {
+    let is_qwen4 = lower.contains("qwen4") || base_model.to_ascii_lowercase().contains("qwen4");
+    let base_id = if is_qwen4 {
+        "kern-qwen4"
+    } else if is_14b {
+        "kern-14b"
+    } else {
+        "kern-27b"
+    };
+    let (mut alias, workspace_files) = if lower.contains("nextjs") {
         (
             if is_14b { "nextjs16-14b" } else { "nextjs16" }.to_owned(),
             vec!["next.config.*".to_owned()],
@@ -442,6 +462,10 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
             Vec::new(),
         )
     };
+    // Aliases are shared by every profile, so a Qwen4 adapter keeps its own.
+    if is_qwen4 && !alias.ends_with("qwen4") {
+        alias.push_str("-qwen4");
+    }
     ResolvedSpec::Adapter {
         alias,
         base_model: base_id.to_owned(),
@@ -470,7 +494,20 @@ pub fn register_pulled_result(
 
     if let Some(base) = base_target {
         let base_path = Path::new(&base.artifact_path);
-        if base_path.extension().and_then(|e| e.to_str()) == Some("gguf") && base_path.is_file() {
+        // A split base runs only with its second shard, which the engine takes
+        // by path and keeps out of GPU memory.
+        let shard = base.shard_pull.as_deref().map(|shard| &shard.artifact_path);
+        let whole = !portal::is_shard_slug(&base.slug)
+            && (portal::shard_slug(&base.slug).is_none() || shard.is_some());
+        let engine_args: Vec<String> = shard
+            .into_iter()
+            .flat_map(|shard| ["--ple", shard.as_str(), "-ot", "per_layer_token_embd=CPU"])
+            .map(str::to_owned)
+            .collect();
+        if base_path.extension().and_then(|e| e.to_str()) == Some("gguf")
+            && base_path.is_file()
+            && whole
+        {
             let fname = base_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -484,6 +521,7 @@ pub fn register_pulled_result(
                 None,
                 "llama-server",
                 true,
+                &engine_args,
             )?;
             configured_profile = Some(reg.profile_name);
         }
@@ -508,6 +546,7 @@ pub fn register_pulled_result(
                 None,
                 "llama-server",
                 false,
+                &[],
             ) {
                 configured_profile = Some(reg.profile_name);
             }
@@ -878,6 +917,7 @@ fn download_hf_gguf(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_in_config(
     config_path: &Path,
     resolved: &ResolvedSpec,
@@ -886,6 +926,7 @@ fn register_in_config(
     profile_override: Option<&str>,
     engine: &str,
     set_default: bool,
+    engine_args: &[String],
 ) -> Result<InstallResult, String> {
     let artifact_str = artifact_path.to_string_lossy().into_owned();
     let validate_profile = match resolved {
@@ -970,6 +1011,9 @@ fn register_in_config(
                 prof["spec_type"] = value(default_spec);
                 if let Some(n_max) = default_n_max {
                     prof["spec_draft_n_max"] = value(n_max as i64);
+                }
+                if !engine_args.is_empty() {
+                    prof["extra_args"] = value(engine_args.iter().collect::<Array>());
                 }
                 if let Some(adapters) = existing_adapters {
                     prof.insert("adapters", adapters);
@@ -1272,8 +1316,10 @@ mod tests {
                 downloaded_at: "2026-12-03T18:00:00Z".into(),
                 base_model_pull: None,
                 base_model_note: None,
+                shard_pull: None,
             })),
             base_model_note: None,
+            shard_pull: None,
         };
         let prof_name = register_pulled_result(&cfg_pull, &pulled).unwrap();
         assert_eq!(prof_name.as_deref(), Some("kern-27b"));
@@ -1315,15 +1361,77 @@ mod tests {
             downloaded_at: "2026-12-04T01:00:00Z".into(),
             base_model_pull: None,
             base_model_note: None,
+            shard_pull: None,
         };
         register_pulled_result(&cfg_pull, &q3_pull).unwrap();
         let raw_q3 = fs::read_to_string(&cfg_pull).unwrap();
         assert!(raw_q3.contains(&format!("base_sha256 = \"{q3_sha}\"")));
         assert!(raw_q3.contains("KERN-27B-Q3_K_M.gguf"));
-        let loaded_q3 = Config::load(Some(cfg_pull)).unwrap();
+        let loaded_q3 = Config::load(Some(cfg_pull.clone())).unwrap();
         let p_q3 = &loaded_q3.profiles["kern-27b"];
         assert_eq!(p_q3.adapters, vec!["nextjs16"]);
         loaded_q3.backend(p_q3).unwrap();
+
+        // A Qwen4 adapter brings a base in two shards. It gets its own model,
+        // profile and adapter alias beside the 27B ones.
+        let artifact = |name: &str, slug: &str, base_model: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("GGUF fake {name}")).unwrap();
+            portal::PullResult {
+                slug: slug.into(),
+                version: "0.1.0".into(),
+                base_model: base_model.into(),
+                artifact_path: path.display().to_string(),
+                manifest_path: root.join(format!("{name}.json")).display().to_string(),
+                sha256: verify_gguf_and_hash(&path, &cancel).unwrap(),
+                bytes: 1,
+                provenance_id: String::new(),
+                downloaded_at: String::new(),
+                base_model_pull: None,
+                base_model_note: None,
+                shard_pull: None,
+            }
+        };
+        let qwen4 = "Qwen/Qwen4-35B-A3B (Apache-2.0)";
+        let engram = artifact("engram.gguf", "kern-qwen4-iq4xs-engram", qwen4);
+        let mut core = artifact("core.gguf", "kern-qwen4-iq4xs-core", qwen4);
+        let mut lora = artifact(
+            "qwen4-lora.gguf",
+            "mod-nextjs16-jsts-qwen4",
+            "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)",
+        );
+
+        // Neither a lone shard nor a core without its shard is a model to run.
+        assert_eq!(register_pulled_result(&cfg_pull, &engram).unwrap(), None);
+        assert_eq!(register_pulled_result(&cfg_pull, &core).unwrap(), None);
+
+        core.shard_pull = Some(Box::new(engram.clone()));
+        lora.base_model_pull = Some(Box::new(core));
+        let profile = register_pulled_result(&cfg_pull, &lora).unwrap();
+        assert_eq!(profile.as_deref(), Some("kern-qwen4"));
+        let loaded = Config::load(Some(cfg_pull.clone())).unwrap();
+        let prof = &loaded.profiles["kern-qwen4"];
+        assert_eq!(prof.model, "kern-qwen4");
+        assert_eq!(prof.context_tokens(), 24_576);
+        assert_eq!(prof.adapters, vec!["nextjs16-qwen4"]);
+        assert_eq!(
+            prof.extra_args,
+            [
+                "--ple",
+                engram.artifact_path.as_str(),
+                "-ot",
+                "per_layer_token_embd=CPU"
+            ]
+        );
+        loaded.backend(prof).unwrap();
+        assert!(loaded
+            .referenced_artifact_paths()
+            .contains(&PathBuf::from(&engram.artifact_path)));
+        // The 27B profile and its adapter are as they were.
+        let kept = &loaded.profiles["kern-27b"];
+        assert_eq!(kept.adapters, vec!["nextjs16"]);
+        assert!(kept.extra_args.is_empty());
+        loaded.backend(kept).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

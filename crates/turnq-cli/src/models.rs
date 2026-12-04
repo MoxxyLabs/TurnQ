@@ -484,6 +484,7 @@ pub fn remove(
             for (pname, prof) in &cfg.profiles {
                 if prof.provider == ProviderKind::Llama && prof.model == *model_id {
                     removed_profiles.push(pname.clone());
+                    candidate_files.extend(prof.shard_paths());
                 }
             }
             for (alias, base, apath) in &registered_adapters {

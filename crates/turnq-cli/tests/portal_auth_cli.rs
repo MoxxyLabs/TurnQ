@@ -791,3 +791,240 @@ fn portal_expired_jwt_and_latest_version_pull() {
     assert!(expected_file.is_file());
     assert_eq!(fs::read(&expected_file).unwrap(), payload_bytes);
 }
+
+#[test]
+fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
+    let tmp = TempDir::new("portal-qwen4");
+    let creds_path = tmp.root.join("credentials.json");
+    let jwt = make_test_jwt(&json!({
+        "sub": "usr_ok",
+        "email": "dev@moxxylabs.com",
+        "org_slug": "moxxy",
+        "exp": now_unix() + 3600
+    }));
+
+    // slug, version, base model, bytes
+    let releases = [
+        (
+            "kern-qwen4-iq4xs-engram",
+            "0.1.0",
+            "Qwen/Qwen4-35B-A3B (Apache-2.0)",
+            b"GGUF engram shard".to_vec(),
+        ),
+        (
+            "kern-qwen4-iq4xs-core",
+            "0.1.0",
+            "Qwen/Qwen4-35B-A3B (Apache-2.0)",
+            b"GGUF core shard".to_vec(),
+        ),
+        (
+            "mod-nextjs16-jsts-qwen4",
+            "0.2.0",
+            "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)",
+            b"GGUF qwen4 lora".to_vec(),
+        ),
+        (
+            "kern-27b-q3",
+            "0.2.0",
+            "Qwen3.8-27B",
+            b"GGUF another base".to_vec(),
+        ),
+    ];
+
+    let stored = releases.clone();
+    let r2 = MockServer::start(move |req| {
+        let found = stored
+            .iter()
+            .find(|(slug, ..)| req.path.starts_with(&format!("/r2/{slug}.gguf")));
+        match found {
+            Some((.., bytes)) => {
+                MockResponse::bytes("200 OK", "application/octet-stream", bytes.clone())
+            }
+            None => MockResponse::json("404 Not Found", &json!({"error": "not found"})),
+        }
+    });
+    let r2_base = r2.base_url.clone();
+    let listed = releases.clone();
+    let engram_gone = Arc::new(AtomicBool::new(false));
+    let gone = Arc::clone(&engram_gone);
+    let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/registry/catalog") => {
+            let releases: Vec<Value> = listed
+                .iter()
+                .map(|(slug, version, base_model, bytes)| {
+                    json!({
+                        "id": slug, "slug": slug, "name": slug, "version": version,
+                        "baseModel": base_model, "sha256": sha256_hex(bytes),
+                        "sizeMb": 1.0, "scope": "global"
+                    })
+                })
+                .collect();
+            MockResponse::json("200 OK", &json!({"orgSlug": "moxxy", "releases": releases}))
+        }
+        ("POST", "/api/registry/download") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let wanted = body["slug"].as_str().unwrap_or("");
+            let found = listed
+                .iter()
+                .find(|(slug, version, ..)| *slug == wanted && body["version"] == *version)
+                .filter(|_| !(wanted.ends_with("-engram") && gone.load(Ordering::Relaxed)));
+            let Some((slug, version, base_model, bytes)) = found else {
+                return MockResponse::json("404 Not Found", &json!({"error": "no release"}));
+            };
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "downloadUrl": format!("{r2_base}/r2/{slug}.gguf?sig=1"),
+                    "provenanceId": "prov",
+                    "publicKeyPem": "",
+                    "signedManifest": {
+                        "payload": {
+                            "schema": "moxxy.adapter.manifest.v1",
+                            "release_id": slug,
+                            "slug": slug,
+                            "version": version,
+                            "base_model": base_model,
+                            "sha256": sha256_hex(bytes),
+                            "size_mb": 1.0
+                        },
+                        "kid": "kid-1",
+                        "signature_b64": "sig"
+                    }
+                }),
+            )
+        }
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+
+    fs::write(
+        &creds_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "portal_url": portal.base_url,
+            "token_type": "Bearer",
+            "entitlement_jwt": jwt,
+            "expires_at_unix": now_unix() + 3600,
+            "saved_at_unix": now_unix(),
+            "org_slug": "moxxy",
+            "has_dev_seat": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let pull = |spec: &str, dir: &std::path::Path, config: &std::path::Path| {
+        Command::new(turnq_bin())
+            .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+            .env("TURNQ_STATE_DIR", &tmp.root)
+            .env("TURNQ_CONFIG", config)
+            .args(["pull", spec, "--json", "--dir", dir.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    let downloads = |server: &MockServer| -> Vec<String> {
+        server
+            .captured()
+            .iter()
+            .filter(|req| req.path == "/api/registry/download")
+            .map(|req| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                format!(
+                    "{}@{}",
+                    body["slug"].as_str().unwrap(),
+                    body["version"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+
+    // One command brings the adapter and both shards of its base.
+    let adapters_dir = tmp.root.join("adapters");
+    let config = tmp.root.join("config.toml");
+    let first = pull("mod-nextjs16-jsts-qwen4@0.2.0", &adapters_dir, &config);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let result: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(result["slug"], "mod-nextjs16-jsts-qwen4");
+    assert_eq!(result["base_model_pull"]["slug"], "kern-qwen4-iq4xs-core");
+    assert_eq!(
+        result["base_model_pull"]["shard_pull"]["slug"],
+        "kern-qwen4-iq4xs-engram"
+    );
+    assert_eq!(
+        downloads(&portal),
+        [
+            "mod-nextjs16-jsts-qwen4@0.2.0",
+            "kern-qwen4-iq4xs-core@0.1.0",
+            "kern-qwen4-iq4xs-engram@0.1.0"
+        ]
+    );
+    let stored_as =
+        |slug: &str, version: &str| adapters_dir.join(slug).join(version).join("adapter.gguf");
+    let core = stored_as("kern-qwen4-iq4xs-core", "0.1.0");
+    let engram = stored_as("kern-qwen4-iq4xs-engram", "0.1.0");
+    assert_eq!(fs::read(&core).unwrap(), b"GGUF core shard");
+    assert_eq!(fs::read(&engram).unwrap(), b"GGUF engram shard");
+    assert!(!adapters_dir.join("kern-27b-q3").exists());
+
+    // The profile starts the engine with the second shard kept out of GPU memory.
+    let written: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(written["default_profile"].as_str(), Some("kern-qwen4"));
+    assert_eq!(
+        written["models"]["kern-qwen4"]["file"].as_str(),
+        core.to_str()
+    );
+    let profile = &written["profiles"]["kern-qwen4"];
+    let args: Vec<_> = profile["extra_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--ple",
+            engram.to_str().unwrap(),
+            "-ot",
+            "per_layer_token_embd=CPU"
+        ]
+    );
+    assert_eq!(
+        profile["adapters"].as_array().unwrap()[0].as_str(),
+        Some("nextjs16-qwen4")
+    );
+    assert_eq!(
+        written["adapters"]["nextjs16-qwen4"]["base"].as_str(),
+        Some("kern-qwen4")
+    );
+
+    // A second pull finds all three files on disk.
+    let fetched = r2.captured().len();
+    assert_eq!(fetched, 3);
+    let again = pull("mod-nextjs16-jsts-qwen4@0.2.0", &adapters_dir, &config);
+    assert!(again.status.success());
+    assert_eq!(r2.captured().len(), fetched);
+
+    // Without the second shard there is no model to run: no profile is written
+    // for the adapter, and pulling the core itself fails.
+    engram_gone.store(true, Ordering::Relaxed);
+    let other_dir = tmp.root.join("adapters-2");
+    let other_config = tmp.root.join("config-2.toml");
+    let partial = pull("mod-nextjs16-jsts-qwen4@0.2.0", &other_dir, &other_config);
+    assert!(partial.status.success());
+    let result: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert!(result.get("base_model_pull").is_none());
+    assert!(result["base_model_note"]
+        .as_str()
+        .unwrap()
+        .contains("second shard kern-qwen4-iq4xs-engram"));
+    assert!(!other_config.exists());
+    let core_only = pull("kern-qwen4-iq4xs-core@0.1.0", &other_dir, &other_config);
+    assert!(!core_only.status.success());
+    assert!(String::from_utf8_lossy(&core_only.stderr)
+        .contains("cannot run without its second shard kern-qwen4-iq4xs-engram"));
+    assert!(!other_config.exists());
+}

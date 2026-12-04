@@ -244,6 +244,9 @@ pub struct PullResult {
     pub base_model_pull: Option<Box<PullResult>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_model_note: Option<String>,
+    /// The second shard of a base model published as two releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard_pull: Option<Box<PullResult>>,
 }
 
 #[derive(Serialize)]
@@ -1013,8 +1016,21 @@ pub fn is_base_model_slug(slug: &str) -> bool {
     let lower = slug.trim().to_ascii_lowercase();
     lower.starts_with("kern-27b")
         || lower.starts_with("kern-14b")
+        || lower.starts_with("kern-qwen4")
         || lower.starts_with("qwen")
         || lower.starts_with("base-")
+}
+
+/// The release holding the second shard of a split base model. The engine
+/// cannot load `kern-qwen4-iq4xs-core` without `kern-qwen4-iq4xs-engram`.
+pub fn shard_slug(slug: &str) -> Option<String> {
+    let lower = slug.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix("-core")?;
+    Some(format!("{stem}-engram"))
+}
+
+pub fn is_shard_slug(slug: &str) -> bool {
+    slug.trim().to_ascii_lowercase().ends_with("-engram")
 }
 
 fn load_cached_pull(
@@ -1060,6 +1076,7 @@ fn load_cached_pull(
         downloaded_at,
         base_model_pull: None,
         base_model_note: None,
+        shard_pull: None,
     })
 }
 
@@ -1068,8 +1085,65 @@ fn resolve_base_model_release<'a>(
     base_model: &str,
     releases: &'a [CatalogRelease],
 ) -> Option<&'a CatalogRelease> {
+    if base_model.to_ascii_lowercase().contains("qwen4") {
+        if is_base_model_slug(requested_slug) {
+            return None;
+        }
+        let ram = crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test));
+        return qwen4_core_for_ram(releases, ram);
+    }
     let prefer_q3 = !cfg!(test) && crate::provider::daemon::prefers_compact_q3();
     resolve_base_model_release_for_ram(requested_slug, base_model, releases, prefer_q3)
+}
+
+/// Qwen4 core quants, largest first, with the least RAM in GiB a host needs
+/// for each. The registry measured iq4xs on a 32 GB Mac.
+const QWEN4_CORES: [(&str, u64); 3] = [("iq4xs", 27), ("q3xl", 19), ("q2xl", 0)];
+
+/// The largest Qwen4 core this host can run, or the nearest one published.
+fn qwen4_core_for_ram(
+    releases: &[CatalogRelease],
+    ram_bytes: Option<u64>,
+) -> Option<&CatalogRelease> {
+    let ram_gb = ram_bytes.map_or(u64::MAX, |ram| ram / crate::hardware::GIB);
+    let core = |quant: &str| {
+        let slug = format!("kern-qwen4-{quant}-core");
+        releases.iter().find(|r| r.slug.eq_ignore_ascii_case(&slug))
+    };
+    let fits = QWEN4_CORES.iter().filter(|(_, least)| *least <= ram_gb);
+    let too_large = QWEN4_CORES
+        .iter()
+        .rev()
+        .filter(|(_, least)| *least > ram_gb);
+    fits.chain(too_large)
+        .find_map(|(quant, _)| core(quant))
+        .or_else(|| {
+            releases.iter().find(|r| {
+                let slug = r.slug.to_ascii_lowercase();
+                slug.starts_with("kern-qwen4") && slug.ends_with("-core")
+            })
+        })
+}
+
+fn pull_shard(
+    slug: &str,
+    version: &str,
+    opts: &PullOptions,
+    cancel: &AtomicBool,
+) -> Result<PullResult, String> {
+    if !opts.json {
+        eprintln!("Pulling the second shard {slug}@{version} ...");
+    }
+    adapter_pull_single(
+        &PullOptions {
+            spec: format!("{slug}@{version}"),
+            portal_override: opts.portal_override.clone(),
+            dir: opts.dir.clone(),
+            pull_base: false,
+            json: opts.json,
+        },
+        cancel,
+    )
 }
 
 fn resolve_base_model_release_for_ram<'a>(
@@ -1142,6 +1216,17 @@ fn resolve_base_model_release_for_ram<'a>(
 pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResult, String> {
     let mut primary = adapter_pull_single(opts, cancel)?;
 
+    if let Some(shard) = shard_slug(&primary.slug) {
+        let pulled = pull_shard(&shard, &primary.version, opts, cancel).map_err(|err| {
+            format!(
+                "{}@{} cannot run without its second shard {shard}: {err}",
+                primary.slug, primary.version
+            )
+        })?;
+        primary.shard_pull = Some(Box::new(pulled));
+        return Ok(primary);
+    }
+
     if !opts.pull_base || primary.base_model.trim().is_empty() || is_base_model_slug(&primary.slug)
     {
         return Ok(primary);
@@ -1193,6 +1278,22 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
                             primary.base_model_note = Some(format!(
                                 "Base model {}@{} could not be auto-pulled ({err}). Run `turnq install kern@27B` or pull it manually later.",
                                 base_rel.slug, base_rel.version
+                            ));
+                        }
+                    }
+                }
+                if let (Some(shard), Some(mut base)) =
+                    (shard_slug(&base_rel.slug), primary.base_model_pull.take())
+                {
+                    match pull_shard(&shard, &base.version, opts, cancel) {
+                        Ok(pulled) => {
+                            base.shard_pull = Some(Box::new(pulled));
+                            primary.base_model_pull = Some(base);
+                        }
+                        Err(err) => {
+                            primary.base_model_note = Some(format!(
+                                "Base model {}@{} cannot run without its second shard {shard} ({err}). Run `turnq pull {}` to try again.",
+                                base.slug, base.version, base.slug
                             ));
                         }
                     }
@@ -1500,6 +1601,7 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
             downloaded_at,
             base_model_pull: None,
             base_model_note: None,
+            shard_pull: None,
         })
     })
 }
@@ -1663,6 +1765,16 @@ pub fn render_pull_summary(res: &PullResult) -> String {
         ));
     } else if let Some(note) = &res.base_model_note {
         out.push_str(&format!("\nBase model note: {note}\n"));
+    }
+    if let Some(shard) = res
+        .shard_pull
+        .as_deref()
+        .or_else(|| res.base_model_pull.as_deref()?.shard_pull.as_deref())
+    {
+        out.push_str(&format!(
+            "\nSecond shard '{}@{}'\n  file:        {}\n  sha256:      {}\n  bytes:       {}\n",
+            shard.slug, shard.version, shard.artifact_path, shard.sha256, shard.bytes
+        ));
     }
     out
 }
@@ -1883,5 +1995,59 @@ mod tests {
         // Pulling a base model itself must never recurse into another base pull
         assert!(resolve_base_model_release("kern-27b-v0.1", "Qwen3.8-27B", &releases).is_none());
         assert!(resolve_base_model_release("kern-27b-q3", "Qwen3.8-27B", &releases).is_none());
+    }
+
+    #[test]
+    fn a_qwen4_adapter_resolves_to_the_core_this_host_can_run() {
+        const GIB: u64 = crate::hardware::GIB;
+        let release = |slug: &str| CatalogRelease {
+            id: slug.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            version: "0.1.0".into(),
+            base_model: "Qwen/Qwen4-35B-A3B (Apache-2.0)".into(),
+            sha256: "a".into(),
+            size_mb: 1.0,
+            scope: "global".into(),
+        };
+        let adapter = "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)";
+        let today = vec![
+            release("kern-27b-q3"),
+            release("kern-qwen4-iq4xs-engram"),
+            release("kern-qwen4-iq4xs-core"),
+            release("mod-nextjs16-jsts-qwen4"),
+        ];
+        let resolved = resolve_base_model_release("mod-nextjs16-jsts-qwen4", adapter, &today);
+        assert_eq!(
+            resolved.map(|r| r.slug.as_str()),
+            Some("kern-qwen4-iq4xs-core")
+        );
+        // The only core published is taken on a small host too.
+        let small = qwen4_core_for_ram(&today, Some(16 * GIB));
+        assert_eq!(
+            small.map(|r| r.slug.as_str()),
+            Some("kern-qwen4-iq4xs-core")
+        );
+        assert!(resolve_base_model_release("kern-qwen4-iq4xs-core", adapter, &today).is_none());
+
+        let mut all = today.clone();
+        all.push(release("kern-qwen4-q2xl-core"));
+        all.push(release("kern-qwen4-q3xl-core"));
+        for (ram_gb, quant) in [(16, "q2xl"), (24, "q3xl"), (32, "iq4xs"), (64, "iq4xs")] {
+            let core = qwen4_core_for_ram(&all, Some(ram_gb * GIB)).unwrap();
+            assert_eq!(core.slug, format!("kern-qwen4-{quant}-core"), "{ram_gb} GB");
+        }
+        // Without its own quant a 24 GB host takes the next smaller one.
+        all.retain(|r| r.slug != "kern-qwen4-q3xl-core");
+        let core = qwen4_core_for_ram(&all, Some(24 * GIB)).unwrap();
+        assert_eq!(core.slug, "kern-qwen4-q2xl-core");
+
+        assert_eq!(
+            shard_slug("kern-qwen4-iq4xs-core").as_deref(),
+            Some("kern-qwen4-iq4xs-engram")
+        );
+        assert_eq!(shard_slug("kern-27b-q3"), None);
+        assert!(is_base_model_slug("kern-qwen4-iq4xs-core"));
+        assert!(is_shard_slug("kern-qwen4-iq4xs-engram"));
     }
 }
