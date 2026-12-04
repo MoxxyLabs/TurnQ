@@ -63,7 +63,7 @@ Usage: turnq [--config FILE] [--profile NAME]
        turnq adapter list [--portal URL] [--json]
        turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
        turnq update [check] [--check-only] [--json]
-       turnq engine status|stop [--json]
+       turnq engine status|stop|dflash [--profile NAME] [--json]
        turnq skills list [--config FILE] [--profile NAME]
        turnq plugin list [--config FILE] [--profile NAME] [--plugin MANIFEST]
        turnq tool list --plugin MANIFEST
@@ -225,7 +225,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         | "plugin" | "tool" | "login" | "logout" | "whoami" | "pull" | "adapter" | "update"
         | "engine", "-h" | "--help"]
         | ["adapter", "list" | "pull", "-h" | "--help"]
-        | ["engine", "status" | "stop", "-h" | "--help"] => {
+        | ["engine", "status" | "stop" | "dflash", "-h" | "--help"] => {
             println!("{HELP}");
             return Ok(());
         }
@@ -325,9 +325,13 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--list, --quant, --from-file, --engine and --no-default require turnq install.",
         ));
     }
-    if args.dir.is_some() && !is_install && !is_foundry && !is_adapter && !is_pull {
+    let is_engine = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "engine");
+    if args.dir.is_some() && !is_install && !is_foundry && !is_adapter && !is_pull && !is_engine {
         return Err(CliError::usage(
-            "--dir requires turnq install, turnq foundry, turnq pull, or turnq adapter pull.",
+            "--dir requires turnq install, turnq foundry, turnq pull, turnq adapter pull, or turnq engine dflash.",
         ));
     }
     if args.portal.is_some() && !is_login && !is_adapter && !is_pull {
@@ -1309,8 +1313,38 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             }
             Ok(())
         }
+        [_, action] if action == "dflash" => {
+            let cfg_path = config::resolve_path(args.config).map_err(CliError::usage)?;
+            let loaded = Config::load(Some(cfg_path.clone())).map_err(CliError::usage)?;
+            let profile_name = loaded
+                .initial_profile(args.profile.as_deref())
+                .map_err(CliError::usage)?
+                .to_owned();
+            let cancel = cancel_token()?;
+            let res = install::enable_dflash2_on_profile(
+                &cfg_path,
+                &profile_name,
+                args.dir.as_deref(),
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            // Stop any running resident daemon so the next turn starts with DFlash 2 immediately.
+            let _ = provider::daemon::stop();
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                println!(
+                    "Enabled DFlash 2 speculative decoding on profile '{}' ({}).",
+                    res.profile, res.draft_path
+                );
+                println!(
+                    "Restarted local engine state. Run `turnq` to chat with ~2x faster decode."
+                );
+            }
+            Ok(())
+        }
         _ => Err(CliError::usage(
-            "Use `turnq engine status [--json]` or `turnq engine stop [--json]`.",
+            "Use `turnq engine status|stop|dflash [--profile NAME] [--json]`.",
         )),
     }
 }

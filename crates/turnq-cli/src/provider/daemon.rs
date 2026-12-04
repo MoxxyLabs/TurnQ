@@ -163,6 +163,38 @@ pub(crate) fn recommended_context_tokens(model_size_bytes: Option<u64>) -> u32 {
     recommended_context_tokens_for_ram(host_ram_bytes(), model_size_bytes)
 }
 
+/// Whether the host has enough unified RAM headroom to run the ~1.1 GB DFlash 2
+/// speculative drafter alongside the base GGUF model without causing swap.
+/// - >= 27 GB RAM (32 GB+ Macs): always fits cleanly alongside 27B Q4 or Q3.
+/// - 20..=26 GB RAM (24 GB Macs): fits cleanly alongside Q3/14B (< 14.5 GiB).
+/// - Override with `TURNQ_FORCE_DFLASH=1` or disable with `TURNQ_NO_DFLASH=1`.
+pub(crate) fn should_use_dflash_for_ram(
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+) -> bool {
+    if std::env::var("TURNQ_NO_DFLASH").ok().as_deref() == Some("1") {
+        return false;
+    }
+    if std::env::var("TURNQ_FORCE_DFLASH").ok().as_deref() == Some("1") {
+        return true;
+    }
+    let Some(ram) = ram_bytes else {
+        return true;
+    };
+    let ram_gb = ram / GIB;
+    if ram_gb >= 27 {
+        return true;
+    }
+    if ram_gb >= 20 {
+        return model_size_bytes.is_none_or(|sz| sz < 14 * GIB + (GIB / 2));
+    }
+    false
+}
+
+pub(crate) fn should_use_dflash(model_size_bytes: Option<u64>) -> bool {
+    should_use_dflash_for_ram(host_ram_bytes(), model_size_bytes)
+}
+
 /// Clamp overly large configured contexts (e.g. legacy 131072 configs) on laptops
 /// where pre-allocating a 128K KV cache + 16.6 GB weights triggers OS swap thrashing.
 /// Set `TURNQ_ALLOW_UNSAFE_CTX=1` to bypass clamping explicitly.
@@ -253,6 +285,14 @@ pub(crate) fn compute_fingerprint(
         &mut hasher,
         "spec_type",
         options.spec_type.as_deref().unwrap_or(""),
+    );
+    update(
+        &mut hasher,
+        "spec_draft_model",
+        &options
+            .spec_draft_model
+            .as_ref()
+            .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
     );
     update(
         &mut hasher,
@@ -635,6 +675,12 @@ mod tests {
         );
         // Unknown RAM -> safe 32K fallback
         assert_eq!(recommended_context_tokens_for_ram(None, None), 32_768);
+
+        // DFlash 2 RAM gating: 32GB+ always enabled, 24GB only with Q3/14B (<14.5 GiB)
+        assert!(should_use_dflash_for_ram(Some(32 * GIB), Some(17 * GIB)));
+        assert!(should_use_dflash_for_ram(Some(24 * GIB), Some(13 * GIB)));
+        assert!(!should_use_dflash_for_ram(Some(24 * GIB), Some(17 * GIB)));
+        assert!(!should_use_dflash_for_ram(Some(16 * GIB), Some(9 * GIB)));
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub struct LlamaOptions {
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
     pub spec_type: Option<String>,
+    pub spec_draft_model: Option<PathBuf>,
+    pub spec_draft_sha256: Option<String>,
     pub spec_draft_n_max: Option<u32>,
     pub extra_args: Vec<String>,
 }
@@ -59,6 +61,8 @@ impl Default for LlamaOptions {
             kv_cache_type: None,
             reasoning: None,
             spec_type: None,
+            spec_draft_model: None,
+            spec_draft_sha256: None,
             spec_draft_n_max: None,
             extra_args: Vec::new(),
         }

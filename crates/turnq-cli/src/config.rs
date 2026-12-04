@@ -311,6 +311,8 @@ pub struct Profile {
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
     pub spec_type: Option<String>,
+    pub spec_draft_model: Option<PathBuf>,
+    pub spec_draft_sha256: Option<String>,
     pub spec_draft_n_max: Option<u32>,
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -440,6 +442,9 @@ impl Config {
             }
             if let Some(manifest) = &mut profile.manifest {
                 *manifest = directory.join(&*manifest);
+            }
+            if let Some(draft) = &mut profile.spec_draft_model {
+                *draft = directory.join(&*draft);
             }
         }
         for model in config.models.values_mut() {
@@ -591,6 +596,8 @@ impl Config {
                 kv_cache_type: profile.kv_cache_type.clone(),
                 reasoning: profile.reasoning.clone(),
                 spec_type: profile.spec_type.clone(),
+                spec_draft_model: profile.spec_draft_model.clone(),
+                spec_draft_sha256: profile.spec_draft_sha256.clone(),
                 spec_draft_n_max: profile.spec_draft_n_max,
                 extra_args: profile.extra_args.clone(),
             },
@@ -652,10 +659,12 @@ impl Profile {
             || self.kv_cache_type.is_some()
             || self.reasoning.is_some()
             || self.spec_type.is_some()
+            || self.spec_draft_model.is_some()
+            || self.spec_draft_sha256.is_some()
             || self.spec_draft_n_max.is_some()
             || !self.extra_args.is_empty();
         if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
-            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, reasoning, spec_type, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
+            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, reasoning, spec_type, spec_draft_model, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
         }
         if let Some(kv) = self.kv_cache_type.as_deref() {
             if !matches!(
@@ -676,10 +685,31 @@ impl Profile {
         if let Some(spec) = self.spec_type.as_deref() {
             if !matches!(
                 spec,
-                "ngram-simple" | "ngram-cache" | "ngram-mod" | "ngram-map-k" | "ngram-map-k4v"
+                "ngram-simple"
+                    | "ngram-cache"
+                    | "ngram-mod"
+                    | "ngram-map-k"
+                    | "ngram-map-k4v"
+                    | "draft-dflash"
+                    | "draft-dflash2"
+                    | "draft-simple"
+                    | "draft-eagle3"
+                    | "draft-mtp"
             ) {
-                return Err("spec_type must be one of ngram-simple, ngram-cache, ngram-mod, ngram-map-k, or ngram-map-k4v.".into());
+                return Err("spec_type must be one of draft-dflash, draft-dflash2, draft-simple, draft-eagle3, draft-mtp, ngram-simple, ngram-cache, ngram-mod, ngram-map-k, or ngram-map-k4v.".into());
             }
+            if matches!(
+                spec,
+                "draft-dflash" | "draft-dflash2" | "draft-simple" | "draft-eagle3"
+            ) && self.spec_draft_model.is_none()
+            {
+                return Err(format!(
+                    "spec_type = {spec:?} requires spec_draft_model to be set."
+                ));
+            }
+        }
+        if self.spec_draft_sha256.is_some() && self.spec_draft_model.is_none() {
+            return Err("spec_draft_sha256 requires spec_draft_model to be set.".into());
         }
         if let Some(draft_max) = self.spec_draft_n_max {
             if self.spec_type.is_none() {
@@ -703,6 +733,9 @@ impl Profile {
                     | "--port"
                     | "--model"
                     | "-m"
+                    | "--model-draft"
+                    | "--spec-draft-model"
+                    | "-md"
                     | "--alias"
                     | "--api-key"
                     | "--lora"

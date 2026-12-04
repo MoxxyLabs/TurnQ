@@ -21,6 +21,22 @@ use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Official Apache-2.0 DFlash 2 block-diffusion speculative drafter for Qwen3.8-27B (~1.06 GB).
+pub const DFLASH2_27B_REPO: &str = "incoai/Qwen3.8-27B-DFlash2-GGUF";
+pub const DFLASH2_27B_FILE: &str = "Qwen3.8-27B-DFlash2-Q4_K_M.gguf";
+pub const DFLASH2_27B_SHA256: &str =
+    "d169ad335929adc0d77e10e2523f968f3e75f547637ad739b0a137ccde111b5f";
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DFlashEnableResult {
+    pub profile: String,
+    pub spec_type: String,
+    pub draft_path: String,
+    pub sha256: String,
+    pub spec_draft_n_max: u32,
+    pub config_path: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
     pub spec: String,
@@ -323,6 +339,31 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
     Config::load(Some(options.config_path.clone()))
         .map_err(|e| format!("Installed artifact but configuration validation failed: {e}"))?;
 
+    // Auto-enable Apache-2.0 DFlash 2 speculative decoding on kern-27b when RAM allows.
+    if !cfg!(test) && !result.is_adapter && result.model_or_adapter == "kern-27b" {
+        let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
+        if crate::provider::daemon::should_use_dflash(model_bytes) {
+            match enable_dflash2_on_profile(
+                &options.config_path,
+                &result.profile_name,
+                options.dir.as_deref(),
+                cancel,
+            ) {
+                Ok(df) => {
+                    eprintln!(
+                        "Enabled DFlash 2 speculative decoding on '{}' (~2x faster local decode, {}).",
+                        df.profile, df.draft_path
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Note: skipped optional DFlash 2 accelerator ({err}). Using ngram-simple fallback."
+                    );
+                }
+            }
+        }
+    }
+
     Ok(result)
 }
 
@@ -483,7 +524,155 @@ pub fn register_pulled_result(
             .map_err(|e| format!("Auto-configured profile failed validation: {e}"))?;
     }
 
+    // 3. Auto-enable Apache-2.0 DFlash 2 speculative decoding for kern-27b on hosts with RAM headroom.
+    if !cfg!(test) {
+        if let (Some(prof), Some(base)) = (configured_profile.as_deref(), base_target) {
+            if prof == "kern-27b" {
+                let model_bytes = Path::new(&base.artifact_path)
+                    .metadata()
+                    .ok()
+                    .map(|m| m.len());
+                if crate::provider::daemon::should_use_dflash(model_bytes) {
+                    let cancel = AtomicBool::new(false);
+                    match enable_dflash2_on_profile(config_path, prof, None, &cancel) {
+                        Ok(res) => {
+                            eprintln!(
+                                "Enabled DFlash 2 speculative decoding on '{}' (~2x faster local decode, {}).",
+                                res.profile, res.draft_path
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Note: skipped optional DFlash 2 accelerator ({err}). Using ngram-simple fallback."
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(configured_profile)
+}
+
+/// Download (if missing), verify SHA-256, and attach the Apache-2.0 DFlash 2
+/// speculative drafter (`Qwen3.8-27B-DFlash2-Q4_K_M.gguf`, 1.06 GB) to a
+/// managed `llama.cpp` profile in `config.toml`.
+pub fn enable_dflash2_on_profile(
+    config_path: &Path,
+    profile_name: &str,
+    dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<DFlashEnableResult, String> {
+    let models_dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => default_models_dir()?,
+    };
+    fs::create_dir_all(&models_dir).map_err(|e| {
+        format!(
+            "Cannot create model directory {}: {e}.",
+            models_dir.display()
+        )
+    })?;
+    let draft_path = models_dir.join(DFLASH2_27B_FILE);
+    let sha256 = if draft_path.is_file() {
+        let actual = verify_gguf_and_hash(&draft_path, cancel)?;
+        if actual.eq_ignore_ascii_case(DFLASH2_27B_SHA256) {
+            actual
+        } else {
+            eprintln!("Existing DFlash 2 file checksum mismatch; re-downloading ...");
+            let fresh = download_hf_gguf(
+                DFLASH2_27B_REPO,
+                DFLASH2_27B_FILE,
+                &draft_path,
+                "kern@27B:dflash2",
+                cancel,
+            )?;
+            if !fresh.eq_ignore_ascii_case(DFLASH2_27B_SHA256) {
+                let _ = fs::remove_file(&draft_path);
+                return Err(format!(
+                    "DFlash 2 SHA-256 mismatch: expected {DFLASH2_27B_SHA256}, got {fresh}."
+                ));
+            }
+            fresh
+        }
+    } else {
+        eprintln!(
+            "Downloading DFlash 2 speculative drafter ({DFLASH2_27B_FILE}, 1.06 GB, Apache-2.0) ..."
+        );
+        let fresh = download_hf_gguf(
+            DFLASH2_27B_REPO,
+            DFLASH2_27B_FILE,
+            &draft_path,
+            "kern@27B:dflash2",
+            cancel,
+        )?;
+        if !fresh.eq_ignore_ascii_case(DFLASH2_27B_SHA256) {
+            let _ = fs::remove_file(&draft_path);
+            return Err(format!(
+                "DFlash 2 SHA-256 mismatch: expected {DFLASH2_27B_SHA256}, got {fresh}."
+            ));
+        }
+        fresh
+    };
+
+    attach_dflash2_in_config(config_path, profile_name, &draft_path, &sha256)
+}
+
+fn attach_dflash2_in_config(
+    config_path: &Path,
+    profile_name: &str,
+    draft_path: &Path,
+    sha256: &str,
+) -> Result<DFlashEnableResult, String> {
+    let raw = fs::read_to_string(config_path).map_err(|e| {
+        format!(
+            "Cannot read configuration {}: {e}. Run `turnq pull` or `turnq setup` first.",
+            config_path.display()
+        )
+    })?;
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("Existing config.toml is invalid TOML: {e}."))?;
+    let profiles = doc
+        .get_mut("profiles")
+        .and_then(Item::as_table_mut)
+        .ok_or("No [profiles] table found in config.toml.")?;
+    let prof_tbl = profiles
+        .get_mut(profile_name)
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| format!("Profile {profile_name:?} not found in config.toml."))?;
+    if prof_tbl.get("provider").and_then(Item::as_str) != Some("llama.cpp") {
+        return Err(format!(
+            "Profile {profile_name:?} is not a managed llama.cpp profile."
+        ));
+    }
+
+    let draft_str = draft_path.to_string_lossy().into_owned();
+    prof_tbl["spec_type"] = value("draft-dflash");
+    prof_tbl["spec_draft_model"] = value(draft_str.clone());
+    prof_tbl["spec_draft_sha256"] = value(sha256.to_owned());
+    prof_tbl["spec_draft_n_max"] = value(7_i64);
+
+    let tmp_path = config_path.with_extension("toml.tmp");
+    fs::write(&tmp_path, doc.to_string().as_bytes())
+        .map_err(|e| format!("Cannot write temporary config {}: {e}.", tmp_path.display()))?;
+    fs::rename(&tmp_path, config_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Cannot save config {}: {e}.", config_path.display())
+    })?;
+
+    Config::load(Some(config_path.to_path_buf()))
+        .map_err(|e| format!("Updated DFlash 2 profile failed validation: {e}"))?;
+
+    Ok(DFlashEnableResult {
+        profile: profile_name.to_owned(),
+        spec_type: "draft-dflash".into(),
+        draft_path: draft_str,
+        sha256: sha256.to_owned(),
+        spec_draft_n_max: 7,
+        config_path: config_path.display().to_string(),
+    })
 }
 
 fn select_registry_release<'a>(
@@ -1140,11 +1329,26 @@ mod tests {
         };
         let prof_name = register_pulled_result(&cfg_pull, &pulled).unwrap();
         assert_eq!(prof_name.as_deref(), Some("kern-27b"));
-        let loaded_pull = Config::load(Some(cfg_pull)).unwrap();
+        let loaded_pull = Config::load(Some(cfg_pull.clone())).unwrap();
         assert_eq!(loaded_pull.default_profile.as_deref(), Some("kern-27b"));
         let p2 = &loaded_pull.profiles["kern-27b"];
         assert_eq!(p2.adapters, vec!["nextjs16"]);
         loaded_pull.backend(p2).unwrap();
+
+        // Verify DFlash 2 drafter wiring writes valid config.toml accepted by Config::load.
+        let draft_gguf = root.join("Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
+        fs::write(&draft_gguf, b"GGUF fake dflash2 drafter").unwrap();
+        let df_res =
+            attach_dflash2_in_config(&cfg_pull, "kern-27b", &draft_gguf, DFLASH2_27B_SHA256)
+                .unwrap();
+        assert_eq!(df_res.spec_type, "draft-dflash");
+        assert_eq!(df_res.spec_draft_n_max, 7);
+        let loaded_df = Config::load(Some(cfg_pull)).unwrap();
+        let p3 = &loaded_df.profiles["kern-27b"];
+        assert_eq!(p3.spec_type.as_deref(), Some("draft-dflash"));
+        assert_eq!(p3.spec_draft_n_max, Some(7));
+        assert_eq!(p3.spec_draft_sha256.as_deref(), Some(DFLASH2_27B_SHA256));
+        loaded_df.backend(p3).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

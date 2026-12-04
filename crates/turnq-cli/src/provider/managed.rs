@@ -350,6 +350,36 @@ impl Managed {
             adapter_files.insert(adapter.alias.clone(), artifact.path.clone());
             artifacts.push(artifact);
         }
+        let mut effective_options = options.clone();
+        if let Some(draft_path) = options.spec_draft_model.as_deref() {
+            let wants_draft = options
+                .spec_type
+                .as_deref()
+                .is_some_and(|s| s.starts_with("draft-"));
+            let ram_ok = cfg!(test)
+                || daemon::should_use_dflash_for_ram(
+                    daemon::host_ram_bytes(),
+                    Some(artifacts[0].stamp.size),
+                );
+            if wants_draft && ram_ok {
+                let (draft_artifact, _) = Artifact::load(
+                    draft_path,
+                    options.spec_draft_sha256.as_deref(),
+                    options.spec_draft_sha256.is_some(),
+                    "draft model",
+                    cancel,
+                    on_status,
+                )?;
+                effective_options.spec_draft_model = Some(draft_artifact.path.clone());
+                artifacts.push(draft_artifact);
+            } else if wants_draft {
+                // Keep 24 GB Macs with Q4_K_M out of swap by falling back to n-gram spec.
+                effective_options.spec_type = Some("ngram-simple".into());
+                effective_options.spec_draft_model = None;
+                effective_options.spec_draft_sha256 = None;
+                effective_options.spec_draft_n_max = Some(16);
+            }
+        }
         check_cancel(cancel)?;
 
         let effective_ctx = daemon::effective_context_tokens(
@@ -364,7 +394,7 @@ impl Managed {
             model,
             effective_ctx,
             &adapter_files,
-            options,
+            &effective_options,
         );
 
         if persist {
@@ -377,7 +407,7 @@ impl Managed {
                         model,
                         artifacts.clone(),
                         &adapter_files,
-                        options.cache_prompt,
+                        effective_options.cache_prompt,
                         transport,
                         cancel,
                     ) {
@@ -399,9 +429,88 @@ impl Managed {
             on_status(&format!(
                 "Starting llama-server (ctx {effective_ctx} for host RAM)"
             ));
+        } else if effective_options
+            .spec_type
+            .as_deref()
+            .is_some_and(|s| s.starts_with("draft-dflash"))
+        {
+            on_status("Starting llama-server (DFlash 2)");
         } else {
             on_status("Starting llama-server");
         }
+
+        match Self::spawn_and_wait(
+            engine,
+            config,
+            model,
+            effective_ctx,
+            artifacts.clone(),
+            &adapter_files,
+            &effective_options,
+            transport,
+            cancel,
+            on_status,
+            persist,
+            &fingerprint,
+        ) {
+            Ok(managed) => Ok(managed),
+            Err(err)
+                if effective_options
+                    .spec_type
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("draft-"))
+                    && is_unsupported_draft_error(&err) =>
+            {
+                on_status(
+                    "Draft spec unsupported by this llama-server, falling back to ngram-simple",
+                );
+                let mut fallback_opts = effective_options.clone();
+                fallback_opts.spec_type = Some("ngram-simple".into());
+                fallback_opts.spec_draft_model = None;
+                fallback_opts.spec_draft_sha256 = None;
+                fallback_opts.spec_draft_n_max = Some(16);
+                let fallback_fp = daemon::compute_fingerprint(
+                    engine,
+                    &artifacts[0].path,
+                    model,
+                    effective_ctx,
+                    &adapter_files,
+                    &fallback_opts,
+                );
+                Self::spawn_and_wait(
+                    engine,
+                    config,
+                    model,
+                    effective_ctx,
+                    artifacts,
+                    &adapter_files,
+                    &fallback_opts,
+                    transport,
+                    cancel,
+                    on_status,
+                    persist,
+                    &fallback_fp,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_and_wait(
+        engine: &Path,
+        config: &Backend,
+        model: &str,
+        effective_ctx: u32,
+        artifacts: Vec<Artifact>,
+        adapter_files: &BTreeMap<String, PathBuf>,
+        options: &LlamaOptions,
+        transport: &Transport,
+        cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
+        persist: bool,
+        fingerprint: &str,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| Error::new("engine_start", "Could not reserve a loopback port."))?;
         let port = listener
@@ -423,7 +532,7 @@ impl Managed {
             &artifacts[0].path,
             model,
             effective_ctx,
-            &adapter_files,
+            adapter_files,
             options,
             slot_save_dir.as_deref(),
         ));
@@ -483,7 +592,7 @@ impl Managed {
         };
         let client = transport.client(&managed.endpoint);
         let mapping = transport.runtime.block_on(wait_or_cancel(
-            managed.wait_for_ready(client, &adapter_files, on_status),
+            managed.wait_for_ready(client, adapter_files, on_status),
             cancel,
         ))?;
         managed.adapters = mapping;
@@ -496,7 +605,7 @@ impl Managed {
                 pid,
                 port,
                 key: managed.key.clone(),
-                fingerprint,
+                fingerprint: fingerprint.to_owned(),
                 model: model.to_owned(),
                 context_tokens: effective_ctx,
                 started_at_unix: now,
@@ -890,9 +999,21 @@ fn build_llama_args(
     if let Some(spec_type) = &options.spec_type {
         args.push(OsString::from("--spec-type"));
         args.push(OsString::from(spec_type));
+        if let Some(draft_model) = &options.spec_draft_model {
+            args.push(OsString::from("--model-draft"));
+            args.push(draft_model.as_os_str().to_owned());
+        }
+        let default_n_max = if spec_type.starts_with("draft-dflash") {
+            7
+        } else {
+            16
+        };
         args.push(OsString::from("--spec-draft-n-max"));
         args.push(OsString::from(
-            options.spec_draft_n_max.unwrap_or(16).to_string(),
+            options
+                .spec_draft_n_max
+                .unwrap_or(default_n_max)
+                .to_string(),
         ));
     }
     if !adapter_files.is_empty() {
@@ -906,6 +1027,18 @@ fn build_llama_args(
         args.push(OsString::from(extra));
     }
     args
+}
+
+fn is_unsupported_draft_error(err: &Error) -> bool {
+    if err.code != "engine_start" {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("invalid argument")
+        || lower.contains("unknown argument")
+        || lower.contains("spec-type")
+        || lower.contains("dflash")
+        || lower.contains("model-draft")
 }
 
 pub(super) fn isolate_engine_signals(command: &mut Command) {
@@ -1553,6 +1686,8 @@ mod tests {
                 kv_cache_type: Some("q8_0".into()),
                 reasoning: Some("off".into()),
                 spec_type: Some("ngram-simple".into()),
+                spec_draft_model: None,
+                spec_draft_sha256: None,
                 spec_draft_n_max: Some(16),
                 extra_args: vec![],
             },
@@ -1597,5 +1732,37 @@ mod tests {
         assert!(no_cache_args.iter().any(|arg| arg == "--no-cache-prompt"));
         assert!(!no_cache_args.iter().any(|arg| arg == "--no-warmup"));
         assert!(no_cache_args.iter().any(|arg| arg == "--warmup"));
+
+        let draft = PathBuf::from("/models/Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
+        let dflash_args: Vec<String> = build_llama_args(
+            8192,
+            &model,
+            "kern-27b",
+            32_768,
+            &adapters,
+            &LlamaOptions {
+                cache_prompt: true,
+                kv_cache_type: Some("q8_0".into()),
+                reasoning: Some("off".into()),
+                spec_type: Some("draft-dflash".into()),
+                spec_draft_model: Some(draft),
+                spec_draft_sha256: None,
+                spec_draft_n_max: None,
+                extra_args: vec![],
+            },
+            None,
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(dflash_args
+            .windows(2)
+            .any(|w| w == ["--spec-type", "draft-dflash"]));
+        assert!(dflash_args
+            .windows(2)
+            .any(|w| w == ["--model-draft", "/models/Qwen3.8-27B-DFlash2-Q4_K_M.gguf"]));
+        assert!(dflash_args
+            .windows(2)
+            .any(|w| w == ["--spec-draft-n-max", "7"]));
     }
 }
