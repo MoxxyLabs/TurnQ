@@ -299,7 +299,7 @@ impl Provider {
                 cancel,
                 stage: Arc::clone(&status),
                 thread,
-                resident: daemon::should_persist_engine(engine),
+                resident: daemon::should_persist_engine(engine) && daemon::keeps_engine_resident(),
             });
         }
         Some(status)

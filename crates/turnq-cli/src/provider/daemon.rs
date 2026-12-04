@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use super::LlamaOptions;
 
 pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800; // 30 minutes
-const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(20);
+                                                        // Also how long an engine may outlive a TurnQ that was killed.
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub(crate) struct DaemonRecord {
     // valid for a request with the same scales, also from another TurnQ process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_lora: Option<Value>,
+    // Stays loaded after the last TurnQ using it is gone, until it has been idle.
+    #[serde(default)]
+    pub resident: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,8 +294,15 @@ pub(crate) fn idle_timeout_secs() -> u64 {
         .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
 }
 
-/// Persist real `llama-server` binaries as a per-user local daemon so reopening
-/// `turnq` attaches in <50 ms instead of cold-loading 16+ GB from SSD.
+/// `TURNQ_PERSIST_ENGINE=1` keeps the engine loaded after TurnQ closes, so the
+/// next start attaches in <50 ms instead of cold-loading 16+ GB from SSD.
+pub(crate) fn keeps_engine_resident() -> bool {
+    std::env::var("TURNQ_PERSIST_ENGINE").ok().as_deref() == Some("1")
+}
+
+/// Run real `llama-server` binaries as a per-user local daemon that every
+/// TurnQ process shares. It stops when the last of them is gone, unless it is
+/// resident.
 /// Test fixtures (e.g. `mock-llama.py`) stay ephemeral unless `TURNQ_PERSIST_ENGINE=1`.
 pub(crate) fn should_persist_engine(engine: &Path) -> bool {
     if cfg!(test) {
@@ -462,6 +473,72 @@ fn begin_request_at(path: &Path, pid: u32, lora: &Option<Value>) -> Option<Optio
     Some(previous)
 }
 
+fn clients_dir() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("engine-clients"))
+}
+
+/// Marks this process as a user of the engine. Each process writes only its
+/// own file, so processes that start together cannot lose each other's entry.
+pub(crate) fn register_client(engine_pid: u32) {
+    if let Some(dir) = clients_dir() {
+        register_client_at(&dir, std::process::id(), engine_pid);
+    }
+}
+
+fn register_client_at(dir: &Path, client: u32, engine_pid: u32) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    // Renamed into place: a half-written entry would read as no user at all.
+    let tmp = dir.join(format!("{client}.tmp"));
+    if fs::write(&tmp, engine_pid.to_string()).is_ok() {
+        let _ = fs::rename(tmp, dir.join(client.to_string()));
+    }
+}
+
+fn uses_engine(entry: &Path, engine_pid: u32) -> bool {
+    fs::read_to_string(entry).is_ok_and(|text| text.trim() == engine_pid.to_string())
+}
+
+/// Whether a live process uses the engine. Forgets users that are gone.
+fn has_clients_at(dir: &Path, engine_pid: u32) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let client = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok());
+        let Some(client) = client else {
+            continue;
+        };
+        if !is_pid_alive(client) {
+            let _ = fs::remove_file(path);
+        } else if uses_engine(&path, engine_pid) {
+            found = true;
+        }
+    }
+    found
+}
+
+/// This process no longer uses the engine. True when it was the last one and
+/// the engine, not being resident, has to stop.
+pub(crate) fn release_client(engine_pid: u32) -> bool {
+    let Some(dir) = clients_dir() else {
+        return false;
+    };
+    let own = dir.join(std::process::id().to_string());
+    if !uses_engine(&own, engine_pid) {
+        return false;
+    }
+    let _ = fs::remove_file(own);
+    let resident = read_record().is_some_and(|record| record.pid == engine_pid && record.resident);
+    !resident && !has_clients_at(&dir, engine_pid)
+}
+
 pub(crate) fn remove_if_pid(pid: u32) {
     let Some(path) = daemon_file_path() else {
         return;
@@ -568,9 +645,10 @@ pub(crate) fn spawn_idle_watchdog(pid: u32, port: u16, idle_secs: u64) {
     let _ = cmd.spawn();
 }
 
-/// Hidden idle-reaper process spawned alongside a persistent local `llama-server`.
-/// Automatically terminates the daemon after `idle_secs` of inactivity so unified
-/// RAM is freed when the developer walks away.
+/// Hidden reaper process spawned alongside a shared local `llama-server`.
+/// Terminates the daemon once no TurnQ process uses it, also when they were
+/// killed, and after `idle_secs` of inactivity so unified RAM is freed when
+/// the developer walks away.
 pub fn run_watchdog(pid: u32, port: u16, idle_secs: u64) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -591,6 +669,12 @@ pub fn run_watchdog(pid: u32, port: u16, idle_secs: u64) {
             let _ = terminate_pid(pid);
             return;
         };
+        let used = clients_dir().is_some_and(|dir| has_clients_at(&dir, pid));
+        if !record.resident && !used {
+            let _ = terminate_pid(pid);
+            remove_if_pid(pid);
+            return;
+        }
         let idle = now_unix().saturating_sub(record.last_used_unix);
         if idle < idle_secs {
             continue;
@@ -829,6 +913,7 @@ mod tests {
             last_used_unix: 1050,
             idle_timeout_secs: 1800,
             last_lora: None,
+            resident: false,
         };
         write_record_at(&path, &rec).unwrap();
         assert_eq!(read_record_at(&path).as_ref(), Some(&rec));
@@ -849,6 +934,36 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_is_in_use_while_a_live_process_names_it() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-clients-test-{:016x}",
+            u64::from_ne_bytes(rand)
+        ));
+        assert!(!has_clients_at(&dir, 4242));
+
+        // A process that has exited no longer counts, and its entry goes.
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        register_client_at(&dir, gone.id(), 4242);
+        assert!(!has_clients_at(&dir, 4243));
+        assert!(!dir.join(gone.id().to_string()).exists());
+        register_client_at(&dir, gone.id(), 4242);
+        assert!(!has_clients_at(&dir, 4242));
+
+        register_client_at(&dir, std::process::id(), 4242);
+        assert!(has_clients_at(&dir, 4242));
+        assert!(!has_clients_at(&dir, 4243));
+        // A process uses one engine at a time.
+        register_client_at(&dir, std::process::id(), 4243);
+        assert!(!has_clients_at(&dir, 4242));
+        assert!(has_clients_at(&dir, 4243));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -72,7 +72,7 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
     vec![
         ram_note,
         engine_note,
-        "Local daemon: pre-warms when TurnQ opens, stays warm for <1s reopen, auto-stops after 30m idle."
+        "Local daemon: pre-warms when TurnQ opens, stops when TurnQ closes or after 30m idle."
             .into(),
     ]
 }
@@ -274,7 +274,7 @@ fn run_wizard(
                 "\nInstalled KERN profile {name:?} in {}.",
                 terminal_text(&path.display().to_string())
             );
-            eprintln!("The model loads when TurnQ opens and stays in memory for 30 minutes after the last use.");
+            eprintln!("The model loads when TurnQ opens and leaves memory when TurnQ closes.");
             eprintln!("Free the memory sooner with /engine stop. Switch thinking with /think.");
             if !install::is_engine_on_path(&kern.engine) {
                 eprintln!(
@@ -522,7 +522,7 @@ fn guide(
                     source_line,
                     engine_line,
                     ram_ctx_line,
-                    "Lifecycle: pre-warms in background on open, stays resident (<1s reopen), auto-stops after 30m idle.".into(),
+                    "Lifecycle: pre-warms in background on open, stops when TurnQ closes or after 30m idle.".into(),
                     "Tips: use `/engine status` or `/engine stop` to manage RAM; add adapters with `turnq pull mod-nextjs16-27b`.".into(),
                 ];
                 match choose(

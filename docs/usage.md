@@ -82,7 +82,7 @@ If one message is larger than the context, TurnQ reports it. Shorten the message
 
 A profile with `provider = "llama.cpp"` and an `engine` runs its own `llama-server` on a loopback port with a private key. TurnQ starts it when the chat opens, so the model loads while you type the first message.
 
-The engine stays in memory after TurnQ closes. The next start reuses it, including the prompt it has already processed. It stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. Only one engine runs at a time: switching to a different model stops the previous one first.
+TurnQ windows share one engine. It stops when the last of them closes, and within a few seconds when TurnQ was killed. It also stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. With `TURNQ_PERSIST_ENGINE=1` the engine stays in memory after TurnQ closes, and the next start reuses it, including the prompt it has already processed. Only one engine runs at a time: switching to a different model stops the previous one first.
 
 The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file.
 
@@ -183,5 +183,6 @@ Options from earlier versions that no longer exist are reported by name when the
 | `TURNQ_ASCII=1` | ASCII in place of Unicode symbols. |
 | `TURNQ_MOUSE=0` | Leave the mouse to the terminal: no wheel scrolling or drag to copy in TurnQ. |
 | `TURNQ_ENGINE_IDLE_SECS` | Seconds before an unused engine stops. At least 60. |
-| `TURNQ_EPHEMERAL_ENGINE=1` | Stop the engine when TurnQ closes. |
+| `TURNQ_PERSIST_ENGINE=1` | Keep the engine in memory after TurnQ closes. It then stops only after the idle time above. |
+| `TURNQ_EPHEMERAL_ENGINE=1` | Give each TurnQ its own engine instead of a shared one. |
 | `TURNQ_NO_UPDATE_CHECK=1` | Skip the check for a newer release. |

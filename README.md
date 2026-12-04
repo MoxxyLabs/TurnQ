@@ -81,7 +81,7 @@ KERN profiles let the model read, search and edit files in the directory where y
 
 ## Speed and memory
 
-TurnQ starts `llama-server` when the chat opens, so the model loads while you type. The engine stays in memory after you close TurnQ and the next start reuses it. It stops on its own after 30 minutes without use. Only one engine runs at a time.
+TurnQ starts `llama-server` when the chat opens, so the model loads while you type. The engine stops when the last TurnQ window closes, and on its own after 30 minutes without use. Only one engine runs at a time.
 
 ```sh
 turnq engine status

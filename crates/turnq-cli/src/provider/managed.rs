@@ -650,9 +650,12 @@ impl Managed {
                 last_used_unix: now,
                 idle_timeout_secs: idle_secs,
                 last_lora: None,
+                resident: daemon::keeps_engine_resident(),
             };
             if daemon::write_record(&record).is_ok() {
                 managed.process.detach();
+                // Before the watchdog looks for the processes using the engine.
+                daemon::register_client(pid);
                 daemon::spawn_idle_watchdog(pid, port, idle_secs);
             }
         }
@@ -792,6 +795,7 @@ impl Managed {
             .ok()?;
         candidate.adapters = mapping;
         candidate.check_files().ok()?;
+        daemon::register_client(record.pid);
         Some(candidate)
     }
 
@@ -1014,10 +1018,27 @@ impl Managed {
 
 impl Drop for Managed {
     fn drop(&mut self) {
-        if let EngineProcess::Owned(child) = &mut self.process {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-                let _ = child.wait();
+        match &mut self.process {
+            EngineProcess::Owned(child) => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            EngineProcess::Detached { child, pid } => {
+                if daemon::release_client(*pid) {
+                    match child {
+                        // Waiting also keeps a dead engine from looking alive.
+                        Some(child) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        None => {
+                            let _ = daemon::terminate_pid(*pid);
+                        }
+                    }
+                    daemon::remove_if_pid(*pid);
+                }
             }
         }
     }

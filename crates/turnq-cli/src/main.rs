@@ -638,7 +638,7 @@ fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>)
             );
         }
         println!(
-            "\nHow your local engine runs:\n  • Pre-warms in background on open (live progress shown in chat).\n  • Context is auto-sized for your laptop RAM to prevent swap.\n  • Stays resident between sessions (<1s reopen) and auto-stops after 30m idle.\n  • Manage anytime with `turnq engine status`, `turnq engine stop`, or `/engine stop`."
+            "\nHow your local engine runs:\n  • Pre-warms in background on open (live progress shown in chat).\n  • Context is auto-sized for your laptop RAM to prevent swap.\n  • Stops when the last TurnQ window closes, and after 30m idle.\n  • Manage anytime with `turnq engine status`, `turnq engine stop`, or `/engine stop`."
         );
     } else {
         println!(

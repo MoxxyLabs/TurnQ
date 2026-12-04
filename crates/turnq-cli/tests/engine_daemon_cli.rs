@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -14,6 +16,11 @@ struct DaemonFixture {
 
 impl DaemonFixture {
     fn new() -> Self {
+        Self::with_engine("mock-llama.py")
+    }
+
+    /// TurnQ shares an engine named `llama-server` between its processes.
+    fn with_engine(engine: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -30,7 +37,7 @@ impl DaemonFixture {
             .join("tests")
             .join("fixtures")
             .join("llama_routing.py");
-        let mock_engine = root.join("mock-llama.py");
+        let mock_engine = root.join(engine);
         fs::copy(&fixture_src, &mock_engine).unwrap();
         #[cfg(unix)]
         {
@@ -68,6 +75,13 @@ context_tokens = 4096
             .env("TURNQ_PERSIST_ENGINE", "1")
             .env("TURNQ_ENGINE_IDLE_SECS", "120")
             .env("TURNQ_CONFIG", self.root.join("config.toml"));
+        c
+    }
+
+    /// Without the request to keep the engine after TurnQ closes.
+    fn shared_cmd(&self) -> Command {
+        let mut c = self.cmd();
+        c.env_remove("TURNQ_PERSIST_ENGINE");
         c
     }
 }
@@ -184,4 +198,97 @@ fn an_engine_that_runs_out_of_gpu_memory_is_stopped_and_the_next_message_starts_
     assert!(run("hello again").status.success());
     let second = status()["pid"].as_u64().expect("a new engine");
     assert_ne!(first, second);
+}
+
+#[cfg(unix)]
+fn alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    // A hosted macOS runner takes more than a minute to start the engine under load.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A chat that stays open until its input closes, and the engine it started.
+#[cfg(unix)]
+fn open_chat(fixture: &DaemonFixture) -> (Child, u64) {
+    let mut chat = fixture
+        .shared_cmd()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    chat.stdin.as_mut().unwrap().write_all(b"hello\n").unwrap();
+    let log = fixture.root.join("requests.jsonl");
+    wait_until("the first reply", || {
+        fs::read_to_string(&log).is_ok_and(|rows| rows.contains("hello"))
+    });
+    let engine = fs::read_to_string(fixture.root.join("engine.pid")).unwrap();
+    (chat, engine.trim().parse().unwrap())
+}
+
+#[cfg(unix)]
+fn engine_status(fixture: &DaemonFixture) -> Value {
+    let out = fixture
+        .shared_cmd()
+        .args(["engine", "status", "--json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_engine_stops_when_the_last_turnq_using_it_exits() {
+    let fixture = DaemonFixture::with_engine("llama-server");
+    let (mut chat, engine) = open_chat(&fixture);
+    assert_eq!(engine_status(&fixture)["pid"].as_u64(), Some(engine));
+
+    // A second TurnQ shares the engine and leaves it to the first.
+    let second = fixture
+        .shared_cmd()
+        .args(["run", "--profile", "local", "hello two"])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let rows = fs::read_to_string(fixture.root.join("requests.jsonl")).unwrap();
+    assert!(rows.contains("hello two"));
+    for row in rows.lines() {
+        let row: Value = serde_json::from_str(row).unwrap();
+        assert_eq!(row["pid"].as_u64(), Some(engine));
+    }
+    assert!(alive(engine));
+
+    drop(chat.stdin.take());
+    assert!(chat.wait().unwrap().success());
+    assert!(!alive(engine));
+    assert_eq!(engine_status(&fixture)["running"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_turnq_does_not_leave_its_engine_behind() {
+    let fixture = DaemonFixture::with_engine("llama-server");
+    let (mut chat, engine) = open_chat(&fixture);
+    assert!(alive(engine));
+
+    chat.kill().unwrap();
+    chat.wait().unwrap();
+    wait_until("the engine to stop", || !alive(engine));
+    assert_eq!(engine_status(&fixture)["running"], false);
 }
