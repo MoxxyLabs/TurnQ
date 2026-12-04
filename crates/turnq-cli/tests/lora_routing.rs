@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// A hosted macOS runner takes more than a minute to start the engine under load.
+const ENGINE_START: Duration = Duration::from_secs(300);
+
 const SETTINGS: &str = r#"
 [profiles.local.lora_routing]
 default = "off"
@@ -339,7 +342,7 @@ fn leaving_while_the_engine_warms_up_stops_the_engine() {
         .unwrap();
     // The engine removes the marker when the startup probe reaches it, then keeps
     // TurnQ waiting for the answer.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ENGINE_START;
     while slow.exists() {
         assert!(Instant::now() < deadline, "the engine never started");
         std::thread::sleep(Duration::from_millis(5));
@@ -377,7 +380,7 @@ fn the_engine_reads_the_system_prompt_and_tools_before_the_first_message() {
         .spawn()
         .unwrap();
     let log = fixture.0.join("requests.jsonl");
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ENGINE_START;
     while !fs::read(&log).is_ok_and(|requests| requests.ends_with(b"\n")) {
         assert!(Instant::now() < deadline, "the engine was never warmed up");
         std::thread::sleep(Duration::from_millis(5));

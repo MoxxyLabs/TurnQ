@@ -112,13 +112,13 @@ fn models_list_prune_and_rm_manage_storage_safely_and_keep_config_valid() {
 default_profile = "kern-27b"
 
 [models.kern-27b-q3]
-file = "{}"
+file = '{}'
 
 [models.byo-14b]
-file = "{}"
+file = '{}'
 
 [adapters.nextjs16]
-file = "{}"
+file = '{}'
 base = "kern-27b-q3"
 
 [profiles.kern-27b]
@@ -129,7 +129,7 @@ context_tokens = 32768
 tools = true
 adapters = ["nextjs16"]
 spec_type = "draft-dflash2"
-spec_draft_model = "{}"
+spec_draft_model = '{}'
 
 [profiles.kern-27b.lora_routing]
 default = "nextjs16"
