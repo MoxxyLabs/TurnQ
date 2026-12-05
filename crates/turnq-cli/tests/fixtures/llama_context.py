@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""A managed llama-server that counts prompt tokens and enforces its context size."""
+"""A managed llama-server that counts prompt tokens and enforces its context size.
+
+With --counts it also renders and counts a prompt without generating, as
+llama-server does with /apply-template and /tokenize.
+"""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,6 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--host")
 parser.add_argument("--port", type=int)
 parser.add_argument("--ctx-size", type=int)
+parser.add_argument("--counts", action="store_true")
 args, _ = parser.parse_known_args()
 key = os.environ["LLAMA_API_KEY"]
 log = Path(__file__).with_name("requests.jsonl")
@@ -66,10 +71,20 @@ class Server(BaseHTTPRequestHandler):
             file.write(json.dumps({"body": body, "prompt_tokens": prompt, "outcome": outcome}) + "\n")
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions" or not self.authorized():
+        counting = args.counts and self.path in ("/apply-template", "/tokenize")
+        if not (counting or self.path == "/v1/chat/completions") or not self.authorized():
             self.send_json(404, {})
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            self.send_json(200, {"prompt": json.dumps(body)})
+            return
+        if self.path == "/tokenize":
+            counted = tokens(json.loads(body["content"]))
+            with log.with_name("counts.jsonl").open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"tokens": counted}) + "\n")
+            self.send_json(200, {"tokens": [0] * counted})
+            return
         messages = body["messages"]
         prompt = tokens(body)
         if prompt >= args.ctx_size:

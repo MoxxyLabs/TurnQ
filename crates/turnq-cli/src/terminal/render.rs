@@ -763,6 +763,19 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         value(&mut text, &speed, Tone::Gold);
         text.push_str(" tok/s");
     }
+    if let Some(ttft) = header
+        .timings
+        .and_then(|t| t.format_compact().map(|s| (s, t)))
+    {
+        let (summary, timings) = ttft;
+        let tone = if timings.cache_n == Some(0) && timings.prompt_ms.unwrap_or(0.0) >= 3000.0 {
+            Tone::Bad
+        } else {
+            Tone::Soft
+        };
+        text.push_str(" · ");
+        value(&mut text, &summary, tone);
+    }
     if header.adapter != "off" {
         text.push_str(" · LoRA ");
         value(&mut text, &header.adapter, Tone::Soft);
@@ -1420,6 +1433,7 @@ mod tests {
             },
             thinking: Thinking::Off,
             speed: None,
+            timings: None,
         }
     }
 
@@ -1476,6 +1490,19 @@ mod tests {
         header.adapter = "auto · nextjs16 @ 1".into();
         let (text, marks) = status_fields(&header);
         assert_eq!(text, "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1");
+
+        header.timings = Some(crate::provider::Timings {
+            cache_n: Some(9_600),
+            prompt_n: Some(400),
+            prompt_ms: Some(1_200.0),
+            predicted_n: Some(250),
+            predicted_per_second: Some(41.6),
+        });
+        assert_eq!(
+            status_fields(&header).0,
+            "Thinking low · 42 tok/s · TTFT 1.2s (96% cache) · LoRA auto · nextjs16 @ 1"
+        );
+        header.timings = None;
         let values: Vec<_> = marks
             .iter()
             .map(|(bytes, _)| &text[bytes.clone()])

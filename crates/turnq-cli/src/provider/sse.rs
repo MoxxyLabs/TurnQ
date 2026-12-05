@@ -3,11 +3,12 @@ use std::io;
 
 use serde_json::{json, Value};
 
-use super::{emit_delta, Completion, Error, StreamDelta};
+use super::{emit_delta, Completion, Error, StreamDelta, Timings};
 
 const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
+const TOOL_PROGRESS_STEP_BYTES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Sse {
@@ -90,6 +91,7 @@ pub(super) struct CompletionStream {
     call_bytes: usize,
     usage: Option<Value>,
     tokens_per_second: Option<f64>,
+    timings: Option<Timings>,
     truncated: bool,
 }
 
@@ -99,6 +101,8 @@ struct ToolCall {
     name: String,
     arguments: String,
     announced: bool,
+    target: Option<String>,
+    last_progress_bytes: usize,
 }
 
 impl CompletionStream {
@@ -135,12 +139,31 @@ impl CompletionStream {
             }
             self.usage = Some(usage.clone());
         }
-        // llama-server reports decode speed on its final chunk.
-        if let Some(speed) = event["timings"]["predicted_per_second"]
-            .as_f64()
-            .filter(|speed| speed.is_finite() && *speed > 0.0)
-        {
-            self.tokens_per_second = Some(speed);
+        // llama-server reports prefill/cache/decode timings on its final chunk.
+        if let Some(timings_obj) = event.get("timings").filter(|v| v.is_object()) {
+            let speed = timings_obj["predicted_per_second"]
+                .as_f64()
+                .filter(|speed| speed.is_finite() && *speed > 0.0);
+            if let Some(speed) = speed {
+                self.tokens_per_second = Some(speed);
+            }
+            let parsed = Timings {
+                cache_n: timings_obj["cache_n"].as_u64(),
+                prompt_n: timings_obj["prompt_n"].as_u64(),
+                prompt_ms: timings_obj["prompt_ms"]
+                    .as_f64()
+                    .filter(|ms| ms.is_finite() && *ms >= 0.0),
+                predicted_n: timings_obj["predicted_n"].as_u64(),
+                predicted_per_second: speed,
+            };
+            if parsed.cache_n.is_some()
+                || parsed.prompt_n.is_some()
+                || parsed.prompt_ms.is_some()
+                || parsed.predicted_n.is_some()
+                || parsed.predicted_per_second.is_some()
+            {
+                self.timings = Some(parsed);
+            }
         }
         let choices = event
             .get("choices")
@@ -238,13 +261,36 @@ impl CompletionStream {
         call.id.push_str(id);
         call.name.push_str(name);
         call.arguments.push_str(arguments);
-        let announced = if !call.announced && !call.name.is_empty() {
-            call.announced = true;
-            Some(call.name.clone())
+        if call.name.is_empty() {
+            return Ok(None);
+        }
+        let target_changed = if call.target.is_none() && !call.arguments.is_empty() {
+            call.target = extract_tool_target(&call.name, &call.arguments);
+            call.target.is_some()
         } else {
-            None
+            false
         };
-        Ok(announced)
+        let bytes = call.arguments.len();
+        let should_emit = if !call.announced {
+            call.announced = true;
+            call.last_progress_bytes = bytes;
+            true
+        } else if target_changed
+            || bytes.saturating_sub(call.last_progress_bytes) >= TOOL_PROGRESS_STEP_BYTES
+        {
+            call.last_progress_bytes = bytes;
+            true
+        } else {
+            false
+        };
+        if !should_emit {
+            return Ok(None);
+        }
+        Ok(Some(format_tool_progress(
+            &call.name,
+            call.target.as_deref(),
+            bytes,
+        )))
     }
 
     pub(super) fn finish(self) -> Result<Completion, Error> {
@@ -278,8 +324,109 @@ impl CompletionStream {
             tool_calls,
             usage: self.usage,
             tokens_per_second: self.tokens_per_second,
+            timings: self.timings,
             truncated: self.truncated,
         })
+    }
+}
+
+fn format_tool_progress(name: &str, target: Option<&str>, arg_bytes: usize) -> String {
+    let mut label = name.to_owned();
+    if let Some(target) = target {
+        label.push(' ');
+        label.push_str(target);
+    }
+    if arg_bytes >= TOOL_PROGRESS_STEP_BYTES {
+        label.push_str(&format!(" ({})", format_stream_bytes(arg_bytes)));
+    }
+    label
+}
+
+fn format_stream_bytes(bytes: usize) -> String {
+    if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn extract_tool_target(tool_name: &str, partial_json: &str) -> Option<String> {
+    let keys: &[&str] = match tool_name {
+        "read_file" | "edit_file" | "write_file" => &["path", "file_path"],
+        "run_command" => &["command"],
+        "glob_files" | "grep_files" => &["pattern", "path"],
+        "select_adapter" => &["adapter"],
+        _ => &["path", "file_path", "command", "pattern"],
+    };
+    for key in keys {
+        if let Some(raw) = extract_partial_json_string(partial_json, key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(shorten_target(trimmed, 42));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a complete JSON string value for `key` from a streaming (possibly incomplete) JSON object.
+fn extract_partial_json_string(input: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0;
+    while let Some(pos) = input[offset..].find(&needle) {
+        let after_key = offset + pos + needle.len();
+        let rest = input[after_key..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            offset = after_key;
+            continue;
+        };
+        let after_colon = after_colon.trim_start();
+        let Some(mut chars) = after_colon.strip_prefix('"').map(str::chars) else {
+            offset = after_key;
+            continue;
+        };
+        let mut out = String::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push(' '),
+                    'r' => {}
+                    't' => out.push(' '),
+                    other => out.push(other),
+                },
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        // String value is still streaming; wait for the closing quote so we don't show truncated paths.
+        return None;
+    }
+    None
+}
+
+fn shorten_target(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_owned();
+    }
+    if value.contains('/') || value.contains('\\') {
+        let keep = max_chars.saturating_sub(1);
+        let tail: String = value
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        let head: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
     }
 }
 
@@ -293,4 +440,61 @@ fn optional_string<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, 
             })
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_tool_call_target_and_byte_progress_plus_timings() {
+        let mut stream = CompletionStream::default();
+        let mut progress = Vec::new();
+        let mut emit = |delta: StreamDelta<'_>| {
+            if let StreamDelta::ToolCallProgress(msg) = delta {
+                progress.push(msg.to_owned());
+            }
+            Ok(())
+        };
+
+        let frames = [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":""}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"src/app/page.tsx\",\"content\":\""}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"x".repeat(300)}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"y".repeat(800) + "\"}"}}]},"finish_reason":"tool_calls"}],"timings":{"cache_n":12000,"prompt_n":400,"prompt_ms":910.0,"predicted_n":350,"predicted_per_second":54.2}}),
+        ];
+        for frame in &frames {
+            let bytes = serde_json::to_vec(frame).unwrap();
+            stream.accept(&bytes, true, &mut emit).unwrap();
+        }
+        let completion = stream.finish().unwrap();
+        assert_eq!(progress[0], "write_file");
+        assert_eq!(progress[1], "write_file src/app/page.tsx");
+        assert!(
+            progress[2].starts_with("write_file src/app/page.tsx ("),
+            "{progress:?}"
+        );
+        assert!(
+            progress.last().unwrap().contains("KB)"),
+            "expected KB counter in {progress:?}"
+        );
+
+        let timings = completion.timings.expect("parsed timings");
+        assert_eq!(timings.cache_n, Some(12000));
+        assert_eq!(timings.prompt_n, Some(400));
+        assert_eq!(timings.cache_hit_percent(), Some(97));
+        assert_eq!(
+            timings.format_compact().as_deref(),
+            Some("TTFT 0.9s (97% cache)")
+        );
+
+        let cold = Timings {
+            cache_n: Some(0),
+            prompt_n: Some(14_000),
+            prompt_ms: Some(14_200.0),
+            predicted_n: Some(120),
+            predicted_per_second: Some(48.0),
+        };
+        assert_eq!(cold.format_compact().as_deref(), Some("TTFT 14s (cold)"));
+    }
 }

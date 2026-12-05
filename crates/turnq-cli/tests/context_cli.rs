@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const ASK: &str = "The conversation above is about to be removed";
+// The engine renders and counts a prompt before it is sent.
+const COUNTS: &str = r#"extra_args = ["--counts"]"#;
 const DROPPED: &str = "[Result removed to free context. Call the tool again if you need it.]";
 
 struct Fixture(PathBuf);
@@ -107,7 +109,13 @@ fn prompt(n: usize) -> String {
 
 #[test]
 fn the_model_writes_the_summary_that_replaces_older_turns() {
-    let fixture = Fixture::new("");
+    for settings in ["", COUNTS] {
+        writes_the_summary(settings);
+    }
+}
+
+fn writes_the_summary(settings: &str) {
+    let fixture = Fixture::new(settings);
     let prompts: Vec<_> = (1..=20).map(prompt).collect();
     let (output, requests) = fixture.session(&prompts);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -154,7 +162,13 @@ fn the_model_writes_the_summary_that_replaces_older_turns() {
 
 #[test]
 fn a_turn_that_reads_many_files_drops_old_results_and_finishes() {
-    let fixture = Fixture::new("coding_tools = true");
+    for counts in ["", COUNTS] {
+        reads_many_files(&format!("coding_tools = true\n{counts}"));
+    }
+}
+
+fn reads_many_files(settings: &str) {
+    let fixture = Fixture::new(settings);
     let mut names = Vec::new();
     for n in 1..=8 {
         let name = format!("f{n}.txt");
@@ -288,4 +302,80 @@ fn a_turn_that_hits_the_step_limit_stays_in_the_conversation() {
         "[Turn interrupted. This turn reached its model step or tool call limit.]"
     );
     assert_eq!(kept[6]["content"], "What did you read?");
+}
+
+/// What the engine counted before requests were sent, in order.
+fn counted(fixture: &Fixture) -> Vec<u64> {
+    fs::read_to_string(fixture.0.join("counts.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["tokens"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_message_that_leaves_no_room_for_the_reply_is_refused_by_the_engines_count() {
+    let fixture = Fixture::new(COUNTS);
+    // Fits in the context, at a byte a token, with less room than the reply needs.
+    let dense = format!("DENSE {}", "ab ".repeat(2300));
+    let (output, requests) = fixture.session(&[dense, "Hello".to_owned()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("context_limit"), "{stderr}");
+    assert!(stderr.contains("The message takes 69"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "tokens and the reply needs room for 2048, more than the context of 8192 tokens"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(messages(&requests[0])[0]["content"], "Hello");
+    // The request, then the message alone. The refused message leaves nothing
+    // behind, so the next one fits without a count.
+    assert_eq!(counted(&fixture).len(), 2);
+}
+
+#[test]
+fn a_long_message_is_counted_and_compaction_waits_for_the_count() {
+    let fixture = Fixture::new(COUNTS);
+    let mut prompts: Vec<_> = (1..=9).map(prompt).collect();
+    // Plain prose that the cautious estimate takes for more than the room left.
+    prompts.push("Explain how it is validated and logged. ".repeat(175));
+    prompts.push(prompt(11));
+    let (output, requests) = fixture.session(&prompts);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let outcomes: Vec<_> = requests
+        .iter()
+        .map(|request| request["outcome"].as_str().unwrap())
+        .collect();
+    assert!(
+        outcomes.iter().all(|outcome| *outcome == "stop"),
+        "{outcomes:?}"
+    );
+    assert_eq!(requests.len(), 12);
+    let tokens = |index: usize| requests[index]["prompt_tokens"].as_u64().unwrap();
+
+    // The long message goes as it is: counted, it fits beside the reply.
+    assert!(!asks_for_summary(&requests[9]));
+    assert!(
+        tokens(9) > 4000 && tokens(9) <= 8192 - 2048,
+        "{}",
+        tokens(9)
+    );
+    // The next one does not, and the summary makes room for it.
+    assert!(asks_for_summary(&requests[10]));
+    assert_eq!(
+        messages(&requests[11]).last().unwrap()["content"],
+        prompt(11)
+    );
+    assert!(tokens(11) <= 8192 / 4, "{}", tokens(11));
+    // Each count is what the engine then read.
+    let counted = counted(&fixture);
+    assert_eq!(counted.first(), Some(&tokens(9)));
+    assert_eq!(counted.last(), Some(&tokens(11)));
 }

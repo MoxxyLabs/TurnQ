@@ -76,7 +76,7 @@ During a turn that uses tools, TurnQ first drops the oldest tool results of that
 
 When a reply stops at the output limit, TurnQ says so. Send `continue` to get the rest, or raise `max_output_tokens`.
 
-If one message is larger than the context, TurnQ reports it. Shorten the message or raise `context_tokens`.
+Before it sends a request that might not fit, TurnQ has the engine count its tokens with the model's own template and tokenizer, which takes milliseconds and leaves the model alone. It compacts only when that count says the conversation is full. A message that leaves no room for the reply is not sent: TurnQ reports how many tokens it takes. Shorten the message or raise `context_tokens`.
 
 ## The engine
 

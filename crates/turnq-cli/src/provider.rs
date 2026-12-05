@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode, Url};
@@ -123,11 +123,51 @@ impl Opening {
     }
 }
 
+/// Prompt-processing and decode timings reported by `llama-server`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timings {
+    pub cache_n: Option<u64>,
+    pub prompt_n: Option<u64>,
+    pub prompt_ms: Option<f64>,
+    pub predicted_n: Option<u64>,
+    pub predicted_per_second: Option<f64>,
+}
+
+impl Timings {
+    pub fn cache_hit_percent(&self) -> Option<u64> {
+        let cached = self.cache_n?;
+        let prompt = self.prompt_n.unwrap_or(0);
+        let total = cached.saturating_add(prompt);
+        if total == 0 {
+            return None;
+        }
+        Some(((cached as u128 * 100 + (total as u128 / 2)) / total as u128) as u64)
+    }
+
+    pub fn format_compact(&self) -> Option<String> {
+        let ms = self.prompt_ms.filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+        let secs = if ms >= 10_000.0 {
+            format!("{:.0}s", ms / 1000.0)
+        } else {
+            format!("{:.1}s", ms / 1000.0)
+        };
+        let suffix = match (self.cache_n, self.prompt_n.unwrap_or(0)) {
+            (Some(0), p) if p >= 128 => " (cold)".to_owned(),
+            (Some(_), _) => self
+                .cache_hit_percent()
+                .map_or_else(String::new, |pct| format!(" ({pct}% cache)")),
+            _ => String::new(),
+        };
+        Some(format!("TTFT {secs}{suffix}"))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Completion {
     pub tool_calls: Vec<Value>,
     pub usage: Option<Value>,
     pub tokens_per_second: Option<f64>,
+    pub timings: Option<Timings>,
     pub truncated: bool,
 }
 
@@ -330,7 +370,36 @@ impl Provider {
                 .direct
                 .generate(backend, model, request, cancel, on_status, emit);
         }
+        let mut connection = self.engine(backend, model, cancel, &mut on_status)?;
+        connection.generate(backend, model, request, cancel, on_status, emit)
+    }
 
+    /// Tokens of the request's prompt by the engine's own chat template and
+    /// tokenizer. `None` when the engine cannot count them.
+    pub(crate) fn count_tokens(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        request: Request<'_>,
+        cancel: &AtomicBool,
+        mut on_status: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Option<usize>, Error> {
+        check_cancel(cancel)?;
+        if !matches!(backend, Backend::Llama { .. }) {
+            return Ok(None);
+        }
+        let mut connection = self.engine(backend, model, cancel, &mut on_status)?;
+        connection.count_tokens(backend, model, &request, cancel, on_status)
+    }
+
+    /// The connection to the engine for this model, once no one else holds it.
+    fn engine(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        cancel: &AtomicBool,
+        on_status: &mut Option<&mut dyn FnMut(&str)>,
+    ) -> Result<MutexGuard<'_, Connection>, Error> {
         if !self
             .worker
             .as_ref()
@@ -340,10 +409,10 @@ impl Provider {
         }
         let worker = self.worker.as_ref().expect("assigned managed lease");
         let mut shown = None;
-        let mut connection = loop {
+        loop {
             check_cancel(cancel)?;
             if let Some(connection) = worker.try_connection() {
-                break connection;
+                return Ok(connection);
             }
             // A warm-up holds the engine. Its stage is this turn's status until
             // it lets go.
@@ -358,8 +427,7 @@ impl Provider {
                 shown = stage;
             }
             std::thread::sleep(CANCEL_POLL);
-        };
-        connection.generate(backend, model, request, cancel, on_status, emit)
+        }
     }
 }
 
@@ -456,6 +524,30 @@ impl Connection {
             return engine.check_files();
         }
         managed::validate_adapter(model_file, model_digest.as_deref(), adapter)
+    }
+
+    fn count_tokens(
+        &mut self,
+        backend: &Backend,
+        model: &str,
+        request: &Request<'_>,
+        cancel: &AtomicBool,
+        mut on_status: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Option<usize>, Error> {
+        let mut report = |stage: &str| {
+            if let Some(cb) = on_status.as_deref_mut() {
+                cb(stage);
+            }
+        };
+        self.ensure_managed_ready(backend, model, cancel, &mut report)?;
+        let (Some(transport), Some(engine)) = (&self.transport, &self.managed) else {
+            return Ok(None);
+        };
+        let body = chat_body(model, request);
+        let counted = engine.count_tokens(&transport.client, &body);
+        transport
+            .runtime
+            .block_on(wait_or_cancel(async { Ok(counted.await) }, cancel))
     }
 
     pub fn generate(

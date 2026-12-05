@@ -31,6 +31,7 @@ const STDERR_LINE_LIMIT: usize = 512;
 const LOG_FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 const VERIFY_REPORT_INTERVAL: Duration = Duration::from_millis(300);
 const VERIFY_CACHE_LIMIT: usize = 64;
+const COUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only live providers and accepted jobs keep a worker alive. The registry holds
 /// weak references, so the final release reaps the process and its recovery task.
@@ -983,6 +984,28 @@ impl Managed {
             .or_else(|| self.last_lora_state.take());
         self.last_lora_state = Some(scales.clone());
         self.cache_prompt && previous.is_some_and(|previous| previous == *scales)
+    }
+
+    /// Tokens of a chat request as the engine reads it, by its own chat template
+    /// and tokenizer. Neither touches the model. `None` when the engine cannot
+    /// tell.
+    pub(super) async fn count_tokens(
+        &self,
+        client: &reqwest::Client,
+        body: &Value,
+    ) -> Option<usize> {
+        let ask = |path: &str, body: &Value| {
+            let url = self.origin.join(path).expect("valid engine URL");
+            let request = client.post(url).bearer_auth(&self.key).json(body);
+            async move {
+                let response = request.timeout(COUNT_TIMEOUT).send().await.ok()?;
+                response.error_for_status().ok()?.json::<Value>().await.ok()
+            }
+        };
+        let rendered = ask("apply-template", body).await?;
+        let prompt = rendered["prompt"].as_str()?;
+        let tokens = json!({"content": prompt, "add_special": true, "parse_special": true});
+        Some(ask("tokenize", &tokens).await?["tokens"].as_array()?.len())
     }
 
     fn slot_url(&self) -> Url {

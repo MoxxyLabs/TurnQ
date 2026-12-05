@@ -460,8 +460,21 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         .map_or_else(String::new, |speed| {
             format!("\n  Speed    {speed:.1} tokens/s")
         });
+    let prefill = session
+        .last_usage
+        .timings
+        .and_then(|t| {
+            let summary = t.format_compact()?;
+            let counts = match (t.cache_n, t.prompt_n) {
+                (Some(c), Some(p)) => format!(" · {c} cached, {p} new tok"),
+                (None, Some(p)) => format!(" · {p} tok"),
+                _ => String::new(),
+            };
+            Some(format!("\n  Prefill  {summary}{counts}"))
+        })
+        .unwrap_or_default();
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{speed}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -501,6 +514,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&str>) -> He
         context: session.context_usage(current, draft),
         thinking: current.thinking,
         speed: session.last_usage.tokens_per_second,
+        timings: session.last_usage.timings,
     }
 }
 

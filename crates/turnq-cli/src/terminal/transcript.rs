@@ -39,6 +39,7 @@ pub(crate) struct Message {
     links: OnceCell<Vec<Link>>,
     text: Text,
     reasoning: Text,
+    reasoning_bytes: usize,
     activity: Vec<ActivityItem>,
     needs_paragraph_break: bool,
     pub expanded: bool,
@@ -68,6 +69,7 @@ impl Message {
             links: OnceCell::new(),
             text: Text::default(),
             reasoning: Text::default(),
+            reasoning_bytes: 0,
             activity: Vec::new(),
             needs_paragraph_break: false,
             expanded: false,
@@ -92,7 +94,12 @@ impl Message {
     }
 
     pub fn append_reasoning(&mut self, content: &str) {
+        self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len());
         self.reasoning.append(content, MAX_REASONING_BYTES);
+    }
+
+    pub fn reasoning_bytes(&self) -> usize {
+        self.reasoning_bytes
     }
 
     pub fn start_tool(&mut self, name: &str, detail: Option<&str>) {

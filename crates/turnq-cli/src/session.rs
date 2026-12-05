@@ -128,10 +128,15 @@ pub(crate) struct ReportedUsage {
     /// Prompt and reply tokens together: the context the next turn starts from.
     pub total: Option<u64>,
     pub tokens_per_second: Option<f64>,
+    pub timings: Option<provider::Timings>,
 }
 
 impl ReportedUsage {
-    fn from_response(usage: Option<&Value>, tokens_per_second: Option<f64>) -> Self {
+    fn from_response(
+        usage: Option<&Value>,
+        tokens_per_second: Option<f64>,
+        timings: Option<provider::Timings>,
+    ) -> Self {
         let total = usage.and_then(|usage| {
             usage["total_tokens"].as_u64().or_else(|| {
                 usage["prompt_tokens"]
@@ -142,6 +147,7 @@ impl ReportedUsage {
         Self {
             total,
             tokens_per_second,
+            timings,
         }
     }
 }
@@ -275,15 +281,16 @@ impl Session {
     /// part it has counted and an estimate for the rest. `fixed` is the cost
     /// of the system message and the tools.
     fn prompt_tokens(&self, fixed: usize, history: &[Vec<Value>], current: &[Value]) -> usize {
-        self.estimate(self.anchor, true, fixed, history, current)
+        self.estimate(self.anchor, UNREAD_RATIO, fixed, history, current)
     }
 
-    /// `cautious` counts what the engine has not read as dense text. That is
-    /// the estimate to compact by. Refusing a prompt takes the plain one.
+    /// `dense` is the bytes a token taken for what the engine has not read:
+    /// `UNREAD_RATIO` to compact by, `MAX_RATIO` to refuse a prompt by, and one
+    /// to know that a prompt fits whatever it holds.
     fn estimate(
         &self,
         anchor: Option<Anchor>,
-        cautious: bool,
+        dense: f64,
         fixed: usize,
         history: &[Vec<Value>],
         current: &[Value],
@@ -306,7 +313,6 @@ impl Session {
             };
             *part = part.saturating_add(context_cost(message));
         }
-        let dense = if cautious { UNREAD_RATIO } else { MAX_RATIO };
         let unread = (unread as f64 / self.ratio().min(dense)).ceil() as usize;
         let known = match anchor {
             Some(anchor) => anchor.tokens.saturating_add(self.estimated_tokens(known)),
@@ -427,14 +433,38 @@ impl Session {
         out.event("turn.started", Value::Null)?;
         match self.converse(selection, prompt, cancel, out) {
             Ok(turn) => {
-                self.last_usage =
-                    ReportedUsage::from_response(turn.usage.as_ref(), turn.tokens_per_second);
+                self.last_usage = ReportedUsage::from_response(
+                    turn.usage.as_ref(),
+                    turn.tokens_per_second,
+                    turn.timings,
+                );
                 let mut fields = json!({});
                 if let Some(usage) = turn.usage {
                     fields["usage"] = usage;
                 }
                 if let Some(speed) = turn.tokens_per_second {
                     fields["tokens_per_second"] = json!(speed);
+                }
+                if let Some(t) = turn.timings {
+                    let mut obj = serde_json::Map::new();
+                    if let Some(v) = t.cache_n {
+                        obj.insert("cache_n".into(), json!(v));
+                    }
+                    if let Some(v) = t.prompt_n {
+                        obj.insert("prompt_n".into(), json!(v));
+                    }
+                    if let Some(v) = t.prompt_ms {
+                        obj.insert("prompt_ms".into(), json!(v));
+                    }
+                    if let Some(v) = t.predicted_n {
+                        obj.insert("predicted_n".into(), json!(v));
+                    }
+                    if let Some(v) = t.predicted_per_second {
+                        obj.insert("predicted_per_second".into(), json!(v));
+                    }
+                    if !obj.is_empty() {
+                        fields["timings"] = Value::Object(obj);
+                    }
                 }
                 if turn.report.truncated {
                     fields["truncated"] = json!(true);
@@ -539,6 +569,7 @@ impl Session {
         let mut ids = BTreeSet::new();
         let mut usage = None;
         let mut tokens_per_second = None;
+        let mut timings = None;
         let mut overflows = 0;
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
@@ -690,6 +721,7 @@ impl Session {
             }
             usage = completion.usage.or(usage);
             tokens_per_second = completion.tokens_per_second.or(tokens_per_second);
+            timings = completion.timings.or(timings);
             let mut reply = json!({"role": "assistant", "content": text});
             if !reasoning.is_empty() {
                 reply["reasoning_content"] = json!(reasoning);
@@ -699,6 +731,7 @@ impl Session {
                 return Ok(Turn {
                     usage,
                     tokens_per_second,
+                    timings,
                     report: TurnReport {
                         compaction: self.compacted.take(),
                         truncated: completion.truncated,
@@ -751,11 +784,23 @@ impl Session {
     ) -> Result<Option<compaction::Report>, Failure> {
         let window = Window::of(selection);
         let fixed = fixed_cost(system, definitions);
-        let before = self.prompt_tokens(fixed, &self.history, current);
-        if before <= window.limit {
+        let mut before = self.prompt_tokens(fixed, &self.history, current);
+        // No text takes less than a byte a token, so what fits at that rate
+        // needs no count. Anything else the engine counts when it can.
+        if self.estimate(self.anchor, 1.0, fixed, &self.history, current) <= window.limit {
             return Ok(None);
         }
+        let counted =
+            self.engine_count(selection, system, definitions, true, current, cancel, out)?;
+        let exact = counted.is_some();
+        match counted {
+            Some(tokens) if tokens <= window.limit => return Ok(None),
+            Some(tokens) => before = tokens,
+            None if before <= window.limit => return Ok(None),
+            None => {}
+        }
         let mut now = before;
+        let mut dropped = false;
         // The model has not answered the newest results yet, so they stay.
         let newest = current
             .iter()
@@ -772,21 +817,44 @@ impl Session {
             if message["role"] == "tool" && large {
                 message["content"] = json!(DROPPED_RESULT);
                 self.anchor = None;
+                dropped = true;
                 now = self.prompt_tokens(fixed, &self.history, current);
             }
         }
+        if exact && dropped {
+            let counted =
+                self.engine_count(selection, system, definitions, true, current, cancel, out)?;
+            now = counted.unwrap_or(now);
+        }
         let overhead = self.estimated_tokens(compaction::summary_overhead());
-        let kept = Some(self.estimate(None, true, fixed, &[], current))
-            .filter(|kept| kept + overhead <= window.limit)
-            .unwrap_or_else(|| self.estimate(None, false, fixed, &[], current));
+        let counted = if exact {
+            self.engine_count(selection, system, definitions, false, current, cancel, out)?
+        } else {
+            None
+        };
+        let kept = counted.unwrap_or_else(|| {
+            Some(self.estimate(None, UNREAD_RATIO, fixed, &[], current))
+                .filter(|kept| kept + overhead <= window.limit)
+                .unwrap_or_else(|| self.estimate(None, MAX_RATIO, fixed, &[], current))
+        });
         // Dropping results that freed less than half of the way to the target
         // would come back within a few steps. A lone summary shrinks only when
         // nothing else makes the request fit, and never on the cautious
         // estimate alone: that would repeat on every step of the turn.
         let worthwhile =
             now > (window.limit + window.target) / 2 && compaction::can_reduce(&self.history);
-        let last_resort = !self.history.is_empty()
-            && self.estimate(self.anchor, false, fixed, &self.history, current) > window.limit;
+        let over = |session: &Self, now: usize| {
+            now > window.limit
+                && (exact
+                    || session.estimate(
+                        session.anchor,
+                        MAX_RATIO,
+                        fixed,
+                        &session.history,
+                        current,
+                    ) > window.limit)
+        };
+        let last_resort = !self.history.is_empty() && over(self, now);
         if (worthwhile || last_resort) && kept + overhead <= window.limit {
             out.status("Compacting the conversation")?;
             let reduced = self.reduce_history(
@@ -804,7 +872,21 @@ impl Session {
                     {
                         self.history = reduced;
                         self.anchor = None;
-                        now = self.prompt_tokens(fixed, &self.history, current);
+                        let counted = if exact {
+                            self.engine_count(
+                                selection,
+                                system,
+                                definitions,
+                                true,
+                                current,
+                                cancel,
+                                out,
+                            )?
+                        } else {
+                            None
+                        };
+                        now = counted
+                            .unwrap_or_else(|| self.prompt_tokens(fixed, &self.history, current));
                     }
                 }
                 // The request fits as it is, so the turn goes on without a summary.
@@ -814,9 +896,23 @@ impl Session {
         }
         // Past the limit only by the cautious estimate, the engine decides: it
         // turns down what does not fit and names the count.
-        if now > window.limit
-            && self.estimate(self.anchor, false, fixed, &self.history, current) > window.limit
-        {
+        if exact && now > window.limit {
+            // When the turn alone does not fit, no compaction would help.
+            let (what, tokens) = if kept > window.limit {
+                ("message", kept)
+            } else {
+                ("conversation", now)
+            };
+            return Err(Failure::new(
+                "context_limit",
+                format!(
+                    "The {what} takes {tokens} tokens and the reply needs room for {}, more than the context of {} tokens. Shorten the message, start over with /new, or raise context_tokens.",
+                    window.context - window.limit,
+                    window.context
+                ),
+            ));
+        }
+        if over(self, now) {
             return Err(Failure::new("context_limit", "The current prompt, system message or tool data exceed the model context. Shorten the prompt, start over with /new, or raise context_tokens."));
         }
         if now >= before {
@@ -825,6 +921,51 @@ impl Session {
         let report = compaction::Report::new(before, now);
         out.event("context.compacted", json!(report))?;
         Ok(Some(report))
+    }
+
+    /// The engine's own count for a request with these messages, `None` when
+    /// it cannot count. It is not an anchor: the turn may yet be dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn engine_count(
+        &mut self,
+        selection: &Selection<'_>,
+        system: Option<&Value>,
+        definitions: &[Value],
+        with_history: bool,
+        current: &[Value],
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<Option<usize>, Failure> {
+        let profile = selection.profile;
+        let carries_reasoning = profile.provider == ProviderKind::Llama;
+        let history = if with_history { &self.history[..] } else { &[] };
+        let messages: Vec<_> = system
+            .into_iter()
+            .chain(history.iter().flatten())
+            .chain(current)
+            .map(|message| outgoing(message, carries_reasoning))
+            .collect();
+        self.provider
+            .count_tokens(
+                &selection.backend,
+                &profile.model,
+                Request {
+                    messages: &messages,
+                    tools: definitions,
+                    adapter: None,
+                    max_tokens: Some(profile.max_output_tokens()),
+                    temperature: profile.temperature,
+                    seed: profile.seed,
+                    include_usage: false,
+                    include_reasoning: false,
+                    thinking: selection.thinking,
+                },
+                cancel,
+                Some(&mut |status: &str| {
+                    let _ = out.status(status);
+                }),
+            )
+            .map_err(Failure::from)
     }
 
     /// The earlier turns with their oldest part replaced by a summary. `kept`
@@ -985,6 +1126,7 @@ impl Session {
 struct Turn {
     usage: Option<Value>,
     tokens_per_second: Option<f64>,
+    timings: Option<provider::Timings>,
     report: TurnReport,
 }
 

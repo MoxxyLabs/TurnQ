@@ -216,6 +216,7 @@ pub(crate) struct Header {
     pub(crate) context: ContextUsage,
     pub(crate) thinking: Thinking,
     pub(crate) speed: Option<f64>,
+    pub(crate) timings: Option<crate::provider::Timings>,
 }
 
 impl Header {
@@ -227,6 +228,7 @@ impl Header {
             context: self.context,
             thinking: self.thinking,
             speed: self.speed,
+            timings: self.timings,
         }
     }
 }
@@ -1062,15 +1064,26 @@ impl Chat {
             Phase::Streaming => "Responding",
             Phase::Cancelling => "Cancelling",
         };
-        if let Some(secs) = self
+        let approx_think_tok = (self.phase == Phase::Reasoning)
+            .then(|| {
+                self.messages
+                    .back()
+                    .map(|m| m.reasoning_bytes() / 4)
+                    .unwrap_or(0)
+            })
+            .filter(|&tok| tok >= 16);
+        let secs = self
             .turn_started
             .map(|t| t.elapsed().as_secs())
-            .filter(|&s| s >= 1 && self.phase != Phase::Streaming)
-        {
-            Some(format!("{base}{} {secs}s", self.glyphs.ellipsis))
-        } else {
-            Some(format!("{base}{}", self.glyphs.ellipsis))
+            .filter(|&s| s >= 1 && self.phase != Phase::Streaming);
+        let mut label = format!("{base}{}", self.glyphs.ellipsis);
+        if let Some(tok) = approx_think_tok {
+            label.push_str(&format!(" (~{tok} tok)"));
         }
+        if let Some(secs) = secs {
+            label.push_str(&format!(" {secs}s"));
+        }
+        Some(label)
     }
 
     fn loading_indicator_line(&self, width: usize) -> Option<Line> {
@@ -1296,6 +1309,7 @@ mod tests {
                 },
                 thinking: Thinking::Off,
                 speed: None,
+                timings: None,
             },
             messages: VecDeque::new(),
             editor: Editor::default(),
@@ -1466,6 +1480,16 @@ mod tests {
             .iter()
             .any(|l| l.left.contains("Step 2: write example")));
         assert!(live.iter().any(|l| l.left.contains("Thinking…")));
+
+        // Longer reasoning surfaces a live approximate token counter.
+        chat.delta(TurnChunk::Reasoning("reasoning ".repeat(40)));
+        let live_long = chat.transcript(80);
+        assert!(
+            live_long
+                .iter()
+                .any(|l| l.left.contains("Thinking… (~") && l.left.contains("tok)")),
+            "expected live thinking token count"
+        );
 
         // Final answer completes -> reasoning collapses to Ctrl+R toggle cleanly
         chat.delta(TurnChunk::Text("Ownership ensures memory safety.".into()));
