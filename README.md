@@ -4,7 +4,7 @@
     <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
   </picture>
 
-  <p>TurnQ is a local chat and coding terminal for KERN models. It installs KERN-27B or KERN-14B from the MoxxyLabs registry, runs them on your machine with llama.cpp, and keeps the engine warm between sessions. Nothing you type leaves the computer.</p>
+  <p>TurnQ is a local chat and coding terminal for KERN models. It installs the KERN model that fits your machine from the MoxxyLabs registry, runs it with llama.cpp, and keeps the engine warm between sessions. Nothing you type leaves the computer.</p>
 
   <p>
     <a href="https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml">
@@ -13,9 +13,9 @@
   </p>
 </div>
 
-![TurnQ with KERN-27B: the model reads cart.py, fixes the discount bug and runs the tests](docs/media/turnq-demo.gif)
+![TurnQ with a KERN model: the model reads cart.py, fixes the discount bug and runs the tests](docs/media/turnq-demo.gif)
 
-KERN-27B Q3_K_M on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer on screen counts real time.
+Recorded on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer on screen counts real time.
 
 ## Install
 
@@ -58,11 +58,10 @@ The same steps from the shell:
 
 ```sh
 turnq login
-turnq install kern@27B        # or kern@14B. turnq install --list shows everything
-turnq install kern@27B:nextjs16
+turnq install kern@35B        # turnq install --list shows everything
 ```
 
-`turnq install` picks the quantization for the machine: Q3_K_M (13.1 GB) for KERN-27B on 34 GB of memory or less, Q4_K_M (16.7 GB) above that. KERN-14B is 8.4 GB. The context size is also set from the memory that is free for it.
+`turnq install kern@35B` picks the largest KERN model that fits this machine's memory and adds all of its LoRA adapters. The context size is set from the memory that is left. The [setup guide](docs/setup.md) shows which model each memory size gets.
 
 ## Chat
 
