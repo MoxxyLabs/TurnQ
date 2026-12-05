@@ -331,7 +331,7 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(model.requests[1]["chat_template_kwargs"], {"enable_thinking": False})
             earlier = model.requests[1]["messages"][-2]
             self.assertEqual(earlier["content"], "Because it is.")
-            self.assertEqual(earlier["reasoning_content"], "Weighing the options.")
+            self.assertNotIn("reasoning_content", earlier)
             saved = tomllib.loads(config.read_text())
             self.assertEqual(saved["profiles"]["local"]["reasoning"], "off")
 
