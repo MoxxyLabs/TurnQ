@@ -13,6 +13,10 @@
   </p>
 </div>
 
+![TurnQ with KERN-27B: the model reads cart.py, fixes the discount bug and runs the tests](docs/media/turnq-demo.gif)
+
+KERN-27B Q3_K_M on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer on screen counts real time.
+
 ## Install
 
 **Homebrew (macOS and Linux)**
