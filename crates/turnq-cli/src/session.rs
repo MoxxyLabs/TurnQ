@@ -1,5 +1,4 @@
 mod tools;
-pub(crate) use tools::names as tool_names;
 
 use crate::compaction;
 use crate::config::{AdapterSelection, Config, Profile, ProviderKind, Thinking};
@@ -102,6 +101,7 @@ pub struct Session {
     anchor: Option<Anchor>,
     // A compaction the user has not been told about yet.
     compacted: Option<compaction::Report>,
+    pub(crate) mcp: crate::mcp::Mcp,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -254,10 +254,14 @@ impl Session {
         &mut self,
         selection: &Selection<'_>,
     ) -> Option<Arc<Mutex<Option<String>>>> {
+        let profile = selection.profile.clone();
+        let adapter = selection.adapter.clone();
+        let thinking = selection.thinking;
+        let mcp = self.mcp.clone();
         self.provider.prewarm_async(
             &selection.backend,
             &selection.profile.model,
-            opening(selection),
+            move |cancel| opening(&profile, adapter.as_ref(), thinking, &mcp, cancel),
         )
     }
 
@@ -385,7 +389,7 @@ impl Session {
             return Ok(COMPACT.into());
         }
         let system = system_message(selection.profile);
-        let definitions: Vec<_> = tools::discover(selection.profile)?
+        let definitions: Vec<_> = tools::discover(selection.profile, &self.mcp, Some(cancel))?
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
@@ -530,7 +534,7 @@ impl Session {
                 selection.adapter.as_ref(),
             )
         });
-        let registry = tools::discover(profile)?;
+        let registry = tools::discover(profile, &self.mcp, Some(cancel))?;
         let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
@@ -604,7 +608,7 @@ impl Session {
 
         let (steps, calls) = if let Some(custom) = profile.max_steps {
             (custom, custom.saturating_mul(2))
-        } else if profile.coding_tools {
+        } else if profile.coding_tools || registry.values().any(tools::RegisteredTool::is_mcp) {
             (MAX_CODING_STEPS, MAX_CODING_CALLS)
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
@@ -1400,12 +1404,17 @@ struct Turn {
 
 /// The system message and tools a turn starts with, when they are known before
 /// the prompt. LoRA routing picks the adapter and its tool from the prompt.
-fn opening(selection: &Selection<'_>) -> Option<provider::Opening> {
-    let profile = selection.profile;
+fn opening(
+    profile: &Profile,
+    adapter: Option<&AdapterSelection>,
+    thinking: Thinking,
+    mcp: &crate::mcp::Mcp,
+    cancel: &AtomicBool,
+) -> Option<provider::Opening> {
     if profile.lora_routing.is_some() {
         return None;
     }
-    let tools: Vec<_> = tools::discover(profile)
+    let tools: Vec<_> = tools::discover(profile, mcp, Some(cancel))
         .ok()?
         .values()
         .map(|tool| tool.definition.clone())
@@ -1420,11 +1429,8 @@ fn opening(selection: &Selection<'_>) -> Option<provider::Opening> {
             .chain([json!({"role": "user", "content": "Hi"})])
             .collect(),
         tools,
-        adapter: selection
-            .adapter
-            .as_ref()
-            .map(|adapter| (adapter.alias.clone(), adapter.scale)),
-        thinking: selection.thinking,
+        adapter: adapter.map(|adapter| (adapter.alias.clone(), adapter.scale)),
+        thinking,
     })
 }
 
@@ -2220,12 +2226,12 @@ system_prompt = "Instructions"
         .unwrap();
         assert!(system_message(&profile).is_none());
 
-        let defs_a: Vec<Value> = tools::discover(&profile)
+        let defs_a: Vec<Value> = tools::discover(&profile, &crate::mcp::Mcp::default(), None)
             .unwrap()
             .into_values()
             .map(|t| t.definition)
             .collect();
-        let defs_b: Vec<Value> = tools::discover(&profile)
+        let defs_b: Vec<Value> = tools::discover(&profile, &crate::mcp::Mcp::default(), None)
             .unwrap()
             .into_values()
             .map(|t| t.definition)

@@ -16,7 +16,7 @@ pub mod daemon;
 mod demo;
 mod diagnostics;
 mod managed;
-mod sse;
+pub(crate) mod sse;
 
 #[cfg(test)]
 mod tests;
@@ -279,7 +279,7 @@ impl Provider {
         &mut self,
         backend: &Backend,
         model: &str,
-        opening: Option<Opening>,
+        opening: impl FnOnce(&AtomicBool) -> Option<Opening> + Send + 'static,
     ) -> Option<Arc<Mutex<Option<String>>>> {
         if cfg!(test) || !matches!(backend, Backend::Llama { .. }) {
             return None;
@@ -305,34 +305,41 @@ impl Provider {
             .name("turnq-prewarm".into())
             .spawn(move || {
                 let cancel = &*cancel_bg;
-                if let Ok(mut conn) = lease.connection(cancel) {
-                    let mut report = |stage: &str| {
-                        if let Ok(mut guard) = status_bg.lock() {
-                            *guard = Some(stage.to_owned());
-                        }
-                    };
+                let mut report = |stage: &str| {
+                    if let Ok(mut guard) = status_bg.lock() {
+                        *guard = Some(stage.to_owned());
+                    }
+                };
+                // A turn sent before this thread got the engine has read more
+                // than the opening already.
+                let unused = |conn: &Connection| {
+                    conn.managed
+                        .as_ref()
+                        .is_some_and(|engine| !engine.was_used())
+                };
+                let loaded = lease.connection(cancel).is_ok_and(|mut conn| {
                     let ready = conn.ensure_managed_ready(
                         &backend_owned,
                         &model_owned,
                         cancel,
                         &mut report,
                     );
-                    // A turn sent before this thread got the engine has read more
-                    // than the opening already.
-                    let unused = conn
-                        .managed
-                        .as_ref()
-                        .is_some_and(|engine| !engine.was_used());
-                    if let (Ok(()), true, Some(opening)) = (ready, unused, &opening) {
-                        report("Reading the system prompt");
-                        let _ = conn.generate(
-                            &backend_owned,
-                            &model_owned,
-                            opening.request(),
-                            cancel,
-                            None,
-                            |_| Ok(()),
-                        );
+                    ready.is_ok() && unused(&conn)
+                });
+                // The opening may wait for MCP servers, so the engine stays free meanwhile.
+                if let Some(opening) = loaded.then(|| opening(cancel)).flatten() {
+                    if let Ok(mut conn) = lease.connection(cancel) {
+                        if unused(&conn) {
+                            report("Reading the system prompt");
+                            let _ = conn.generate(
+                                &backend_owned,
+                                &model_owned,
+                                opening.request(),
+                                cancel,
+                                None,
+                                |_| Ok(()),
+                            );
+                        }
                     }
                 }
                 if let Ok(mut guard) = status_bg.lock() {

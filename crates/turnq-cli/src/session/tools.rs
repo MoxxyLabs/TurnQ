@@ -1,8 +1,9 @@
-//! Tools the model may call: workspace coding tools and LoRA adapter selection.
+//! Tools the model may call: workspace coding tools, LoRA adapter selection and MCP servers.
 use super::{check_cancel, Failure, Selection, Session};
 use crate::coding_tools::{self, BuiltinTool};
 use crate::config::Profile;
-use crate::events::TurnOutput;
+use crate::events::{Decision, TurnOutput};
+use crate::mcp::{self, Mcp};
 use crate::routing;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +17,21 @@ pub(crate) struct RegisteredTool {
 enum Host {
     Builtin(BuiltinTool),
     Adapter,
+    Mcp(mcp::Tool),
 }
 
-pub(crate) fn discover(profile: &Profile) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
+impl RegisteredTool {
+    pub(super) fn is_mcp(&self) -> bool {
+        matches!(self.host, Host::Mcp(_))
+    }
+}
+
+/// With `wait`, MCP servers still connecting are waited for, unless `wait` cancels.
+pub(crate) fn discover(
+    profile: &Profile,
+    servers: &Mcp,
+    wait: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
     let mut tools = BTreeMap::new();
     if profile.coding_tools {
         for tool in BuiltinTool::ALL {
@@ -44,14 +57,25 @@ pub(crate) fn discover(profile: &Profile) -> Result<BTreeMap<String, RegisteredT
             },
         );
     }
+    let offered = servers
+        .tools(wait)
+        .map_err(|mcp::Cancelled| Failure::cancelled())?;
+    for tool in offered {
+        tools.entry(tool.name.clone()).or_insert(RegisteredTool {
+            definition: tool.definition.clone(),
+            host: Host::Mcp(tool),
+        });
+    }
     Ok(tools)
 }
 
-/// Names of the tools this profile offers to the model.
-pub(crate) fn names(profile: &Profile) -> Vec<String> {
-    discover(profile)
-        .map(|tools| tools.into_keys().collect())
-        .unwrap_or_default()
+impl Session {
+    /// Names of the tools this profile offers to the model now.
+    pub(crate) fn tool_names(&self, profile: &Profile) -> Vec<String> {
+        discover(profile, &self.mcp, None)
+            .map(|tools| tools.into_keys().collect())
+            .unwrap_or_default()
+    }
 }
 
 impl Session {
@@ -122,6 +146,45 @@ impl Session {
         if let Some(d) = &detail {
             started_fields["detail"] = json!(d);
         }
+        if let Some(request) = match &tool.host {
+            Host::Mcp(remote) => self.mcp.approval(remote, &arguments),
+            _ => None,
+        } {
+            let decision = out.approve(&request)?;
+            check_cancel(cancel)?;
+            let refusal = match decision {
+                Decision::Allow => None,
+                Decision::AllowForChat => {
+                    if let Host::Mcp(remote) = &tool.host {
+                        self.mcp.approve_for_chat(remote);
+                    }
+                    None
+                }
+                Decision::AllowServer => {
+                    if let Host::Mcp(remote) = &tool.host {
+                        self.mcp.approve_server(remote);
+                    }
+                    None
+                }
+                Decision::Decline => Some(("declined", "The user declined this tool call.")),
+                Decision::Unavailable => Some((
+                    "needs approval",
+                    "This tool needs the user's approval, and nobody can be asked here.",
+                )),
+            };
+            if let Some((summary, message)) = refusal {
+                out.event("tool.started", started_fields.clone())?;
+                let mut completed = json!({"name": name, "ok": false, "summary": summary});
+                if let Some(d) = &detail {
+                    completed["detail"] = json!(d);
+                }
+                out.event("tool.completed", completed)?;
+                return Ok(reply(
+                    json!({"error": format!("{message} Do not call it again. Answer the user instead.")})
+                        .to_string(),
+                ));
+            }
+        }
         out.event("tool.started", started_fields)?;
         let started_at = std::time::Instant::now();
         let result = match &tool.host {
@@ -145,6 +208,15 @@ impl Session {
                 .expect("routing availability checked")
                 .select(id, &arguments)
                 .map_err(|error| Failure::new("tool_arguments", error))?,
+            Host::Mcp(tool) => {
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                self.mcp
+                    .call(tool, arguments, max_bytes, cancel)
+                    .map_err(|mcp::Cancelled| Failure::cancelled())?
+            }
         };
         check_cancel(cancel)?;
         let elapsed_ms = started_at.elapsed().as_millis() as u64;

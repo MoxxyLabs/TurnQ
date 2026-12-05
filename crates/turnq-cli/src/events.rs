@@ -1,6 +1,6 @@
 use crate::reply_links::StreamingLinks;
 use serde_json::{json, Map, Value};
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 pub struct TurnOutput<'a> {
     sink: Target<'a>,
@@ -8,9 +8,42 @@ pub struct TurnOutput<'a> {
     turn_id: String,
     seq: u64,
     pub(crate) tools_started: bool,
+    approver: Option<&'a mut Approver<'a>>,
 }
 
 pub(crate) type EventSink<'a> = dyn FnMut(&str, &Value) -> io::Result<()> + 'a;
+pub(crate) type Approver<'a> = dyn FnMut(&ApprovalRequest) -> io::Result<Decision> + 'a;
+
+/// A tool call waiting for the user's approval.
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovalRequest {
+    pub server: String,
+    pub tool: String,
+    /// The arguments as compact JSON, shortened for display. Empty when there are none.
+    pub arguments: String,
+}
+
+impl ApprovalRequest {
+    pub(crate) fn question(&self) -> String {
+        let call = if self.arguments.is_empty() {
+            self.tool.clone()
+        } else {
+            format!("{} {}", self.tool, self.arguments)
+        };
+        format!("Allow MCP server {} to run {call}?", self.server)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Allow,
+    AllowForChat,
+    /// Every tool of the server, from now on: approval = "auto" in config.toml.
+    AllowServer,
+    Decline,
+    /// Nobody can be asked, as in a run without a terminal.
+    Unavailable,
+}
 
 enum Target<'a> {
     Writer(&'a mut dyn Write, OutputMode),
@@ -43,6 +76,19 @@ impl<'a> TurnOutput<'a> {
             turn_id: format!("t{number}"),
             seq: 0,
             tools_started: false,
+            approver: None,
+        }
+    }
+
+    pub(crate) fn with_approver(mut self, approver: &'a mut Approver<'a>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    pub(crate) fn approve(&mut self, request: &ApprovalRequest) -> io::Result<Decision> {
+        match &mut self.approver {
+            Some(approve) => approve(request),
+            None => ask_in_terminal(request),
         }
     }
 
@@ -96,6 +142,28 @@ impl<'a> TurnOutput<'a> {
             _ => self.event("text.delta", json!({"text": text})),
         }
     }
+}
+
+/// Ask on stderr and read the answer from stdin, when both are a terminal.
+fn ask_in_terminal(request: &ApprovalRequest) -> io::Result<Decision> {
+    let question = terminal_text(&request.question());
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        eprintln!(
+            "\n{question} TurnQ cannot ask here, so the call is declined. Set approval = \"auto\" under [mcp_servers.{}] in config.toml to allow its tools without asking.",
+            request.server
+        );
+        return Ok(Decision::Unavailable);
+    }
+    eprint!("\n{question} [y]es, [a]lways in this chat, always for this [s]erver, [N]o: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Decision::Allow,
+        "a" | "always" => Decision::AllowForChat,
+        "s" | "server" => Decision::AllowServer,
+        _ => Decision::Decline,
+    })
 }
 
 pub fn terminal_text(text: &str) -> String {

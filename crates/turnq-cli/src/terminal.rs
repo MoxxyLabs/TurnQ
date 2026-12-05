@@ -9,7 +9,7 @@ mod transcript;
 pub(crate) use render::SetupView;
 
 use crate::config::Thinking;
-use crate::events::{terminal_text, TurnOutput};
+use crate::events::{terminal_text, ApprovalRequest, Decision, TurnOutput};
 use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
@@ -480,8 +480,47 @@ impl Chat {
                 }
                 Ok(())
             };
-            let result = work(&mut TurnOutput::observe(number, &mut observer));
+            let mut approver = |request: &ApprovalRequest| {
+                let (reply, answer) = mpsc::channel();
+                sender
+                    .send(TurnChunk::Approval(request.clone(), reply))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(answer.recv().map_err(|_| io::ErrorKind::BrokenPipe)?)
+            };
+            let result =
+                work(&mut TurnOutput::observe(number, &mut observer).with_approver(&mut approver));
             (start.elapsed(), result)
+        })
+    }
+
+    /// Esc stops the turn, like Ctrl+C.
+    fn ask_approval(
+        &mut self,
+        request: &ApprovalRequest,
+        cancel: &AtomicBool,
+    ) -> io::Result<Decision> {
+        let choices = [
+            Choice::new("Allow", "Run it this time"),
+            Choice::new(
+                "Allow for this chat",
+                format!("Do not ask again about {} until TurnQ exits", request.tool),
+            ),
+            Choice::new(
+                format!("Always allow {}", request.server),
+                "Run all its tools without asking: approval = \"auto\" in config.toml",
+            ),
+            Choice::new("Decline", "Tell the model no"),
+        ];
+        Ok(match self.select(&request.question(), &choices, 0)? {
+            Some(0) => Decision::Allow,
+            Some(1) => Decision::AllowForChat,
+            Some(2) => Decision::AllowServer,
+            Some(_) => Decision::Decline,
+            None => {
+                cancel.store(true, Ordering::Relaxed);
+                self.phase = Phase::Cancelling;
+                Decision::Decline
+            }
         })
     }
 
@@ -537,6 +576,10 @@ impl Chat {
                     let mut changed = false;
                     for _ in 0..96 {
                         match receiver.try_recv() {
+                            Ok(TurnChunk::Approval(request, reply)) => {
+                                let _ = reply.send(self.ask_approval(&request, cancel)?);
+                                changed = true;
+                            }
                             Ok(chunk) => {
                                 self.delta(chunk);
                                 changed = true;
@@ -1178,6 +1221,8 @@ impl Chat {
 }
 
 enum TurnChunk {
+    /// The worker waits for the decision on the sender.
+    Approval(ApprovalRequest, mpsc::Sender<Decision>),
     Status(String),
     Text(String),
     Reasoning(String),

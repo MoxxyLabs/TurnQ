@@ -25,6 +25,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/engine", "Show or stop the local llama-server"),
     ("/tools", "List tools available to the model"),
+    (
+        "/mcp",
+        "Show MCP servers and their tools, /mcp login NAME to sign in, /mcp reload after editing the config",
+    ),
     ("/compact", "Summarize earlier turns to free context"),
     ("/new", "Start an empty conversation"),
     ("/clear", "Clear the view and keep the model context"),
@@ -41,6 +45,7 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
     let mut session = Session::new();
+    session.mcp = crate::mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     let mut console = Console::open(&current, &session)?;
     let cancel = cancel_token()?;
     console.palette(&config, &current);
@@ -59,6 +64,9 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         cancel.store(false, Ordering::Relaxed);
         let Some(command) = line.strip_prefix('/') else {
             console.generate(&mut session, &current, &line, &cancel)?;
+            for failure in session.mcp.take_failures() {
+                console.notice(&failure)?;
+            }
             continue;
         };
         let (updated, target) = match handle_command(
@@ -296,9 +304,9 @@ fn handle_command<'a>(
             set_adapter(current, session, name, words.get(1).copied(), console)?
         }
         ("tools", []) => {
-            let tools = crate::session::tool_names(current.profile);
+            let tools = session.tool_names(current.profile);
             if tools.is_empty() {
-                console.notice("This profile gives the model no tools. Set coding_tools = true in the profile to let it read and edit files.")?;
+                console.notice("This profile gives the model no tools. Set coding_tools = true in the profile to let it read and edit files, or add an MCP server with turnq mcp add.")?;
             } else {
                 console.notice(&format!(
                     "Tools available to the model\n{}",
@@ -306,6 +314,33 @@ fn handle_command<'a>(
                 ))?;
             }
         }
+        ("mcp", []) => {
+            session.mcp.take_failures();
+            console.notice(&session.mcp.summary())?
+        }
+        ("mcp", ["login", name]) => mcp_login(config, session, console, name, cancel)?,
+        ("mcp", ["reload"]) => {
+            let updated = match Config::load(Some(config.path().to_path_buf())) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    console.notice(&format!("Cannot reload the MCP servers. {error}"))?;
+                    return Ok(CommandResult::Continue);
+                }
+            };
+            session.mcp = crate::mcp::Mcp::start(&updated.mcp_servers, Some(updated.path()));
+            console.notice(&match updated.mcp_servers.len() {
+                0 => format!("No MCP servers are configured in {}.", updated.path().display()),
+                count => format!(
+                    "Reloaded {count} MCP server{} from {}. /mcp shows them as they connect.",
+                    if count == 1 { "" } else { "s" },
+                    updated.path().display()
+                ),
+            })?;
+            return Ok(CommandResult::Reload(Box::new(updated)));
+        }
+        ("mcp", _) => console.notice(
+            "Use /mcp to see the servers, /mcp login NAME to sign in to one, or /mcp reload after editing the config.",
+        )?,
         _ if COMMANDS.iter().any(|(known, _)| known[1..] == *name) => console.notice(&format!(
             "/{name} does not take \"{arguments}\". /help lists the commands."
         ))?,
@@ -314,6 +349,49 @@ fn handle_command<'a>(
         ))?,
     }
     Ok(CommandResult::Continue)
+}
+
+/// Sign in to a remote MCP server in the browser, then connect to it again.
+fn mcp_login(
+    config: &Config,
+    session: &mut Session,
+    console: &mut Console,
+    name: &str,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let Some(server) = config.mcp_servers.get(name) else {
+        return console.notice(&format!("No MCP server named {name:?}. /mcp shows them."));
+    };
+    if server.url.is_none() {
+        return console.notice(&format!(
+            "{name} runs on this machine. Only servers added with --url sign in."
+        ));
+    }
+    if server.bearer_token_env_var.is_some() {
+        return console.notice(&format!(
+            "{name} takes its token from an environment variable, so it needs no sign-in."
+        ));
+    }
+    let pending = match console.task(cancel, || crate::mcp::oauth::begin(name, server, cancel))? {
+        Ok(pending) => pending,
+        Err(error) => return console.notice(&format!("Cannot sign in to {name}: {error}")),
+    };
+    console.notice(&format!(
+        "Sign in to {name} in your browser. If it does not open, use this link:\n{}",
+        pending.url()
+    ))?;
+    if !crate::portal::no_browser_env() {
+        let _ = crate::portal::open_browser(pending.url());
+    }
+    match console.task(cancel, || pending.finish(cancel))? {
+        Ok(()) => {
+            session.mcp.reconnect(name);
+            console.notice(&format!(
+                "Signed in to {name}. Its tools reach the model once it connects. /mcp shows the progress."
+            ))
+        }
+        Err(error) => console.notice(&format!("Cannot sign in to {name}: {error}")),
+    }
 }
 
 /// Switch thinking for the next turns and keep the choice in the profile.

@@ -15,6 +15,10 @@ Models:
   turnq adapter list                 List VELM adapters in the registry
   turnq models [list | rm NAME | prune]
 
+Tools:
+  turnq mcp add NAME -- COMMAND      Connect an MCP server (--url URL for a remote one)
+  turnq mcp [list | get | login]     Check MCP servers or sign in to one
+
 Account:
   turnq login | logout | whoami      Sign in to the MoxxyLabs registry
 
@@ -50,6 +54,14 @@ Models:
   turnq models rm|delete NAME [--keep-files] [--config FILE] [--json]
   turnq models prune [--dry-run] [--yes] [--config FILE] [--json]
 
+Tools:
+  turnq mcp add NAME [--env KEY=VALUE]... [--config FILE] -- COMMAND [ARGS...]
+  turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]... [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT] [--config FILE]
+  turnq mcp [list] [--config FILE] [--json]
+  turnq mcp get NAME [--config FILE] [--json]
+  turnq mcp login | logout NAME [--config FILE]
+  turnq mcp remove NAME [--config FILE]
+
 Account:
   turnq login [--portal URL] [--no-open] [--json]
   turnq logout [--json]
@@ -65,6 +77,48 @@ Use `turnq <command> --help` for the options of one command.";
 
 pub fn command_help(command: &str) -> Option<&'static str> {
     match command {
+        "mcp" => Some(
+            "\
+Usage: turnq mcp add NAME [--env KEY=VALUE]... -- COMMAND [ARGS...]
+       turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]...
+                     [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT]
+       turnq mcp [list] [--json]
+       turnq mcp get NAME [--json]
+       turnq mcp login | logout NAME
+       turnq mcp remove NAME
+
+Connect Model Context Protocol servers. Their tools are offered to the model
+in every chat as mcp__NAME__TOOL. Servers are kept under [mcp_servers] in
+config.toml, where enabled = false turns one off and enabled_tools = [...]
+offers only some of its tools. After editing it, /mcp reload applies it to an
+open chat.
+
+TurnQ asks before the model calls a tool, unless the server marks the tool
+read-only. Choosing to always allow a server saves approval = \"auto\" in its
+entry, and its tools run without asking from then on. A run without a terminal
+cannot ask, so it declines those calls.
+
+list and get start each server, report whether it connected, and show its
+tools with the context they take. In a chat, /mcp shows the same.
+
+login opens the browser to sign in to a remote server that asks for it
+(OAuth), and prints the link too. The token is saved in
+~/.turnq/mcp-oauth.json and refreshed on its own. In a chat: /mcp login NAME.
+When the server's authorization server does not register clients on its own,
+register an OAuth app with it for http://127.0.0.1:PORT/callback and pass
+--client-id and --callback-port.
+
+Options:
+  -e, --env KEY=VALUE              Environment variable for a local server
+  --url URL                        URL of a remote server (streamable HTTP, or the older HTTP with SSE)
+  --bearer-token-env-var VAR       Send the token in VAR as Authorization: Bearer
+  -H, --header \"Name: value\"       Extra HTTP header for a remote server
+  --client-id ID                   OAuth client registered for TurnQ
+  --client-secret-env-var VAR      That client's secret, read from VAR at sign-in
+  --callback-port PORT             Port of the sign-in redirect to 127.0.0.1
+  --config FILE                    Configuration file path (or TURNQ_CONFIG)
+  --json                           Machine-readable output for list and get",
+        ),
         "setup" => Some(
             "\
 Usage: turnq setup [--config FILE] [--profile NAME]

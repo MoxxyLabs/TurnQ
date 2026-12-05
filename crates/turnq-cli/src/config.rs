@@ -46,6 +46,8 @@ pub struct Config {
     models: BTreeMap<String, ModelConfig>,
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfig>,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
 /// How much the model reasons before it answers.
@@ -281,6 +283,11 @@ impl Config {
         }
         for adapter in config.adapters.values_mut() {
             adapter.file = directory.join(&adapter.file);
+        }
+        for (name, server) in &mut config.mcp_servers {
+            server.resolve(name, directory).map_err(|error| {
+                format!("Invalid configuration at {} ({error})", path.display())
+            })?;
         }
         config.path = path;
         Ok(config)

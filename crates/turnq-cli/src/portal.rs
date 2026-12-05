@@ -521,7 +521,7 @@ fn get_hostname() -> String {
     "unknown".into()
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let status = Command::new("open")
         .arg(url)
@@ -557,7 +557,7 @@ fn open_browser(url: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not open browser automatically ({e})."))
 }
 
-fn no_browser_env() -> bool {
+pub(crate) fn no_browser_env() -> bool {
     matches!(
         env::var("TURNQ_NO_BROWSER").ok().as_deref().map(str::trim),
         Some("1" | "true" | "TRUE" | "yes" | "YES")

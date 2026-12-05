@@ -41,6 +41,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/adapter [NAME [SCALE]\|off\|auto]` | Pin a LoRA adapter, use the base weights, or return to automatic routing. |
 | `/engine [status\|stop]` | Show or stop the local `llama-server`. |
 | `/tools` | List the tools the model can call. |
+| `/mcp [login NAME \| reload]` | Show the MCP servers, whether each connected and its tools, sign in to one, or reload them after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
 | `/new` | Start an empty conversation. The model stays loaded. |
 | `/clear` | Clear the screen. The model keeps the conversation. |
@@ -100,6 +101,56 @@ turnq engine stop
 With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them, edit or write them and run commands. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
 
 `max_steps` limits how many times the model may continue after tool calls in one turn. `max_tool_output_bytes` limits how much of a tool's output the model receives.
+
+## MCP servers
+
+[Model Context Protocol](https://modelcontextprotocol.io) servers give the model more tools. Each server you add is offered to the model in every chat, with its tools named `mcp__SERVER__TOOL`.
+
+```sh
+# A server that runs on this machine. Its own options go after --.
+turnq mcp add fs -- npx -y @modelcontextprotocol/server-filesystem ~/notes
+turnq mcp add search --env API_KEY=... -- uvx some-mcp-server
+
+# A remote server, over streamable HTTP or the older HTTP with SSE.
+turnq mcp add notes --url https://mcp.example.com/mcp
+turnq mcp add github --url https://api.githubcopilot.com/mcp/ --bearer-token-env-var GITHUB_TOKEN
+turnq mcp add wiki --url https://wiki.example.com/sse --client-id turnq-app --callback-port 8765
+
+turnq mcp list           # connect to each server and show its status
+turnq mcp get fs         # one server, its tools and the context they take
+turnq mcp login notes    # sign in to a remote server in the browser
+turnq mcp logout notes
+turnq mcp remove fs
+```
+
+A remote server that asks for a sign-in shows `needs a sign-in` in `turnq mcp list` and `/mcp`. `turnq mcp login NAME`, or `/mcp login NAME` in the chat, opens the browser on the server's sign-in page and prints the link as well. TurnQ registers itself with the server's authorization server, receives the token on a local redirect, saves it in `~/.turnq/mcp-oauth.json` (readable only by you) and refreshes it when it expires. `turnq mcp add` starts the sign-in right away when a new server needs one. A server with `--bearer-token-env-var` sends the token from that variable instead.
+
+Some authorization servers do not register clients on their own. Register an OAuth app with the provider, with the redirect URL `http://127.0.0.1:PORT/callback`, and pass its client ID and port with `--client-id` and `--callback-port`. A confidential app also takes `--client-secret-env-var VAR`: the secret is read from that variable at sign-in and saved with the token.
+
+TurnQ asks before the model calls an MCP tool: allow it once, allow that tool for the rest of the chat, always allow the server, or decline (the model is told no). Esc stops the turn. Always allowing a server saves `approval = "auto"` in its entry in config.toml, so its tools run without asking from then on; delete the line to be asked again. Tools the server marks read-only run without asking. `turnq run` asks on the terminal, and without one it declines those calls and says how to allow them.
+
+The model reads text only. Images, audio and binary resources a tool returns are saved under `~/.turnq/mcp-files/`, and the model gets their path. Files there are deleted after a week.
+
+The chat connects to the servers in the background while the model loads. `/mcp` shows how each one is doing, and a server that fails is reported after your next message. After you add a server or edit its entry, `/mcp reload` connects the servers again without leaving the chat. Every tool definition is part of each request, so a server with many tools takes context from the conversation: `turnq mcp get` shows how much. `enabled_tools` offers only the tools you name.
+
+```toml
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/notes"]
+env = { LOG_LEVEL = "warn" }
+# Names as turnq mcp get fs lists them.
+enabled_tools = ["read_text_file", "search_files"]
+
+[mcp_servers.notes]
+url = "https://mcp.example.com/mcp"
+# bearer_token_env_var = "NOTES_TOKEN"
+# http_headers = { "X-Team" = "core" }
+# enabled = false
+# startup_timeout_sec = 30
+# tool_timeout_sec = 120
+# approval = "auto"
+# oauth = { client_id = "turnq-app", client_secret_env_var = "NOTES_SECRET", callback_port = 8765 }
+```
 
 ## LoRA adapters
 
@@ -189,6 +240,7 @@ coding_tools = true
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_steps`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
+| `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |
 | `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
 | `extra_args` | More arguments for `llama-server`. |

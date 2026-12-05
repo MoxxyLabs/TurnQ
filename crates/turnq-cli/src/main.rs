@@ -9,6 +9,7 @@ mod events;
 mod hardware;
 mod hex;
 mod install;
+mod mcp;
 mod models;
 mod portal;
 mod provider;
@@ -167,6 +168,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             println!("turnq {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        ["mcp", rest @ ..] => return mcp::run_cli(rest),
         _ => {}
     }
     let args = parse_args(raw_args)?;
@@ -310,6 +312,9 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "engine" => run_engine(args),
         [command, ..] if command == "doctor" => run_doctor(args),
         [command, ..] if command == "models" => run_models(args),
+        [command, ..] if command == "mcp" => Err(CliError::usage(
+            "Put the options after the subcommand, as in turnq mcp list --config FILE.",
+        )),
         [command, ..] => Err(CliError::usage(removed_command(command).unwrap_or_else(
             || format!("Unknown command {command:?}. Use turnq --help."),
         ))),
@@ -572,6 +577,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
+    session.mcp = mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     if let Some(adapter) = args.adapter {
         if adapter == "off" {
             if args.scale.is_some_and(|scale| scale != 0.0) {
@@ -590,6 +596,11 @@ fn run_once(args: Args) -> Result<(), CliError> {
         }
         selection.manual_adapter = true;
     }
+    if session.mcp.tools(Some(&cancel)).is_ok() {
+        for failure in session.mcp.take_failures() {
+            eprintln!("turnq: {}", terminal_text(&failure));
+        }
+    }
     let stdout = io::stdout();
     let mode = if args.jsonl {
         OutputMode::Jsonl
@@ -600,16 +611,18 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let mut out = stdout.lock();
     let mut events = TurnOutput::new(&mut out, mode, session.next_turn());
-    session
-        .generate(&selection, &prompt, &cancel, &mut events)
-        .map_err(|error| CliError {
-            code: error.exit_code(),
-            message: if args.jsonl && error.code != "output" {
-                String::new()
-            } else {
-                format!("{} ({})", error.message, error.code)
-            },
-        })?;
+    let generated = session.generate(&selection, &prompt, &cancel, &mut events);
+    for failure in session.mcp.take_failures() {
+        eprintln!("turnq: {}", terminal_text(&failure));
+    }
+    generated.map_err(|error| CliError {
+        code: error.exit_code(),
+        message: if args.jsonl && error.code != "output" {
+            String::new()
+        } else {
+            format!("{} ({})", error.message, error.code)
+        },
+    })?;
     Ok(())
 }
 

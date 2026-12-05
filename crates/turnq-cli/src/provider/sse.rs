@@ -16,7 +16,7 @@ const TAIL_WINDOW_BYTES: usize = 6_144;
 const MAX_TRACKED_UNITS: usize = 512;
 
 #[derive(Default)]
-pub(super) struct Sse {
+pub(crate) struct Sse {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
@@ -25,7 +25,7 @@ pub(super) struct Sse {
 }
 
 impl Sse {
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         bytes: &[u8],
         mut on_data: impl FnMut(&[u8]) -> Result<bool, Error>,

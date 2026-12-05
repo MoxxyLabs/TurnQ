@@ -195,9 +195,31 @@ impl Message {
                 Role::User => (glyphs.bar, Tone::Gold, inner.saturating_sub(1).max(1)),
                 _ => (glyphs.aside, Tone::Rule, inner),
             };
-            return render::wrap(&self.text.value, room)
-                .into_iter()
-                .map(|row| {
+            // A notice's links, such as a sign-in URL, stay whole across its rows.
+            let links: &[Link] = if self.role == Role::Notice {
+                self.links.get_or_init(|| links::find(&self.text.value))
+            } else {
+                &[]
+            };
+            let mut lines = Vec::new();
+            let mut offset = 0;
+            for source in self.text.value.split('\n') {
+                let end = offset + source.len();
+                let found: Vec<_> = links
+                    .iter()
+                    .filter(|link| link.bytes.start >= offset && link.bytes.end <= end)
+                    .filter(|_| !source.contains('\t'))
+                    .map(|link| {
+                        (
+                            link.bytes.start - offset..link.bytes.end - offset,
+                            &link.target,
+                        )
+                    })
+                    .collect();
+                offset = end + 1;
+                let source = source.replace('\t', "    ");
+                for range in render::wrapped_rows(&source, room) {
+                    let row = &source[range.clone()];
                     let mut line = self.line(format!("{lead} {row}"), false);
                     line.marks.push((0..lead.len(), Mark::Tint(tone)));
                     if self.role == Role::Notice && row.starts_with('/') {
@@ -206,9 +228,11 @@ impl Message {
                         line.marks
                             .push((text..text + command, Mark::Tint(Tone::Soft)));
                     }
-                    line
-                })
-                .collect();
+                    line.links = clip_links(&found, &range, lead.len() + 1);
+                    lines.push(line);
+                }
+            }
+            return lines;
         }
         let label = format!("{} TurnQ", glyphs.mark);
         let mut elapsed = self.elapsed.map(format_duration);
@@ -615,6 +639,18 @@ mod tests {
         let notice = Message::new(Role::Notice, "/help  Show commands");
         let lines = notice.lines(40);
         assert_eq!(lines[0].left, "│ /help  Show commands");
+        let url = "https://auth.example.com/authorize?client_id=turnq&state=abcdef";
+        let sign_in = Message::new(Role::Notice, &format!("Sign in here:\n{url}"));
+        let rows = sign_in.lines(24);
+        assert!(rows.len() > 3);
+        for row in &rows[1..] {
+            assert_eq!(row.links.len(), 1, "{}", row.left);
+            assert_eq!(&*row.links[0].target, url);
+            assert_eq!(
+                &row.left[row.links[0].bytes.clone()],
+                &row.left["│ ".len()..]
+            );
+        }
         assert!(lines[0]
             .marks
             .iter()

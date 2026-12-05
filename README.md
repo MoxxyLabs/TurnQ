@@ -69,7 +69,7 @@ Enter sends. Alt+Enter adds a line. Type `/` to see the commands.
 | Scroll and copy | The mouse wheel scrolls. Drag over text to copy it. |
 | Free the memory | `/engine stop`, or `turnq engine stop` from the shell. |
 
-KERN profiles let the model read, search and edit files in the directory where you started TurnQ and run commands there (`coding_tools = true`). [Usage guide](docs/usage.md)
+KERN profiles let the model read, search and edit files in the directory where you started TurnQ and run commands there (`coding_tools = true`). `turnq mcp add` connects MCP servers for more tools, and `/mcp` shows them in the chat. [Usage guide](docs/usage.md)
 
 ## Speed and memory
 
