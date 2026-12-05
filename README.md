@@ -25,25 +25,15 @@ Recorded on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer
 brew install moxxylabs/tap/turnq
 ```
 
-**Shell installer (macOS and Linux)**
-
-The commands below install a published prerelease and verify each archive against `SHA256SUMS`.
-
-```sh
-version=v0.1.0-alpha.5
-curl -q --proto '=https' --proto-redir '=https' -fL -o install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
-sh install.sh --version "$version"
-```
-
 **Windows PowerShell**
 
 ```powershell
-$version = 'v0.1.0-alpha.5'
+$version = (curl.exe -fsSL 'https://api.github.com/repos/MoxxyLabs/TurnQ/releases?per_page=1' | Out-String | ConvertFrom-Json)[0].tag_name
 curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
 
-TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. With the shell installer or on Windows, put it on `PATH` before the first run. See the [installation guide](docs/install.md) for executable locations and release selection.
+TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. On Windows, put it on `PATH` before the first run. See the [installation guide](docs/install.md) for executable locations and release selection.
 
 ## Start
 
