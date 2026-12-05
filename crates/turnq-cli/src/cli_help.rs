@@ -6,6 +6,7 @@ TurnQ | Local chat and coding terminal for KERN models
 Chat:
   turnq                              Start a chat (the first run sets up a model)
   turnq run PROMPT                   Answer one prompt and exit (pass - to read stdin)
+  turnq eval --suite FILE            Evaluate a suite in isolated git worktrees
 
 Models:
   turnq setup                        Add a model with the guided setup
@@ -37,6 +38,7 @@ TurnQ | Local chat and coding terminal for KERN models (all commands)
 Chat:
   turnq [--config FILE] [--profile NAME]
   turnq run [--config FILE] [--profile NAME] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--jsonl] PROMPT
+  turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
   turnq setup [--config FILE] [--profile NAME]
@@ -105,6 +107,35 @@ Options:
   --adapter NAME      Activate a registered LoRA adapter for this turn
   --scale N           Adapter scale (0..2, default 1)
   --jsonl             Emit versioned JSONL event stream",
+        ),
+        "eval" => Some(
+            "\
+Usage: turnq eval --suite FILE [OPTIONS]
+       turnq eval FILE [OPTIONS]
+
+Run a JSON or JSONL task suite against a local git repository. Each attempt runs
+in an isolated detached git worktree at HEAD so your working tree is never modified.
+
+Options:
+  --suite FILE          JSONL or JSON array of tasks ({id, prompt, checks?, allow_test_edits?, repo?})
+  --repo DIR            Target git repository path (default: current directory)
+  --k N                 Attempts per task (1..8, default 1); picks smallest passing diff
+  --check CMD           Extra shell check command to run after each attempt (repeatable)
+  --allow-test-edits    Allow patches that modify test files
+  --check-timeout SECS  Timeout per check command in seconds (default 180)
+  --config FILE         Configuration file path
+  --profile NAME        Profile name
+  --think MODE          off, low, medium, high, on or auto
+  --adapter NAME        Pin a LoRA adapter or `off` for base-only evaluation
+  --scale N             Adapter scale (0..2, default 1)
+  --baseline FILE       Previous EvalReport JSON for paired McNemar comparison
+  --min-net N           Fail if paired net delta (wins - losses) is below N
+  --no-regressions      Fail if any task passed in --baseline fails here
+  --out FILE            Write full JSON EvalReport to FILE
+  --export-traces FILE  Export verified passing patches as chat JSONL for adapter training
+  --max-trace-chars N   Max prompt+diff chars per exported trace (default 48000)
+  --json                Print full EvalReport JSON to stdout
+  --jsonl               Stream one EvalTaskOutcome JSON line per task",
         ),
         "engine" => Some(
             "\

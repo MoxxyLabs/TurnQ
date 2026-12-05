@@ -124,12 +124,17 @@ impl Opening {
 }
 
 /// Prompt-processing and decode timings reported by `llama-server`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Timings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_per_second: Option<f64>,
 }
 

@@ -134,6 +134,27 @@ turnq run --jsonl 'List the files here'
 
 Piping text into `turnq` without `run` starts a plain conversation: each line is a message, replies go to standard output and notices to standard error. Slash commands work there too. After a failed message, `/send` sends it again.
 
+## Evaluation
+
+`turnq eval` runs a JSON or JSONL task suite against a local git repository. Each attempt runs inside an isolated detached `git worktree` at `HEAD`, keeping your working tree untouched, and reuses one warm local engine across the suite.
+
+Each line in a JSONL suite defines a task:
+
+```json
+{"id": "fix-auth", "prompt": "Fix token expiry check in src/auth.ts", "checks": ["npm test"]}
+```
+
+You can compare base weights against a LoRA adapter on the same repository and export verified passing diffs as training traces:
+
+```sh
+turnq eval --suite tasks.jsonl --repo ./my-app --adapter off --out base.json
+turnq eval --suite tasks.jsonl --repo ./my-app --adapter nextjs16 \
+  --baseline base.json --min-net 1 --no-regressions \
+  --out cand.json --export-traces traces.jsonl
+```
+
+By default, attempts with an empty diff, modified test files (unless `--allow-test-edits` is passed), or a failing check are rejected. Pass `--k 2..8` to run multiple isolated attempts per task and keep the smallest passing diff.
+
 ## Configuration
 
 The file is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.config/turnq/config.toml` on macOS and Linux and `%APPDATA%\TurnQ\config.toml` on Windows. `--config FILE` or `TURNQ_CONFIG` selects another file. The active profile comes from `--profile NAME`, then `TURNQ_PROFILE`, then `default_profile`.

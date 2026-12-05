@@ -4,6 +4,7 @@ mod compaction;
 mod config;
 mod config_store;
 mod doctor;
+mod eval;
 mod events;
 mod hardware;
 mod hex;
@@ -55,6 +56,18 @@ struct Args {
     no_base: bool,
     check_only: bool,
     json: bool,
+    suite: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    k: Option<usize>,
+    checks: Vec<String>,
+    allow_test_edits: bool,
+    check_timeout: Option<u64>,
+    out: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+    export_traces: Option<PathBuf>,
+    max_trace_chars: Option<usize>,
+    min_net: Option<i64>,
+    no_regressions: bool,
     positionals: Vec<String>,
 }
 
@@ -161,6 +174,10 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "run");
+    let is_eval = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "eval");
     let is_install = args
         .positionals
         .first()
@@ -197,13 +214,33 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
                 | "engine"
                 | "doctor"
                 | "models"
+                | "eval"
         )
     );
     if !is_run
+        && !is_eval
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.think.is_some())
     {
         return Err(CliError::usage(
-            "--jsonl, --adapter, --scale and --think require turnq run.",
+            "--jsonl, --adapter, --scale and --think require turnq run or turnq eval.",
+        ));
+    }
+    if !is_eval
+        && (args.suite.is_some()
+            || args.repo.is_some()
+            || args.k.is_some()
+            || !args.checks.is_empty()
+            || args.allow_test_edits
+            || args.check_timeout.is_some()
+            || args.out.is_some()
+            || args.baseline.is_some()
+            || args.export_traces.is_some()
+            || args.max_trace_chars.is_some()
+            || args.min_net.is_some()
+            || args.no_regressions)
+    {
+        return Err(CliError::usage(
+            "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval.",
         ));
     }
     if !is_install
@@ -252,7 +289,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     }
     if args.json && !is_json_cmd {
         return Err(CliError::usage(
-            "--json requires turnq models, turnq doctor, turnq engine, turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
+            "--json requires turnq eval, turnq models, turnq doctor, turnq engine, turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
         ));
     }
     match args.positionals.as_slice() {
@@ -263,6 +300,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         }
         [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" => run_once(args),
+        [command, ..] if command == "eval" => run_eval(args),
         [command, ..] if command == "login" => run_login(args),
         [command, ..] if command == "logout" => run_logout(args),
         [command, ..] if command == "whoami" => run_whoami(args),
@@ -300,8 +338,8 @@ fn setup_and_chat(path: PathBuf, profile: Option<&str>) -> Result<(), CliError> 
 fn removed_command(command: &str) -> Option<String> {
     let instead = match command {
         "resume" => "Saved sessions were removed. Start a chat with turnq.",
-        "verify" | "eval" | "foundry" => {
-            "This command was removed. TurnQ now covers chat, models and login."
+        "verify" | "foundry" => {
+            "This command was removed. TurnQ now covers chat, eval, models and login."
         }
         "skills" | "plugin" | "tool" => {
             "Plugins and skills were removed. The built-in coding tools need no setup."
@@ -410,6 +448,70 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.json = true;
                     continue;
                 }
+                Some("--suite") if args.suite.is_none() => {
+                    args.suite = Some(value("--suite")?.into());
+                    continue;
+                }
+                Some("--repo") if args.repo.is_none() => {
+                    args.repo = Some(value("--repo")?.into());
+                    continue;
+                }
+                Some("--k") if args.k.is_none() => {
+                    let raw_k = utf8(value("--k")?, "Attempt count")?;
+                    args.k = Some(
+                        raw_k
+                            .parse::<usize>()
+                            .map_err(|_| CliError::usage("--k must be an integer from 1 to 8."))?,
+                    );
+                    continue;
+                }
+                Some("--check") => {
+                    args.checks.push(utf8(value("--check")?, "Check command")?);
+                    continue;
+                }
+                Some("--allow-test-edits") if !args.allow_test_edits => {
+                    args.allow_test_edits = true;
+                    continue;
+                }
+                Some("--check-timeout") if args.check_timeout.is_none() => {
+                    let raw_t = utf8(value("--check-timeout")?, "Check timeout")?;
+                    args.check_timeout = Some(raw_t.parse::<u64>().map_err(|_| {
+                        CliError::usage("--check-timeout must be a positive integer (seconds).")
+                    })?);
+                    continue;
+                }
+                Some("--out") if args.out.is_none() => {
+                    args.out = Some(value("--out")?.into());
+                    continue;
+                }
+                Some("--baseline") if args.baseline.is_none() => {
+                    args.baseline = Some(value("--baseline")?.into());
+                    continue;
+                }
+                Some("--export-traces") if args.export_traces.is_none() => {
+                    args.export_traces = Some(value("--export-traces")?.into());
+                    continue;
+                }
+                Some("--max-trace-chars") if args.max_trace_chars.is_none() => {
+                    let raw_m = utf8(value("--max-trace-chars")?, "Max trace chars")?;
+                    args.max_trace_chars = Some(raw_m.parse::<usize>().map_err(|_| {
+                        CliError::usage("--max-trace-chars must be a positive integer.")
+                    })?);
+                    continue;
+                }
+                Some("--min-net") if args.min_net.is_none() => {
+                    let raw_n = utf8(value("--min-net")?, "Minimum net delta")?;
+                    args.min_net = Some(
+                        raw_n
+                            .parse::<i64>()
+                            .map_err(|_| CliError::usage("--min-net must be an integer."))?,
+                    );
+                    continue;
+                }
+                Some("--no-regressions") if !args.no_regressions => {
+                    args.no_regressions = true;
+                    continue;
+                }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
                     return Err(CliError::usage(format!(
                         "Unexpected option {flag:?}. Use turnq --help."
@@ -508,6 +610,92 @@ fn run_once(args: Args) -> Result<(), CliError> {
                 format!("{} ({})", error.message, error.code)
             },
         })?;
+    Ok(())
+}
+
+fn run_eval(args: Args) -> Result<(), CliError> {
+    let suite_path = match (args.suite, args.positionals.as_slice()) {
+        (Some(path), [_]) => path,
+        (None, [_, positional]) => PathBuf::from(positional),
+        (Some(_), [_, ..]) => {
+            return Err(CliError::usage(
+                "Pass the suite either as --suite FILE or as a positional argument, not both.",
+            ));
+        }
+        _ => {
+            return Err(CliError::usage(
+                "Use turnq eval --suite FILE [--repo DIR] [--adapter NAME] [--check CMD] [--out FILE].",
+            ));
+        }
+    };
+    if args.json && args.jsonl {
+        return Err(CliError::usage(
+            "Choose either --json or --jsonl for turnq eval, not both.",
+        ));
+    }
+    if args.scale.is_some() && args.adapter.is_none() {
+        return Err(CliError::usage("--scale requires --adapter NAME."));
+    }
+    let config = Config::load(args.config).map_err(CliError::usage)?;
+    let name = config
+        .initial_profile(args.profile.as_deref())
+        .map_err(CliError::usage)?;
+    let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
+    if let Some(thinking) = args.think {
+        selection.thinking = thinking;
+    }
+    let cancel = cancel_token()?;
+    let mut session = Session::new();
+    if let Some(adapter) = args.adapter {
+        if adapter == "off" {
+            if args.scale.is_some_and(|scale| scale != 0.0) {
+                return Err(CliError::usage(
+                    "Use scale 0 or omit the scale when the adapter is off.",
+                ));
+            }
+        } else {
+            select_adapter(
+                &mut selection,
+                &session,
+                &adapter,
+                args.scale.unwrap_or(1.0),
+            )
+            .map_err(CliError::usage)?;
+        }
+        selection.manual_adapter = true;
+    }
+
+    let options = eval::EvalOptions {
+        suite_path,
+        repo_path: args.repo,
+        k: args.k.unwrap_or(1),
+        extra_checks: args.checks,
+        allow_test_edits: args.allow_test_edits,
+        check_timeout_secs: args
+            .check_timeout
+            .unwrap_or(eval::DEFAULT_CHECK_TIMEOUT_SECS),
+        jsonl: args.jsonl,
+        out_path: args.out,
+        baseline_path: args.baseline,
+        export_traces_path: args.export_traces,
+        max_trace_chars: args
+            .max_trace_chars
+            .unwrap_or(eval::DEFAULT_MAX_TRACE_CHARS),
+        min_net: args.min_net,
+        no_regressions: args.no_regressions,
+    };
+
+    let report =
+        eval::run(&mut session, &selection, &options, &cancel).map_err(CliError::runtime)?;
+
+    if args.json {
+        write_pretty_json(&report)?;
+    } else if !args.jsonl {
+        print!("{}", eval::render_summary(&report));
+    }
+
+    eval::check_gates(&report, options.min_net, options.no_regressions)
+        .map_err(CliError::runtime)?;
     Ok(())
 }
 
