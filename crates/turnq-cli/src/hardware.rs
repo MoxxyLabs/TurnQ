@@ -18,6 +18,7 @@ pub(crate) const COMPACT_WEIGHT_THRESHOLD_BYTES: u64 = 14 * GIB + (GIB / 2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModelFamily {
+    KernQwen4,
     Kern27B,
     Kern14B,
     Other,
@@ -26,7 +27,9 @@ pub(crate) enum ModelFamily {
 impl ModelFamily {
     pub(crate) fn from_hint(hint: &str, model_size_bytes: Option<u64>) -> Self {
         let lower = hint.to_ascii_lowercase();
-        if lower.contains("14b") {
+        if lower.contains("qwen4") || lower.contains("35b") {
+            Self::KernQwen4
+        } else if lower.contains("14b") {
             Self::Kern14B
         } else if lower.contains("27b") {
             Self::Kern27B
@@ -46,7 +49,7 @@ impl ModelFamily {
     pub(crate) fn native_max_context(self) -> u32 {
         match self {
             Self::Kern14B => QWEN3_14B_NATIVE_MAX_CTX,
-            Self::Kern27B | Self::Other => KERN_27B_SAFE_MAX_CTX,
+            Self::KernQwen4 | Self::Kern27B | Self::Other => KERN_27B_SAFE_MAX_CTX,
         }
     }
 }
@@ -59,17 +62,18 @@ pub(crate) struct HardwareRecommendation {
     pub default_context_tokens: u32,
 }
 
-/// Canonical RAM-to-model recommendation (Council Round 20):
+/// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
 /// - <= 18 GB (16 GB laptops): KERN-14B Q4_K_M @ 16K
-/// - 19..=26 GB (24 GB Macs):  KERN-27B Q3_K_M @ 32K (14B Q4 @ 32K compact alternative)
-/// - 27..=34 GB (32 GB Macs):  KERN-27B Q3_K_M @ 64K (~15.8 GB total RAM w/ GDN KV)
-/// - >= 35 GB (36-64+ GB):     KERN-27B Q4_K_M @ 64K (128K explicit opt-in)
+/// - 19..=26 GB (24 GB Macs):  KERN-27B Q3_K_M @ 32K (pending Qwen4 2-bit Stage 3 quality gate)
+/// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 32K (19.1 GB core + 10.7 GB CPU Engram)
+/// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 64K (22.0 GB core + 10.7 GB CPU Engram)
+/// - >= 45 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q5_K_M @ 64K (25.2 GB core + 14.3 GB CPU Engram)
 pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendation {
     let Some(ram) = ram_bytes else {
         return HardwareRecommendation {
-            spec: "kern@27B",
-            quant: "Q4_K_M",
-            label: "kern-27b Q4 (16.7 GB)",
+            spec: "kern@35B",
+            quant: "UD-IQ4_XS",
+            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
             default_context_tokens: 32_768,
         };
     };
@@ -90,18 +94,70 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
         }
     } else if ram_gb <= 34 {
         HardwareRecommendation {
-            spec: "kern@27B",
-            quant: "Q3_K_M",
-            label: "kern-27b-q3 (13.1 GB)",
+            spec: "kern@35B",
+            quant: "UD-IQ4_XS",
+            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
+            default_context_tokens: 32_768,
+        }
+    } else if ram_gb <= 44 {
+        HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-Q4_K_M",
+            label: "kern-qwen4 UD-Q4_K_M (22.0 GB core + 10.7 GB Engram)",
             default_context_tokens: 65_536,
         }
     } else {
         HardwareRecommendation {
-            spec: "kern@27B",
-            quant: "Q4_K_M",
-            label: "kern-27b Q4 (16.7 GB)",
+            spec: "kern@35B",
+            quant: "UD-Q5_K_M",
+            label: "kern-qwen4 UD-Q5_K_M (25.2 GB core + 14.3 GB Engram)",
             default_context_tokens: 65_536,
         }
+    }
+}
+
+/// Qwen4-35B-A3B quant & context recommendation for hosts >= 24 GB (including experimental
+/// 24 GB `UD-IQ2_M` 14.06 GiB core that passes `qwen4_memory_needed_gib <= 24.0`).
+pub(crate) fn recommend_qwen4_for_ram(ram_bytes: Option<u64>) -> Option<HardwareRecommendation> {
+    let Some(ram) = ram_bytes else {
+        return Some(HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-IQ4_XS",
+            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
+            default_context_tokens: 32_768,
+        });
+    };
+    let ram_gb = ram / GIB;
+    if ram_gb <= 18 {
+        None
+    } else if ram_gb <= 26 {
+        Some(HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-IQ2_M",
+            label: "kern-qwen4 UD-IQ2_M (14.1 GB core + 10.7 GB Engram · 24 GB)",
+            default_context_tokens: 32_768,
+        })
+    } else {
+        Some(recommend_for_ram(Some(ram)))
+    }
+}
+
+/// Explicit `--cache-ram` cap in MiB for Qwen4-35B-A3B so llama-server's 8 GiB default
+/// cannot silently push 24-32 GB Macs into swap alongside CPU-mapped Engram pages.
+pub(crate) fn qwen4_cache_ram_mib(ram_bytes: Option<u64>) -> u32 {
+    if cfg!(test) {
+        return 2048;
+    }
+    let Some(ram) = ram_bytes else {
+        return 2048;
+    };
+    let ram_gb = ram / GIB;
+    if ram_gb <= 26 {
+        1024
+    } else if ram_gb <= 34 {
+        2048
+    } else {
+        4096
     }
 }
 
@@ -130,6 +186,16 @@ pub(crate) fn recommended_context_tokens(
     let is_compact = model_size_bytes.is_some_and(|sz| sz <= COMPACT_WEIGHT_THRESHOLD_BYTES);
 
     let ctx = match family {
+        ModelFamily::KernQwen4 => {
+            // Qwen4-35B-A3B has only 10 Sparse Attention layers x 2 KV heads (~0.33 GiB @ 32K, ~0.66 GiB @ 64K).
+            if ram_gb <= 18 {
+                16_384
+            } else if ram_gb <= 34 {
+                32_768
+            } else {
+                65_536
+            }
+        }
         ModelFamily::Kern14B => {
             if ram_gb <= 18 {
                 16_384
@@ -185,6 +251,23 @@ pub(crate) fn effective_context_tokens(
     }
     let cap = recommended_context_tokens(Some(ram), model_size_bytes, family);
     native_clamped.min(cap)
+}
+
+// Qwen4 at a 24K context, measured on a 32 GB Mac: the 19.11 GiB IQ4_XS core
+// took 20.14 GiB of GPU memory, and 2.05 GiB of the memory-mapped second shard
+// stayed resident.
+const QWEN4_GPU_EXTRA_GIB: f64 = 1.03;
+const QWEN4_SHARD_RESIDENT_GIB: f64 = 2.05;
+// The lab's ceiling for GPU memory on a 32 GB Mac (22 GiB), as a share of all
+// memory. macOS itself lets the GPU take 17.76 GiB of a 24 GiB M4.
+const GPU_SHARE: f64 = 22.0 / 32.0;
+// Left for macOS, a terminal and an editor.
+const SYSTEM_RESERVE_GIB: f64 = 6.0;
+
+/// Memory in GiB a host needs to run a Qwen4 core of this size.
+pub(crate) fn qwen4_memory_needed_gib(core_bytes: u64) -> f64 {
+    let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB;
+    (gpu / GPU_SHARE).max(gpu + QWEN4_SHARD_RESIDENT_GIB + SYSTEM_RESERVE_GIB)
 }
 
 /// Fast (<2 ms), zero-dependency GGUF header scan checking whether a GGUF file
@@ -249,10 +332,15 @@ mod tests {
             32_768
         );
 
-        // 32 GB Mac (M1/M2 Max) -> 27B Q3 @ 64K (~15.8 GB total!), 27B Q4 @ 32K, 14B @ 32K
+        // 32 GB Mac (M1/M2 Max) -> Qwen4 UD-IQ4_XS @ 32K; legacy 27B Q3 @ 64K / Q4 @ 32K
         let r32 = recommend_for_ram(Some(32 * GIB));
-        assert_eq!(r32.quant, "Q3_K_M");
-        assert_eq!(r32.default_context_tokens, 65_536);
+        assert_eq!(r32.spec, "kern@35B");
+        assert_eq!(r32.quant, "UD-IQ4_XS");
+        assert_eq!(r32.default_context_tokens, 32_768);
+        assert_eq!(
+            recommended_context_tokens(Some(32 * GIB), Some(19 * GIB), ModelFamily::KernQwen4),
+            32_768
+        );
         assert_eq!(
             recommended_context_tokens(Some(32 * GIB), Some(13 * GIB), ModelFamily::Kern27B),
             65_536
@@ -266,10 +354,19 @@ mod tests {
             32_768
         );
 
-        // 36 GB & 48 GB+ Mac -> 27B Q4 @ 64K default, 14B still capped at 32K
+        // 36 GB Mac -> Qwen4 UD-Q4_K_M @ 64K; 48 GB+ Mac -> Qwen4 UD-Q5_K_M @ 64K
         let r36 = recommend_for_ram(Some(36 * GIB));
-        assert_eq!(r36.quant, "Q4_K_M");
+        assert_eq!(r36.spec, "kern@35B");
+        assert_eq!(r36.quant, "UD-Q4_K_M");
         assert_eq!(r36.default_context_tokens, 65_536);
+        let r48 = recommend_for_ram(Some(48 * GIB));
+        assert_eq!(r48.spec, "kern@35B");
+        assert_eq!(r48.quant, "UD-Q5_K_M");
+        assert_eq!(r48.default_context_tokens, 65_536);
+        assert_eq!(
+            recommended_context_tokens(Some(36 * GIB), Some(22 * GIB), ModelFamily::KernQwen4),
+            65_536
+        );
         assert_eq!(
             recommended_context_tokens(Some(48 * GIB), Some(17 * GIB), ModelFamily::Kern27B),
             65_536
@@ -278,6 +375,29 @@ mod tests {
             recommended_context_tokens(Some(48 * GIB), Some(9 * GIB), ModelFamily::Kern14B),
             32_768
         );
+
+        // Qwen4 tier selector also exposes 24 GB experimental UD-IQ2_M (14.06 GiB) and blocks 16 GB.
+        assert!(recommend_qwen4_for_ram(Some(16 * GIB)).is_none());
+        let q24 = recommend_qwen4_for_ram(Some(24 * GIB)).unwrap();
+        assert_eq!(q24.quant, "UD-IQ2_M");
+        assert_eq!(q24.default_context_tokens, 32_768);
+    }
+
+    #[test]
+    fn qwen4_cores_fit_by_their_measured_memory_use() {
+        let fits = |core_mib: u64, ram_gb: u64| {
+            qwen4_memory_needed_gib(core_mib * 1024 * 1024) <= ram_gb as f64
+        };
+        // Core sizes of the unsloth UD quants.
+        let (q5km, q4km, iq4xs, q3xl, q2xl, iq2m) =
+            (25_764, 22_568, 19_566, 18_464, 15_413, 14_398);
+        assert!(fits(iq4xs, 32) && fits(q3xl, 32) && fits(q2xl, 32));
+        assert!(!fits(q4km, 32) && fits(q4km, 36));
+        assert!(!fits(q5km, 36) && fits(q5km, 48));
+        // On 24 GB Macs, Q2_K_XL (15.05 GiB) exceeds 24 GiB while IQ2_M (14.06 GiB) fits.
+        assert!(!fits(iq4xs, 24) && !fits(q3xl, 24) && !fits(q2xl, 24));
+        assert!(fits(iq2m, 24));
+        assert!(!fits(q2xl, 18) && !fits(iq2m, 18));
     }
 
     #[test]

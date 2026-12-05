@@ -6,15 +6,15 @@ Use the arrow keys to choose, Enter to continue, Esc to go back and Ctrl+C to ca
 
 ## KERN
 
-Choose **KERN**, then KERN-27B or KERN-14B. Setup shows the memory it detected and recommends the model and context size that fit.
+Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's unified memory (or a compact fallback on 16–24 GB laptops). Setup shows the memory it detected and recommends the model and context size that fit.
 
-| Model | Download | Context |
-| --- | --- | --- |
-| KERN-27B Q3_K_M | 13.1 GB | up to 64K, picked for machines with 34 GB of memory or less |
-| KERN-27B Q4_K_M | 16.7 GB | up to 64K, picked for machines with more than 34 GB |
-| KERN-27B Q6_K | 22.1 GB | on request with `--quant Q6_K` |
-| KERN-14B Q4_K_M | 8.4 GB | up to 32K, for 16 to 24 GB of memory |
-| KERN-14B Q6_K | 11.5 GB | on request with `--quant Q6_K` |
+| Host RAM | Model & Quant | Core + Engram (CPU `--ple`) | Default Context | Notes |
+| --- | --- | --- | --- | --- |
+| 48 GB+ | `kern@35B` `UD-Q5_K_M` | 25.2 GB + 14.3 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
+| 36 GB | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
+| 32 GB | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB | 32K | Verified flagship; `UD-Q3_K_XL` (18.0 GB) adds +1 GB headroom |
+| 24 GB | `kern@27B` `Q3_K_M` *(or experimental `kern@35B` `UD-IQ2_M`)* | 13.1 GB *(or 14.1 GB + 10.7 GB)* | 32K | `UD-IQ2_M` pending Stage 3 quality gate (`--cache-ram 1024`) |
+| 16 GB | `kern@14B` `Q4_K_M` | 8.4 GB | 16K | Compact fallback for 16 GB machines |
 
 **Download from MoxxyLabs Registry** opens a browser sign-in once and downloads the model. TurnQ checks the file against its published SHA-256 before using it. **Use a GGUF file already saved on this computer** registers a copy you already have.
 
@@ -22,13 +22,13 @@ The same from the shell:
 
 ```sh
 turnq login
-turnq install kern@27B
-turnq install kern@14B --quant Q6_K
-turnq install kern@27B --from-file ./KERN-27B-Q3_K_M.gguf
-turnq install kern@27B:nextjs16
+turnq install kern@35B
+turnq install kern@35B --quant UD-Q4_K_M
+turnq install kern@35B:nextjs16
+turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 ```
 
-`turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. Pulling an adapter also downloads the base model it needs and adds a profile for it. A base published in two parts, such as Qwen4, comes with both. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
+`turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. Pulling an adapter also downloads the base model it needs and adds a profile for it. A base published in two parts, such as Qwen4, comes with both. Of the Qwen4 variants TurnQ takes the largest that fits the machine's memory. When none fits, it downloads only the adapter and says how much memory the base needs. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
 
 ## GGUF file
 

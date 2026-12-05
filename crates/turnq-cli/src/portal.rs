@@ -1029,6 +1029,64 @@ pub fn shard_slug(slug: &str) -> Option<String> {
     Some(format!("{stem}-engram"))
 }
 
+/// Unsloth Qwen4-35B-A3B quants up through UD-Q4_K_XL all share the exact same
+/// 10.73 GiB IQ4_NL Engram shard 2, so the registry need not store duplicate copies.
+/// Higher quants (UD-Q5_K_M = 14.31 GiB, UD-Q6_K/Q8_0 = 20.27 GiB) need their own shard.
+pub(crate) fn shares_iq4nl_engram(core_slug: &str) -> bool {
+    let lower = core_slug.trim().to_ascii_lowercase();
+    let Some(quant) = lower
+        .strip_prefix("kern-qwen4-")
+        .and_then(|rest| rest.strip_suffix("-core"))
+    else {
+        return false;
+    };
+    matches!(
+        quant,
+        "iq1s"
+            | "iq1m"
+            | "iq2xxs"
+            | "iq2xs"
+            | "iq2s"
+            | "iq2m"
+            | "q2xl"
+            | "iq3xxs"
+            | "iq3s"
+            | "q3xl"
+            | "iq4xs"
+            | "iq4nl"
+            | "q4ks"
+            | "q4km"
+            | "q4xl"
+    )
+}
+
+/// Resolve the matching Engram shard in a catalog, falling back to a shared
+/// IQ4_NL Engram shard (`kern-qwen4-iq4nl-engram` or `kern-qwen4-iq4xs-engram`)
+/// for Qwen4 quants that use the identical 10.73 GiB shard 2.
+fn resolve_shard_release<'a>(
+    core_slug: &str,
+    releases: &'a [CatalogRelease],
+) -> Option<&'a CatalogRelease> {
+    let exact = shard_slug(core_slug)?;
+    if let Some(rel) = releases
+        .iter()
+        .find(|r| r.slug.eq_ignore_ascii_case(&exact))
+    {
+        return Some(rel);
+    }
+    if shares_iq4nl_engram(core_slug) {
+        for fallback in ["kern-qwen4-iq4nl-engram", "kern-qwen4-iq4xs-engram"] {
+            if let Some(rel) = releases
+                .iter()
+                .find(|r| r.slug.eq_ignore_ascii_case(fallback))
+            {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 pub fn is_shard_slug(slug: &str) -> bool {
     slug.trim().to_ascii_lowercase().ends_with("-engram")
 }
@@ -1080,6 +1138,10 @@ fn load_cached_pull(
     })
 }
 
+fn host_ram() -> Option<u64> {
+    crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test))
+}
+
 fn resolve_base_model_release<'a>(
     requested_slug: &str,
     base_model: &str,
@@ -1089,40 +1151,55 @@ fn resolve_base_model_release<'a>(
         if is_base_model_slug(requested_slug) {
             return None;
         }
-        let ram = crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test));
-        return qwen4_core_for_ram(releases, ram);
+        return qwen4_core_for_ram(releases, host_ram());
     }
     let prefer_q3 = !cfg!(test) && crate::provider::daemon::prefers_compact_q3();
     resolve_base_model_release_for_ram(requested_slug, base_model, releases, prefer_q3)
 }
 
-/// Qwen4 core quants, largest first, with the least RAM in GiB a host needs
-/// for each. The registry measured iq4xs on a 32 GB Mac.
-const QWEN4_CORES: [(&str, u64); 3] = [("iq4xs", 27), ("q3xl", 19), ("q2xl", 0)];
-
-/// The largest Qwen4 core this host can run, or the nearest one published.
+/// The largest published Qwen4 core that runs in this much memory. A release
+/// without a size, or a host whose memory is unknown, takes the largest.
 fn qwen4_core_for_ram(
     releases: &[CatalogRelease],
     ram_bytes: Option<u64>,
 ) -> Option<&CatalogRelease> {
-    let ram_gb = ram_bytes.map_or(u64::MAX, |ram| ram / crate::hardware::GIB);
-    let core = |quant: &str| {
-        let slug = format!("kern-qwen4-{quant}-core");
-        releases.iter().find(|r| r.slug.eq_ignore_ascii_case(&slug))
-    };
-    let fits = QWEN4_CORES.iter().filter(|(_, least)| *least <= ram_gb);
-    let too_large = QWEN4_CORES
+    let ram_gib = ram_bytes.map_or(f64::INFINITY, |ram| {
+        ram as f64 / crate::hardware::GIB as f64
+    });
+    let mut cores = qwen4_cores(releases);
+    cores.sort_by(|a, b| b.size_mb.total_cmp(&a.size_mb));
+    cores
+        .into_iter()
+        .find(|core| core.size_mb <= 0.0 || qwen4_memory_needed(core) <= ram_gib)
+}
+
+fn qwen4_cores(releases: &[CatalogRelease]) -> Vec<&CatalogRelease> {
+    releases
         .iter()
-        .rev()
-        .filter(|(_, least)| *least > ram_gb);
-    fits.chain(too_large)
-        .find_map(|(quant, _)| core(quant))
-        .or_else(|| {
-            releases.iter().find(|r| {
-                let slug = r.slug.to_ascii_lowercase();
-                slug.starts_with("kern-qwen4") && slug.ends_with("-core")
-            })
+        .filter(|r| {
+            let slug = r.slug.to_ascii_lowercase();
+            slug.starts_with("kern-qwen4") && slug.ends_with("-core")
         })
+        .collect()
+}
+
+fn qwen4_memory_needed(core: &CatalogRelease) -> f64 {
+    crate::hardware::qwen4_memory_needed_gib((core.size_mb * 1024.0 * 1024.0) as u64)
+}
+
+/// Why no Qwen4 core was chosen, when the published ones are all too large.
+fn qwen4_memory_note(releases: &[CatalogRelease], ram_bytes: Option<u64>) -> Option<String> {
+    let ram = ram_bytes?;
+    let smallest = qwen4_cores(releases)
+        .into_iter()
+        .min_by(|a, b| a.size_mb.total_cmp(&b.size_mb))?;
+    let fits = crate::hardware::recommend_for_ram(Some(ram)).spec;
+    Some(format!(
+        "Qwen4 does not fit in this machine's memory: {} needs about {:.0} GB and this machine has {} GB. The base model was not downloaded. `turnq install {fits}` sets up a model that fits.",
+        smallest.slug,
+        qwen4_memory_needed(smallest).ceil(),
+        ram / crate::hardware::GIB
+    ))
 }
 
 fn pull_shard(
@@ -1217,12 +1294,35 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
     let mut primary = adapter_pull_single(opts, cancel)?;
 
     if let Some(shard) = shard_slug(&primary.slug) {
-        let pulled = pull_shard(&shard, &primary.version, opts, cancel).map_err(|err| {
-            format!(
-                "{}@{} cannot run without its second shard {shard}: {err}",
-                primary.slug, primary.version
-            )
-        })?;
+        let pulled = match pull_shard(&shard, &primary.version, opts, cancel) {
+            Ok(pulled) => pulled,
+            Err(primary_err) => {
+                let fallback_rel = shares_iq4nl_engram(&primary.slug)
+                    .then(|| adapter_list(opts.portal_override.as_deref()).ok())
+                    .flatten()
+                    .and_then(|cat| {
+                        resolve_shard_release(&primary.slug, &cat.releases)
+                            .filter(|rel| !rel.slug.eq_ignore_ascii_case(&shard))
+                            .map(|rel| (rel.slug.clone(), rel.version.clone()))
+                    });
+                match fallback_rel {
+                    Some((fb_slug, fb_ver)) => {
+                        pull_shard(&fb_slug, &fb_ver, opts, cancel).map_err(|err| {
+                            format!(
+                                "{}@{} cannot run without its second shard {shard} (or shared {fb_slug}): {err}",
+                                primary.slug, primary.version
+                            )
+                        })?
+                    }
+                    None => {
+                        return Err(format!(
+                            "{}@{} cannot run without its second shard {shard}: {primary_err}",
+                            primary.slug, primary.version
+                        ));
+                    }
+                }
+            }
+        };
         primary.shard_pull = Some(Box::new(pulled));
         return Ok(primary);
     }
@@ -1282,27 +1382,36 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
                         }
                     }
                 }
-                if let (Some(shard), Some(mut base)) =
+                if let (Some(exact_shard), Some(mut base)) =
                     (shard_slug(&base_rel.slug), primary.base_model_pull.take())
                 {
-                    match pull_shard(&shard, &base.version, opts, cancel) {
+                    let (target_slug, target_ver) =
+                        match resolve_shard_release(&base_rel.slug, &catalog.releases) {
+                            Some(rel) => (rel.slug.clone(), rel.version.clone()),
+                            None => (exact_shard.clone(), base.version.clone()),
+                        };
+                    match pull_shard(&target_slug, &target_ver, opts, cancel) {
                         Ok(pulled) => {
                             base.shard_pull = Some(Box::new(pulled));
                             primary.base_model_pull = Some(base);
                         }
                         Err(err) => {
                             primary.base_model_note = Some(format!(
-                                "Base model {}@{} cannot run without its second shard {shard} ({err}). Run `turnq pull {}` to try again.",
+                                "Base model {}@{} cannot run without its second shard {target_slug} ({err}). Run `turnq pull {}` to try again.",
                                 base.slug, base.version, base.slug
                             ));
                         }
                     }
                 }
             } else {
-                primary.base_model_note = Some(format!(
+                let qwen4 = primary.base_model.to_ascii_lowercase().contains("qwen4");
+                let too_large = qwen4
+                    .then(|| qwen4_memory_note(&catalog.releases, host_ram()))
+                    .flatten();
+                primary.base_model_note = Some(too_large.unwrap_or_else(|| format!(
                     "No matching base model release for '{}' found in registry catalog. Run `turnq install kern@27B` if you don't have it locally.",
                     primary.base_model
-                ));
+                )));
             }
         }
         Err(err) => {
@@ -2022,30 +2131,55 @@ mod tests {
             resolved.map(|r| r.slug.as_str()),
             Some("kern-qwen4-iq4xs-core")
         );
-        // The only core published is taken on a small host too.
-        let small = qwen4_core_for_ram(&today, Some(16 * GIB));
-        assert_eq!(
-            small.map(|r| r.slug.as_str()),
-            Some("kern-qwen4-iq4xs-core")
-        );
         assert!(resolve_base_model_release("kern-qwen4-iq4xs-core", adapter, &today).is_none());
 
-        let mut all = today.clone();
-        all.push(release("kern-qwen4-q2xl-core"));
-        all.push(release("kern-qwen4-q3xl-core"));
-        for (ram_gb, quant) in [(16, "q2xl"), (24, "q3xl"), (32, "iq4xs"), (64, "iq4xs")] {
+        // Sizes of the unsloth UD cores in MiB.
+        let sized = |slug: &str, size_mb: f64| CatalogRelease {
+            size_mb,
+            ..release(slug)
+        };
+        let mut all = vec![
+            sized("kern-qwen4-q2xl-core", 15_413.0),
+            sized("kern-qwen4-iq4xs-core", 19_566.0),
+            sized("kern-qwen4-q3xl-core", 18_464.0),
+            release("kern-qwen4-iq4xs-engram"),
+        ];
+        for ram_gb in [32, 64] {
             let core = qwen4_core_for_ram(&all, Some(ram_gb * GIB)).unwrap();
-            assert_eq!(core.slug, format!("kern-qwen4-{quant}-core"), "{ram_gb} GB");
+            assert_eq!(core.slug, "kern-qwen4-iq4xs-core", "{ram_gb} GB");
         }
-        // Without its own quant a 24 GB host takes the next smaller one.
-        all.retain(|r| r.slug != "kern-qwen4-q3xl-core");
-        let core = qwen4_core_for_ram(&all, Some(24 * GIB)).unwrap();
-        assert_eq!(core.slug, "kern-qwen4-q2xl-core");
+        // Between the needs of the largest and the next one.
+        let core = qwen4_core_for_ram(&all, Some(28 * GIB)).unwrap();
+        assert_eq!(core.slug, "kern-qwen4-q3xl-core");
+        for ram_gb in [16, 24] {
+            assert!(qwen4_core_for_ram(&all, Some(ram_gb * GIB)).is_none());
+        }
+        let note = qwen4_memory_note(&all, Some(24 * GIB)).unwrap();
+        assert!(
+            note.contains("kern-qwen4-q2xl-core needs about 25 GB and this machine has 24 GB"),
+            "{note}"
+        );
+        assert!(note.contains("`turnq install kern@27B`"), "{note}");
+        // Without a size a core is taken as fitting.
+        all.push(sized("kern-qwen4-mystery-core", 0.0));
+        let core = qwen4_core_for_ram(&all, Some(16 * GIB)).unwrap();
+        assert_eq!(core.slug, "kern-qwen4-mystery-core");
 
         assert_eq!(
             shard_slug("kern-qwen4-iq4xs-core").as_deref(),
             Some("kern-qwen4-iq4xs-engram")
         );
+        // Shared IQ4_NL Engram fallback avoids duplicating 10.73 GiB across <= Q4_K_XL cores,
+        // while Q5_K_M (14.31 GiB Engram) still requires its own dedicated shard.
+        assert_eq!(
+            resolve_shard_release("kern-qwen4-q4km-core", &today).map(|r| r.slug.as_str()),
+            Some("kern-qwen4-iq4xs-engram")
+        );
+        assert_eq!(
+            resolve_shard_release("kern-qwen4-iq2m-core", &today).map(|r| r.slug.as_str()),
+            Some("kern-qwen4-iq4xs-engram")
+        );
+        assert!(resolve_shard_release("kern-qwen4-q5km-core", &today).is_none());
         assert_eq!(shard_slug("kern-27b-q3"), None);
         assert!(is_base_model_slug("kern-qwen4-iq4xs-core"));
         assert!(is_shard_slug("kern-qwen4-iq4xs-engram"));

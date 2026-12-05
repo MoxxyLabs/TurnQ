@@ -86,15 +86,23 @@ pub fn render_catalog() -> String {
     "\
 TurnQ KERN / VELM Local Model Catalog (Private MoxxyLabs Registry)
 
-Models (authenticated via `turnq login`, downloaded from private R2):
-  kern@27B             Flagship 27B coding model (auto-picks Q3_K_M on <=34 GB, Q4_K_M on 36 GB+)
-                       Quants: --quant Q3_K_M (13.1 GB · 64K on 32 GB), Q4_K_M (16.7 GB · 64K on 36 GB+), Q6_K (22.1 GB)
-  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 16-32K native ctx · 16-24 GB RAM)
-                       Quants: --quant Q4_K_M (default), Q6_K (11.5 GB)
+Flagship Qwen4-35B-A3B Models (Apache-2.0 · 3B active MoE · bounded thinking 1024):
+  kern@35B             Flagship 35B-A3B coding model (auto-picks quant by host RAM)
+                       Quants:
+                         --quant UD-IQ2_M  (14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs, experimental)
+                         --quant UD-Q3_K_XL(18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs, +1 GB headroom)
+                         --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs default)
+                         --quant UD-Q4_K_M (22.0 GB core + 10.7 GB CPU Engram · 36 GB Macs default)
+                         --quant UD-Q5_K_M (25.2 GB core + 14.3 GB CPU Engram · 48 GB+ Macs default)
+
+Legacy KERN Models (local --from-file / compatibility):
+  kern@27B             Legacy 27B coding model (Q3_K_M 13.1 GB · Q4_K_M 16.7 GB · Q6_K 22.1 GB)
+  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 16-24 GB RAM)
 
 VELM LoRA Modules (<1 ms hot-swap):
-  kern@27B:nextjs16    Next.js 16 App Router expert for KERN-27B (auto-routes next.config.*)
-  kern@27B:polyglot-py Joint JS/TS + Python expert for KERN-27B (auto-routes pyproject.toml)
+  kern@35B:nextjs16    Next.js 16 App Router expert for Qwen4-35B-A3B (87 MB · 15/15 verified)
+  kern@27B:nextjs16    Next.js 16 App Router expert for legacy KERN-27B (auto-routes next.config.*)
+  kern@27B:polyglot-py Joint JS/TS + Python expert for legacy KERN-27B (auto-routes pyproject.toml)
   kern@14B:nextjs16    Next.js 16 expert for KERN-14B (257 MB · auto-routes next.config.*)
 
 Custom Hugging Face GGUF (BYO open weights):
@@ -102,9 +110,9 @@ Custom Hugging Face GGUF (BYO open weights):
 
 Examples:
   turnq login
-  turnq install kern@27B
-  turnq install kern@27B:nextjs16
-  turnq install kern@27B --from-file ./KERN-27B-Q3_K_M.gguf
+  turnq install kern@35B
+  turnq install kern@35B:nextjs16
+  turnq install kern@35B --quant UD-Q4_K_M
 "
     .to_owned()
 }
@@ -154,6 +162,124 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
 
     let normalized = trimmed.to_ascii_lowercase();
     match normalized.as_str() {
+        "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4" | "kern@35b-iq2m"
+        | "kern@35b-q2xl" | "kern@35b-q3xl" | "kern@35b-iq4xs" | "kern@35b-q4ks"
+        | "kern@35b-q4km" | "kern@35b-q4xl" | "kern@35b-q5km" => {
+            let inferred = if normalized.ends_with("-iq2m") {
+                Some("UD-IQ2_M")
+            } else if normalized.ends_with("-q2xl") {
+                Some("UD-Q2_K_XL")
+            } else if normalized.ends_with("-q3xl") {
+                Some("UD-Q3_K_XL")
+            } else if normalized.ends_with("-iq4xs") {
+                Some("UD-IQ4_XS")
+            } else if normalized.ends_with("-q4ks") {
+                Some("UD-Q4_K_S")
+            } else if normalized.ends_with("-q4km") {
+                Some("UD-Q4_K_M")
+            } else if normalized.ends_with("-q4xl") {
+                Some("UD-Q4_K_XL")
+            } else if normalized.ends_with("-q5km") {
+                Some("UD-Q5_K_M")
+            } else {
+                None
+            };
+            let quant = normalize_qwen4_quant(quant_override.or(inferred).unwrap_or("UD-IQ4_XS"))?;
+            let (filename, slug_key, ram_note, ctx, fallbacks): (
+                &str,
+                &str,
+                &str,
+                u32,
+                &[&str],
+            ) = match quant.as_str() {
+                "UD-IQ2_M" => (
+                    "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+                    "iq2m",
+                    "14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs (experimental)",
+                    32_768,
+                    &["kern-qwen4-iq2m-core", "kern-qwen4-q2xl-core"],
+                ),
+                "UD-Q2_K_XL" => (
+                    "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+                    "q2xl",
+                    "15.1 GB core + 10.7 GB CPU Engram · tight 24-32 GB Macs",
+                    32_768,
+                    &["kern-qwen4-q2xl-core", "kern-qwen4-iq2m-core"],
+                ),
+                "UD-Q3_K_XL" => (
+                    "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                    "q3xl",
+                    "18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs (+1 GB headroom)",
+                    32_768,
+                    &["kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"],
+                ),
+                "UD-IQ4_XS" => (
+                    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                    "iq4xs",
+                    "19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs (verified flagship)",
+                    32_768,
+                    &["kern-qwen4-iq4xs-core"],
+                ),
+                "UD-Q4_K_S" => (
+                    "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+                    "q4ks",
+                    "21.1 GB core + 10.7 GB CPU Engram · 36 GB Macs",
+                    65_536,
+                    &["kern-qwen4-q4ks-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                ),
+                "UD-Q4_K_M" => (
+                    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                    "q4km",
+                    "22.0 GB core + 10.7 GB CPU Engram · 36 GB+ Macs",
+                    65_536,
+                    &["kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                ),
+                "UD-Q4_K_XL" => (
+                    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                    "q4xl",
+                    "23.0 GB core + 10.7 GB CPU Engram · 48 GB+ Macs",
+                    65_536,
+                    &["kern-qwen4-q4xl-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                ),
+                "UD-Q5_K_M" => (
+                    "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+                    "q5km",
+                    "25.2 GB core + 14.3 GB CPU Engram · 48-64 GB+ Macs",
+                    65_536,
+                    &["kern-qwen4-q5km-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                ),
+                _ => {
+                    return Err(format!(
+                        "Unsupported quant {quant:?} for kern@35B. Choose UD-IQ2_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_S, UD-Q4_K_M, UD-Q4_K_XL, or UD-Q5_K_M."
+                    ));
+                }
+            };
+            let mut registry_slugs: Vec<String> = fallbacks.iter().map(|s| (*s).to_owned()).collect();
+            let canonical_slug = format!("kern-qwen4-{slug_key}-core");
+            if !registry_slugs.iter().any(|s| s == &canonical_slug) {
+                registry_slugs.insert(0, canonical_slug);
+            }
+            Ok(ResolvedSpec::Model {
+                id: "kern-qwen4".into(),
+                profile_name: "kern-qwen4".into(),
+                repo: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+                filename: filename.into(),
+                registry_slugs,
+                context_tokens: ctx,
+                max_output_tokens: 8_192,
+                ram_note: ram_note.into(),
+            })
+        }
+        "kern@35b:nextjs16" | "kern-35b:nextjs16" | "kern@qwen4:nextjs16"
+        | "kern-qwen4:nextjs16" => Ok(ResolvedSpec::Adapter {
+            alias: "nextjs16-qwen4".into(),
+            base_model: "kern-qwen4".into(),
+            base_profile: "kern-qwen4".into(),
+            repo: "MoxxyLabsAI/KERN-Qwen4-VELM-Modules".into(),
+            filename: "Qwen4-35B-A3B-mod-nextjs16-jsts-v2-r64-F16.gguf".into(),
+            registry_slugs: vec!["mod-nextjs16-jsts-qwen4".into()],
+            workspace_files: vec!["next.config.*".into()],
+        }),
         "kern@27b" | "kern-27b" | "kern@27b-q4" | "kern@27b-q3" | "kern@27b-q6" => {
             let inferred = if normalized.ends_with("-q3") {
                 Some("Q3_K_M")
@@ -280,17 +406,43 @@ fn normalize_quant(raw: &str) -> Result<String, String> {
     Ok(up)
 }
 
+fn normalize_qwen4_quant(raw: &str) -> Result<String, String> {
+    let up = normalize_quant(raw)?;
+    Ok(match up.as_str() {
+        "IQ2M" | "IQ2_M" | "UD-IQ2_M" => "UD-IQ2_M".into(),
+        "Q2XL" | "Q2_K_XL" | "UD-Q2_K_XL" => "UD-Q2_K_XL".into(),
+        "Q3XL" | "Q3_K_XL" | "UD-Q3_K_XL" => "UD-Q3_K_XL".into(),
+        "IQ4XS" | "IQ4_XS" | "UD-IQ4_XS" => "UD-IQ4_XS".into(),
+        "Q4KS" | "Q4_K_S" | "UD-Q4_K_S" => "UD-Q4_K_S".into(),
+        "Q4KM" | "Q4_K_M" | "UD-Q4_K_M" => "UD-Q4_K_M".into(),
+        "Q4XL" | "Q4_K_XL" | "UD-Q4_K_XL" => "UD-Q4_K_XL".into(),
+        "Q5KM" | "Q5_K_M" | "UD-Q5_K_M" => "UD-Q5_K_M".into(),
+        _ => up,
+    })
+}
+
 pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResult, String> {
-    let auto_quant = if !cfg!(test)
-        && options.quant.is_none()
-        && options.from_file.is_none()
-        && matches!(
-            options.spec.trim().to_ascii_lowercase().as_str(),
-            "kern@27b" | "kern-27b"
-        )
-        && crate::provider::daemon::prefers_compact_q3()
-    {
-        Some("Q3_K_M")
+    let spec_lower = options.spec.trim().to_ascii_lowercase();
+    let auto_quant = if !cfg!(test) && options.quant.is_none() && options.from_file.is_none() {
+        if matches!(
+            spec_lower.as_str(),
+            "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4"
+        ) {
+            let rec = crate::hardware::recommend_qwen4_for_ram(
+                crate::provider::daemon::host_ram_bytes(),
+            )
+            .ok_or_else(|| {
+                "Qwen4-35B-A3B requires at least 24 GB of unified RAM. Use `turnq install kern@14B` on 16 GB machines."
+                    .to_owned()
+            })?;
+            Some(rec.quant)
+        } else if matches!(spec_lower.as_str(), "kern@27b" | "kern-27b")
+            && crate::provider::daemon::prefers_compact_q3()
+        {
+            Some("Q3_K_M")
+        } else {
+            None
+        }
     } else {
         options.quant.as_deref()
     };
@@ -321,18 +473,21 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         } => (repo.as_str(), filename.as_str(), registry_slugs.as_slice()),
     };
 
-    let (artifact_path, sha256) = if let Some(local_src) = &options.from_file {
+    let (artifact_path, sha256, engine_args) = if let Some(local_src) = &options.from_file {
         let canonical = local_src
             .canonicalize()
             .map_err(|e| format!("Cannot access local GGUF {}: {e}.", local_src.display()))?;
         let digest = verify_gguf_and_hash(&canonical, cancel)?;
-        (canonical, digest)
+        (canonical, digest, Vec::new())
     } else if !registry_slugs.is_empty() {
         let dest = target_dir.join(filename);
-        if dest.is_file() {
+        let is_split_core = registry_slugs
+            .iter()
+            .any(|s| portal::shard_slug(s).is_some());
+        if dest.is_file() && !is_split_core {
             eprintln!("Using existing GGUF at {} ...", dest.display());
             let digest = verify_gguf_and_hash(&dest, cancel)?;
-            (dest, digest)
+            (dest, digest, Vec::new())
         } else {
             pull_from_moxxy_registry(registry_slugs, &options.spec, options.dir.clone(), cancel)?
         }
@@ -344,7 +499,7 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         } else {
             download_hf_gguf(repo, filename, &dest, &options.spec, cancel)?
         };
-        (dest, digest)
+        (dest, digest, Vec::new())
     };
 
     let result = register_in_config(
@@ -355,7 +510,7 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         options.profile_override.as_deref(),
         options.engine.as_deref().unwrap_or("llama-server"),
         options.set_default,
-        &[],
+        &engine_args,
     )?;
 
     // Validate the resulting config through TurnQ's real Config parser.
@@ -395,10 +550,10 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             repo: String::new(),
             filename: filename.to_owned(),
             registry_slugs: Vec::new(),
-            // The registry measured this base on a 32 GB Mac at 24K context.
-            context_tokens: 24_576,
+            // Hardware sizing clamps this to 32K on 24-32 GB Macs and keeps 64K on 36 GB+.
+            context_tokens: 65_536,
             max_output_tokens: 8_192,
-            ram_note: "KERN Qwen4-35B".into(),
+            ram_note: "KERN Qwen4-35B-A3B".into(),
         }
     } else if hint.contains("14b") {
         ResolvedSpec::Model {
@@ -652,6 +807,18 @@ fn attach_dflash2_in_config(
                 "Profile {profile_name:?} is not a managed llama.cpp profile."
             ));
         }
+        let model_hint = prof_tbl
+            .get("model")
+            .and_then(Item::as_str)
+            .unwrap_or_default();
+        if crate::hardware::ModelFamily::from_hint(model_hint, None)
+            == crate::hardware::ModelFamily::KernQwen4
+        {
+            return Err(
+                "DFlash 2 is currently disabled for Qwen4-35B-A3B profiles: the bundled drafter targets KERN-27B, and no Apache-2.0 Qwen4 DFlash 2 drafter with upstream llama.cpp support is shipped yet."
+                    .into(),
+            );
+        }
         prof_tbl["spec_type"] = value("draft-dflash");
         prof_tbl["spec_draft_model"] = value(draft_str.clone());
         prof_tbl["spec_draft_sha256"] = value(sha256.to_owned());
@@ -700,7 +867,7 @@ fn pull_from_moxxy_registry(
     spec: &str,
     dir: Option<PathBuf>,
     cancel: &AtomicBool,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, String, Vec<String>), String> {
     match portal::whoami() {
         Ok(w) if w.authenticated && !w.expired => {}
         _ => {
@@ -733,7 +900,25 @@ fn pull_from_moxxy_registry(
         cancel,
     )?;
 
-    Ok((PathBuf::from(pulled.artifact_path), pulled.sha256))
+    let engine_args: Vec<String> = pulled
+        .shard_pull
+        .as_deref()
+        .into_iter()
+        .flat_map(|shard| {
+            [
+                "--ple",
+                shard.artifact_path.as_str(),
+                "-ot",
+                "per_layer_token_embd=CPU",
+            ]
+        })
+        .map(str::to_owned)
+        .collect();
+    Ok((
+        PathBuf::from(pulled.artifact_path),
+        pulled.sha256,
+        engine_args,
+    ))
 }
 
 pub(crate) fn default_models_dir() -> Result<PathBuf, String> {
@@ -983,6 +1168,7 @@ fn register_in_config(
 
                 let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
                 let family = crate::hardware::ModelFamily::from_hint(id, model_bytes);
+                let is_qwen4 = family == crate::hardware::ModelFamily::KernQwen4;
                 let safe_ctx = if cfg!(test) {
                     (*context_tokens).min(family.native_max_context())
                 } else {
@@ -993,8 +1179,31 @@ fn register_in_config(
                     )
                     .min(*context_tokens)
                 };
-                let (default_spec, default_n_max) =
-                    crate::hardware::default_spec_for_artifact(artifact_path);
+                let (default_spec, default_n_max) = if is_qwen4 {
+                    // Qwen4's 2B MTP head costs 1.87 GiB wired (off on <=36 GB Macs);
+                    // default to zero-RAM ngram-simple until an Apache-2.0 drafter lands.
+                    ("ngram-simple", Some(16))
+                } else {
+                    crate::hardware::default_spec_for_artifact(artifact_path)
+                };
+                let mut combined_extra_args = engine_args.to_vec();
+                if is_qwen4 {
+                    let has_arg = |args: &[String], flag: &str| {
+                        args.iter()
+                            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+                    };
+                    if !has_arg(&combined_extra_args, "--reasoning-budget") {
+                        combined_extra_args.push("--reasoning-budget".into());
+                        combined_extra_args.push("1024".into());
+                    }
+                    if !has_arg(&combined_extra_args, "--cache-ram") {
+                        let cache_mib = crate::hardware::qwen4_cache_ram_mib(
+                            crate::provider::daemon::host_ram_bytes(),
+                        );
+                        combined_extra_args.push("--cache-ram".into());
+                        combined_extra_args.push(cache_mib.to_string());
+                    }
+                }
                 let mut prof = Table::new();
                 prof["provider"] = value("llama.cpp");
                 prof["engine"] = value(engine.to_owned());
@@ -1007,13 +1216,13 @@ fn register_in_config(
                 prof["max_steps"] = value(40_i64);
                 prof["cache_prompt"] = value(true);
                 prof["kv_cache_type"] = value("q8_0");
-                prof["reasoning"] = value("off");
+                prof["reasoning"] = value(if is_qwen4 { "on" } else { "off" });
                 prof["spec_type"] = value(default_spec);
                 if let Some(n_max) = default_n_max {
                     prof["spec_draft_n_max"] = value(n_max as i64);
                 }
-                if !engine_args.is_empty() {
-                    prof["extra_args"] = value(engine_args.iter().collect::<Array>());
+                if !combined_extra_args.is_empty() {
+                    prof["extra_args"] = value(combined_extra_args.iter().collect::<Array>());
                 }
                 if let Some(adapters) = existing_adapters {
                     prof.insert("adapters", adapters);
@@ -1143,6 +1352,51 @@ mod tests {
 
     #[test]
     fn resolves_kern_catalog_and_hf_specs() {
+        let m35 = resolve_spec("kern@35B", None).unwrap();
+        match m35 {
+            ResolvedSpec::Model {
+                id,
+                filename,
+                registry_slugs,
+                context_tokens,
+                ..
+            } => {
+                assert_eq!(id, "kern-qwen4");
+                assert_eq!(filename, "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+                assert_eq!(registry_slugs, vec!["kern-qwen4-iq4xs-core"]);
+                assert_eq!(context_tokens, 32_768);
+            }
+            _ => panic!("expected model"),
+        }
+        let m35_q4 = resolve_spec("kern@35B", Some("q4km")).unwrap();
+        match m35_q4 {
+            ResolvedSpec::Model {
+                filename,
+                registry_slugs,
+                context_tokens,
+                ..
+            } => {
+                assert_eq!(filename, "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+                assert_eq!(registry_slugs[0], "kern-qwen4-q4km-core");
+                assert_eq!(context_tokens, 65_536);
+            }
+            _ => panic!("expected model"),
+        }
+        let m35_next = resolve_spec("kern@35B:nextjs16", None).unwrap();
+        match m35_next {
+            ResolvedSpec::Adapter {
+                alias,
+                base_model,
+                registry_slugs,
+                ..
+            } => {
+                assert_eq!(alias, "nextjs16-qwen4");
+                assert_eq!(base_model, "kern-qwen4");
+                assert_eq!(registry_slugs, vec!["mod-nextjs16-jsts-qwen4"]);
+            }
+            _ => panic!("expected adapter"),
+        }
+
         let m27 = resolve_spec("kern@27B", None).unwrap();
         match m27 {
             ResolvedSpec::Model {
@@ -1412,7 +1666,8 @@ mod tests {
         let loaded = Config::load(Some(cfg_pull.clone())).unwrap();
         let prof = &loaded.profiles["kern-qwen4"];
         assert_eq!(prof.model, "kern-qwen4");
-        assert_eq!(prof.context_tokens(), 24_576);
+        assert_eq!(prof.context_tokens(), 65_536);
+        assert_eq!(prof.reasoning.as_deref(), Some("on"));
         assert_eq!(prof.adapters, vec!["nextjs16-qwen4"]);
         assert_eq!(
             prof.extra_args,
@@ -1420,8 +1675,17 @@ mod tests {
                 "--ple",
                 engram.artifact_path.as_str(),
                 "-ot",
-                "per_layer_token_embd=CPU"
+                "per_layer_token_embd=CPU",
+                "--reasoning-budget",
+                "1024",
+                "--cache-ram",
+                "2048",
             ]
+        );
+        // Bundled 27B DFlash 2 drafter must be rejected on Qwen4 profiles.
+        assert!(
+            attach_dflash2_in_config(&cfg_pull, "kern-qwen4", &draft_gguf, DFLASH2_27B_SHA256)
+                .is_err()
         );
         loaded.backend(prof).unwrap();
         assert!(loaded

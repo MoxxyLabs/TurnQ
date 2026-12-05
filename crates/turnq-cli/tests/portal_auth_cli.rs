@@ -847,15 +847,23 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
     let listed = releases.clone();
     let engram_gone = Arc::new(AtomicBool::new(false));
     let gone = Arc::clone(&engram_gone);
+    let core_too_large = Arc::new(AtomicBool::new(false));
+    let too_large = Arc::clone(&core_too_large);
     let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/registry/catalog") => {
             let releases: Vec<Value> = listed
                 .iter()
                 .map(|(slug, version, base_model, bytes)| {
+                    // A core of unknown size is taken whatever memory the host has.
+                    let size_mb = match slug.ends_with("-core") {
+                        true if too_large.load(Ordering::Relaxed) => 1e9,
+                        true => 0.0,
+                        false => 1.0,
+                    };
                     json!({
                         "id": slug, "slug": slug, "name": slug, "version": version,
                         "baseModel": base_model, "sha256": sha256_hex(bytes),
-                        "sizeMb": 1.0, "scope": "global"
+                        "sizeMb": size_mb, "scope": "global"
                     })
                 })
                 .collect();
@@ -977,6 +985,7 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
         core.to_str()
     );
     let profile = &written["profiles"]["kern-qwen4"];
+    assert_eq!(profile["reasoning"].as_str(), Some("on"));
     let args: Vec<_> = profile["extra_args"]
         .as_array()
         .unwrap()
@@ -984,13 +993,22 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
         .map(|arg| arg.as_str().unwrap())
         .collect();
     assert_eq!(
-        args,
+        &args[..6],
         [
             "--ple",
             engram.to_str().unwrap(),
             "-ot",
-            "per_layer_token_embd=CPU"
+            "per_layer_token_embd=CPU",
+            "--reasoning-budget",
+            "1024",
         ]
+    );
+    assert_eq!(args.len(), 8);
+    assert_eq!(args[6], "--cache-ram");
+    assert!(
+        matches!(args[7], "1024" | "2048" | "4096"),
+        "unexpected --cache-ram cap: {}",
+        args[7]
     );
     assert_eq!(
         profile["adapters"].as_array().unwrap()[0].as_str(),
@@ -1027,4 +1045,30 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
     assert!(String::from_utf8_lossy(&core_only.stderr)
         .contains("cannot run without its second shard kern-qwen4-iq4xs-engram"));
     assert!(!other_config.exists());
+
+    // A core larger than this host can run is not downloaded. TurnQ reads the
+    // memory size on macOS and Linux.
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        core_too_large.store(true, Ordering::Relaxed);
+        let small_dir = tmp.root.join("adapters-small");
+        let small_config = tmp.root.join("config-small.toml");
+        let small = pull("mod-nextjs16-jsts-qwen4@0.2.0", &small_dir, &small_config);
+        core_too_large.store(false, Ordering::Relaxed);
+        assert!(small.status.success());
+        let result: Value = serde_json::from_slice(&small.stdout).unwrap();
+        assert!(result.get("base_model_pull").is_none());
+        let note = result["base_model_note"].as_str().unwrap();
+        assert!(
+            note.contains(
+                "Qwen4 does not fit in this machine's memory: kern-qwen4-iq4xs-core needs about"
+            ),
+            "{note}"
+        );
+        assert!(!small_dir.join("kern-qwen4-iq4xs-core").exists());
+        assert!(!small_config.exists());
+        assert_eq!(
+            downloads(&portal).last().map(String::as_str),
+            Some("mod-nextjs16-jsts-qwen4@0.2.0")
+        );
+    }
 }
