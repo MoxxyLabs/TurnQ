@@ -6,11 +6,12 @@ llama-server does with /apply-template and /tokenize.
 """
 
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import threading
 
 
 parser = argparse.ArgumentParser()
@@ -21,6 +22,7 @@ parser.add_argument("--counts", action="store_true")
 args, _ = parser.parse_known_args()
 key = os.environ["LLAMA_API_KEY"]
 log = Path(__file__).with_name("requests.jsonl")
+log_lock = threading.Lock()
 REPLY = "word " * 150
 
 
@@ -67,7 +69,7 @@ class Server(BaseHTTPRequestHandler):
             self.send_json(404, {})
 
     def record(self, body, prompt, outcome):
-        with log.open("a", encoding="utf-8") as file:
+        with log_lock, log.open("a", encoding="utf-8") as file:
             file.write(json.dumps({"body": body, "prompt_tokens": prompt, "outcome": outcome}) + "\n")
 
     def do_POST(self):
@@ -81,7 +83,7 @@ class Server(BaseHTTPRequestHandler):
             return
         if self.path == "/tokenize":
             counted = tokens(json.loads(body["content"]))
-            with log.with_name("counts.jsonl").open("a", encoding="utf-8") as file:
+            with log_lock, log.with_name("counts.jsonl").open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"tokens": counted}) + "\n")
             self.send_json(200, {"tokens": [0] * counted})
             return
@@ -128,4 +130,4 @@ class Server(BaseHTTPRequestHandler):
         self.send_data(200, "text/event-stream", data.encode())
 
 
-HTTPServer((args.host, args.port), Server).serve_forever()
+ThreadingHTTPServer((args.host, args.port), Server).serve_forever()

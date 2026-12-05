@@ -545,6 +545,52 @@ impl Managed {
         persist: bool,
         fingerprint: &str,
     ) -> Result<Self, Error> {
+        for attempt in 0..2 {
+            match Self::spawn_and_wait_once(
+                engine,
+                config,
+                model,
+                effective_ctx,
+                artifacts.clone(),
+                adapter_files,
+                options,
+                transport,
+                cancel,
+                on_status,
+                persist,
+                fingerprint,
+            ) {
+                Ok(managed) => return Ok(managed),
+                Err(error)
+                    if attempt == 0
+                        && !cancel.load(Ordering::Relaxed)
+                        && is_port_race_error(&error) =>
+                {
+                    // Another process can claim the ephemeral port between `drop(listener)`
+                    // and `llama-server` binding it; retry once with a fresh loopback port.
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_and_wait_once(
+        engine: &Path,
+        config: &Backend,
+        model: &str,
+        effective_ctx: u32,
+        artifacts: Vec<Artifact>,
+        adapter_files: &BTreeMap<String, PathBuf>,
+        options: &LlamaOptions,
+        transport: &Transport,
+        cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
+        persist: bool,
+        fingerprint: &str,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| Error::new("engine_start", "Could not reserve a loopback port."))?;
         let port = listener
@@ -1153,6 +1199,14 @@ fn build_llama_args(
         args.push(OsString::from(extra));
     }
     args
+}
+
+fn is_port_race_error(err: &Error) -> bool {
+    if err.code != "engine_start" {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("authenticated slot endpoint") || lower.contains("address already in use")
 }
 
 fn is_unsupported_draft_error(err: &Error) -> bool {
