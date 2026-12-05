@@ -615,8 +615,8 @@ impl Session {
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
         };
-        let check_kinds = completion_check::kinds(profile);
-        self.checks.begin_turn();
+        self.checks
+            .begin_turn(completion_check::Settings::of(profile));
         let mut step = 0;
         while step < steps {
             check_cancel(cancel)?;
@@ -842,9 +842,10 @@ impl Session {
             current.push(reply);
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
-                if let Ok(workspace) = self.workspace_dir() {
+                let workspace = self.workspace_dir().ok();
+                if let Some(workspace) = &workspace {
                     self.checks
-                        .before_tool(&check_kinds, &workspace, call, cancel, out)
+                        .before_tool(workspace, call, cancel, out)
                         .map_err(|completion_check::Cancelled| Failure::cancelled())?;
                 }
                 let result = self.run_tool(
@@ -856,7 +857,9 @@ impl Session {
                     cancel,
                     out,
                 )?;
-                self.checks.after_tool(call, &result);
+                if let Some(workspace) = &workspace {
+                    self.checks.after_tool(workspace, call, &result);
+                }
                 current.push(result);
             }
             step += 1;

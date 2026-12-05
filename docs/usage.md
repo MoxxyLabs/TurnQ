@@ -104,7 +104,7 @@ With `coding_tools = true` the model can work in the directory where you started
 
 ### Completion check
 
-When the model edits a file in a TypeScript project, TurnQ runs the project's checks itself before it accepts the answer, so the result does not depend on the model remembering to run them or on how it read their output.
+When a turn changes files in a TypeScript project, TurnQ runs the project's checks itself before it accepts the answer, so the result does not depend on the model remembering to run them or on how it read their output. It does not matter how the files changed: with the file tools, with a shell command or with an MCP tool.
 
 | Check | Command |
 | --- | --- |
@@ -112,22 +112,20 @@ When the model edits a file in a TypeScript project, TurnQ runs the project's ch
 | `lint` | The `lint` script. It is skipped when it rewrites files (`--fix`, `--write`). |
 | `test` | The `test` script. |
 
-The project is the nearest directory above the edited file that has a `tsconfig.json` or a type check script. Scripts run with the package manager whose lockfile is there (pnpm, yarn, bun, otherwise npm) and with `CI=1`.
+A project is the nearest directory above a changed file that has a `tsconfig.json` or a type check script. Every project changed in the turn gets its own checks, up to eight; more are named in the report as not checked. Scripts run with the package manager whose lockfile is there (pnpm, yarn, bun, otherwise npm) and with `CI=1`.
 
-Each check runs once before the first edit of the turn and again when the model gives its answer. TurnQ compares the two:
+Each check runs before the first change to its project and again when the model gives its answer. TurnQ compares the two:
 
-- A type error that was not there before, or a lint or test run that passed before and fails now, goes back to the model with the output. The answer is marked as not accepted, and the model gets up to two rounds to repair it.
+- A type error that was not there before, a lint or test run that passed before and fails now, or a check that ended before and no longer ends, goes back to the model with the output. The answer is marked as not accepted, and the model gets up to two rounds to repair it.
 - Errors that were already there are reported and not sent back.
+
+"Before" is measured ahead of every edit with the file tools, and ahead of a command that reads like one that changes files (`sed -i`, a redirect into a file, `git apply`, an install, `--fix`). What a command or MCP tool really changed is read from git afterwards. When such a change was not expected, there is no "before": a failing check then goes back to the model once, marked as possibly older, and after that only what is new returns. Outside a git repository only the command's text is used.
 
 The answer ends with a line per check: passed, failed with the exit code, or not run and why. The same results are in the `checks.completed` event.
 
-Limits to know about:
-
-- Only edits made with the file tools start a check. A turn that changes files only through commands is not checked, and changes a command made before the first file edit count as "before".
-- All checks belong to the project of the first edited file. Edits in a second project in the same turn are not checked separately.
-- Edits of `.md`, `.txt`, `.rst` and `.adoc` files do not start a check.
-- A type check has 180 seconds, lint 120 and tests 300. A check that runs out of time is reported as not run and is not started again in that session.
-- In a git repository, a turn that starts from the workspace the last check ended on reuses those results as its "before".
+- Changes to `.md`, `.txt`, `.rst` and `.adoc` files do not start a check.
+- A type check has 180 seconds, lint 120 and tests 300. `completion_check_timeout_secs` sets one limit for all three. A check that does not end within its limit before any change is reported as not run and waits for a higher limit.
+- In a git repository, results measured on an unchanged workspace are reused as "before".
 
 `completion_check = false` turns it off. `completion_check = ["typecheck", "lint"]` runs only the checks named. It is on for every profile with `coding_tools = true`.
 
@@ -209,7 +207,7 @@ turnq run --jsonl 'List the files here'
 | `tool.started` | `name`, `detail`. `harness: true` when TurnQ started it, as in a [completion check](#completion-check). |
 | `tool.completed` | `name`, `detail`, `ok`, `duration_ms`, `summary`, and `harness` as above |
 | `checks.failed` | `repair_round` and `checks` as below, when an answer goes back to the model |
-| `checks.completed` | `repair_rounds` and `checks`: one entry per check with `kind`, `status` (`passed`, `failed` or `not_run`), `summary`, and for a check that ran `command`, `exit_code`, `duration_ms` and `broken_by_the_turn` |
+| `checks.completed` | `repair_rounds` and `checks`: one entry per check with `project`, `kind`, `status` (`passed`, `failed` or `not_run`), `summary`, and for a check that ran `command`, `exit_code`, `duration_ms` and `broken_by_the_turn` |
 | `context.compacted` | `before_estimated_tokens`, `after_estimated_tokens` |
 | `turn.completed` | `usage` and `tokens_per_second` when the engine reports them |
 | `turn.failed` | `code`, `message` |
@@ -271,7 +269,7 @@ coding_tools = true
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_steps`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
-| `completion_check` | `true`, `false` or a list of `typecheck`, `lint` and `test`. See [Completion check](#completion-check). |
+| `completion_check`, `completion_check_timeout_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, and the seconds one check may take. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |

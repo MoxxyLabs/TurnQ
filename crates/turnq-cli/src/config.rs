@@ -186,6 +186,7 @@ pub struct Profile {
     pub max_tool_output_bytes: Option<usize>,
     pub max_steps: Option<usize>,
     pub completion_check: Option<crate::completion_check::Setting>,
+    pub completion_check_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,6 +598,11 @@ impl Profile {
         if let Some(steps) = self.max_steps {
             if !(1..=200).contains(&steps) {
                 return Err("max_steps must be between 1 and 200.".into());
+            }
+        }
+        if let Some(seconds) = self.completion_check_timeout_secs {
+            if !(1..=86_400).contains(&seconds) {
+                return Err("completion_check_timeout_secs must be between 1 and 86400.".into());
             }
         }
         Ok(())

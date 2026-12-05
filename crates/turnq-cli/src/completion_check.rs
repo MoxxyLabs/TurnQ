@@ -1,7 +1,8 @@
-//! Completion check. Before a final answer that follows an edit in a TypeScript
-//! project, TurnQ itself runs the project's type check, lint and tests. What the
-//! edits broke goes back to the model for a bounded number of repair rounds, and
-//! the answer ends with each check's result taken from its real exit code.
+//! Completion check. When a turn changes files in a TypeScript project, TurnQ
+//! itself runs the project's type check, lint and tests before it accepts the
+//! answer. What the turn broke goes back to the model for a bounded number of
+//! repair rounds, and the answer ends with each check's result taken from its
+//! real exit code.
 use crate::coding_tools;
 use crate::config::Profile;
 use crate::events::TurnOutput;
@@ -17,9 +18,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_REPAIR_ROUNDS: usize = 2;
+const MAX_PROJECTS: usize = 8;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LISTED: usize = 20;
 const TAIL_BYTES: usize = 2_000;
+const SLOW_SNAPSHOT: Duration = Duration::from_secs(3);
 const DOC_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "adoc"];
 const TYPECHECK_SCRIPTS: &[&str] = &[
     "typecheck",
@@ -53,7 +56,7 @@ impl Kind {
         }
     }
 
-    fn timeout(self) -> Duration {
+    fn limit(self) -> Duration {
         Duration::from_secs(match self {
             Kind::Typecheck => 180,
             Kind::Lint => 120,
@@ -98,13 +101,32 @@ impl<'de> Deserialize<'de> for Setting {
     }
 }
 
-/// The checks a profile asks for. Without the option, a coding profile runs all of them.
-pub(crate) fn kinds(profile: &Profile) -> Vec<Kind> {
-    match &profile.completion_check {
-        None if profile.coding_tools => Kind::ALL.to_vec(),
-        None | Some(Setting::Enabled(false)) => Vec::new(),
-        Some(Setting::Enabled(true)) => Kind::ALL.to_vec(),
-        Some(Setting::Only(kinds)) => kinds.clone(),
+/// What a profile asks for: the checks to run and how long one of them may take.
+#[derive(Clone, Default)]
+pub(crate) struct Settings {
+    kinds: Vec<Kind>,
+    limit: Option<Duration>,
+}
+
+impl Settings {
+    /// Without the option, a coding profile runs every check.
+    pub(crate) fn of(profile: &Profile) -> Self {
+        let kinds = match &profile.completion_check {
+            None if profile.coding_tools => Kind::ALL.to_vec(),
+            None | Some(Setting::Enabled(false)) => Vec::new(),
+            Some(Setting::Enabled(true)) => Kind::ALL.to_vec(),
+            Some(Setting::Only(kinds)) => kinds.clone(),
+        };
+        Self {
+            kinds,
+            limit: profile
+                .completion_check_timeout_secs
+                .map(Duration::from_secs),
+        }
+    }
+
+    fn limit(&self, kind: Kind) -> Duration {
+        self.limit.unwrap_or_else(|| kind.limit())
     }
 }
 
@@ -165,6 +187,19 @@ enum Verdict {
         exit: Option<i32>,
         tail: String,
     },
+    // It finished before the turn and runs out of time after it.
+    Hangs {
+        seconds: u64,
+        before_millis: u64,
+    },
+    // Failing, with no result from before the turn to compare with. `told` once
+    // the model has seen it and left it.
+    Unknown {
+        exit: Option<i32>,
+        errors: Vec<Diagnostic>,
+        tail: String,
+        told: bool,
+    },
     StillFailing {
         errors: Option<usize>,
         exit: Option<i32>,
@@ -174,22 +209,138 @@ enum Verdict {
 }
 
 impl Verdict {
-    fn broken_by_the_turn(&self) -> bool {
-        matches!(self, Verdict::NewErrors { .. } | Verdict::Regressed { .. })
+    /// `None` when the check fails and nothing says whether the turn caused it.
+    fn broken_by_the_turn(&self) -> Option<bool> {
+        match self {
+            Verdict::NewErrors { .. } | Verdict::Regressed { .. } | Verdict::Hangs { .. } => {
+                Some(true)
+            }
+            Verdict::Unknown { .. } => None,
+            _ => Some(false),
+        }
+    }
+
+    fn goes_back(&self) -> bool {
+        match self {
+            Verdict::Unknown { told, .. } => !told,
+            verdict => verdict.broken_by_the_turn() == Some(true),
+        }
     }
 }
 
-struct Turn {
+/// What a tool call can do to the files.
+enum Effect {
+    None,
+    Edit(String),
+    Command(String),
+    // An MCP tool: what it changed shows only afterwards.
+    Other,
+}
+
+impl Effect {
+    fn of(call: &Value) -> Self {
+        let argument = |name: &str| {
+            let arguments: Value =
+                serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
+            arguments[name].as_str().map(str::to_owned)
+        };
+        match call["function"]["name"].as_str() {
+            None | Some("read_file" | "glob" | "grep") => Effect::None,
+            Some("edit_file" | "write_file") => match argument("path") {
+                Some(path) if !is_documentation(Path::new(&path)) => Effect::Edit(path),
+                _ => Effect::None,
+            },
+            Some("run_command") => argument("command").map_or(Effect::Other, Effect::Command),
+            Some(_) => Effect::Other,
+        }
+    }
+}
+
+/// No check reads documentation, so a change there starts none.
+fn is_documentation(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            DOC_EXTENSIONS
+                .iter()
+                .any(|doc| doc.eq_ignore_ascii_case(extension))
+        })
+}
+
+struct Project {
+    dir: PathBuf,
     checks: Vec<Check>,
     skipped: Vec<(Kind, String)>,
-    before: Vec<Run>,
+    // `None` when the change was seen only after it happened.
+    before: Option<Vec<Run>>,
+    // `before` is this turn's own first check, taken after a change.
+    late: bool,
     after: Vec<Run>,
     dirty: bool,
+    ran: bool,
+}
+
+struct Turn {
+    settings: Settings,
+    projects: Vec<Project>,
+    // Projects past MAX_PROJECTS: named in the report, not checked.
+    left_out: Vec<PathBuf>,
+    // The workspace as the last tool call left it.
+    seen: Option<Snapshot>,
     rounds: usize,
 }
 
+impl Turn {
+    /// The turn's entry for a project, made on first use, and whether it is new.
+    fn project(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        slow: &[(Check, Duration)],
+    ) -> Option<(&mut Project, bool)> {
+        if let Some(index) = self.projects.iter().position(|project| project.dir == dir) {
+            return Some((&mut self.projects[index], false));
+        }
+        if self.projects.len() == MAX_PROJECTS {
+            if !self.left_out.iter().any(|left| left == dir) {
+                self.left_out.push(dir.to_path_buf());
+            }
+            return None;
+        }
+        let (mut checks, mut skipped) = plan(root, dir, &self.settings.kinds);
+        checks.retain(|check| {
+            let limit = self.settings.limit(check.kind);
+            let slow = slow
+                .iter()
+                .any(|(tried, had)| tried == check && *had >= limit);
+            if slow {
+                skipped.push((
+                    check.kind,
+                    format!(
+                        "it did not finish in {} s earlier in this session",
+                        limit.as_secs()
+                    ),
+                ));
+            }
+            !slow
+        });
+        self.projects.push(Project {
+            dir: dir.to_path_buf(),
+            checks,
+            skipped,
+            before: None,
+            late: false,
+            after: Vec::new(),
+            dirty: false,
+            ran: false,
+        });
+        self.projects.last_mut().map(|project| (project, true))
+    }
+}
+
 struct Carried {
-    fingerprint: String,
+    dir: PathBuf,
+    snapshot: Snapshot,
     checks: Vec<Check>,
     runs: Vec<Run>,
 }
@@ -197,74 +348,123 @@ struct Carried {
 #[derive(Default)]
 pub(crate) struct Tracker {
     turn: Option<Turn>,
-    // The last results and the workspace they were measured on. An unchanged
-    // workspace makes them the next turn's "before" without running anything.
-    carried: Option<Carried>,
-    // Checks that ran out of time. They are not started again in this session.
-    slow: Vec<Check>,
+    // The last results of each project and the workspace they were measured on.
+    // An unchanged workspace makes them a later "before" without running anything.
+    carried: Vec<Carried>,
+    // Checks that ran out of time, with the limit they had. They are not started
+    // again in this session unless the limit is raised.
+    slow: Vec<(Check, Duration)>,
+    // `git status` was slow here once, so commands are judged by their text.
+    blind: bool,
 }
 
 impl Tracker {
-    pub(crate) fn begin_turn(&mut self) {
-        self.turn = None;
+    pub(crate) fn begin_turn(&mut self, settings: Settings) {
+        self.turn = (!settings.kinds.is_empty()).then(|| Turn {
+            settings,
+            projects: Vec::new(),
+            left_out: Vec::new(),
+            seen: None,
+            rounds: 0,
+        });
     }
 
-    /// The first edit of a turn fixes what "before" means, so the checks run
-    /// here, while the edit has not touched the file yet.
+    /// Before a tool call. What "before" means has to be measured while the
+    /// files are still untouched: always ahead of a file edit, and ahead of a
+    /// command that reads like one that changes files.
     pub(crate) fn before_tool(
         &mut self,
-        kinds: &[Kind],
         workspace: &Path,
         call: &Value,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Cancelled> {
-        if kinds.is_empty() || self.turn.is_some() {
-            return Ok(());
-        }
-        let Some(edited) = edit_target(call)
-            .and_then(|path| coding_tools::resolve_workspace_path(workspace, &path, false).ok())
-        else {
+        let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };
-        let Some((mut checks, mut skipped)) = plan(workspace, &edited, kinds) else {
+        let result = self.prepare(&mut turn, workspace, call, cancel, out);
+        self.turn = Some(turn);
+        result
+    }
+
+    fn prepare(
+        &mut self,
+        turn: &mut Turn,
+        workspace: &Path,
+        call: &Value,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<(), Cancelled> {
+        let Ok(root) = workspace.canonicalize() else {
             return Ok(());
         };
-        checks.retain(|check| {
-            let slow = self.slow.contains(check);
-            if slow {
-                skipped.push((
-                    check.kind,
-                    format!(
-                        "it did not finish in {} s earlier in this session",
-                        check.kind.timeout().as_secs()
-                    ),
-                ));
+        let effect = Effect::of(call);
+        let ahead = match &effect {
+            Effect::None => return Ok(()),
+            Effect::Edit(path) => edited_project(&root, path).into_iter().collect(),
+            Effect::Command(command) if may_change_files(command) => {
+                mentioned_projects(&root, command)
             }
-            !slow
-        });
-        let reused = self.carried.as_ref().and_then(|carried| {
-            (carried.checks == checks
-                && fingerprint(workspace).as_ref() == Some(&carried.fingerprint))
-            .then(|| carried.runs.clone())
+            Effect::Command(_) | Effect::Other => Vec::new(),
+        };
+        let settings = turn.settings.clone();
+        for dir in ahead {
+            let Some((project, new)) = turn.project(&root, &dir, &self.slow) else {
+                continue;
+            };
+            if new {
+                self.measure(workspace, &settings, project, cancel, out)?;
+                // The checks may have written files of their own.
+                turn.seen = None;
+            }
+        }
+        if !matches!(effect, Effect::Edit(_)) && turn.seen.is_none() {
+            turn.seen = self.snapshot(workspace);
+        }
+        Ok(())
+    }
+
+    fn measure(
+        &mut self,
+        workspace: &Path,
+        settings: &Settings,
+        project: &mut Project,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<(), Cancelled> {
+        let now = self.snapshot(workspace);
+        let reused = now.as_ref().and_then(|now| {
+            self.carried
+                .iter()
+                .find(|carried| {
+                    carried.dir == project.dir
+                        && carried.checks == project.checks
+                        && carried.snapshot == *now
+                })
+                .map(|carried| carried.runs.clone())
         });
         let mut before = match reused {
             Some(runs) => runs,
             None => {
-                let mut runs = Vec::with_capacity(checks.len());
-                for check in &checks {
-                    runs.push(run_shown(check, "before the edit", cancel, out)?);
+                let mut runs = Vec::with_capacity(project.checks.len());
+                for check in &project.checks {
+                    let limit = settings.limit(check.kind);
+                    runs.push(run_shown(check, limit, "before the edit", cancel, out)?);
+                }
+                if let Some(snapshot) = self.snapshot(workspace) {
+                    self.carry(&snapshot, project, &runs);
                 }
                 runs
             }
         };
-        // A check that cannot finish on the untouched workspace has no "before" to compare with.
+        // A check that cannot finish on the untouched files has no "before" to compare with.
         let mut index = 0;
-        while index < checks.len() {
+        while index < project.checks.len() {
+            let limit = settings.limit(project.checks[index].kind);
             let reason = match &before[index] {
                 run if run.timed_out => Some(format!(
                     "it did not finish in {} s before the edit",
-                    checks[index].kind.timeout().as_secs()
+                    limit.as_secs()
                 )),
                 run if run.exit.is_none() => {
                     Some(format!("it could not start: {}", tail(&run.output, 200)))
@@ -273,44 +473,107 @@ impl Tracker {
             };
             match reason {
                 Some(reason) => {
-                    let check = checks.remove(index);
-                    skipped.push((check.kind, reason));
+                    let check = project.checks.remove(index);
+                    project.skipped.push((check.kind, reason));
                     if before.remove(index).timed_out {
-                        self.slow.push(check);
+                        self.slow.push((check, limit));
                     }
                 }
                 None => index += 1,
             }
         }
-        self.turn = Some(Turn {
-            checks,
-            skipped,
-            before,
-            after: Vec::new(),
-            dirty: false,
-            rounds: 0,
-        });
+        project.before = Some(before);
         Ok(())
     }
 
-    pub(crate) fn after_tool(&mut self, call: &Value, message: &Value) {
-        let Some(turn) = self.turn.as_mut() else {
+    fn carry(&mut self, snapshot: &Snapshot, project: &Project, runs: &[Run]) {
+        self.carried.retain(|carried| carried.dir != project.dir);
+        self.carried.push(Carried {
+            dir: project.dir.clone(),
+            snapshot: snapshot.clone(),
+            checks: project.checks.clone(),
+            runs: runs.to_vec(),
+        });
+    }
+
+    fn snapshot(&mut self, workspace: &Path) -> Option<Snapshot> {
+        if self.blind {
+            return None;
+        }
+        let started = Instant::now();
+        let snapshot = Snapshot::take(workspace);
+        self.blind = started.elapsed() > SLOW_SNAPSHOT;
+        snapshot
+    }
+
+    /// After a tool call: which projects it changed.
+    pub(crate) fn after_tool(&mut self, workspace: &Path, call: &Value, message: &Value) {
+        let Some(mut turn) = self.turn.take() else {
             return;
         };
-        let failed = message["content"]
-            .as_str()
-            .and_then(|content| serde_json::from_str::<Value>(content).ok())
-            .is_some_and(|result| result.get("error").is_some());
-        // A repair may also be a command: an install, a codemod, a formatter.
-        let repair_command =
-            turn.rounds > 0 && call["function"]["name"].as_str() == Some("run_command");
-        if repair_command || (edit_target(call).is_some() && !failed) {
-            turn.dirty = true;
+        self.note(&mut turn, workspace, call, message);
+        self.turn = Some(turn);
+    }
+
+    fn note(&mut self, turn: &mut Turn, workspace: &Path, call: &Value, message: &Value) {
+        let Ok(root) = workspace.canonicalize() else {
+            return;
+        };
+        let touched: Vec<PathBuf> = match Effect::of(call) {
+            Effect::None => return,
+            Effect::Edit(path) => {
+                let failed = message["content"]
+                    .as_str()
+                    .and_then(|content| serde_json::from_str::<Value>(content).ok())
+                    .is_some_and(|result| result.get("error").is_some());
+                if failed {
+                    return;
+                }
+                edited_project(&root, &path).into_iter().collect()
+            }
+            effect => {
+                let earlier = turn.seen.take();
+                turn.seen = self.snapshot(workspace);
+                match (&earlier, &turn.seen) {
+                    (Some(earlier), Some(now)) => {
+                        let mut dirs = Vec::new();
+                        for path in now.changed_since(earlier, workspace) {
+                            if is_documentation(&path) {
+                                continue;
+                            }
+                            if let Some(dir) = project_dir(&root, &path) {
+                                if !dirs.contains(&dir) {
+                                    dirs.push(dir);
+                                }
+                            }
+                        }
+                        dirs
+                    }
+                    // Outside git nothing shows what changed, so the command is judged
+                    // by its text. In a repair round any command may be the repair.
+                    _ => match effect {
+                        Effect::Command(_) if turn.rounds > 0 => turn
+                            .projects
+                            .iter()
+                            .map(|project| project.dir.clone())
+                            .collect(),
+                        Effect::Command(command) if may_change_files(&command) => {
+                            mentioned_projects(&root, &command)
+                        }
+                        _ => Vec::new(),
+                    },
+                }
+            }
+        };
+        for dir in touched {
+            if let Some((project, _)) = turn.project(&root, &dir, &self.slow) {
+                project.dirty = true;
+            }
         }
     }
 
     /// At a final answer. `Some` is a message that sends the model back to
-    /// repair what its edits broke. `None` ends the turn, with the report written.
+    /// repair what the turn broke. `None` ends the turn, with the report written.
     pub(crate) fn at_final_answer(
         &mut self,
         workspace: &Path,
@@ -318,94 +581,354 @@ impl Tracker {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Option<String>, Cancelled> {
-        let Some(turn) = self.turn.as_mut() else {
+        let Some(mut turn) = self.turn.take() else {
             return Ok(None);
         };
-        if !turn.dirty && turn.after.is_empty() {
+        let result = self.conclude(&mut turn, workspace, can_repair, cancel, out);
+        self.turn = Some(turn);
+        result
+    }
+
+    fn conclude(
+        &mut self,
+        turn: &mut Turn,
+        workspace: &Path,
+        can_repair: bool,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<Option<String>, Cancelled> {
+        let fresh = turn.projects.iter().any(|project| project.dirty);
+        if !fresh && !turn.projects.iter().any(|project| project.ran) {
             return Ok(None);
         }
-        let fresh = turn.dirty;
+        let Ok(root) = workspace.canonicalize() else {
+            return Ok(None);
+        };
+        let settings = turn.settings.clone();
         if fresh {
-            let mut runs = Vec::with_capacity(turn.checks.len());
-            for check in &turn.checks {
-                runs.push(run_shown(check, "after the last edit", cancel, out)?);
+            for project in turn.projects.iter_mut().filter(|project| project.dirty) {
+                let mut runs = Vec::with_capacity(project.checks.len());
+                for check in &project.checks {
+                    let limit = settings.limit(check.kind);
+                    let run = run_shown(check, limit, "after the last edit", cancel, out)?;
+                    // With a "before" that finished, running out of time is the turn's doing.
+                    // Without one the check is just too slow here.
+                    if run.timed_out && project.before.is_none() {
+                        self.slow.push((check.clone(), limit));
+                    }
+                    runs.push(run);
+                }
+                project.after = runs;
+                project.dirty = false;
+                project.ran = true;
             }
-            for (check, run) in turn.checks.iter().zip(&runs) {
-                if run.timed_out && !self.slow.contains(check) {
-                    self.slow.push(check.clone());
+            turn.seen = None;
+            if let Some(snapshot) = self.snapshot(workspace) {
+                for project in turn.projects.iter().filter(|project| project.ran) {
+                    self.carry(&snapshot, project, &project.after);
                 }
             }
-            turn.after = runs;
-            turn.dirty = false;
-            self.carried = fingerprint(workspace).map(|fingerprint| Carried {
-                fingerprint,
-                checks: turn.checks.clone(),
-                runs: turn.after.clone(),
-            });
         }
-        let verdicts: Vec<Verdict> = turn
-            .checks
+        let judged: Vec<(&Project, Vec<Verdict>)> = turn
+            .projects
             .iter()
-            .zip(turn.before.iter().zip(&turn.after))
-            .map(|(check, (before, after))| compare(check.kind, before, after))
+            .filter(|project| project.ran)
+            .map(|project| {
+                let verdicts = project
+                    .checks
+                    .iter()
+                    .zip(&project.after)
+                    .enumerate()
+                    .map(|(index, (check, after))| {
+                        let before = project.before.as_ref().and_then(|runs| runs.get(index));
+                        let limit = settings.limit(check.kind);
+                        compare(check.kind, before, project.late, after, limit)
+                    })
+                    .collect();
+                (project, verdicts)
+            })
             .collect();
-        let broken = verdicts.iter().any(Verdict::broken_by_the_turn);
-        if broken && fresh && can_repair && turn.rounds < MAX_REPAIR_ROUNDS {
-            turn.rounds += 1;
+        let goes_back = judged
+            .iter()
+            .any(|(_, verdicts)| verdicts.iter().any(Verdict::goes_back));
+        if goes_back && fresh && can_repair && turn.rounds < MAX_REPAIR_ROUNDS {
+            let round = turn.rounds + 1;
+            let failed: Vec<String> = judged
+                .iter()
+                .flat_map(|(project, verdicts)| {
+                    project
+                        .checks
+                        .iter()
+                        .zip(verdicts)
+                        .filter(|(_, verdict)| verdict.goes_back())
+                        .map(|(check, verdict)| {
+                            format!(
+                                "{}: {}",
+                                label(&root, project, check.kind),
+                                outcome(verdict).1
+                            )
+                        })
+                })
+                .collect();
+            let rows = report_json(&root, &judged, &[]);
+            let message = feedback(&root, &judged, round);
+            turn.rounds = round;
+            // A failure with no "before" goes back once. From here on this check is
+            // compared with what the model was just shown, so only what is new returns.
+            for project in turn.projects.iter_mut().filter(|project| project.ran) {
+                if project.before.is_none() {
+                    project.before = Some(project.after.clone());
+                    project.late = true;
+                }
+            }
             let _ = out.status("Checks failed, sent back to the model");
             let _ = out.event(
                 "checks.failed",
-                json!({
-                    "repair_round": turn.rounds,
-                    "checks": report_json(&turn.checks, &verdicts, &turn.after, &[]),
-                }),
+                json!({"repair_round": round, "checks": rows}),
             );
             // The answer is already on the screen, so say there that it did not stand.
-            let failed: Vec<String> = turn
-                .checks
-                .iter()
-                .zip(&verdicts)
-                .filter(|(_, verdict)| verdict.broken_by_the_turn())
-                .map(|(check, verdict)| format!("{}: {}", check.kind.name(), outcome(verdict).1))
-                .collect();
             let _ = out.text(&format!(
-                "\n\nTurnQ did not accept this answer. {}. Sent back to the model, repair round {} of {MAX_REPAIR_ROUNDS}.\n\n",
-                failed.join("; "),
-                turn.rounds
+                "\n\nTurnQ did not accept this answer. {}. Sent back to the model, repair round {round} of {MAX_REPAIR_ROUNDS}.\n\n",
+                failed.join("; ")
             ));
-            return Ok(Some(feedback(&turn.checks, &verdicts, turn.rounds)));
+            return Ok(Some(message));
         }
         let _ = out.event(
             "checks.completed",
             json!({
                 "repair_rounds": turn.rounds,
-                "checks": report_json(&turn.checks, &verdicts, &turn.after, &turn.skipped),
+                "checks": report_json(&root, &judged, &turn.left_out),
             }),
         );
-        let _ = out.text(&report(&turn.checks, &verdicts, &turn.after, &turn.skipped));
+        let _ = out.text(&report(&root, &judged, &turn.left_out));
         Ok(None)
     }
 }
 
-/// The path a call edits, unless the file is documentation, which no check reads.
-fn edit_target(call: &Value) -> Option<String> {
-    if !matches!(
-        call["function"]["name"].as_str(),
-        Some("edit_file" | "write_file")
-    ) {
-        return None;
+fn edited_project(root: &Path, path: &str) -> Option<PathBuf> {
+    let path = coding_tools::resolve_workspace_path(root, path, false).ok()?;
+    project_dir(root, &path)
+}
+
+/// The TypeScript project a path belongs to: the nearest directory, up to the
+/// workspace root, with a tsconfig.json or a type check script.
+fn project_dir(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut dir = if path.is_dir() { path } else { path.parent()? };
+    loop {
+        if !dir.starts_with(root) {
+            return None;
+        }
+        if dir.join("tsconfig.json").is_file() || typecheck_script(&scripts(dir)).is_some() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == root {
+            return None;
+        }
+        dir = dir.parent()?;
     }
-    let arguments: Value = serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
-    let path = arguments["path"].as_str()?;
-    let documentation = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            DOC_EXTENSIONS
-                .iter()
-                .any(|doc| doc.eq_ignore_ascii_case(extension))
-        });
-    (!documentation).then(|| path.to_owned())
+}
+
+/// The projects of the paths a shell command names, or the project of the
+/// workspace root when it names none.
+fn mentioned_projects(root: &Path, command: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for word in command.split(|ch: char| ch.is_whitespace() || "\"'`;|&()<>=,".contains(ch)) {
+        if word.is_empty() || word.starts_with('-') {
+            continue;
+        }
+        let named = root.join(word);
+        // A file the command is about to create has only its directory so far.
+        let Some(path) = [Some(named.as_path()), named.parent()]
+            .into_iter()
+            .flatten()
+            .find_map(|path| path.canonicalize().ok())
+        else {
+            continue;
+        };
+        if let Some(dir) = project_dir(root, &path) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.extend(project_dir(root, root));
+    }
+    dirs
+}
+
+/// Whether a shell command reads like one that changes files. This only decides
+/// whether "before" is measured ahead of the command. What a command really
+/// changed is read from git afterwards.
+fn may_change_files(command: &str) -> bool {
+    for (at, _) in command.match_indices('>') {
+        let arrow = command[..at].ends_with(['=', '-', '>']);
+        let target = command[at + 1..].trim_start_matches('>').trim_start();
+        if !arrow
+            && !target.is_empty()
+            && !target.starts_with('&')
+            && !target.starts_with("/dev/null")
+        {
+            return true;
+        }
+    }
+    let words: Vec<&str> = command
+        .split(|ch: char| ch.is_whitespace() || "\"'`;|&()".contains(ch))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(at, word)| {
+        let rest = &words[at + 1..];
+        let next = rest
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .copied()
+            .unwrap_or_default();
+        match word.rsplit('/').next().unwrap_or(word) {
+            "mv" | "cp" | "rm" | "touch" | "tee" | "patch" | "truncate" | "ln" | "rmdir"
+            | "codemod" | "jscodeshift" | "--fix" | "--write" | "--apply" => true,
+            "sed" | "gsed" | "perl" | "ruby" => rest.iter().any(|flag| {
+                flag.starts_with("-i") || flag.starts_with("-pi") || *flag == "--in-place"
+            }),
+            "git" => matches!(
+                next,
+                "apply"
+                    | "am"
+                    | "checkout"
+                    | "restore"
+                    | "reset"
+                    | "stash"
+                    | "merge"
+                    | "rebase"
+                    | "revert"
+                    | "cherry-pick"
+                    | "pull"
+                    | "switch"
+                    | "clean"
+                    | "mv"
+                    | "rm"
+            ),
+            "npm" | "pnpm" | "yarn" | "bun" => matches!(
+                next,
+                "install"
+                    | "i"
+                    | "add"
+                    | "remove"
+                    | "rm"
+                    | "uninstall"
+                    | "un"
+                    | "update"
+                    | "up"
+                    | "upgrade"
+                    | "ci"
+                    | "dedupe"
+                    | "link"
+                    | "unlink"
+            ),
+            name => name.starts_with("--fix="),
+        }
+    })
+}
+
+/// The workspace as git sees it: the commit, and every changed or untracked
+/// file with its state, size and time. `None` outside a git repository.
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    top: PathBuf,
+    head: String,
+    files: BTreeMap<String, (String, String)>,
+}
+
+fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        // Reading the state must not rewrite the index of the user's repository.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn stamp(path: &Path) -> String {
+    fs::metadata(path).map_or_else(
+        |_| String::new(),
+        |meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_nanos());
+            format!("{} {modified}", meta.len())
+        },
+    )
+}
+
+impl Snapshot {
+    fn take(workspace: &Path) -> Option<Self> {
+        let top = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?.trim_end());
+        let top = top.canonicalize().unwrap_or(top);
+        // A repository without a commit has no HEAD yet.
+        let head =
+            git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default();
+        let status = git(
+            workspace,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?;
+        let mut files = BTreeMap::new();
+        let mut entries = status.split('\0');
+        while let Some(entry) = entries.next() {
+            let (Some(state), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+                continue;
+            };
+            if state.contains(['R', 'C']) {
+                // The next field is the path it was renamed or copied from.
+                entries.next();
+            }
+            files.insert(path.to_owned(), (state.to_owned(), stamp(&top.join(path))));
+        }
+        Some(Self {
+            top,
+            head: head.trim().to_owned(),
+            files,
+        })
+    }
+
+    /// The files whose content differs from an earlier snapshot.
+    fn changed_since(&self, earlier: &Snapshot, workspace: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for (path, (_, now)) in &self.files {
+            if earlier.files.get(path).map(|(_, then)| then) != Some(now) {
+                paths.push(self.top.join(path));
+            }
+        }
+        // A file that left the list was committed, with the same content, or put
+        // back to the committed content, which rewrote it.
+        for (path, (_, then)) in &earlier.files {
+            if !self.files.contains_key(path) && stamp(&self.top.join(path)) != *then {
+                paths.push(self.top.join(path));
+            }
+        }
+        if self.head != earlier.head && !self.head.is_empty() && !earlier.head.is_empty() {
+            let moved = git(
+                workspace,
+                &["diff", "--name-only", "-z", &earlier.head, &self.head],
+            )
+            .unwrap_or_default();
+            for path in moved.split('\0').filter(|path| !path.is_empty()) {
+                let path_buf = self.top.join(path);
+                if !earlier.files.contains_key(path) && !paths.contains(&path_buf) {
+                    paths.push(path_buf);
+                }
+            }
+        }
+        paths
+    }
 }
 
 fn scripts(dir: &Path) -> BTreeMap<String, String> {
@@ -429,30 +952,10 @@ fn typecheck_script(scripts: &BTreeMap<String, String>) -> Option<&'static str> 
         .find(|name| scripts.contains_key(*name))
 }
 
-/// The checks for the TypeScript project that holds `edited`: the nearest
-/// directory, up to the workspace root, with a tsconfig.json or a type check
-/// script. `None` when the file is in no such project.
-fn plan(
-    workspace: &Path,
-    edited: &Path,
-    kinds: &[Kind],
-) -> Option<(Vec<Check>, Vec<(Kind, String)>)> {
-    let root = workspace.canonicalize().ok()?;
-    let mut dir = edited.parent()?;
-    let project = loop {
-        if !dir.starts_with(&root) {
-            return None;
-        }
-        if dir.join("tsconfig.json").is_file() || typecheck_script(&scripts(dir)).is_some() {
-            break dir.to_path_buf();
-        }
-        if dir == root {
-            return None;
-        }
-        dir = dir.parent()?;
-    };
-    let scripts = scripts(&project);
-    let above = || project.ancestors().take_while(|dir| dir.starts_with(&root));
+/// The checks of a project and, for each check that cannot run, the reason.
+fn plan(root: &Path, project: &Path, kinds: &[Kind]) -> (Vec<Check>, Vec<(Kind, String)>) {
+    let scripts = scripts(project);
+    let above = || project.ancestors().take_while(|dir| dir.starts_with(root));
     let manager = above()
         .find_map(|dir| {
             [
@@ -508,16 +1011,17 @@ fn plan(
             Ok(command) => checks.push(Check {
                 kind: *kind,
                 command,
-                dir: project.clone(),
+                dir: project.to_path_buf(),
             }),
             Err(reason) => skipped.push((*kind, reason.to_owned())),
         }
     }
-    Some((checks, skipped))
+    (checks, skipped)
 }
 
 fn run_shown(
     check: &Check,
+    limit: Duration,
     when: &str,
     cancel: &AtomicBool,
     out: &mut TurnOutput<'_>,
@@ -529,7 +1033,7 @@ fn run_shown(
         "tool.started",
         json!({"name": name, "detail": detail, "harness": true}),
     );
-    let run = run(check, cancel)?;
+    let run = run_for(check, limit, cancel)?;
     let summary = match run.exit {
         _ if run.timed_out => "timed out".to_owned(),
         Some(0) => "passed".to_owned(),
@@ -548,10 +1052,6 @@ fn run_shown(
         }),
     );
     Ok(run)
-}
-
-fn run(check: &Check, cancel: &AtomicBool) -> Result<Run, Cancelled> {
-    run_for(check, check.kind.timeout(), cancel)
 }
 
 fn run_for(check: &Check, timeout: Duration, cancel: &AtomicBool) -> Result<Run, Cancelled> {
@@ -651,6 +1151,14 @@ fn kill(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -727,42 +1235,77 @@ fn diagnostics(output: &str) -> Vec<Diagnostic> {
     output.lines().filter_map(diagnostic).collect()
 }
 
-fn compare(kind: Kind, before: &Run, after: &Run) -> Verdict {
+fn compare(kind: Kind, before: Option<&Run>, late: bool, after: &Run, limit: Duration) -> Verdict {
+    match compare_runs(kind, before, after, limit) {
+        // Unchanged since the model saw it, and still nothing says whose it is.
+        Verdict::StillFailing { exit, .. } if late => Verdict::Unknown {
+            exit,
+            errors: if kind == Kind::Typecheck && !after.truncated {
+                diagnostics(&after.output)
+            } else {
+                Vec::new()
+            },
+            tail: tail(&after.output, TAIL_BYTES),
+            told: true,
+        },
+        verdict => verdict,
+    }
+}
+
+fn compare_runs(kind: Kind, before: Option<&Run>, after: &Run, limit: Duration) -> Verdict {
     if after.timed_out {
-        return Verdict::TimedOut(kind.timeout().as_secs());
+        return match before {
+            Some(before) => Verdict::Hangs {
+                seconds: limit.as_secs(),
+                before_millis: before.millis,
+            },
+            None => Verdict::TimedOut(limit.as_secs()),
+        };
     }
     match after.exit {
         Some(0) => return Verdict::Passed,
         None => return Verdict::NotStarted(tail(&after.output, 200)),
         Some(_) => {}
     }
-    if kind == Kind::Typecheck && !before.truncated && !after.truncated {
-        let now = diagnostics(&after.output);
-        if !now.is_empty() {
-            let mut known: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-            for old in diagnostics(&before.output) {
-                *known.entry(old.identity()).or_default() += 1;
-            }
-            let total = now.len();
-            let new: Vec<Diagnostic> = now
-                .into_iter()
-                .filter(|diagnostic| match known.get_mut(&diagnostic.identity()) {
-                    Some(left) if *left > 0 => {
-                        *left -= 1;
-                        false
-                    }
-                    _ => true,
-                })
-                .collect();
-            return if new.is_empty() {
-                Verdict::StillFailing {
-                    errors: Some(total),
-                    exit: after.exit,
-                }
-            } else {
-                Verdict::NewErrors { new, total }
-            };
+    let readable =
+        kind == Kind::Typecheck && !after.truncated && before.is_none_or(|run| !run.truncated);
+    let now = if readable {
+        diagnostics(&after.output)
+    } else {
+        Vec::new()
+    };
+    let Some(before) = before else {
+        return Verdict::Unknown {
+            exit: after.exit,
+            errors: now,
+            tail: tail(&after.output, TAIL_BYTES),
+            told: false,
+        };
+    };
+    if !now.is_empty() {
+        let mut known: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for old in diagnostics(&before.output) {
+            *known.entry(old.identity()).or_default() += 1;
         }
+        let total = now.len();
+        let new: Vec<Diagnostic> = now
+            .into_iter()
+            .filter(|diagnostic| match known.get_mut(&diagnostic.identity()) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+        return if new.is_empty() {
+            Verdict::StillFailing {
+                errors: Some(total),
+                exit: after.exit,
+            }
+        } else {
+            Verdict::NewErrors { new, total }
+        };
     }
     if before.exit == Some(0) {
         Verdict::Regressed {
@@ -794,47 +1337,88 @@ fn exit_text(exit: Option<i32>) -> String {
     exit.map_or_else(|| "no exit code".to_owned(), |code| format!("exit {code}"))
 }
 
-fn feedback(checks: &[Check], verdicts: &[Verdict], round: usize) -> String {
+/// The check's name, with its project when that is not the workspace root.
+fn label(root: &Path, project: &Project, kind: Kind) -> String {
+    match project.dir.strip_prefix(root) {
+        Ok(inside) if !inside.as_os_str().is_empty() => {
+            format!("{} in {}", kind.name(), inside.display())
+        }
+        _ => kind.name().to_owned(),
+    }
+}
+
+fn listed(text: &mut String, errors: &[Diagnostic]) {
+    for diagnostic in errors.iter().take(MAX_LISTED) {
+        text.push_str(&format!("  {}\n", diagnostic.shown()));
+    }
+    if errors.len() > MAX_LISTED {
+        text.push_str(&format!("  ... and {} more\n", errors.len() - MAX_LISTED));
+    }
+}
+
+fn feedback(root: &Path, judged: &[(&Project, Vec<Verdict>)], round: usize) -> String {
     let mut text = String::from(
         "[TurnQ completion check] TurnQ ran this project's checks after your last edit. \
          The results below come from the real exit codes.\n",
     );
-    for (check, verdict) in checks.iter().zip(verdicts) {
-        let name = check.kind.name();
-        let command = &check.command;
-        match verdict {
-            Verdict::NewErrors { new, total } => {
-                text.push_str(&format!(
-                    "\n{name} (`{command}`): FAILED. Not there before your edits ({} of {}):\n",
-                    new.len(),
-                    count(*total)
-                ));
-                for diagnostic in new.iter().take(MAX_LISTED) {
-                    text.push_str(&format!("  {}\n", diagnostic.shown()));
+    for (project, verdicts) in judged {
+        for (check, verdict) in project.checks.iter().zip(verdicts) {
+            let name = label(root, project, check.kind);
+            let command = &check.command;
+            match verdict {
+                Verdict::NewErrors { new, total } => {
+                    text.push_str(&format!(
+                        "\n{name} (`{command}`): FAILED. Not there before your edits ({} of {}):\n",
+                        new.len(),
+                        count(*total)
+                    ));
+                    listed(&mut text, new);
                 }
-                if new.len() > MAX_LISTED {
-                    text.push_str(&format!("  ... and {} more\n", new.len() - MAX_LISTED));
+                Verdict::Regressed { exit, tail } => {
+                    text.push_str(&format!(
+                        "\n{name} (`{command}`): FAILED ({}). It passed before your edits. The end of its output:\n{tail}\n",
+                        exit_text(*exit)
+                    ));
                 }
-            }
-            Verdict::Regressed { exit, tail } => {
-                text.push_str(&format!(
-                    "\n{name} (`{command}`): FAILED ({}). It passed before your edits. The end of its output:\n{tail}\n",
-                    exit_text(*exit)
-                ));
-            }
-            Verdict::Passed => text.push_str(&format!("\n{name} (`{command}`): passed\n")),
-            Verdict::StillFailing { .. } => text.push_str(&format!(
-                "\n{name} (`{command}`): failing, but the same way as before your edits. Leave it.\n"
-            )),
-            Verdict::TimedOut(_) | Verdict::NotStarted(_) => {
-                text.push_str(&format!("\n{name} (`{command}`): did not finish\n"))
+                Verdict::Hangs {
+                    seconds,
+                    before_millis,
+                } => {
+                    text.push_str(&format!(
+                        "\n{name} (`{command}`): FAILED. It did not finish in {seconds} s. Before your edits it finished in {:.1} s.\n",
+                        *before_millis as f64 / 1000.0
+                    ));
+                }
+                Verdict::Unknown { told: true, .. } => text.push_str(&format!(
+                    "\n{name} (`{command}`): failing as when TurnQ last showed it to you. Leave it if it is not yours.\n"
+                )),
+                Verdict::Unknown {
+                    exit, errors, tail, ..
+                } => {
+                    text.push_str(&format!(
+                        "\n{name} (`{command}`): FAILED ({}). TurnQ has no result from before your changes for this check, so part of this may be older:\n",
+                        exit_text(*exit)
+                    ));
+                    if errors.is_empty() {
+                        text.push_str(&format!("{tail}\n"));
+                    } else {
+                        listed(&mut text, errors);
+                    }
+                }
+                Verdict::Passed => text.push_str(&format!("\n{name} (`{command}`): passed\n")),
+                Verdict::StillFailing { .. } => text.push_str(&format!(
+                    "\n{name} (`{command}`): failing, but the same way as before your edits. Leave it.\n"
+                )),
+                Verdict::TimedOut(_) | Verdict::NotStarted(_) => {
+                    text.push_str(&format!("\n{name} (`{command}`): did not finish\n"))
+                }
             }
         }
     }
     text.push_str(&format!(
-        "\nFix what your edits broke, then answer again. Do not delete or weaken tests, and do not hide errors \
-         with `any`, `@ts-ignore` or lint disables. Report these checks only as they really ended. \
-         (repair round {round} of {MAX_REPAIR_ROUNDS})"
+        "\nFix what your changes broke, then answer again. Leave a failure that was there before them and say so. \
+         Do not delete or weaken tests, and do not hide errors with `any`, `@ts-ignore` or lint disables. \
+         Report these checks only as they really ended. (repair round {round} of {MAX_REPAIR_ROUNDS})"
     ));
     text
 }
@@ -851,6 +1435,27 @@ fn outcome(verdict: &Verdict) -> (&'static str, String) {
             format!(
                 "FAILED, {}. It passed before this turn's edits",
                 exit_text(*exit)
+            ),
+        ),
+        Verdict::Hangs {
+            seconds,
+            before_millis,
+        } => (
+            "failed",
+            format!(
+                "FAILED, it did not finish in {seconds} s. Before this turn's edits it finished in {:.1} s",
+                *before_millis as f64 / 1000.0
+            ),
+        ),
+        Verdict::Unknown { exit, errors, .. } => (
+            "failed",
+            format!(
+                "FAILED, {} (no result from before this turn to compare with)",
+                if errors.is_empty() {
+                    exit_text(*exit)
+                } else {
+                    count(errors.len())
+                }
             ),
         ),
         Verdict::StillFailing {
@@ -872,41 +1477,49 @@ fn outcome(verdict: &Verdict) -> (&'static str, String) {
     }
 }
 
-fn report(
-    checks: &[Check],
-    verdicts: &[Verdict],
-    runs: &[Run],
-    skipped: &[(Kind, String)],
-) -> String {
+fn report(root: &Path, judged: &[(&Project, Vec<Verdict>)], left_out: &[PathBuf]) -> String {
     let mut text = String::from("\n\nChecks run by TurnQ after the last edit:\n");
-    for ((check, verdict), run) in checks.iter().zip(verdicts).zip(runs) {
-        text.push_str(&format!(
-            "- {}: {} (`{}`, {:.1} s)\n",
-            check.kind.name(),
-            outcome(verdict).1,
-            check.command,
-            run.millis as f64 / 1000.0
-        ));
+    for (project, verdicts) in judged {
+        for ((check, verdict), run) in project.checks.iter().zip(verdicts).zip(&project.after) {
+            text.push_str(&format!(
+                "- {}: {} (`{}`, {:.1} s)\n",
+                label(root, project, check.kind),
+                outcome(verdict).1,
+                check.command,
+                run.millis as f64 / 1000.0
+            ));
+        }
+        for (kind, reason) in &project.skipped {
+            text.push_str(&format!(
+                "- {}: not run ({reason})\n",
+                label(root, project, *kind)
+            ));
+        }
     }
-    for (kind, reason) in skipped {
-        text.push_str(&format!("- {}: not run ({reason})\n", kind.name()));
+    for dir in left_out {
+        text.push_str(&format!(
+            "- {}: not checked (more than {MAX_PROJECTS} projects changed in this turn)\n",
+            dir.strip_prefix(root).unwrap_or(dir).display()
+        ));
     }
     text
 }
 
 fn report_json(
-    checks: &[Check],
-    verdicts: &[Verdict],
-    runs: &[Run],
-    skipped: &[(Kind, String)],
+    root: &Path,
+    judged: &[(&Project, Vec<Verdict>)],
+    left_out: &[PathBuf],
 ) -> Vec<Value> {
-    let mut rows: Vec<Value> = checks
-        .iter()
-        .zip(verdicts)
-        .zip(runs)
-        .map(|((check, verdict), run)| {
+    let inside = |dir: &Path| match dir.strip_prefix(root) {
+        Ok(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
+        _ => ".".to_owned(),
+    };
+    let mut rows = Vec::new();
+    for (project, verdicts) in judged {
+        for ((check, verdict), run) in project.checks.iter().zip(verdicts).zip(&project.after) {
             let (status, summary) = outcome(verdict);
-            json!({
+            rows.push(json!({
+                "project": inside(&project.dir),
                 "kind": check.kind.name(),
                 "status": status,
                 "summary": summary,
@@ -914,50 +1527,25 @@ fn report_json(
                 "exit_code": run.exit,
                 "duration_ms": run.millis,
                 "broken_by_the_turn": verdict.broken_by_the_turn(),
-            })
-        })
-        .collect();
-    rows.extend(skipped.iter().map(|(kind, reason)| {
-        json!({"kind": kind.name(), "status": "not_run", "summary": format!("not run ({reason})")})
-    }));
-    rows
-}
-
-/// What the workspace looks like to git: the commit, the changed and untracked
-/// files, and their sizes and times. `None` outside a git repository.
-fn fingerprint(workspace: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let top = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?.trim());
-    let mut print = git(&["rev-parse", "HEAD"])?;
-    for entry in git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?.split('\0') {
-        print.push_str(entry);
-        if let Some(meta) = entry
-            .get(3..)
-            .and_then(|path| fs::metadata(top.join(path)).ok())
-        {
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_nanos());
-            print.push_str(&format!(" {} {modified}", meta.len()));
+            }));
         }
-        print.push('\n');
+        for (kind, reason) in &project.skipped {
+            rows.push(json!({
+                "project": inside(&project.dir),
+                "kind": kind.name(),
+                "status": "not_run",
+                "summary": format!("not run ({reason})"),
+            }));
+        }
     }
-    Some(print)
+    for dir in left_out {
+        rows.push(json!({
+            "project": inside(dir),
+            "status": "not_run",
+            "summary": format!("not checked (more than {MAX_PROJECTS} projects changed in this turn)"),
+        }));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -973,7 +1561,7 @@ mod tests {
     // Reports a type error for every marker it finds, the way tsc prints them.
     #[cfg(unix)]
     const FAKE_TSC: &str = r#"#!/bin/sh
-[ -d .git ] && echo run >> .git/tsc-runs
+top=$(git rev-parse --show-toplevel 2>/dev/null) && echo run >> "$top/.git/tsc-runs"
 status=0
 for file in src/*.ts; do
   if grep -q TYPE_ERROR "$file"; then echo "$file(1,1): error TS2322: Type 'string' is not assignable to type 'number'."; status=2; fi
@@ -1003,14 +1591,11 @@ exit $status
 
         /// A project with one clean file, one file with an old type error and a fake `tsc`.
         fn typescript() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let fixture = Self::new();
             fixture.write("tsconfig.json", "{}");
             fixture.write("src/a.ts", "export const a = 1;\n");
             fixture.write("src/legacy.ts", "OLD_ERROR\n");
-            fixture.write("node_modules/.bin/tsc", FAKE_TSC);
-            let tsc = fixture.path("node_modules/.bin/tsc");
-            fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+            fixture.executable("node_modules/.bin/tsc", FAKE_TSC);
             fixture
         }
 
@@ -1022,6 +1607,37 @@ exit $status
             let path = self.path(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, contents).unwrap();
+        }
+
+        fn executable(&self, relative: &str, contents: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            self.write(relative, contents);
+            fs::set_permissions(self.path(relative), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn git(&self, args: &[&str]) {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&self.root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+
+        fn committed(self) -> Self {
+            self.write(".gitignore", "node_modules\n");
+            self.git(&["init", "-q"]);
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", "fixture"]);
+            self
+        }
+
+        fn tsc_runs(&self) -> usize {
+            fs::read_to_string(self.path(".git/tsc-runs")).map_or(0, |log| log.lines().count())
         }
     }
 
@@ -1042,28 +1658,59 @@ exit $status
         }
     }
 
-    fn write_call(path: &str) -> Value {
-        json!({"id": "w1", "function": {"name": "write_file", "arguments": json!({"path": path, "content": ""}).to_string()}})
+    fn every_check() -> Settings {
+        Settings {
+            kinds: Kind::ALL.to_vec(),
+            limit: None,
+        }
     }
 
-    /// One model edit as the session sees it: the check before the tool, the write, the result.
+    fn call(name: &str, arguments: Value) -> Value {
+        json!({"id": "c1", "function": {"name": name, "arguments": arguments.to_string()}})
+    }
+
+    fn judge(kind: Kind, before: Option<&Run>, after: &Run) -> Verdict {
+        compare(kind, before, false, after, kind.limit())
+    }
+
+    /// One tool call as the session sees it: the hook before it, what the tool
+    /// does to the files, and the hook after it.
+    #[cfg(unix)]
+    fn tool(
+        tracker: &mut Tracker,
+        fixture: &Fixture,
+        out: &mut TurnOutput<'_>,
+        call: &Value,
+        effect: impl FnOnce(),
+    ) {
+        tracker
+            .before_tool(&fixture.root, call, &AtomicBool::new(false), out)
+            .unwrap();
+        effect();
+        tracker.after_tool(
+            &fixture.root,
+            call,
+            &json!({"role": "tool", "content": "{\"ok\":true}"}),
+        );
+    }
+
     #[cfg(unix)]
     fn edit(tracker: &mut Tracker, fixture: &Fixture, out: &mut TurnOutput<'_>, contents: &str) {
-        let call = write_call("src/a.ts");
-        tracker
-            .before_tool(
-                &Kind::ALL,
-                &fixture.root,
-                &call,
-                &AtomicBool::new(false),
-                out,
-            )
-            .unwrap();
-        fixture.write("src/a.ts", contents);
-        tracker.after_tool(
-            &call,
-            &json!({"role": "tool", "content": "{\"bytes_written\":1}"}),
-        );
+        write(tracker, fixture, out, "src/a.ts", contents);
+    }
+
+    #[cfg(unix)]
+    fn write(
+        tracker: &mut Tracker,
+        fixture: &Fixture,
+        out: &mut TurnOutput<'_>,
+        path: &str,
+        contents: &str,
+    ) {
+        let call = call("write_file", json!({"path": path, "content": contents}));
+        tool(tracker, fixture, out, &call, || {
+            fixture.write(path, contents)
+        });
     }
 
     #[cfg(unix)]
@@ -1100,7 +1747,10 @@ exit $status
             ),
             ("src/b.ts", "10,2", "Cannot find name 'x'.")
         );
-        let prefixed = diagnostic("@app/web:typecheck: src/c.tsx(1,1): error TS7006: Parameter 'a' implicitly has an 'any' type.").unwrap();
+        let prefixed = diagnostic(
+            "@app/web:typecheck: src/c.tsx(1,1): error TS7006: Parameter 'a' implicitly has an 'any' type.",
+        )
+        .unwrap();
         assert_eq!(prefixed.file, "src/c.tsx");
         let global = diagnostic("error TS5083: Cannot read file 'tsconfig.json'.").unwrap();
         assert_eq!(
@@ -1119,7 +1769,7 @@ exit $status
         let before = ended(2, "src/a.ts(3,5): error TS2322: bad\n");
         let moved = ended(2, "src/a.ts(9,5): error TS2322: bad\n");
         assert!(matches!(
-            compare(Kind::Typecheck, &before, &moved),
+            judge(Kind::Typecheck, Some(&before), &moved),
             Verdict::StillFailing {
                 errors: Some(1),
                 ..
@@ -1129,7 +1779,7 @@ exit $status
             2,
             "src/a.ts(9,5): error TS2322: bad\nsrc/a.ts(12,1): error TS2304: new\nsrc/a.ts(14,1): error TS2322: bad\n",
         );
-        match compare(Kind::Typecheck, &before, &more) {
+        match judge(Kind::Typecheck, Some(&before), &more) {
             Verdict::NewErrors { new, total } => {
                 assert_eq!(total, 3);
                 let new: Vec<_> = new
@@ -1141,7 +1791,7 @@ exit $status
             _ => panic!("the second TS2322 and the TS2304 are new"),
         }
         assert!(matches!(
-            compare(Kind::Typecheck, &before, &ended(0, "")),
+            judge(Kind::Typecheck, Some(&before), &ended(0, "")),
             Verdict::Passed
         ));
     }
@@ -1150,27 +1800,21 @@ exit $status
     fn lint_and_tests_compare_exit_codes() {
         let (pass, fail) = (ended(0, ""), ended(1, "1 failing"));
         assert!(matches!(
-            compare(Kind::Test, &pass, &fail),
+            judge(Kind::Test, Some(&pass), &fail),
             Verdict::Regressed { exit: Some(1), .. }
         ));
         assert!(matches!(
-            compare(Kind::Lint, &fail, &fail),
+            judge(Kind::Lint, Some(&fail), &fail),
             Verdict::StillFailing { errors: None, .. }
         ));
-        assert!(matches!(compare(Kind::Lint, &fail, &pass), Verdict::Passed));
-        let hung = Run {
-            exit: None,
-            timed_out: true,
-            ..ended(0, "")
-        };
         assert!(matches!(
-            compare(Kind::Test, &pass, &hung),
-            Verdict::TimedOut(300)
+            judge(Kind::Lint, Some(&fail), &pass),
+            Verdict::Passed
         ));
         // A type check that fails without a diagnostic it can read is judged by its exit code.
         let unreadable = ended(127, "sh: tsc: command not found");
         assert!(matches!(
-            compare(Kind::Typecheck, &pass, &unreadable),
+            judge(Kind::Typecheck, Some(&pass), &unreadable),
             Verdict::Regressed {
                 exit: Some(127),
                 ..
@@ -1178,9 +1822,127 @@ exit $status
         ));
         let config = ended(1, "error TS5083: Cannot read file 'tsconfig.json'.");
         assert!(matches!(
-            compare(Kind::Typecheck, &fail, &config),
+            judge(Kind::Typecheck, Some(&fail), &config),
             Verdict::NewErrors { total: 1, .. }
         ));
+    }
+
+    #[test]
+    fn without_a_before_a_failure_goes_back_as_possibly_older() {
+        let fail = ended(2, "src/a.ts(1,1): error TS2322: bad\n");
+        let verdict = judge(Kind::Typecheck, None, &fail);
+        assert!(matches!(&verdict, Verdict::Unknown { errors, .. } if errors.len() == 1));
+        assert!(verdict.goes_back() && verdict.broken_by_the_turn().is_none());
+        assert_eq!(
+            outcome(&verdict).1,
+            "FAILED, 1 error (no result from before this turn to compare with)"
+        );
+        assert!(matches!(
+            judge(Kind::Lint, None, &ended(0, "")),
+            Verdict::Passed
+        ));
+        assert!(!judge(Kind::Lint, Some(&fail), &fail).goes_back());
+
+        // Once shown, the same failure does not go back again. A new one does.
+        let shown = compare(
+            Kind::Typecheck,
+            Some(&fail),
+            true,
+            &fail,
+            Kind::Typecheck.limit(),
+        );
+        assert!(matches!(shown, Verdict::Unknown { told: true, .. }) && !shown.goes_back());
+        assert!(shown.broken_by_the_turn().is_none());
+        let more = ended(
+            2,
+            "src/a.ts(1,1): error TS2322: bad\nsrc/b.ts(1,1): error TS2304: new\n",
+        );
+        let grown = compare(
+            Kind::Typecheck,
+            Some(&fail),
+            true,
+            &more,
+            Kind::Typecheck.limit(),
+        );
+        assert!(matches!(grown, Verdict::NewErrors { total: 2, .. }) && grown.goes_back());
+    }
+
+    #[test]
+    fn running_out_of_time_is_the_turns_doing_only_when_it_finished_before() {
+        let hung = Run {
+            exit: None,
+            timed_out: true,
+            ..ended(0, "")
+        };
+        let before = Run {
+            millis: 2_500,
+            ..ended(0, "")
+        };
+        let verdict = judge(Kind::Test, Some(&before), &hung);
+        assert!(verdict.goes_back());
+        assert_eq!(
+            outcome(&verdict).1,
+            "FAILED, it did not finish in 300 s. Before this turn's edits it finished in 2.5 s"
+        );
+        let unknown = judge(Kind::Test, None, &hung);
+        assert!(matches!(unknown, Verdict::TimedOut(300)) && !unknown.goes_back());
+    }
+
+    #[test]
+    fn tells_what_a_tool_call_can_do_to_the_files() {
+        let edits = |path: &str| {
+            matches!(
+                Effect::of(&call("write_file", json!({"path": path, "content": ""}))),
+                Effect::Edit(_)
+            )
+        };
+        assert!(edits("src/a.ts") && edits("package.json"));
+        assert!(!edits("README.md") && !edits("docs/NOTES.TXT"));
+        assert!(matches!(
+            Effect::of(&call("read_file", json!({"path": "src/a.ts"}))),
+            Effect::None
+        ));
+        assert!(matches!(
+            Effect::of(&call("run_command", json!({"command": "ls"}))),
+            Effect::Command(command) if command == "ls"
+        ));
+        assert!(matches!(
+            Effect::of(&call("mcp__files__write", json!({"path": "src/a.ts"}))),
+            Effect::Other
+        ));
+    }
+
+    #[test]
+    fn reads_a_command_that_changes_files_from_its_text() {
+        for command in [
+            "sed -i 's/a/b/' src/a.ts",
+            "perl -pi -e 's/a/b/' src/a.ts",
+            "printf 'x' > src/a.ts",
+            "cat >> src/a.ts <<'EOF'\nx\nEOF",
+            "git checkout -- src/a.ts",
+            "cd packages/app && pnpm add zod",
+            "npx prettier --write src",
+            "npx eslint . --fix",
+            "git apply fix.patch",
+            "mv src/a.ts src/b.ts",
+            "/bin/rm -rf dist",
+        ] {
+            assert!(may_change_files(command), "{command}");
+        }
+        for command in [
+            "ls -la src",
+            "git status --short",
+            "git diff HEAD~1",
+            "npm test 2>&1",
+            "npm run lint > /dev/null",
+            "npx tsc --noEmit 2>&1 | head -20",
+            "grep -rn 'a => b' src",
+            "sed -n 1,20p src/a.ts",
+            "pnpm run typecheck",
+            "cat src/a.ts",
+        ] {
+            assert!(!may_change_files(command), "{command}");
+        }
     }
 
     #[cfg(unix)]
@@ -1193,29 +1955,37 @@ exit $status
             "packages/app/package.json",
             r#"{"scripts":{"typecheck":"tsc --noEmit","lint":"eslint .","test":"vitest"}}"#,
         );
-        let (checks, skipped) = plan(
-            &fixture.root,
-            &fixture.path("packages/app/src/a.ts"),
-            &Kind::ALL,
-        )
-        .unwrap();
+        fixture.write("packages/app/src/a.ts", "");
+        let project = project_dir(&fixture.root, &fixture.path("packages/app/src/a.ts")).unwrap();
+        assert_eq!(project, fixture.path("packages/app"));
+        // A file that is not there yet belongs to the project of its directory.
+        assert_eq!(
+            project_dir(&fixture.root, &fixture.path("packages/app/src/new.ts")),
+            Some(project.clone())
+        );
+        assert!(project_dir(&fixture.root, &fixture.path("docs/guide.ts")).is_none());
+        let (checks, skipped) = plan(&fixture.root, &project, &Kind::ALL);
         let commands: Vec<_> = checks.iter().map(|check| check.command.as_str()).collect();
         assert_eq!(
             commands,
             ["pnpm run typecheck", "pnpm run lint", "pnpm run test"]
         );
-        assert!(checks
-            .iter()
-            .all(|check| check.dir == fixture.path("packages/app")));
-        assert!(skipped.is_empty());
-        assert!(plan(&fixture.root, &fixture.path("docs/guide.md"), &Kind::ALL).is_none());
-        let only = plan(
-            &fixture.root,
-            &fixture.path("packages/app/a.ts"),
-            &[Kind::Lint],
-        )
-        .unwrap();
-        assert_eq!(only.0.len(), 1);
+        assert!(checks.iter().all(|check| check.dir == project) && skipped.is_empty());
+        assert_eq!(plan(&fixture.root, &project, &[Kind::Lint]).0.len(), 1);
+
+        assert_eq!(
+            mentioned_projects(&fixture.root, "sed -i 's/a/b/' packages/app/src/a.ts"),
+            [project.clone()]
+        );
+        assert_eq!(
+            mentioned_projects(&fixture.root, "printf x > packages/app/src/new.ts"),
+            [project.clone()]
+        );
+        assert_eq!(
+            mentioned_projects(&fixture.root, "cd packages/app && pnpm add zod"),
+            [project]
+        );
+        assert!(mentioned_projects(&fixture.root, "rm -rf dist").is_empty());
     }
 
     #[cfg(unix)]
@@ -1227,7 +1997,7 @@ exit $status
             "package.json",
             r#"{"scripts":{"lint":"eslint . --fix","test":"echo \"Error: no test specified\" && exit 1"}}"#,
         );
-        let (checks, skipped) = plan(&fixture.root, &fixture.path("src/a.ts"), &Kind::ALL).unwrap();
+        let (checks, skipped) = plan(&fixture.root, &fixture.root, &Kind::ALL);
         assert!(checks.is_empty());
         let reasons: Vec<_> = skipped.iter().map(|(_, reason)| reason.as_str()).collect();
         assert_eq!(
@@ -1242,16 +2012,14 @@ exit $status
         fixture.write("packages/x/tsconfig.json", "{}");
         let (checks, _) = plan(
             &fixture.root,
-            &fixture.path("packages/x/src/a.ts"),
+            &fixture.path("packages/x"),
             &[Kind::Typecheck],
-        )
-        .unwrap();
+        );
         assert_eq!(
             checks[0].command,
             "../../node_modules/.bin/tsc --noEmit --pretty false -p tsconfig.json"
         );
-        let (checks, _) =
-            plan(&fixture.root, &fixture.path("src/a.ts"), &[Kind::Typecheck]).unwrap();
+        let (checks, _) = plan(&fixture.root, &fixture.root, &[Kind::Typecheck]);
         assert_eq!(
             checks[0].command,
             "node_modules/.bin/tsc --noEmit --pretty false -p tsconfig.json"
@@ -1265,7 +2033,7 @@ exit $status
         let mut written = Vec::new();
         let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
         let mut tracker = Tracker::default();
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
         let repair =
             answer(&mut tracker, &fixture, &mut out).expect("the new error goes back to the model");
@@ -1307,7 +2075,7 @@ exit $status
         let mut written = Vec::new();
         let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
         let mut tracker = Tracker::default();
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         for round in 1..=MAX_REPAIR_ROUNDS {
             edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
             let repair = answer(&mut tracker, &fixture, &mut out).expect("sent back");
@@ -1330,7 +2098,9 @@ exit $status
         let mut written = Vec::new();
         let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
         let mut tracker = Tracker::default();
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        write(&mut tracker, &fixture, &mut out, "README.md", "notes\n");
         assert!(answer(&mut tracker, &fixture, &mut out).is_none());
         edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
         assert!(answer(&mut tracker, &fixture, &mut out).is_some());
@@ -1346,7 +2116,7 @@ exit $status
         // With no step left the failure is reported at once.
         let mut written = Vec::new();
         let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 2);
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         fixture.write("src/a.ts", "export const a = 1;\n");
         edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
         let ended = tracker
@@ -1357,68 +2127,219 @@ exit $status
         assert!(String::from_utf8(written)
             .unwrap()
             .contains("- typecheck: FAILED"));
+
+        // Switched off, nothing runs.
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 3);
+        tracker.begin_turn(Settings::default());
+        edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        drop(out);
+        assert!(written.is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn an_unchanged_git_workspace_reuses_the_last_results_as_the_next_before() {
-        let fixture = Fixture::typescript();
-        fixture.write(".gitignore", "node_modules\n");
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&fixture.root)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "fixture"]);
-        let runs = || {
-            fs::read_to_string(fixture.path(".git/tsc-runs")).map_or(0, |log| log.lines().count())
-        };
+        let fixture = Fixture::typescript().committed();
         let mut written = Vec::new();
         let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
         let mut tracker = Tracker::default();
 
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         edit(&mut tracker, &fixture, &mut out, "export const a = 2;\n");
         assert!(answer(&mut tracker, &fixture, &mut out).is_none());
-        assert_eq!(runs(), 2, "before the edit and after it");
+        assert_eq!(fixture.tsc_runs(), 2, "before the edit and after it");
 
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         edit(&mut tracker, &fixture, &mut out, "export const a = 3;\n");
         assert!(answer(&mut tracker, &fixture, &mut out).is_none());
-        assert_eq!(runs(), 3, "the last results stand in for before");
+        assert_eq!(
+            fixture.tsc_runs(),
+            3,
+            "the last results stand in for before"
+        );
 
         // Someone else broke a file between the turns: that is not this turn's error.
         fixture.write("src/other.ts", "TYPE_ERROR\n");
-        tracker.begin_turn();
+        tracker.begin_turn(every_check());
         edit(&mut tracker, &fixture, &mut out, "export const a = 4;\n");
         assert!(answer(&mut tracker, &fixture, &mut out).is_none());
-        assert_eq!(runs(), 5, "a changed workspace is measured again");
+        assert_eq!(
+            fixture.tsc_runs(),
+            5,
+            "a changed workspace is measured again"
+        );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn an_edit_of_documentation_is_not_an_edit_to_check() {
-        assert_eq!(
-            edit_target(&write_call("src/a.ts")).as_deref(),
-            Some("src/a.ts")
+    fn a_command_that_changed_files_is_checked_even_when_nothing_announced_it() {
+        let fixture = Fixture::typescript().committed();
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+        tracker.begin_turn(every_check());
+
+        // A command that reads files changes nothing, so nothing runs.
+        let reads = call("run_command", json!({"command": "ls src"}));
+        tool(&mut tracker, &fixture, &mut out, &reads, || {});
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        assert_eq!(fixture.tsc_runs(), 0);
+
+        // Nothing in this command's text says that it writes a file.
+        let script = call("run_command", json!({"command": "node tools/fix.js"}));
+        tool(&mut tracker, &fixture, &mut out, &script, || {
+            fixture.write("src/a.ts", "TYPE_ERROR\n")
+        });
+        let repair = answer(&mut tracker, &fixture, &mut out).expect("git showed the change");
+        assert_eq!(fixture.tsc_runs(), 1, "only after the change");
+        assert!(
+            repair.contains("TurnQ has no result from before your changes for this check"),
+            "{repair}"
         );
-        assert_eq!(
-            edit_target(&write_call("package.json")).as_deref(),
-            Some("package.json")
+        assert!(repair.contains("src/a.ts(1,1): error TS2322"), "{repair}");
+
+        // The repair is a command too.
+        let repairs = call("run_command", json!({"command": "node tools/fix.js"}));
+        tool(&mut tracker, &fixture, &mut out, &repairs, || {
+            fixture.write("src/a.ts", "export const a = 5;\n")
+        });
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        drop(out);
+        let report = String::from_utf8(written).unwrap();
+        assert!(
+            report.contains(
+                "- typecheck: FAILED, 1 error (no result from before this turn to compare with)"
+            ),
+            "{report}"
         );
-        assert!(edit_target(&write_call("README.md")).is_none());
-        assert!(edit_target(&write_call("docs/NOTES.TXT")).is_none());
-        let read =
-            json!({"function": {"name": "read_file", "arguments": "{\"path\":\"src/a.ts\"}"}});
-        assert!(edit_target(&read).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_reads_like_an_edit_gets_a_before_so_old_errors_are_not_blamed() {
+        // No git here: the command's text is all there is to go by.
+        let fixture = Fixture::typescript();
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+        tracker.begin_turn(every_check());
+        let sed = call(
+            "run_command",
+            json!({"command": "sed -i 's/1/\"x\"/' src/a.ts"}),
+        );
+        tool(&mut tracker, &fixture, &mut out, &sed, || {
+            fixture.write("src/a.ts", "TYPE_ERROR\n")
+        });
+        let repair = answer(&mut tracker, &fixture, &mut out).expect("sent back");
+        assert!(
+            repair.contains("FAILED. Not there before your edits (1 of 2 errors):"),
+            "{repair}"
+        );
+        assert!(!repair.contains("TS2304"), "{repair}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_project_changed_in_a_turn_gets_its_own_checks() {
+        let fixture = Fixture::new();
+        fixture.executable("node_modules/.bin/tsc", FAKE_TSC);
+        for package in ["packages/api", "packages/web"] {
+            fixture.write(&format!("{package}/tsconfig.json"), "{}");
+            fixture.write(&format!("{package}/src/a.ts"), "export const a = 1;\n");
+        }
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+        tracker.begin_turn(Settings {
+            kinds: vec![Kind::Typecheck],
+            limit: None,
+        });
+        write(
+            &mut tracker,
+            &fixture,
+            &mut out,
+            "packages/api/src/a.ts",
+            "export const a = 2;\n",
+        );
+        write(
+            &mut tracker,
+            &fixture,
+            &mut out,
+            "packages/web/src/a.ts",
+            "TYPE_ERROR\n",
+        );
+        let repair = answer(&mut tracker, &fixture, &mut out).expect("web is broken");
+        assert!(
+            repair.contains("typecheck in packages/api (`../../node_modules/.bin/tsc"),
+            "{repair}"
+        );
+        assert!(
+            repair.contains("typecheck in packages/web (`../../node_modules/.bin/tsc --noEmit --pretty false -p tsconfig.json`): FAILED."),
+            "{repair}"
+        );
+        write(
+            &mut tracker,
+            &fixture,
+            &mut out,
+            "packages/web/src/a.ts",
+            "export const a = 3;\n",
+        );
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        drop(out);
+        let report = String::from_utf8(written).unwrap();
+        assert!(
+            report.contains("- typecheck in packages/api: passed"),
+            "{report}"
+        );
+        assert!(
+            report.contains("- typecheck in packages/web: passed"),
+            "{report}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_tells_a_commit_from_a_change_of_content() {
+        let fixture = Fixture::typescript().committed();
+        let changed = |earlier: &Snapshot| {
+            let now = Snapshot::take(&fixture.root).unwrap();
+            let mut names: Vec<String> = now
+                .changed_since(earlier, &fixture.root)
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&fixture.root)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            names.sort();
+            (now, names)
+        };
+        let clean = Snapshot::take(&fixture.root).unwrap();
+        fixture.write("src/a.ts", "export const a = 22;\n");
+        fixture.write("src/new.ts", "export const b = 1;\n");
+        let (edited, names) = changed(&clean);
+        assert_eq!(names, ["src/a.ts", "src/new.ts"]);
+
+        // Committing the same content changes no file.
+        fixture.git(&["add", "-A"]);
+        fixture.git(&["commit", "-q", "-m", "edit"]);
+        let (committed, names) = changed(&edited);
+        assert!(names.is_empty(), "{names:?}");
+
+        // Going back one commit rewrites the files that commit touched.
+        fixture.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        let (_, names) = changed(&committed);
+        assert_eq!(names, ["src/a.ts", "src/new.ts"]);
+
+        // Putting an edited file back rewrites it.
+        fixture.write("src/legacy.ts", "export const legacy = 1;\n");
+        let dirty = Snapshot::take(&fixture.root).unwrap();
+        fixture.git(&["checkout", "--", "src/legacy.ts"]);
+        assert_eq!(changed(&dirty).1, ["src/legacy.ts"]);
     }
 
     #[cfg(unix)]
@@ -1440,10 +2361,6 @@ exit $status
             started.elapsed() < Duration::from_secs(4),
             "the pipe closed because the whole process group was killed"
         );
-        assert!(matches!(
-            compare(Kind::Test, &ended(0, ""), &run),
-            Verdict::TimedOut(300)
-        ));
 
         let cancelled = run_for(&check, Duration::from_secs(30), &AtomicBool::new(true));
         assert!(cancelled.is_err());
@@ -1452,22 +2369,36 @@ exit $status
 
     #[cfg(unix)]
     #[test]
-    fn a_check_that_ran_out_of_time_is_not_started_again() {
+    fn a_check_that_ran_out_of_time_waits_for_a_higher_limit() {
         let fixture = Fixture::typescript();
-        let mut written = Vec::new();
-        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let (checks, _) = plan(&fixture.root, &fixture.root, &Kind::ALL);
         let mut tracker = Tracker::default();
-        let (checks, _) = plan(&fixture.root, &fixture.path("src/a.ts"), &Kind::ALL).unwrap();
-        tracker.slow.push(checks[0].clone());
-        tracker.begin_turn();
-        edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
-        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
-        drop(out);
-        let report = String::from_utf8(written).unwrap();
+        tracker
+            .slow
+            .push((checks[0].clone(), Duration::from_secs(180)));
+        let mut turn = |settings: Settings| {
+            let mut written = Vec::new();
+            let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+            tracker.begin_turn(settings);
+            fixture.write("src/a.ts", "export const a = 1;\n");
+            edit(&mut tracker, &fixture, &mut out, "export const a = 2;\n");
+            assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+            drop(out);
+            String::from_utf8(written).unwrap()
+        };
+        let report = turn(every_check());
         assert!(
             report.contains(
                 "- typecheck: not run (it did not finish in 180 s earlier in this session)"
             ),
+            "{report}"
+        );
+        let report = turn(Settings {
+            kinds: Kind::ALL.to_vec(),
+            limit: Some(Duration::from_secs(600)),
+        });
+        assert!(
+            report.contains("- typecheck: failing, 1 error, none new in this turn"),
             "{report}"
         );
     }

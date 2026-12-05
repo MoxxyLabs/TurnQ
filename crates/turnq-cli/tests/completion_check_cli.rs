@@ -22,9 +22,11 @@ for file in src/*.ts; do
 done
 exit $status
 "#;
-// Stands in for the package manager: `npm run --silent lint` fails while a file holds the marker.
+// Stands in for the package manager: `npm run --silent lint` fails while a file holds
+// one marker and never ends while a file holds the other.
 const FAKE_NPM: &str = r#"#!/bin/sh
 if grep -q LINT_ERROR src/*.ts; then echo "src/a.ts  1:1  error  'unused' is defined but never used  no-unused-vars"; exit 1; fi
+if grep -q HANG src/*.ts; then sleep 30; fi
 exit 0
 "#;
 
@@ -65,6 +67,17 @@ impl Project {
         fs::set_permissions(self.root.join(relative), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(&self.root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .expect("start git")
+            .status;
+        assert!(status.success(), "git {args:?}");
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         let path = format!(
             "{}:{}",
@@ -94,6 +107,13 @@ fn writes(id: &str, contents: &str) -> String {
     let arguments = json!({"path": "src/a.ts", "content": contents}).to_string();
     let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
         "function": {"name": "write_file", "arguments": arguments}}]}, "finish_reason": "tool_calls"}]});
+    format!("data: {call}\r\n\r\ndata: [DONE]\r\n\r\n")
+}
+
+fn runs(id: &str, command: &str) -> String {
+    let arguments = json!({"command": command}).to_string();
+    let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
+        "function": {"name": "run_command", "arguments": arguments}}]}, "finish_reason": "tool_calls"}]});
     format!("data: {call}\r\n\r\ndata: [DONE]\r\n\r\n")
 }
 
@@ -362,5 +382,131 @@ fn the_check_can_be_switched_off_and_a_wrong_value_is_explained() {
             r#"completion_check takes true, false or a list of "typecheck", "lint" and "test""#
         ),
         "{error}"
+    );
+}
+
+#[test]
+fn an_edit_made_with_a_shell_command_is_checked_like_one_made_with_the_file_tools() {
+    let (url, model) = scripted_model(vec![
+        runs("c1", "printf 'TYPE_ERROR\n' > src/a.ts"),
+        says("Done, types are fine."),
+        runs("c2", "printf 'export const a = 4;\n' > src/a.ts"),
+        says("Fixed."),
+    ]);
+    let project = Project::new(&url, "");
+    project.write("src/legacy.ts", "TYPE_ERROR\n");
+    let result = project.run(&["run", "Change a to 4."]);
+    assert!(result.status.success(), "{result:?}");
+    let requests = model.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    let repair = last_message(&requests[2])["content"].as_str().unwrap();
+    assert!(
+        repair.contains("FAILED. Not there before your edits (1 of 2 errors):"),
+        "{repair}"
+    );
+    assert!(repair.contains("src/a.ts(1,1): error TS2322"), "{repair}");
+    assert!(!repair.contains("src/legacy.ts"), "{repair}");
+    let shown = stdout(&result);
+    assert!(
+        shown.contains("- typecheck: failing, 1 error, none new in this turn"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn git_shows_what_a_script_changed_and_the_failure_goes_back_once() {
+    let (url, model) = scripted_model(vec![
+        runs("c1", "sh tools/change.sh"),
+        says("The script ran and the types are fine."),
+        says("The error in legacy.ts was there before, I left it."),
+    ]);
+    let project = Project::new(&url, "");
+    project.write("src/legacy.ts", "TYPE_ERROR\n");
+    project.write(
+        "tools/change.sh",
+        "printf 'export const a = 5;\\n' > src/a.ts\n",
+    );
+    project.write(".gitignore", "node_modules\n");
+    project.git(&["init", "-q"]);
+    project.git(&["add", "-A"]);
+    project.git(&["commit", "-q", "-m", "fixture"]);
+    let result = project.run(&["run", "--jsonl", "Run the change script."]);
+    assert!(result.status.success(), "{result:?}");
+    let requests = model.join().unwrap();
+    assert_eq!(requests.len(), 3, "sent back once, then the answer stands");
+    let repair = last_message(&requests[2])["content"].as_str().unwrap();
+    assert!(
+        repair.contains("TurnQ has no result from before your changes for this check"),
+        "{repair}"
+    );
+    assert!(
+        repair.contains("src/legacy.ts(1,1): error TS2322"),
+        "{repair}"
+    );
+
+    let events: Vec<Value> = stdout(&result)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("decode event"))
+        .collect();
+    let checks = events
+        .iter()
+        .find(|event| event["type"] == "checks.completed")
+        .expect("the turn ends with the checks");
+    let typecheck = &checks["checks"][0];
+    assert_eq!(
+        (
+            &typecheck["project"],
+            &typecheck["status"],
+            &typecheck["broken_by_the_turn"]
+        ),
+        (&json!("."), &json!("failed"), &Value::Null)
+    );
+    let by_turnq = events
+        .iter()
+        .filter(|event| event["type"] == "tool.completed" && event["harness"] == true)
+        .count();
+    assert_eq!(by_turnq, 1, "one type check, after the script");
+}
+
+#[test]
+fn a_check_that_stops_ending_after_an_edit_goes_back_within_the_configured_limit() {
+    let (url, model) = scripted_model(vec![
+        writes("w1", "HANG\n"),
+        says("Done."),
+        writes("w2", "export const a = 6;\n"),
+        says("Lint ends again."),
+    ]);
+    let project = Project::new(
+        &url,
+        "completion_check = ['lint']\ncompletion_check_timeout_secs = 2\n",
+    );
+    project.write("package.json", r#"{"scripts": {"lint": "eslint ."}}"#);
+    project.executable("bin/npm", FAKE_NPM);
+    let started = Instant::now();
+    let result = project.run(&["run", "Change a to 6."]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the hung check was stopped"
+    );
+    let requests = model.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    let repair = last_message(&requests[2])["content"].as_str().unwrap();
+    assert!(
+        repair.contains("lint (`npm run --silent lint`): FAILED. It did not finish in 2 s. Before your edits it finished in"),
+        "{repair}"
+    );
+    assert!(stdout(&result).contains("- lint: passed"), "{result:?}");
+
+    let project = Project::new(
+        "http://127.0.0.1:9/v1/",
+        "completion_check_timeout_secs = 0\n",
+    );
+    let result = project.run(&["run", "Change a."]);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("completion_check_timeout_secs must be between 1 and 86400."),
+        "{result:?}"
     );
 }
