@@ -92,6 +92,7 @@ pub struct Request<'a> {
     pub include_usage: bool,
     pub include_reasoning: bool,
     pub thinking: crate::config::Thinking,
+    pub loop_guard: bool,
 }
 
 /// What every turn of a conversation starts with, for the engine to read before
@@ -119,6 +120,7 @@ impl Opening {
             include_usage: false,
             include_reasoning: false,
             thinking: self.thinking,
+            loop_guard: false,
         }
     }
 }
@@ -655,6 +657,7 @@ impl Connection {
             key: key.as_deref(),
             body,
             include_reasoning: request.include_reasoning,
+            loop_guard: request.loop_guard,
         };
         let mut result = transport.runtime.block_on(wait_or_cancel(
             stream_request(transport, wire_request, cancel, &mut emit),
@@ -679,7 +682,12 @@ impl Connection {
                 }
             } else if matches!(
                 error.code,
-                "cancelled" | "output" | "stream_interrupted" | "provider_protocol" | "transport"
+                "cancelled"
+                    | "loop_detected"
+                    | "output"
+                    | "stream_interrupted"
+                    | "provider_protocol"
+                    | "transport"
             ) {
                 if let Some(engine) = self.managed.take() {
                     let client = transport.client.clone();
@@ -869,6 +877,7 @@ struct HttpRequest<'a> {
     key: Option<&'a str>,
     body: Value,
     include_reasoning: bool,
+    loop_guard: bool,
 }
 
 async fn stream_request(
@@ -902,7 +911,7 @@ async fn stream_request(
         return Err(status_error(response).await);
     }
     let mut parser = Sse::default();
-    let mut completion = CompletionStream::default();
+    let mut completion = CompletionStream::with_loop_guard(wire.loop_guard);
     while let Some(bytes) = response.chunk().await.map_err(|_| {
         Error::new(
             "stream_interrupted",

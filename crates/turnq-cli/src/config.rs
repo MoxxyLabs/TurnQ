@@ -1,4 +1,9 @@
+use crate::hardware::ModelFamily;
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
+
+pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
+/// Hard per-request ceiling so a misconfigured profile cannot emit a 32K+ token runaway.
+pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 8_192;
 
 /// Options that existed before 0.1.0-alpha.16 and are no longer read.
 const REMOVED_OPTIONS: &[&str] = &[
@@ -601,6 +606,29 @@ impl Profile {
             .unwrap_or_else(|| 1024.min(self.context_tokens() / 4))
     }
 
+    pub fn effective_max_output_tokens(&self) -> u32 {
+        self.max_output_tokens().min(HARD_MAX_STEP_OUTPUT_TOKENS)
+    }
+
+    /// Default low temperature (`0.2`) for Qwen4 / `kern@35B` profiles while
+    /// allowing any explicit `temperature` in `config.toml` to override it.
+    pub fn effective_temperature_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Option<f64> {
+        if let Some(temp) = self.temperature {
+            return Some(temp);
+        }
+        let is_qwen4 = ModelFamily::from_hint(&self.model, None) == ModelFamily::KernQwen4
+            || ModelFamily::from_hint(profile_name, None) == ModelFamily::KernQwen4
+            || model_file
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| ModelFamily::from_hint(name, None) == ModelFamily::KernQwen4);
+        is_qwen4.then_some(KERN_QWEN4_DEFAULT_TEMPERATURE)
+    }
+
     /// The thinking level this profile starts with.
     pub fn thinking(&self) -> Thinking {
         self.reasoning
@@ -678,5 +706,45 @@ mod tests {
                 panic!("{name}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn qwen4_profiles_default_to_low_temperature_with_override_and_capped_output() {
+        let qwen4: Profile = toml::from_str(
+            "provider='demo'\nmodel='kern-qwen4'\ncontext_tokens=131072\nmax_output_tokens=32768",
+        )
+        .unwrap();
+        assert_eq!(
+            qwen4.effective_temperature_for("kern-qwen4", None),
+            Some(0.2)
+        );
+        assert_eq!(qwen4.effective_max_output_tokens(), 8_192);
+
+        let by_name: Profile = toml::from_str(
+            "provider='demo'\nmodel='local-model'\ncontext_tokens=32768\nmax_output_tokens=4096",
+        )
+        .unwrap();
+        assert_eq!(
+            by_name.effective_temperature_for("kern@35B", None),
+            Some(0.2)
+        );
+        assert_eq!(
+            by_name.effective_temperature_for(
+                "local",
+                Some(Path::new("/models/Qwen4-35B-A3B-UD-IQ4_XS.gguf"))
+            ),
+            Some(0.2)
+        );
+        assert_eq!(by_name.effective_temperature_for("kern-27b", None), None);
+        assert_eq!(by_name.effective_max_output_tokens(), 4_096);
+
+        let overridden: Profile = toml::from_str(
+            "provider='demo'\nmodel='kern-qwen4'\ntemperature=0.6\ncontext_tokens=32768",
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.effective_temperature_for("kern-qwen4", None),
+            Some(0.6)
+        );
     }
 }

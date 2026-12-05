@@ -418,8 +418,9 @@ fn reasoning_returns_to_the_model_with_the_reply_it_belongs_to() {
         assert_eq!(after[3]["content"], "Friday");
         if carried {
             assert_eq!(during[1]["reasoning_content"], "Open the notes.");
-            assert_eq!(after[1]["reasoning_content"], "Open the notes.");
-            assert_eq!(after[3]["reasoning_content"], "It names a day.");
+            for message in [&after[1], &after[3]] {
+                assert!(message.get("reasoning_content").is_none(), "{message}");
+            }
         } else {
             for message in [&during[1], &after[1], &after[3]] {
                 assert!(message.get("reasoning_content").is_none(), "{message}");

@@ -1255,6 +1255,7 @@ fn install_kern_35b_pulls_fitting_core_engram_and_all_qwen4_adapters() {
     let written: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(written["default_profile"].as_str(), Some("kern-qwen4"));
     let profile = &written["profiles"]["kern-qwen4"];
+    assert!((profile["temperature"].as_float().unwrap() - 0.2).abs() < 1e-6);
     let adapters: Vec<&str> = profile["adapters"]
         .as_array()
         .unwrap()
@@ -1291,6 +1292,41 @@ fn install_kern_35b_pulls_fitting_core_engram_and_all_qwen4_adapters() {
     let again = run_install(&bundle_dir, &config);
     assert!(again.status.success());
     assert_eq!(r2.captured().len(), fetched);
+
+    // Plain `adapter list` hides the technical `-engram` shard and merges its size into `-core`,
+    // while `--json` preserves all raw catalog releases for programmatic pulls.
+    let list_plain = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", &tmp.root)
+        .env("TURNQ_CONFIG", &config)
+        .env_remove("TURNQ_PORTAL_URL")
+        .args(["adapter", "list"])
+        .output()
+        .unwrap();
+    assert!(list_plain.status.success());
+    let list_plain_out = String::from_utf8_lossy(&list_plain.stdout);
+    assert!(list_plain_out.contains("kern-qwen4-iq4xs-core"));
+    assert!(list_plain_out.contains("2 shards (auto)"));
+    assert!(!list_plain_out.contains("kern-qwen4-iq4xs-engram"));
+
+    let list_json = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_STATE_DIR", &tmp.root)
+        .env("TURNQ_CONFIG", &config)
+        .env_remove("TURNQ_PORTAL_URL")
+        .args(["adapter", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_json.status.success());
+    let json_val: Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let slugs: Vec<&str> = json_val["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["slug"].as_str())
+        .collect();
+    assert!(slugs.contains(&"kern-qwen4-iq4xs-core"));
+    assert!(slugs.contains(&"kern-qwen4-iq4xs-engram"));
 
     // When no published Qwen4 core fits host RAM, install fails clearly without writing config.
     if cfg!(any(target_os = "macos", target_os = "linux")) {

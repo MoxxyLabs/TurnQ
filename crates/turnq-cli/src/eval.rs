@@ -607,7 +607,7 @@ fn run_task(
         if k > 1 {
             cand_profile.seed = Some(selection.profile.seed.unwrap_or(1000) + idx as u64);
             if cand_profile.temperature.is_none() {
-                cand_profile.temperature = Some(0.4);
+                cand_profile.temperature = Some(selection.effective_temperature().unwrap_or(0.4));
             }
         }
         let cand_selection = Selection {

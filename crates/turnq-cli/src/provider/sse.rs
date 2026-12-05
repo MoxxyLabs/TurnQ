@@ -9,6 +9,11 @@ const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
 const TOOL_PROGRESS_STEP_BYTES: usize = 256;
+const LOOP_MIN_BYTES: usize = 1_536;
+const TAIL_KEEP_BYTES: usize = 16_384;
+const TAIL_TRIM_AT_BYTES: usize = 24_576;
+const TAIL_WINDOW_BYTES: usize = 6_144;
+const MAX_TRACKED_UNITS: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Sse {
@@ -93,6 +98,7 @@ pub(super) struct CompletionStream {
     tokens_per_second: Option<f64>,
     timings: Option<Timings>,
     truncated: bool,
+    loop_guard: Option<LoopGuard>,
 }
 
 #[derive(Default)]
@@ -106,6 +112,12 @@ struct ToolCall {
 }
 
 impl CompletionStream {
+    pub(super) fn with_loop_guard(enabled: bool) -> Self {
+        Self {
+            loop_guard: enabled.then(LoopGuard::default),
+            ..Self::default()
+        }
+    }
     pub(super) fn accept(
         &mut self,
         frame: &[u8],
@@ -206,6 +218,16 @@ impl CompletionStream {
                                 "Provider sent text after the finish reason.",
                             ));
                         }
+                        if self.calls.is_empty() {
+                            if let Some(guard) = &mut self.loop_guard {
+                                if guard.push(text) {
+                                    return Err(Error::new(
+                                        "loop_detected",
+                                        "Model output entered a repetitive loop without calling a tool.",
+                                    ));
+                                }
+                            }
+                        }
                         emit_delta(emit, StreamDelta::Text(text))?;
                     }
                 }
@@ -215,6 +237,7 @@ impl CompletionStream {
                             "Provider sent tool calls after the finish reason.",
                         ));
                     }
+                    self.loop_guard = None;
                     let entries = calls.as_array().ok_or_else(|| {
                         Error::protocol("Provider returned invalid tool call deltas.")
                     })?;
@@ -442,6 +465,207 @@ fn optional_string<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, 
         .transpose()
 }
 
+/// Streaming visible-rumination loop detector. Aborts generation early when a
+/// model repeats paragraphs, sentences, or cyclic blocks without calling a tool.
+#[derive(Default)]
+struct LoopGuard {
+    total_bytes: usize,
+    bytes_since_tail_check: usize,
+    tail: String,
+    pending_para: String,
+    pending_sent: String,
+    para_counts: BTreeMap<(usize, u64), u8>,
+    sent_counts: BTreeMap<(usize, u64), u8>,
+}
+
+impl LoopGuard {
+    fn push(&mut self, delta: &str) -> bool {
+        self.total_bytes = self.total_bytes.saturating_add(delta.len());
+        self.bytes_since_tail_check = self.bytes_since_tail_check.saturating_add(delta.len());
+        self.tail.push_str(delta);
+        if self.tail.len() > TAIL_TRIM_AT_BYTES {
+            drain_prefix_to_keep(&mut self.tail, TAIL_KEEP_BYTES);
+        }
+
+        self.pending_para.push_str(delta);
+        while let Some((end, sep_len)) = find_para_break(&self.pending_para) {
+            let unit = self.pending_para[..end].to_owned();
+            self.pending_para.drain(..end + sep_len);
+            if Self::record_unit(&mut self.para_counts, &unit, 60, 8) >= 3
+                && self.total_bytes >= LOOP_MIN_BYTES
+            {
+                return true;
+            }
+        }
+        if self.pending_para.len() > 4_096 {
+            drain_prefix_to_keep(&mut self.pending_para, 1_024);
+        }
+
+        self.pending_sent.push_str(delta);
+        while let Some((end, sep_len)) = find_sentence_break(&self.pending_sent) {
+            let unit = self.pending_sent[..end].to_owned();
+            self.pending_sent.drain(..end + sep_len);
+            if Self::record_unit(&mut self.sent_counts, &unit, 48, 7) >= 4
+                && self.total_bytes >= LOOP_MIN_BYTES
+            {
+                return true;
+            }
+        }
+        if self.pending_sent.len() > 2_048 {
+            drain_prefix_to_keep(&mut self.pending_sent, 512);
+        }
+
+        if self.total_bytes >= LOOP_MIN_BYTES && self.bytes_since_tail_check >= 128 {
+            self.bytes_since_tail_check = 0;
+            if has_tail_cycle(&self.tail) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_unit(
+        counts: &mut BTreeMap<(usize, u64), u8>,
+        raw: &str,
+        min_chars: usize,
+        min_distinct_words: usize,
+    ) -> u8 {
+        let mut norm_len = 0usize;
+        let mut words = std::collections::BTreeSet::new();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut first = true;
+        for word in raw.split_whitespace() {
+            if !first {
+                norm_len += 1;
+                hash ^= b' ' as u64;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            first = false;
+            norm_len += word.len();
+            words.insert(word);
+            for &b in word.as_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        if norm_len < min_chars || words.len() < min_distinct_words {
+            return 0;
+        }
+        if counts.len() >= MAX_TRACKED_UNITS && !counts.contains_key(&(norm_len, hash)) {
+            counts.retain(|_, count| *count >= 2);
+            if counts.len() >= MAX_TRACKED_UNITS {
+                counts.clear();
+            }
+        }
+        let entry = counts.entry((norm_len, hash)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+}
+
+fn drain_prefix_to_keep(buf: &mut String, keep_bytes: usize) {
+    if buf.len() <= keep_bytes {
+        return;
+    }
+    let mut cut = buf.len() - keep_bytes;
+    while !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
+
+fn find_para_break(text: &str) -> Option<(usize, usize)> {
+    let lf = text.find("\n\n").map(|pos| (pos, 2));
+    let crlf = text.find("\r\n\r\n").map(|pos| (pos, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn find_sentence_break(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            return Some((idx, 1));
+        }
+        if matches!(b, b'.' | b'!' | b'?') {
+            if let Some(&next) = bytes.get(idx + 1) {
+                if next.is_ascii_whitespace() {
+                    return Some((idx + 1, 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn distinct_words(text: &str) -> usize {
+    text.split_whitespace()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+fn has_tail_cycle(tail: &str) -> bool {
+    let start = if tail.len() > TAIL_WINDOW_BYTES {
+        let mut s = tail.len() - TAIL_WINDOW_BYTES;
+        while !tail.is_char_boundary(s) {
+            s += 1;
+        }
+        s
+    } else {
+        0
+    };
+    let bytes = tail[start..].as_bytes();
+    let len = bytes.len();
+    const ANCHOR: usize = 24;
+    if len < 144 {
+        return false;
+    }
+    let anchor = &bytes[len - ANCHOR..];
+    if anchor.iter().filter(|b| !b.is_ascii_whitespace()).count() < 12 {
+        return false;
+    }
+    let mut seen_bytes = [false; 256];
+    let mut distinct = 0usize;
+    for &b in anchor {
+        if !seen_bytes[b as usize] {
+            seen_bytes[b as usize] = true;
+            distinct += 1;
+        }
+    }
+    if distinct < 5 {
+        return false;
+    }
+    let mut end = len - ANCHOR;
+    while end >= ANCHOR {
+        let Some(pos) = bytes[..end].windows(ANCHOR).rposition(|w| w == anchor) else {
+            break;
+        };
+        let period = (len - ANCHOR) - pos;
+        if (48..=2048).contains(&period) && len >= 3 * period {
+            let a = &bytes[len - 3 * period..len - 2 * period];
+            let b = &bytes[len - 2 * period..len - period];
+            let c = &bytes[len - period..len];
+            if a == b && b == c && std::str::from_utf8(c).is_ok_and(|s| distinct_words(s) >= 6) {
+                return true;
+            }
+        } else if (24..48).contains(&period) && len >= 5 * period {
+            let unit = &bytes[len - period..len];
+            if (1..5).all(|k| &bytes[len - (k + 1) * period..len - k * period] == unit)
+                && std::str::from_utf8(unit).is_ok_and(|s| distinct_words(s) >= 4)
+            {
+                return true;
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        end = pos + ANCHOR - 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +720,65 @@ mod tests {
             predicted_per_second: Some(48.0),
         };
         assert_eq!(cold.format_compact().as_deref(), Some("TTFT 14s (cold)"));
+    }
+
+    #[test]
+    fn loop_guard_aborts_visible_rumination_repeats_and_allows_normal_or_tool_responses() {
+        let mut guard = LoopGuard::default();
+        let preamble = "I reviewed the test suite and noticed the spy count assertion behaves differently after switching to the shared download queue. ".repeat(6);
+        assert!(!guard.push(&preamble));
+        assert!(!guard.push("\n\n"));
+
+        let para_a = "Actually — wait. Let me reconsider. The fetch is called twice, but only one task is registered in the shared queue.";
+        let para_b = "Hmm, let me reconsider. Maybe the issue is that the spy wraps the instance after the singleton already captured it.";
+        let para_c = "I'm stuck. Let me just simplify the test by removing the internal spy assertions and checking observable behavior.";
+
+        // First two cycles pass without tripping.
+        for cycle in 0..2 {
+            for p in [para_a, para_b, para_c] {
+                assert!(!guard.push(p), "cycle {cycle}");
+                assert!(!guard.push("\n\n"), "cycle {cycle}");
+            }
+        }
+        // Third occurrence of para_a trips the loop guard immediately.
+        assert!(!guard.push(para_a));
+        assert!(guard.push("\n\n"));
+
+        // Tail cycle without paragraph breaks also trips once past LOOP_MIN_BYTES.
+        let mut tail_guard = LoopGuard::default();
+        let preamble_tail = (0..48)
+            .map(|i| format!("Context note #{i} before loop "))
+            .collect::<String>();
+        let cycle_unit = "Wait let me double check why the mock spy fired twice in this test run when the singleton already captured the fetch instance now ";
+        assert!(!tail_guard.push(&preamble_tail));
+        assert!(!tail_guard.push(cycle_unit));
+        assert!(!tail_guard.push(cycle_unit));
+        assert!(tail_guard.push(cycle_unit));
+
+        // Single repeated filler word ("word " * 400) never false-positives.
+        let mut stream = CompletionStream::with_loop_guard(true);
+        let filler = "word ".repeat(400);
+        let frame = serde_json::to_vec(
+            &json!({"choices":[{"index":0,"delta":{"content":filler},"finish_reason":"stop"}]}),
+        )
+        .unwrap();
+        let mut emit = |_: StreamDelta<'_>| Ok(());
+        stream.accept(&frame, false, &mut emit).unwrap();
+        stream.finish().unwrap();
+
+        // Once a tool call starts, loop guard disengages for any earlier text.
+        let mut tool_stream = CompletionStream::with_loop_guard(true);
+        let repeated_chunk = format!("{para_a}\n\n{para_a}\n\n");
+        let f1 = serde_json::to_vec(
+            &json!({"choices":[{"index":0,"delta":{"content":repeated_chunk}}]}),
+        )
+        .unwrap();
+        let f2 = serde_json::to_vec(
+            &json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+        )
+        .unwrap();
+        tool_stream.accept(&f1, false, &mut emit).unwrap();
+        tool_stream.accept(&f2, false, &mut emit).unwrap();
+        assert_eq!(tool_stream.finish().unwrap().tool_calls.len(), 1);
     }
 }

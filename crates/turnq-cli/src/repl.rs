@@ -851,7 +851,7 @@ impl Console {
                 if report.truncated {
                     self.notice(&format!(
                         "The reply stopped at the output limit ({} tokens). Send \"continue\" to get the rest, or raise max_output_tokens in the profile.",
-                        current.profile.max_output_tokens()
+                        current.profile.effective_max_output_tokens()
                     ))?;
                 }
             }

@@ -45,7 +45,8 @@ fn error(message: impl std::fmt::Display) -> Failure {
     )
 }
 
-fn summary_turn(text: &str) -> Vec<Value> {
+/// Wrap `text` as a synthetic user/assistant turn so strict alternation templates stay valid.
+pub(crate) fn summary_turn(text: &str) -> Vec<Value> {
     // Managed models can require strict user/assistant alternation. Keep the
     // summary at user authority and close this synthetic turn before replay.
     vec![

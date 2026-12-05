@@ -1817,52 +1817,81 @@ pub fn render_catalog_table(catalog: &CatalogResponse) -> String {
         },
         catalog.has_dev_seat
     ));
-    if catalog.releases.is_empty() {
+    let rows: Vec<_> = catalog
+        .releases
+        .iter()
+        .filter(|rel| !is_shard_slug(&rel.slug))
+        .map(|rel| {
+            let shard = resolve_shard_release(&rel.slug, &catalog.releases);
+            let total_mb = rel.size_mb + shard.map_or(0.0, |s| s.size_mb);
+            let size = format_catalog_size(total_mb);
+            let name = if shard.is_some() {
+                if rel.name.trim().is_empty() {
+                    "2 shards (auto)".to_owned()
+                } else {
+                    format!("{} · 2 shards (auto)", rel.name)
+                }
+            } else {
+                rel.name.clone()
+            };
+            (rel, size, name)
+        })
+        .collect();
+    if rows.is_empty() {
         out.push_str("  (no adapter releases available)\n");
         return out;
     }
 
-    let slug_w = catalog
-        .releases
+    let slug_w = rows
         .iter()
-        .map(|r| r.slug.len())
+        .map(|(r, _, _)| r.slug.len())
         .max()
         .unwrap_or(4)
         .max(4);
-    let ver_w = catalog
-        .releases
+    let ver_w = rows
         .iter()
-        .map(|r| r.version.len())
+        .map(|(r, _, _)| r.version.len())
         .max()
         .unwrap_or(7)
         .max(7);
-    let model_w = catalog
-        .releases
+    let model_w = rows
         .iter()
-        .map(|r| r.base_model.len())
+        .map(|(r, _, _)| r.base_model.len())
         .max()
         .unwrap_or(10)
         .max(10);
-    let scope_w = catalog
-        .releases
+    let size_w = rows
         .iter()
-        .map(|r| r.scope.len())
+        .map(|(_, size, _)| size.len())
+        .max()
+        .unwrap_or(9)
+        .max(9);
+    let scope_w = rows
+        .iter()
+        .map(|(r, _, _)| r.scope.len())
         .max()
         .unwrap_or(5)
         .max(5);
 
     out.push_str(&format!(
-        "\n{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>9}  {:<scope_w$}  {}\n",
+        "\n{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>size_w$}  {:<scope_w$}  {}\n",
         "SLUG", "VERSION", "BASE MODEL", "SIZE", "SCOPE", "NAME"
     ));
-    for rel in &catalog.releases {
-        let size = format!("{:.1} MB", rel.size_mb);
+    for (rel, size, name) in rows {
         out.push_str(&format!(
-            "{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>9}  {:<scope_w$}  {}\n",
-            rel.slug, rel.version, rel.base_model, size, rel.scope, rel.name
+            "{:<slug_w$}  {:<ver_w$}  {:<model_w$}  {:>size_w$}  {:<scope_w$}  {}\n",
+            rel.slug, rel.version, rel.base_model, size, rel.scope, name
         ));
     }
     out
+}
+
+fn format_catalog_size(size_mb: f64) -> String {
+    if size_mb >= 1024.0 {
+        format!("{:.1} GB", size_mb / 1024.0)
+    } else {
+        format!("{:.1} MB", size_mb)
+    }
 }
 
 pub fn render_pull_summary(res: &PullResult) -> String {
@@ -2201,5 +2230,65 @@ mod tests {
         assert_eq!(shard_slug("kern-27b-q3"), None);
         assert!(is_base_model_slug("kern-qwen4-iq4xs-core"));
         assert!(is_shard_slug("kern-qwen4-iq4xs-engram"));
+    }
+
+    #[test]
+    fn catalog_table_hides_engram_shards_and_merges_their_size_into_core() {
+        let catalog = CatalogResponse {
+            org_slug: "moxxy".into(),
+            plan_tier: "pro".into(),
+            has_dev_seat: true,
+            releases: vec![
+                CatalogRelease {
+                    id: "1".into(),
+                    slug: "kern-qwen4-iq4xs-core".into(),
+                    name: "KERN Qwen4-35B-A3B (IQ4_XS)".into(),
+                    version: "0.1.0".into(),
+                    base_model: "Qwen/Qwen4-35B-A3B".into(),
+                    sha256: "a".into(),
+                    size_mb: 19_566.0,
+                    scope: "global".into(),
+                },
+                CatalogRelease {
+                    id: "2".into(),
+                    slug: "kern-qwen4-iq4xs-engram".into(),
+                    name: "KERN Qwen4 Engram Shard".into(),
+                    version: "0.1.0".into(),
+                    base_model: "Qwen/Qwen4-35B-A3B".into(),
+                    sha256: "b".into(),
+                    size_mb: 10_987.0,
+                    scope: "global".into(),
+                },
+                CatalogRelease {
+                    id: "3".into(),
+                    slug: "kern-qwen4-q4km-core".into(),
+                    name: "KERN Qwen4-35B-A3B (Q4_K_M)".into(),
+                    version: "0.1.0".into(),
+                    base_model: "Qwen/Qwen4-35B-A3B".into(),
+                    sha256: "c".into(),
+                    size_mb: 22_568.0,
+                    scope: "global".into(),
+                },
+                CatalogRelease {
+                    id: "4".into(),
+                    slug: "mod-nextjs16-jsts-qwen4".into(),
+                    name: "Next.js 16".into(),
+                    version: "0.2.0".into(),
+                    base_model: "Qwen/Qwen4-35B-A3B".into(),
+                    sha256: "d".into(),
+                    size_mb: 342.4,
+                    scope: "global".into(),
+                },
+            ],
+        };
+        let table = render_catalog_table(&catalog);
+        assert!(!table.contains("kern-qwen4-iq4xs-engram"), "{table}");
+        assert!(!table.contains("Engram Shard"), "{table}");
+        assert!(table.contains("kern-qwen4-iq4xs-core"), "{table}");
+        assert!(table.contains("29.8 GB"), "{table}");
+        assert!(table.contains("32.8 GB"), "{table}");
+        assert!(table.contains("2 shards (auto)"), "{table}");
+        assert!(table.contains("mod-nextjs16-jsts-qwen4"), "{table}");
+        assert!(table.contains("342.4 MB"), "{table}");
     }
 }

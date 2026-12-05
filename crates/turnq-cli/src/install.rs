@@ -1361,6 +1361,11 @@ fn register_in_config(
                     .and_then(Item::as_table_like)
                     .and_then(|t| t.get("lora_routing"))
                     .cloned();
+                let existing_temperature = profiles
+                    .get(&profile_key)
+                    .and_then(Item::as_table_like)
+                    .and_then(|t| t.get("temperature"))
+                    .cloned();
 
                 let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
                 let family = crate::hardware::ModelFamily::from_hint(id, model_bytes);
@@ -1412,6 +1417,11 @@ fn register_in_config(
                 prof["max_steps"] = value(40_i64);
                 prof["cache_prompt"] = value(true);
                 prof["kv_cache_type"] = value("q8_0");
+                if let Some(temp) = existing_temperature {
+                    prof.insert("temperature", temp);
+                } else if is_qwen4 {
+                    prof["temperature"] = value(crate::config::KERN_QWEN4_DEFAULT_TEMPERATURE);
+                }
                 prof["reasoning"] = value(if is_qwen4 { "on" } else { "off" });
                 prof["spec_type"] = value(default_spec);
                 if let Some(n_max) = default_n_max {
@@ -1869,6 +1879,7 @@ mod tests {
         let prof = &loaded.profiles["kern-qwen4"];
         assert_eq!(prof.model, "kern-qwen4");
         assert_eq!(prof.context_tokens(), 65_536);
+        assert_eq!(prof.temperature, Some(0.2));
         assert_eq!(prof.reasoning.as_deref(), Some("on"));
         assert_eq!(prof.adapters, vec!["nextjs16-qwen4"]);
         assert_eq!(
