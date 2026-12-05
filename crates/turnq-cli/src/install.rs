@@ -80,27 +80,31 @@ pub struct InstallResult {
     pub sha256: String,
     pub config_path: PathBuf,
     pub is_adapter: bool,
+    pub core_release: Option<String>,
+    pub engram_path: Option<PathBuf>,
+    pub installed_adapters: Vec<String>,
 }
 
 pub fn render_catalog() -> String {
     "\
 TurnQ KERN / VELM Local Model Catalog (Private MoxxyLabs Registry)
 
-Flagship Qwen4-35B-A3B Models (Apache-2.0 · 3B active MoE · bounded thinking 1024):
-  kern@35B             Flagship 35B-A3B coding model (auto-picks quant by host RAM)
-                       Quants:
+Flagship Qwen4-35B-A3B Bundle (Apache-2.0 · 3B active MoE · bounded thinking 1024):
+  kern@35B             One-line recommended bundle: picks the largest published Qwen4 core
+                       that fits host RAM + CPU Engram shard + all available Qwen4 VELM adapters
+                       Optional --quant override:
                          --quant UD-IQ2_M  (14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs, experimental)
                          --quant UD-Q3_K_XL(18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs, +1 GB headroom)
-                         --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs default)
-                         --quant UD-Q4_K_M (22.0 GB core + 10.7 GB CPU Engram · 36 GB Macs default)
-                         --quant UD-Q5_K_M (25.2 GB core + 14.3 GB CPU Engram · 48 GB+ Macs default)
+                         --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs)
+                         --quant UD-Q4_K_M (22.0 GB core + 10.7 GB CPU Engram · 36 GB Macs)
+                         --quant UD-Q5_K_M (25.2 GB core + 14.3 GB CPU Engram · 48 GB+ Macs)
 
 Legacy KERN Models (local --from-file / compatibility):
   kern@27B             Legacy 27B coding model (Q3_K_M 13.1 GB · Q4_K_M 16.7 GB · Q6_K 22.1 GB)
   kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 16-24 GB RAM)
 
 VELM LoRA Modules (<1 ms hot-swap):
-  kern@35B:nextjs16    Next.js 16 App Router expert for Qwen4-35B-A3B (87 MB · 15/15 verified)
+  kern@35B:nextjs16    Next.js 16 App Router expert for Qwen4-35B-A3B (included in kern@35B bundle)
   kern@27B:nextjs16    Next.js 16 App Router expert for legacy KERN-27B (auto-routes next.config.*)
   kern@27B:polyglot-py Joint JS/TS + Python expert for legacy KERN-27B (auto-routes pyproject.toml)
   kern@14B:nextjs16    Next.js 16 expert for KERN-14B (257 MB · auto-routes next.config.*)
@@ -111,8 +115,8 @@ Custom Hugging Face GGUF (BYO open weights):
 Examples:
   turnq login
   turnq install kern@35B
-  turnq install kern@35B:nextjs16
   turnq install kern@35B --quant UD-Q4_K_M
+  turnq install kern@35B:nextjs16
 "
     .to_owned()
 }
@@ -421,28 +425,220 @@ fn normalize_qwen4_quant(raw: &str) -> Result<String, String> {
     })
 }
 
+fn is_qwen4_bundle_spec(spec_lower: &str) -> bool {
+    matches!(
+        spec_lower,
+        "kern@35b"
+            | "kern-35b"
+            | "kern@qwen4"
+            | "kern-qwen4"
+            | "kern@35b-iq2m"
+            | "kern@35b-q2xl"
+            | "kern@35b-q3xl"
+            | "kern@35b-iq4xs"
+            | "kern@35b-q4ks"
+            | "kern@35b-q4km"
+            | "kern@35b-q4xl"
+            | "kern@35b-q5km"
+    )
+}
+
+fn has_explicit_qwen4_quant(spec_lower: &str, quant_override: Option<&str>) -> bool {
+    quant_override.is_some()
+        || !matches!(
+            spec_lower,
+            "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4"
+        )
+}
+
+fn select_qwen4_bundle_core<'a>(
+    releases: &'a [portal::CatalogRelease],
+    explicit_slugs: Option<&[String]>,
+    ram_bytes: Option<u64>,
+    spec: &str,
+) -> Result<&'a portal::CatalogRelease, String> {
+    if let Some(slugs) = explicit_slugs {
+        let release = select_registry_release(slugs, releases).ok_or_else(|| {
+            format!(
+                "No approved release matching {spec:?} was found in your MoxxyLabs Registry catalog. Run `turnq adapter list` to inspect available releases, or pass `--from-file /path/to/model.gguf`."
+            )
+        })?;
+        if let Some(primary) = slugs.first() {
+            if !release.slug.eq_ignore_ascii_case(primary) {
+                eprintln!(
+                    "Requested {primary} is not published yet; using {}@{} instead ...",
+                    release.slug, release.version
+                );
+            }
+        }
+        return Ok(release);
+    }
+    if let Some(core) = portal::qwen4_core_for_ram(releases, ram_bytes) {
+        return Ok(core);
+    }
+    if let Some(note) = portal::qwen4_memory_note(releases, ram_bytes) {
+        return Err(note);
+    }
+    Err(format!(
+        "No approved Qwen4-35B-A3B release was found in your MoxxyLabs Registry catalog for {spec:?}. Run `turnq adapter list` to inspect available releases, or pass `--from-file /path/to/model.gguf`."
+    ))
+}
+
+fn install_qwen4_bundle(
+    options: &InstallOptions,
+    spec_lower: &str,
+    cancel: &AtomicBool,
+) -> Result<InstallResult, String> {
+    let explicit_slugs = if has_explicit_qwen4_quant(spec_lower, options.quant.as_deref()) {
+        match resolve_spec(&options.spec, options.quant.as_deref())? {
+            ResolvedSpec::Model { registry_slugs, .. } => Some(registry_slugs),
+            ResolvedSpec::Adapter { .. } => None,
+        }
+    } else {
+        None
+    };
+
+    match portal::whoami() {
+        Ok(w) if w.authenticated && !w.expired => {}
+        _ => {
+            return Err(format!(
+                "KERN weights are private and distributed through the MoxxyLabs Registry ({}).\nRun `turnq login` first to authenticate with your workspace, then re-run `turnq install {}` (or pass `--from-file /path/to/model.gguf`).",
+                portal::DEFAULT_PORTAL_URL,
+                options.spec
+            ));
+        }
+    }
+
+    let catalog = portal::adapter_list(None)?;
+    let core_release = select_qwen4_bundle_core(
+        &catalog.releases,
+        explicit_slugs.as_deref(),
+        portal::host_ram(),
+        &options.spec,
+    )?;
+
+    eprintln!(
+        "Installing Qwen4 bundle: core {}@{} ({:.1} MB) ...",
+        core_release.slug, core_release.version, core_release.size_mb
+    );
+    let pulled_core = portal::adapter_pull(
+        &portal::PullOptions {
+            spec: format!("{}@{}", core_release.slug, core_release.version),
+            portal_override: None,
+            dir: options.dir.clone(),
+            pull_base: false,
+            json: false,
+        },
+        cancel,
+    )?;
+
+    let engram_path = pulled_core
+        .shard_pull
+        .as_deref()
+        .map(|shard| PathBuf::from(&shard.artifact_path));
+    let engine_args: Vec<String> = pulled_core
+        .shard_pull
+        .as_deref()
+        .into_iter()
+        .flat_map(|shard| {
+            [
+                "--ple",
+                shard.artifact_path.as_str(),
+                "-ot",
+                "per_layer_token_embd=CPU",
+            ]
+        })
+        .map(str::to_owned)
+        .collect();
+
+    let core_path = PathBuf::from(&pulled_core.artifact_path);
+    let core_fname = core_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.gguf");
+    let base_spec =
+        infer_profile_spec_for_base(&pulled_core.slug, &pulled_core.base_model, core_fname);
+    let engine_bin = options.engine.as_deref().unwrap_or("llama-server");
+
+    let mut result = register_in_config(
+        &options.config_path,
+        &base_spec,
+        &core_path,
+        &pulled_core.sha256,
+        options.profile_override.as_deref(),
+        engine_bin,
+        options.set_default,
+        &engine_args,
+    )?;
+    result.core_release = Some(format!("{}@{}", pulled_core.slug, pulled_core.version));
+    result.engram_path = engram_path;
+
+    let adapters = portal::qwen4_adapters(&catalog.releases);
+    for rel in adapters {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Installation cancelled.".into());
+        }
+        eprintln!(
+            "Installing bundled VELM adapter {}@{} ({:.1} MB) ...",
+            rel.slug, rel.version, rel.size_mb
+        );
+        let pulled_adapter = portal::adapter_pull(
+            &portal::PullOptions {
+                spec: format!("{}@{}", rel.slug, rel.version),
+                portal_override: None,
+                dir: options.dir.clone(),
+                pull_base: false,
+                json: false,
+            },
+            cancel,
+        )?;
+        let adapter_path = PathBuf::from(&pulled_adapter.artifact_path);
+        if adapter_path.extension().and_then(|e| e.to_str()) != Some("gguf")
+            || !adapter_path.is_file()
+        {
+            continue;
+        }
+        let adapter_fname = adapter_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("adapter.gguf");
+        let adapter_spec = infer_adapter_spec(
+            &pulled_adapter.slug,
+            &pulled_adapter.base_model,
+            adapter_fname,
+        );
+        let attached = register_in_config(
+            &options.config_path,
+            &adapter_spec,
+            &adapter_path,
+            &pulled_adapter.sha256,
+            Some(&result.profile_name),
+            engine_bin,
+            false,
+            &[],
+        )?;
+        result.installed_adapters.push(attached.model_or_adapter);
+    }
+
+    Config::load(Some(options.config_path.clone()))
+        .map_err(|e| format!("Installed bundle but configuration validation failed: {e}"))?;
+
+    Ok(result)
+}
+
 pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResult, String> {
     let spec_lower = options.spec.trim().to_ascii_lowercase();
-    let auto_quant = if !cfg!(test) && options.quant.is_none() && options.from_file.is_none() {
-        if matches!(
-            spec_lower.as_str(),
-            "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4"
-        ) {
-            let rec = crate::hardware::recommend_qwen4_for_ram(
-                crate::provider::daemon::host_ram_bytes(),
-            )
-            .ok_or_else(|| {
-                "Qwen4-35B-A3B requires at least 24 GB of unified RAM. Use `turnq install kern@14B` on 16 GB machines."
-                    .to_owned()
-            })?;
-            Some(rec.quant)
-        } else if matches!(spec_lower.as_str(), "kern@27b" | "kern-27b")
-            && crate::provider::daemon::prefers_compact_q3()
-        {
-            Some("Q3_K_M")
-        } else {
-            None
-        }
+    if options.from_file.is_none() && is_qwen4_bundle_spec(&spec_lower) {
+        return install_qwen4_bundle(options, &spec_lower, cancel);
+    }
+
+    let auto_quant = if !cfg!(test)
+        && options.quant.is_none()
+        && options.from_file.is_none()
+        && matches!(spec_lower.as_str(), "kern@27b" | "kern-27b")
+        && crate::provider::daemon::prefers_compact_q3()
+    {
+        Some("Q3_K_M")
     } else {
         options.quant.as_deref()
     };
@@ -1239,6 +1435,9 @@ fn register_in_config(
                     sha256: sha256.to_owned(),
                     config_path: config_path.to_path_buf(),
                     is_adapter: false,
+                    core_release: None,
+                    engram_path: None,
+                    installed_adapters: Vec::new(),
                 }
             }
             ResolvedSpec::Adapter {
@@ -1337,6 +1536,9 @@ fn register_in_config(
                     sha256: sha256.to_owned(),
                     config_path: config_path.to_path_buf(),
                     is_adapter: true,
+                    core_release: None,
+                    engram_path: None,
+                    installed_adapters: Vec::new(),
                 }
             }
         };
@@ -1698,5 +1900,83 @@ mod tests {
         loaded.backend(kept).unwrap();
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen4_bundle_picks_largest_published_core_for_ram_and_lists_all_qwen4_adapters() {
+        let release = |slug: &str, base_model: &str, size_mb: f64| portal::CatalogRelease {
+            id: slug.to_owned(),
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            version: "0.1.0".into(),
+            base_model: base_model.to_owned(),
+            sha256: "0".repeat(64),
+            size_mb,
+            scope: "global".into(),
+        };
+        let gib = crate::hardware::GIB;
+        let full_catalog = vec![
+            release("kern-qwen4-iq2m-core", "Qwen4-35B-A3B", 14_398.0),
+            release("kern-qwen4-iq4xs-core", "Qwen4-35B-A3B", 19_566.0),
+            release("kern-qwen4-q4km-core", "Qwen4-35B-A3B", 22_568.0),
+            release("kern-qwen4-q5km-core", "Qwen4-35B-A3B", 25_764.0),
+            release("kern-qwen4-iq4xs-engram", "Qwen4-35B-A3B", 10_987.0),
+            release("mod-nextjs16-jsts-qwen4", "Qwen4-35B-A3B", 87.0),
+            release("mod-python-qwen4", "Qwen4-35B-A3B", 92.0),
+            release("mod-legacy-27b", "Qwen3.8-27B", 210.0),
+        ];
+
+        assert_eq!(
+            select_qwen4_bundle_core(&full_catalog, None, Some(24 * gib), "kern@35B")
+                .unwrap()
+                .slug,
+            "kern-qwen4-iq2m-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core(&full_catalog, None, Some(32 * gib), "kern@35B")
+                .unwrap()
+                .slug,
+            "kern-qwen4-iq4xs-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core(&full_catalog, None, Some(36 * gib), "kern@35B")
+                .unwrap()
+                .slug,
+            "kern-qwen4-q4km-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core(&full_catalog, None, Some(48 * gib), "kern@35B")
+                .unwrap()
+                .slug,
+            "kern-qwen4-q5km-core"
+        );
+        assert!(
+            select_qwen4_bundle_core(&full_catalog, None, Some(16 * gib), "kern@35B")
+                .unwrap_err()
+                .contains("does not fit")
+        );
+
+        // When only iq4xs is published in R2, a 48 GB machine picks iq4xs instead of 404ing.
+        let partial_catalog = vec![
+            release("kern-qwen4-iq4xs-core", "Qwen4-35B-A3B", 19_566.0),
+            release("kern-qwen4-iq4xs-engram", "Qwen4-35B-A3B", 10_987.0),
+            release("mod-nextjs16-jsts-qwen4", "Qwen4-35B-A3B", 87.0),
+        ];
+        assert_eq!(
+            select_qwen4_bundle_core(&partial_catalog, None, Some(48 * gib), "kern@35B")
+                .unwrap()
+                .slug,
+            "kern-qwen4-iq4xs-core"
+        );
+
+        // Adapter discovery gathers every published Qwen4 adapter and excludes bases, shards, and 27B modules.
+        let adapters: Vec<&str> = portal::qwen4_adapters(&full_catalog)
+            .into_iter()
+            .map(|r| r.slug.as_str())
+            .collect();
+        assert_eq!(
+            adapters,
+            vec!["mod-nextjs16-jsts-qwen4", "mod-python-qwen4"]
+        );
     }
 }

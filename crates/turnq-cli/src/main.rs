@@ -706,7 +706,7 @@ fn run_install(args: Args) -> Result<(), CliError> {
     }
     let [_, spec] = args.positionals.as_slice() else {
         return Err(CliError::usage(
-            "Use `turnq install kern@27B`, `turnq install kern@14B`, or `turnq install --list`.",
+            "Use `turnq install kern@35B`, `turnq install kern@27B`, or `turnq install --list`.",
         ));
     };
     let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
@@ -733,6 +733,28 @@ fn run_install(args: Args) -> Result<(), CliError> {
             res.artifact_path.display(),
             res.sha256,
             res.config_path.display()
+        );
+    } else if res.core_release.is_some() || !res.installed_adapters.is_empty() {
+        println!(
+            "Installed bundle '{}' as profile '{}'",
+            res.model_or_adapter, res.profile_name
+        );
+        if let Some(core_rel) = &res.core_release {
+            println!("  core:     {} ({})", core_rel, res.artifact_path.display());
+        } else {
+            println!("  core:     {}", res.artifact_path.display());
+        }
+        if let Some(engram) = &res.engram_path {
+            println!("  engram:   {}", engram.display());
+        }
+        if !res.installed_adapters.is_empty() {
+            println!("  adapters: {}", res.installed_adapters.join(", "));
+        }
+        println!(
+            "  sha256:   {}\n  config:   {}\n\nStart chatting with:\n  turnq --profile {}",
+            res.sha256,
+            res.config_path.display(),
+            res.profile_name
         );
     } else {
         println!(

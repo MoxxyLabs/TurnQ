@@ -116,32 +116,6 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
     }
 }
 
-/// Qwen4-35B-A3B quant & context recommendation for hosts >= 24 GB (including experimental
-/// 24 GB `UD-IQ2_M` 14.06 GiB core that passes `qwen4_memory_needed_gib <= 24.0`).
-pub(crate) fn recommend_qwen4_for_ram(ram_bytes: Option<u64>) -> Option<HardwareRecommendation> {
-    let Some(ram) = ram_bytes else {
-        return Some(HardwareRecommendation {
-            spec: "kern@35B",
-            quant: "UD-IQ4_XS",
-            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
-            default_context_tokens: 32_768,
-        });
-    };
-    let ram_gb = ram / GIB;
-    if ram_gb <= 18 {
-        None
-    } else if ram_gb <= 26 {
-        Some(HardwareRecommendation {
-            spec: "kern@35B",
-            quant: "UD-IQ2_M",
-            label: "kern-qwen4 UD-IQ2_M (14.1 GB core + 10.7 GB Engram · 24 GB)",
-            default_context_tokens: 32_768,
-        })
-    } else {
-        Some(recommend_for_ram(Some(ram)))
-    }
-}
-
 /// Explicit `--cache-ram` cap in MiB for Qwen4-35B-A3B so llama-server's 8 GiB default
 /// cannot silently push 24-32 GB Macs into swap alongside CPU-mapped Engram pages.
 pub(crate) fn qwen4_cache_ram_mib(ram_bytes: Option<u64>) -> u32 {
@@ -375,12 +349,6 @@ mod tests {
             recommended_context_tokens(Some(48 * GIB), Some(9 * GIB), ModelFamily::Kern14B),
             32_768
         );
-
-        // Qwen4 tier selector also exposes 24 GB experimental UD-IQ2_M (14.06 GiB) and blocks 16 GB.
-        assert!(recommend_qwen4_for_ram(Some(16 * GIB)).is_none());
-        let q24 = recommend_qwen4_for_ram(Some(24 * GIB)).unwrap();
-        assert_eq!(q24.quant, "UD-IQ2_M");
-        assert_eq!(q24.default_context_tokens, 32_768);
     }
 
     #[test]

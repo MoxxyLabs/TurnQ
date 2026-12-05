@@ -1072,3 +1072,236 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
         );
     }
 }
+
+#[test]
+fn install_kern_35b_pulls_fitting_core_engram_and_all_qwen4_adapters() {
+    let tmp = TempDir::new("install-qwen4-bundle");
+    let creds_path = tmp.root.join("credentials.json");
+    let jwt = make_test_jwt(&json!({
+        "sub": "usr_ok",
+        "email": "dev@moxxylabs.com",
+        "org_slug": "moxxy",
+        "exp": now_unix() + 3600
+    }));
+
+    let releases = [
+        (
+            "kern-qwen4-iq4xs-engram",
+            "0.1.0",
+            "Qwen/Qwen4-35B-A3B (Apache-2.0)",
+            b"GGUF engram shard".to_vec(),
+        ),
+        (
+            "kern-qwen4-iq4xs-core",
+            "0.1.0",
+            "Qwen/Qwen4-35B-A3B (Apache-2.0)",
+            b"GGUF core shard".to_vec(),
+        ),
+        (
+            "mod-nextjs16-jsts-qwen4",
+            "0.2.0",
+            "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)",
+            b"GGUF nextjs16 qwen4 lora".to_vec(),
+        ),
+        (
+            "mod-python-qwen4",
+            "0.1.0",
+            "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)",
+            b"GGUF python qwen4 lora".to_vec(),
+        ),
+        (
+            "mod-legacy-27b",
+            "1.0.0",
+            "Qwen3.8-27B",
+            b"GGUF legacy 27b lora".to_vec(),
+        ),
+    ];
+
+    let stored = releases.clone();
+    let r2 = MockServer::start(move |req| {
+        let found = stored
+            .iter()
+            .find(|(slug, ..)| req.path.starts_with(&format!("/r2/{slug}.gguf")));
+        match found {
+            Some((.., bytes)) => {
+                MockResponse::bytes("200 OK", "application/octet-stream", bytes.clone())
+            }
+            None => MockResponse::json("404 Not Found", &json!({"error": "not found"})),
+        }
+    });
+    let r2_base = r2.base_url.clone();
+    let listed = releases.clone();
+    let core_too_large = Arc::new(AtomicBool::new(false));
+    let too_large = Arc::clone(&core_too_large);
+    let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/registry/catalog") => {
+            let releases: Vec<Value> = listed
+                .iter()
+                .map(|(slug, version, base_model, bytes)| {
+                    let size_mb = match slug.ends_with("-core") {
+                        true if too_large.load(Ordering::Relaxed) => 1e9,
+                        true => 0.0,
+                        false => 1.0,
+                    };
+                    json!({
+                        "id": slug, "slug": slug, "name": slug, "version": version,
+                        "baseModel": base_model, "sha256": sha256_hex(bytes),
+                        "sizeMb": size_mb, "scope": "global"
+                    })
+                })
+                .collect();
+            MockResponse::json("200 OK", &json!({"orgSlug": "moxxy", "releases": releases}))
+        }
+        ("POST", "/api/registry/download") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let wanted = body["slug"].as_str().unwrap_or("");
+            let found = listed
+                .iter()
+                .find(|(slug, version, ..)| *slug == wanted && body["version"] == *version);
+            let Some((slug, version, base_model, bytes)) = found else {
+                return MockResponse::json("404 Not Found", &json!({"error": "no release"}));
+            };
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "downloadUrl": format!("{r2_base}/r2/{slug}.gguf?sig=1"),
+                    "provenanceId": "prov",
+                    "publicKeyPem": "",
+                    "signedManifest": {
+                        "payload": {
+                            "schema": "moxxy.adapter.manifest.v1",
+                            "release_id": slug,
+                            "slug": slug,
+                            "version": version,
+                            "base_model": base_model,
+                            "sha256": sha256_hex(bytes),
+                            "size_mb": 1.0
+                        },
+                        "kid": "kid-1",
+                        "signature_b64": "sig"
+                    }
+                }),
+            )
+        }
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+
+    fs::write(
+        &creds_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "portal_url": portal.base_url,
+            "token_type": "Bearer",
+            "entitlement_jwt": jwt,
+            "expires_at_unix": now_unix() + 3600,
+            "saved_at_unix": now_unix(),
+            "org_slug": "moxxy",
+            "has_dev_seat": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle_dir = tmp.root.join("bundle");
+    let config = tmp.root.join("config.toml");
+    let run_install = |dir: &std::path::Path, cfg: &std::path::Path| {
+        Command::new(turnq_bin())
+            .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+            .env("TURNQ_STATE_DIR", &tmp.root)
+            .env("TURNQ_CONFIG", cfg)
+            .args([
+                "install",
+                "kern@35B",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--config",
+                cfg.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let first = run_install(&bundle_dir, &config);
+    assert!(
+        first.status.success(),
+        "bundle install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(stdout.contains("Installed bundle 'kern-qwen4'"), "{stdout}");
+    assert!(stdout.contains("nextjs16-qwen4"), "{stdout}");
+    assert!(stdout.contains("polyglot-py-qwen4"), "{stdout}");
+
+    let downloaded: Vec<String> = portal
+        .captured()
+        .iter()
+        .filter(|req| req.path == "/api/registry/download")
+        .map(|req| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["slug"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        downloaded,
+        [
+            "kern-qwen4-iq4xs-core",
+            "kern-qwen4-iq4xs-engram",
+            "mod-nextjs16-jsts-qwen4",
+            "mod-python-qwen4",
+        ]
+    );
+
+    let written: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(written["default_profile"].as_str(), Some("kern-qwen4"));
+    let profile = &written["profiles"]["kern-qwen4"];
+    let adapters: Vec<&str> = profile["adapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(adapters, ["nextjs16-qwen4", "polyglot-py-qwen4"]);
+    assert_eq!(
+        written["adapters"]["nextjs16-qwen4"]["base"].as_str(),
+        Some("kern-qwen4")
+    );
+    assert_eq!(
+        written["adapters"]["polyglot-py-qwen4"]["base"].as_str(),
+        Some("kern-qwen4")
+    );
+    let engram = bundle_dir
+        .join("kern-qwen4-iq4xs-engram")
+        .join("0.1.0")
+        .join("adapter.gguf");
+    let extra: Vec<&str> = profile["extra_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(extra[0], "--ple");
+    assert_eq!(extra[1], engram.to_str().unwrap());
+    assert_eq!(extra[2], "-ot");
+    assert_eq!(extra[3], "per_layer_token_embd=CPU");
+
+    // Re-running reuses all 4 cached artifacts without re-downloading from R2.
+    let fetched = r2.captured().len();
+    assert_eq!(fetched, 4);
+    let again = run_install(&bundle_dir, &config);
+    assert!(again.status.success());
+    assert_eq!(r2.captured().len(), fetched);
+
+    // When no published Qwen4 core fits host RAM, install fails clearly without writing config.
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        core_too_large.store(true, Ordering::Relaxed);
+        let small_dir = tmp.root.join("bundle-small");
+        let small_cfg = tmp.root.join("config-small.toml");
+        let small = run_install(&small_dir, &small_cfg);
+        core_too_large.store(false, Ordering::Relaxed);
+        assert!(!small.status.success());
+        assert!(String::from_utf8_lossy(&small.stderr)
+            .contains("Qwen4 does not fit in this machine's memory"));
+        assert!(!small_cfg.exists());
+    }
+}

@@ -1138,7 +1138,7 @@ fn load_cached_pull(
     })
 }
 
-fn host_ram() -> Option<u64> {
+pub(crate) fn host_ram() -> Option<u64> {
     crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test))
 }
 
@@ -1159,7 +1159,7 @@ fn resolve_base_model_release<'a>(
 
 /// The largest published Qwen4 core that runs in this much memory. A release
 /// without a size, or a host whose memory is unknown, takes the largest.
-fn qwen4_core_for_ram(
+pub(crate) fn qwen4_core_for_ram(
     releases: &[CatalogRelease],
     ram_bytes: Option<u64>,
 ) -> Option<&CatalogRelease> {
@@ -1171,6 +1171,21 @@ fn qwen4_core_for_ram(
     cores
         .into_iter()
         .find(|core| core.size_mb <= 0.0 || qwen4_memory_needed(core) <= ram_gib)
+}
+
+/// All published VELM LoRA adapters targeting Qwen4, sorted by slug.
+pub(crate) fn qwen4_adapters(releases: &[CatalogRelease]) -> Vec<&CatalogRelease> {
+    let mut adapters: Vec<&CatalogRelease> = releases
+        .iter()
+        .filter(|r| {
+            !is_base_model_slug(&r.slug)
+                && !is_shard_slug(&r.slug)
+                && (r.base_model.to_ascii_lowercase().contains("qwen4")
+                    || r.slug.to_ascii_lowercase().contains("qwen4"))
+        })
+        .collect();
+    adapters.sort_by(|a, b| a.slug.cmp(&b.slug));
+    adapters
 }
 
 fn qwen4_cores(releases: &[CatalogRelease]) -> Vec<&CatalogRelease> {
@@ -1188,7 +1203,10 @@ fn qwen4_memory_needed(core: &CatalogRelease) -> f64 {
 }
 
 /// Why no Qwen4 core was chosen, when the published ones are all too large.
-fn qwen4_memory_note(releases: &[CatalogRelease], ram_bytes: Option<u64>) -> Option<String> {
+pub(crate) fn qwen4_memory_note(
+    releases: &[CatalogRelease],
+    ram_bytes: Option<u64>,
+) -> Option<String> {
     let ram = ram_bytes?;
     let smallest = qwen4_cores(releases)
         .into_iter()

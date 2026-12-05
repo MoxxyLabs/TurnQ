@@ -10,7 +10,7 @@ Chat:
 
 Models:
   turnq setup                        Add a model with the guided setup
-  turnq install kern@27B             Install KERN-27B or kern@14B (--list shows all)
+  turnq install kern@35B             Install the KERN Qwen4 bundle for this machine (--list shows all)
   turnq pull SLUG[@VERSION]          Download a signed model or adapter from the registry
   turnq adapter list                 List VELM adapters in the registry
   turnq models [list | rm NAME | prune]
@@ -80,12 +80,14 @@ Options:
             "\
 Usage: turnq install [--list] [SPEC] [OPTIONS]
 
-Install a KERN base model, VELM LoRA adapter, or custom `hf:<org>/<repo>:<file.gguf>`
-artifact and validate/register it atomically in config.toml.
+Install the recommended KERN bundle (`turnq install kern@35B`: largest published
+Qwen4 core that fits this machine's RAM, its CPU Engram shard, and all available
+Qwen4 VELM adapters), an individual VELM LoRA adapter, or a custom
+`hf:<org>/<repo>:<file.gguf>` artifact and register it atomically in config.toml.
 
 Options:
-  --list              Show built-in KERN models and VELM adapters
-  --quant NAME        Override quant (Q3_K_M, Q4_K_M, Q6_K; auto-picks Q3 on <=34 GB)
+  --list              Show built-in KERN bundles, models, and VELM adapters
+  --quant NAME        Override quant (e.g. UD-IQ4_XS, UD-Q4_K_M, UD-Q5_K_M)
   --from-file PATH    Register a local GGUF file without downloading
   --dir PATH          Target directory for downloaded weights
   --engine PATH       Path to llama-server binary (default: llama-server)
