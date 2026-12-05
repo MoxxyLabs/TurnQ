@@ -271,6 +271,54 @@ fn provider_failure_closes_jsonl_once() {
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
+/// A model reply that reads notes.txt once for each of the given call IDs.
+fn reads(ids: std::ops::Range<usize>) -> &'static str {
+    let calls: Vec<String> = ids
+        .enumerate()
+        .map(|(index, id)| {
+            format!(
+                "{{\"index\":{index},\"id\":\"read{id}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"notes.txt\\\"}}\"}}}}"
+            )
+        })
+        .collect();
+    Box::leak(
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":\"tool_calls\"}}]}}\r\n\r\ndata: [DONE]\r\n\r\n",
+            calls.join(",")
+        )
+        .into_boxed_str(),
+    )
+}
+
+#[test]
+fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_the_number_of_calls() {
+    let mut replies: Vec<&'static str> = (0..45).map(|step| reads(step..step + 1)).collect();
+    replies.push(STREAM);
+    let (url, server) = mocked_endpoint("200 OK", replies);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "Read the notes many times."], None);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(server.join().unwrap().len(), 46);
+
+    // Nine calls in one step, where the limit used to be two calls per step.
+    let (url, server) = mocked_endpoint("200 OK", vec![reads(0..9), STREAM]);
+    let config = ConfigFile::new(&format!(
+        "{}coding_tools = true\nmax_steps = 4\n",
+        local_config(&url)
+    ));
+    fs::write(config.root.join("notes.txt"), NOTES).unwrap();
+    let result = run(&config.path(), &["run", "Read the notes."], None);
+    assert!(result.status.success(), "{result:?}");
+    let requests = server.join().unwrap();
+    let results = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(results, 9);
+}
+
 #[test]
 fn model_can_read_a_workspace_file_and_continue_its_turn() {
     let (url, server) = mocked_endpoint("200 OK", vec![READ_FILE_STREAM, STREAM]);

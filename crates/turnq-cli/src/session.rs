@@ -15,8 +15,7 @@ use std::sync::{Arc, Mutex};
 
 const MAX_MODEL_STEPS: usize = 4;
 const MAX_TOOL_CALLS: usize = 8;
-const MAX_CODING_STEPS: usize = 40;
-const MAX_CODING_CALLS: usize = 80;
+const MAX_CODING_STEPS: usize = 1000;
 // Prompt JSON bytes per token, used to size a prompt against the token budget.
 // Prose, code and JSON run at 3 to 4 bytes a token. Until the engine reports a
 // real count this is a guess: the engine rejects a prompt that is too long, and
@@ -608,10 +607,12 @@ impl Session {
         let carries_reasoning = profile.provider == ProviderKind::Llama;
         let shows_reasoning = profile.should_include_reasoning();
 
+        // A coding turn is bounded by its steps alone, so a model that sends
+        // several calls in one step is not cut short for it.
         let (steps, calls) = if let Some(custom) = profile.max_steps {
-            (custom, custom.saturating_mul(2))
+            (custom, usize::MAX)
         } else if profile.coding_tools || registry.values().any(tools::RegisteredTool::is_mcp) {
-            (MAX_CODING_STEPS, MAX_CODING_CALLS)
+            (MAX_CODING_STEPS, usize::MAX)
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
         };

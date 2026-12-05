@@ -100,7 +100,7 @@ turnq engine stop
 
 With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them, edit or write them and run commands. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
 
-`max_steps` limits how many times the model may continue after tool calls in one turn. `max_tool_output_bytes` limits how much of a tool's output the model receives.
+`max_steps` limits how many times the model may continue after tool calls in one turn. Without it the limit is 1000, and it can be set as high as 10000. A turn that reaches it stops with `tool_budget`, and sending "continue" lets the model go on. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
 ### Completion check
 

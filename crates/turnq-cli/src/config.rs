@@ -596,8 +596,8 @@ impl Profile {
             }
         }
         if let Some(steps) = self.max_steps {
-            if !(1..=200).contains(&steps) {
-                return Err("max_steps must be between 1 and 200.".into());
+            if !(1..=10_000).contains(&steps) {
+                return Err("max_steps must be between 1 and 10000.".into());
             }
         }
         if let Some(seconds) = self.completion_check_timeout_secs {

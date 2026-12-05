@@ -1414,7 +1414,6 @@ fn register_in_config(
                 prof["tools"] = value(true);
                 prof["coding_tools"] = value(true);
                 prof["max_tool_output_bytes"] = value(16_384_i64);
-                prof["max_steps"] = value(40_i64);
                 prof["cache_prompt"] = value(true);
                 prof["kv_cache_type"] = value("q8_0");
                 if let Some(temp) = existing_temperature {
