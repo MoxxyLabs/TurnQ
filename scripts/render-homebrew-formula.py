@@ -26,6 +26,8 @@ TEMPLATE = '''class Turnq < Formula
     depends_on "rust" => :build
   end
 
+  depends_on "llama.cpp"
+
   on_macos do
     on_arm do
       url "https://github.com/MoxxyLabs/TurnQ/releases/download/{tag}/turnq-{tag}-aarch64-apple-darwin.tar.gz"

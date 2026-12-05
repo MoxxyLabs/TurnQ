@@ -23,7 +23,6 @@ Recorded on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer
 
 ```sh
 brew install moxxylabs/tap/turnq
-brew install llama.cpp
 ```
 
 **Shell installer (macOS and Linux)**
@@ -44,7 +43,7 @@ curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
 
-TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Put it on `PATH` before the first run. See the [installation guide](docs/install.md) for executable locations and release selection.
+TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. With the shell installer or on Windows, put it on `PATH` before the first run. See the [installation guide](docs/install.md) for executable locations and release selection.
 
 ## Start
 
