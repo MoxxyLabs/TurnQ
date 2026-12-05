@@ -92,6 +92,15 @@ impl Editor {
                     .find('\n')
                     .map_or(self.text.len(), |pos| self.cursor + pos)
             }
+            KeyCode::Backspace if alt || control => {
+                let begin = self.word_start();
+                self.change(begin..self.cursor, "");
+            }
+            // iTerm2's Natural Text Editing preset sends Ctrl+W for Option+Backspace.
+            KeyCode::Char('w') if control => {
+                let begin = self.word_start();
+                self.change(begin..self.cursor, "");
+            }
             KeyCode::Backspace => {
                 let begin = self.previous();
                 self.change(begin..self.cursor, "");
@@ -125,6 +134,24 @@ impl Editor {
             .graphemes(true)
             .next()
             .map_or(self.cursor, |next| self.cursor + next.len())
+    }
+
+    fn word_start(&self) -> usize {
+        let word =
+            |grapheme: &str| grapheme.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_');
+        let mut start = self.cursor;
+        let mut kind = None;
+        for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            let blank = grapheme.trim().is_empty();
+            match kind {
+                None if blank => {}
+                None => kind = Some(word(grapheme)),
+                Some(kind) if blank || word(grapheme) != kind => break,
+                Some(_) => {}
+            }
+            start = index;
+        }
+        start
     }
 
     fn recall(&mut self, older: bool) {
@@ -161,6 +188,28 @@ mod tests {
         assert_eq!(editor.cursor(), "e\u{301}".len());
         editor.edit(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), true);
         assert_eq!(editor.text(), "e\u{301}\nsecond");
+    }
+
+    #[test]
+    fn option_backspace_deletes_the_previous_word() {
+        let alt_backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+        let mut editor = Editor::default();
+        editor.insert("git commit --amend café  ");
+        editor.edit(alt_backspace, true);
+        assert_eq!(editor.text(), "git commit --amend ");
+        editor.edit(alt_backspace, true);
+        assert_eq!(editor.text(), "git commit --");
+        editor.edit(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            true,
+        );
+        assert_eq!(editor.text(), "git commit ");
+
+        editor.replace("one e\u{301}te tail".to_owned());
+        editor.cursor = "one e\u{301}te".len();
+        editor.edit(alt_backspace, true);
+        assert_eq!(editor.text(), "one  tail");
+        assert_eq!(editor.cursor(), "one ".len());
     }
 
     #[test]
