@@ -1,5 +1,5 @@
 //! `turnq mcp`: add, list, check and remove MCP servers in config.toml.
-use super::{approximate_tokens, tool_count, valid_name, Mcp, Report, Status};
+use super::{approximate_tokens, tool_count, valid_name, ApprovalMode, Mcp, Report, Status};
 use crate::config::{self, Config};
 use crate::config_store::{self, ensure_table};
 use crate::events::terminal_text;
@@ -21,6 +21,7 @@ struct Options {
     client_id: Option<String>,
     client_secret_env_var: Option<String>,
     callback_port: Option<u16>,
+    approval: Option<ApprovalMode>,
     positionals: Vec<String>,
 }
 
@@ -38,10 +39,11 @@ pub(crate) fn run(raw: &[&str]) -> Result<(), CliError> {
             || !options.headers.is_empty()
             || options.client_id.is_some()
             || options.client_secret_env_var.is_some()
-            || options.callback_port.is_some())
+            || options.callback_port.is_some()
+            || options.approval.is_some())
     {
         return Err(CliError::usage(
-            "--env, --url, --bearer-token-env-var, --header, --client-id, --client-secret-env-var and --callback-port belong to turnq mcp add.",
+            "--env, --url, --bearer-token-env-var, --header, --client-id, --client-secret-env-var, --callback-port and --approval belong to turnq mcp add.",
         ));
     }
     match words.as_slice() {
@@ -106,6 +108,13 @@ fn parse(raw: &[&str]) -> Result<Option<Options>, CliError> {
                         .filter(|port| *port != 0)
                         .ok_or_else(|| CliError::usage("--callback-port takes a port number."))?,
                 );
+            }
+            "--approval" if options.approval.is_none() => {
+                options.approval = Some(match value(arg)?.as_str() {
+                    "auto" => ApprovalMode::Auto,
+                    "prompt" => ApprovalMode::Prompt,
+                    _ => return Err(CliError::usage("--approval takes auto or prompt.")),
+                });
             }
             "-H" | "--header" => {
                 let header = value(arg)?;
@@ -217,6 +226,9 @@ fn add(options: &Options, name: &str, command: &[&str]) -> Result<(), CliError> 
             if !options.env.is_empty() {
                 table["env"] = value(inline(&options.env));
             }
+        }
+        if options.approval == Some(ApprovalMode::Auto) {
+            table["approval"] = value("auto");
         }
         servers.insert(name, Item::Table(table));
         Ok(())
@@ -436,7 +448,7 @@ fn get(options: &Options, name: &str) -> Result<(), CliError> {
         }
         lines.push(format!("  oauth:   {}", parts.join(", ")));
     }
-    if server.approval == super::ApprovalMode::Auto {
+    if server.approval == ApprovalMode::Auto {
         lines.push("  approval: auto, tools run without asking".into());
     }
     lines.push(format!("  status:  {}", status_line(&report)));

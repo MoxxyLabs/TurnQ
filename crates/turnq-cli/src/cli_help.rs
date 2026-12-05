@@ -55,8 +55,8 @@ Models:
   turnq models prune [--dry-run] [--yes] [--config FILE] [--json]
 
 Tools:
-  turnq mcp add NAME [--env KEY=VALUE]... [--config FILE] -- COMMAND [ARGS...]
-  turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]... [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT] [--config FILE]
+  turnq mcp add NAME [--env KEY=VALUE]... [--approval auto|prompt] [--config FILE] -- COMMAND [ARGS...]
+  turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]... [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT] [--approval auto|prompt] [--config FILE]
   turnq mcp [list] [--config FILE] [--json]
   turnq mcp get NAME [--config FILE] [--json]
   turnq mcp login | logout NAME [--config FILE]
@@ -79,9 +79,10 @@ pub fn command_help(command: &str) -> Option<&'static str> {
     match command {
         "mcp" => Some(
             "\
-Usage: turnq mcp add NAME [--env KEY=VALUE]... -- COMMAND [ARGS...]
+Usage: turnq mcp add NAME [--env KEY=VALUE]... [--approval auto|prompt] -- COMMAND [ARGS...]
        turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]...
                      [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT]
+                     [--approval auto|prompt]
        turnq mcp [list] [--json]
        turnq mcp get NAME [--json]
        turnq mcp login | logout NAME
@@ -94,8 +95,9 @@ offers only some of its tools. After editing it, /mcp reload applies it to an
 open chat.
 
 TurnQ asks before the model calls a tool, unless the server marks the tool
-read-only. Choosing to always allow a server saves approval = \"auto\" in its
-entry, and its tools run without asking from then on. A run without a terminal
+read-only. Choosing to always allow a server, or adding it with --approval
+auto, saves approval = \"auto\" in its entry, and its tools run without asking
+from then on. A run without a terminal
 cannot ask, so it declines those calls.
 
 list and get start each server, report whether it connected, and show its
@@ -116,6 +118,7 @@ Options:
   --client-id ID                   OAuth client registered for TurnQ
   --client-secret-env-var VAR      That client's secret, read from VAR at sign-in
   --callback-port PORT             Port of the sign-in redirect to 127.0.0.1
+  --approval auto|prompt           auto runs the server's tools without asking (default: prompt)
   --config FILE                    Configuration file path (or TURNQ_CONFIG)
   --json                           Machine-readable output for list and get",
         ),

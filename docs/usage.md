@@ -110,6 +110,7 @@ With `coding_tools = true` the model can work in the directory where you started
 # A server that runs on this machine. Its own options go after --.
 turnq mcp add fs -- npx -y @modelcontextprotocol/server-filesystem ~/notes
 turnq mcp add search --env API_KEY=... -- uvx some-mcp-server
+turnq mcp add git --approval auto -- uvx mcp-server-git   # its tools run without asking
 
 # A remote server, over streamable HTTP or the older HTTP with SSE.
 turnq mcp add notes --url https://mcp.example.com/mcp
@@ -127,7 +128,7 @@ A remote server that asks for a sign-in shows `needs a sign-in` in `turnq mcp li
 
 Some authorization servers do not register clients on their own. Register an OAuth app with the provider, with the redirect URL `http://127.0.0.1:PORT/callback`, and pass its client ID and port with `--client-id` and `--callback-port`. A confidential app also takes `--client-secret-env-var VAR`: the secret is read from that variable at sign-in and saved with the token.
 
-TurnQ asks before the model calls an MCP tool: allow it once, allow that tool for the rest of the chat, always allow the server, or decline (the model is told no). Esc stops the turn. Always allowing a server saves `approval = "auto"` in its entry in config.toml, so its tools run without asking from then on; delete the line to be asked again. Tools the server marks read-only run without asking. `turnq run` asks on the terminal, and without one it declines those calls and says how to allow them.
+TurnQ asks before the model calls an MCP tool: allow it once, allow that tool for the rest of the chat, always allow the server, or decline (the model is told no). Esc stops the turn. Always allowing a server, or adding it with `--approval auto`, saves `approval = "auto"` in its entry in config.toml, so its tools run without asking from then on; delete the line to be asked again. Tools the server marks read-only run without asking. `turnq run` asks on the terminal, and without one it declines those calls and says how to allow them.
 
 The model reads text only. Images, audio and binary resources a tool returns are saved under `~/.turnq/mcp-files/`, and the model gets their path. Files there are deleted after a week.
 

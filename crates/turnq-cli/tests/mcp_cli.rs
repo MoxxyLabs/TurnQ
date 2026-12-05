@@ -201,10 +201,25 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
         "{warning}"
     );
 
-    let mut config = fs::read_to_string(fixture.config()).unwrap();
-    assert!(config.trim_end().ends_with("\"stdio\"]"), "{config}");
-    config.push_str("approval = 'auto'\n");
-    fs::write(fixture.config(), config).unwrap();
+    fixture.run(&["mcp", "remove", "echo"]);
+    fixture.run(&[
+        "mcp",
+        "add",
+        "echo",
+        "--approval",
+        "auto",
+        "--",
+        "python3",
+        script.to_str().unwrap(),
+        "stdio",
+    ]);
+    let shown = stdout(&fixture.run(&["mcp", "get", "echo"]));
+    assert!(shown.contains("approval: auto"), "{shown}");
+    let wrong = fixture
+        .command(&["mcp", "add", "x", "--approval", "never", "--", "python3"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("--approval takes auto or prompt."));
     let call = calls(&[("mcp__echo__fail", "{}")]);
     let (url, requests) = model(vec![call, stream(r#"{"content":"Done."}"#, "stop")]);
     let config = fs::read_to_string(fixture.config()).unwrap();
