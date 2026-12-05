@@ -102,6 +102,35 @@ With `coding_tools = true` the model can work in the directory where you started
 
 `max_steps` limits how many times the model may continue after tool calls in one turn. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
+### Completion check
+
+When the model edits a file in a TypeScript project, TurnQ runs the project's checks itself before it accepts the answer, so the result does not depend on the model remembering to run them or on how it read their output.
+
+| Check | Command |
+| --- | --- |
+| `typecheck` | The `typecheck` script from `package.json` (also `type-check`, `check-types`, `types:check`, `tsc` and similar names). Without one, `node_modules/.bin/tsc --noEmit -p tsconfig.json`. |
+| `lint` | The `lint` script. It is skipped when it rewrites files (`--fix`, `--write`). |
+| `test` | The `test` script. |
+
+The project is the nearest directory above the edited file that has a `tsconfig.json` or a type check script. Scripts run with the package manager whose lockfile is there (pnpm, yarn, bun, otherwise npm) and with `CI=1`.
+
+Each check runs once before the first edit of the turn and again when the model gives its answer. TurnQ compares the two:
+
+- A type error that was not there before, or a lint or test run that passed before and fails now, goes back to the model with the output. The answer is marked as not accepted, and the model gets up to two rounds to repair it.
+- Errors that were already there are reported and not sent back.
+
+The answer ends with a line per check: passed, failed with the exit code, or not run and why. The same results are in the `checks.completed` event.
+
+Limits to know about:
+
+- Only edits made with the file tools start a check. A turn that changes files only through commands is not checked, and changes a command made before the first file edit count as "before".
+- All checks belong to the project of the first edited file. Edits in a second project in the same turn are not checked separately.
+- Edits of `.md`, `.txt`, `.rst` and `.adoc` files do not start a check.
+- A type check has 180 seconds, lint 120 and tests 300. A check that runs out of time is reported as not run and is not started again in that session.
+- In a git repository, a turn that starts from the workspace the last check ended on reuses those results as its "before".
+
+`completion_check = false` turns it off. `completion_check = ["typecheck", "lint"]` runs only the checks named. It is on for every profile with `coding_tools = true`.
+
 ## MCP servers
 
 [Model Context Protocol](https://modelcontextprotocol.io) servers give the model more tools. Each server you add is offered to the model in every chat, with its tools named `mcp__SERVER__TOOL`.
@@ -177,8 +206,10 @@ turnq run --jsonl 'List the files here'
 | `text.delta` | `text` |
 | `reasoning.delta` | `text` |
 | `adapter.selected` | `alias`, `scale`, `reason` |
-| `tool.started` | `name`, `detail` |
-| `tool.completed` | `name`, `detail`, `ok`, `duration_ms`, `summary` |
+| `tool.started` | `name`, `detail`. `harness: true` when TurnQ started it, as in a [completion check](#completion-check). |
+| `tool.completed` | `name`, `detail`, `ok`, `duration_ms`, `summary`, and `harness` as above |
+| `checks.failed` | `repair_round` and `checks` as below, when an answer goes back to the model |
+| `checks.completed` | `repair_rounds` and `checks`: one entry per check with `kind`, `status` (`passed`, `failed` or `not_run`), `summary`, and for a check that ran `command`, `exit_code`, `duration_ms` and `broken_by_the_turn` |
 | `context.compacted` | `before_estimated_tokens`, `after_estimated_tokens` |
 | `turn.completed` | `usage` and `tokens_per_second` when the engine reports them |
 | `turn.failed` | `code`, `message` |
@@ -240,6 +271,7 @@ coding_tools = true
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_steps`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
+| `completion_check` | `true`, `false` or a list of `typecheck`, `lint` and `test`. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |

@@ -1,6 +1,7 @@
 mod tools;
 
 use crate::compaction;
+use crate::completion_check;
 use crate::config::{AdapterSelection, Config, Profile, ProviderKind, Thinking};
 use crate::events::TurnOutput;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
@@ -94,6 +95,7 @@ pub struct Session {
     pub(crate) last_usage: ReportedUsage,
     applied_adapter: Option<routing::Decision>,
     pub(crate) workspace_root: Option<PathBuf>,
+    checks: completion_check::Tracker,
     // Working bytes-per-token ratio: measured from the engine's token counts, or
     // 1.0 after the engine rejected a prompt as too long.
     ratio: Option<f64>,
@@ -613,6 +615,8 @@ impl Session {
         } else {
             (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
         };
+        let check_kinds = completion_check::kinds(profile);
+        self.checks.begin_turn();
         let mut step = 0;
         while step < steps {
             check_cancel(cancel)?;
@@ -801,6 +805,18 @@ impl Session {
             }
             if completion.tool_calls.is_empty() {
                 current.push(reply);
+                let repair = match self.workspace_dir() {
+                    Ok(workspace) => self
+                        .checks
+                        .at_final_answer(&workspace, step + 1 < steps, cancel, out)
+                        .map_err(|completion_check::Cancelled| Failure::cancelled())?,
+                    Err(_) => None,
+                };
+                if let Some(repair) = repair {
+                    current.push(json!({"role": "user", "content": repair}));
+                    step += 1;
+                    continue;
+                }
                 return Ok(Turn {
                     usage,
                     tokens_per_second,
@@ -826,7 +842,12 @@ impl Session {
             current.push(reply);
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
-                current.push(self.run_tool(
+                if let Ok(workspace) = self.workspace_dir() {
+                    self.checks
+                        .before_tool(&check_kinds, &workspace, call, cancel, out)
+                        .map_err(|completion_check::Cancelled| Failure::cancelled())?;
+                }
+                let result = self.run_tool(
                     selection,
                     call,
                     registry,
@@ -834,7 +855,9 @@ impl Session {
                     routing.as_mut(),
                     cancel,
                     out,
-                )?);
+                )?;
+                self.checks.after_tool(call, &result);
+                current.push(result);
             }
             step += 1;
         }

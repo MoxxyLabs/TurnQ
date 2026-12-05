@@ -1,6 +1,7 @@
 mod cli_help;
 mod coding_tools;
 mod compaction;
+mod completion_check;
 mod config;
 mod config_store;
 mod doctor;

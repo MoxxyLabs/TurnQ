@@ -185,6 +185,7 @@ pub struct Profile {
     pub coding_tools: bool,
     pub max_tool_output_bytes: Option<usize>,
     pub max_steps: Option<usize>,
+    pub completion_check: Option<crate::completion_check::Setting>,
 }
 
 #[derive(Debug, Deserialize)]
