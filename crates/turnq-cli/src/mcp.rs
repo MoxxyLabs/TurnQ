@@ -10,7 +10,7 @@ use crate::config_store;
 use crate::events::ApprovalRequest;
 use base64::Engine as _;
 use client::{Client, Error as ClientError, RemoteTool};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,13 +21,20 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) const LOAD_TOOL_NAME: &str = "mcp_load";
+pub(crate) const CALL_TOOL_NAME: &str = "mcp_call";
+
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
 const MAX_TOOL_NAME_BYTES: usize = 64;
 const WAIT_POLL: Duration = Duration::from_millis(50);
 const MAX_SHOWN_ARGUMENT_CHARS: usize = 160;
+const MAX_CATALOG_DESC_CHARS: usize = 160;
+const MAX_CATALOG_SAMPLE_TOOLS: usize = 6;
 /// Saved images and audio older than this are deleted when a new one is saved.
 const SAVED_FILE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+static CATALOG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,8 +49,11 @@ pub struct ServerConfig {
     pub bearer_token_env_var: Option<String>,
     #[serde(default)]
     pub http_headers: BTreeMap<String, String>,
+    pub description: Option<String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    #[serde(default)]
+    pub eager: bool,
     pub enabled_tools: Option<Vec<String>>,
     pub startup_timeout_sec: Option<u64>,
     pub tool_timeout_sec: Option<u64>,
@@ -178,6 +188,7 @@ pub(crate) struct Tool {
     read_only: bool,
 }
 
+#[derive(Debug)]
 pub(crate) struct Cancelled;
 
 /// The configured servers and their connections. Clones share them.
@@ -193,6 +204,8 @@ struct Server {
     name: String,
     index: usize,
     config: ServerConfig,
+    /// Stable short summary shown to the model in `mcp_load` for this session.
+    catalog_description: String,
     state: Mutex<State>,
     changed: Condvar,
     client: Mutex<Option<Client>>,
@@ -207,14 +220,20 @@ struct Server {
 
 enum State {
     Disabled,
+    Idle,
     Connecting,
-    Ready { tools: Vec<Tool>, hidden: usize },
+    Ready {
+        tools: Vec<Tool>,
+        hidden: usize,
+        instructions: Option<String>,
+    },
     NeedsLogin,
     Failed(String),
 }
 
 pub(crate) enum Status {
     Disabled,
+    Idle,
     Connecting,
     Ready,
     NeedsLogin,
@@ -224,36 +243,224 @@ pub(crate) enum Status {
 pub(crate) struct Report {
     pub name: String,
     pub config: ServerConfig,
+    pub description: String,
     pub status: Status,
     /// What the server calls each offered tool, and its description.
     pub tools: Vec<(String, String)>,
     /// Tools left out by `enabled_tools`.
     pub hidden: usize,
-    /// Bytes of the tool definitions the model reads with every request.
+    /// Bytes of the tool definitions if injected into requests.
     pub definition_bytes: usize,
+}
+
+pub(crate) enum LoadOutcome {
+    Unknown {
+        available: Vec<String>,
+    },
+    Disabled,
+    Ready {
+        tools: Vec<Tool>,
+        hidden: usize,
+        instructions: Option<String>,
+        eager: bool,
+    },
+    NeedsLogin,
+    Failed(String),
+}
+
+pub(crate) enum UnloadOutcome {
+    Unknown,
+    Disabled,
+    Unloaded { was_active: bool },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CatalogStore {
+    #[serde(default)]
+    servers: BTreeMap<String, CatalogEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CatalogEntry {
+    #[serde(default)]
+    target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sample_tools: Vec<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn catalog_path() -> Option<PathBuf> {
+    crate::portal::credentials_path()
+        .ok()
+        .map(|path| path.with_file_name("mcp-catalog.json"))
+}
+
+fn load_catalog() -> CatalogStore {
+    let Some(path) = catalog_path() else {
+        return CatalogStore::default();
+    };
+    let Ok(Some(text)) = config_store::read_regular(&path) else {
+        return CatalogStore::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_catalog_entry(name: &str, entry: CatalogEntry) {
+    let _guard = lock(&CATALOG_LOCK);
+    let Some(path) = catalog_path() else {
+        return;
+    };
+    let original = config_store::read_regular(&path).ok().flatten();
+    let mut store = original
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<CatalogStore>(text).ok())
+        .unwrap_or_default();
+    store.servers.insert(name.to_owned(), entry);
+    if let Ok(mut text) = serde_json::to_string_pretty(&store) {
+        text.push('\n');
+        let _ = config_store::write_atomic(&path, original.as_deref(), &text);
+    }
+}
+
+pub(crate) fn forget_catalog_entry(name: &str) {
+    let _guard = lock(&CATALOG_LOCK);
+    let Some(path) = catalog_path() else {
+        return;
+    };
+    let Ok(Some(original)) = config_store::read_regular(&path) else {
+        return;
+    };
+    let Ok(mut store) = serde_json::from_str::<CatalogStore>(&original) else {
+        return;
+    };
+    if store.servers.remove(name).is_none() {
+        return;
+    }
+    if let Ok(mut text) = serde_json::to_string_pretty(&store) {
+        text.push('\n');
+        let _ = config_store::write_atomic(&path, Some(&original), &text);
+    }
+}
+
+fn clip_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+fn derive_catalog_description(
+    name: &str,
+    config: &ServerConfig,
+    cached: Option<&CatalogEntry>,
+) -> String {
+    if let Some(desc) = config
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return clip_single_line(desc, MAX_CATALOG_DESC_CHARS);
+    }
+    let target = config.target();
+    if let Some(entry) = cached.filter(|entry| entry.target == target) {
+        if let Some(instructions) = entry
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return clip_single_line(instructions, MAX_CATALOG_DESC_CHARS);
+        }
+        let title = entry
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(name));
+        let tools_preview = match (entry.tool_count, entry.sample_tools.is_empty()) {
+            (Some(count), false) if count > 0 => {
+                let noun = if count == 1 { "tool" } else { "tools" };
+                let joined = entry.sample_tools.join(", ");
+                if count > entry.sample_tools.len() {
+                    Some(format!("{count} {noun}: {joined}, …"))
+                } else {
+                    Some(format!("{count} {noun}: {joined}"))
+                }
+            }
+            (Some(0), _) => Some("0 tools".to_owned()),
+            _ => None,
+        };
+        match (title, tools_preview) {
+            (Some(t), Some(p)) => {
+                return clip_single_line(&format!("{t} · {p}"), MAX_CATALOG_DESC_CHARS)
+            }
+            (Some(t), None) => return clip_single_line(t, MAX_CATALOG_DESC_CHARS),
+            (None, Some(p)) => return clip_single_line(&p, MAX_CATALOG_DESC_CHARS),
+            (None, None) => {}
+        }
+    }
+    "on-demand MCP server (call mcp_load to inspect tools)".to_owned()
+}
+
 impl Mcp {
-    /// Connect to every enabled server in the background. With `config`,
-    /// "always allow" saves itself to that file.
+    /// Start MCP servers for a chat or run. Only `eager = true` servers connect
+    /// at startup; all other enabled servers stay idle until loaded on demand.
+    /// With `config`, "always allow" saves itself to that file.
     pub(crate) fn start(configs: &BTreeMap<String, ServerConfig>, config: Option<&Path>) -> Self {
+        Self::new(configs, config, false)
+    }
+
+    /// Connect to every enabled server immediately (used by `turnq mcp list/get/add`).
+    pub(crate) fn connect_all(
+        configs: &BTreeMap<String, ServerConfig>,
+        config: Option<&Path>,
+    ) -> Self {
+        Self::new(configs, config, true)
+    }
+
+    fn new(
+        configs: &BTreeMap<String, ServerConfig>,
+        config: Option<&Path>,
+        connect_lazy: bool,
+    ) -> Self {
+        let catalog = load_catalog();
         let servers: Vec<_> = configs
             .iter()
             .enumerate()
             .map(|(index, (name, config))| {
+                let should_connect = config.enabled && (connect_lazy || config.eager);
+                let initial = if !config.enabled {
+                    State::Disabled
+                } else if should_connect {
+                    State::Connecting
+                } else {
+                    State::Idle
+                };
                 Arc::new(Server {
                     name: name.clone(),
                     index,
+                    catalog_description: derive_catalog_description(
+                        name,
+                        config,
+                        catalog.servers.get(name),
+                    ),
                     config: config.clone(),
-                    state: Mutex::new(if config.enabled {
-                        State::Connecting
-                    } else {
-                        State::Disabled
-                    }),
+                    state: Mutex::new(initial),
                     changed: Condvar::new(),
                     client: Mutex::new(None),
                     reported: AtomicBool::new(false),
@@ -263,7 +470,10 @@ impl Mcp {
                 })
             })
             .collect();
-        for server in servers.iter().filter(|server| server.config.enabled) {
+        for server in servers
+            .iter()
+            .filter(|server| server.config.enabled && (connect_lazy || server.config.eager))
+        {
             Server::spawn_connect(server);
         }
         Self {
@@ -285,11 +495,274 @@ impl Mcp {
         true
     }
 
-    /// The tools of the connected servers. With `wait`, first wait for servers
-    /// still connecting, unless `wait` is set to cancel.
+    /// Names of enabled servers that use on-demand lazy loading.
+    pub(crate) fn lazy_server_names(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|server| server.config.enabled && !server.config.eager)
+            .map(|server| server.name.clone())
+            .collect()
+    }
+
+    /// Fixed tool definition for `mcp_load`, immutable for the lifetime of this session.
+    pub(crate) fn load_tool_definition(&self) -> Option<Value> {
+        let lazy: Vec<_> = self
+            .servers
+            .iter()
+            .filter(|server| server.config.enabled && !server.config.eager)
+            .collect();
+        if lazy.is_empty() {
+            return None;
+        }
+        let mut description = String::from(
+            "Load an on-demand MCP server and inspect its available tools and parameter schemas before calling them with mcp_call. Only load a server when the user's request needs it.\nAvailable MCP servers:",
+        );
+        for server in &lazy {
+            description.push_str(&format!(
+                "\n- {}: {}",
+                server.name, server.catalog_description
+            ));
+        }
+        let names: Vec<_> = lazy.iter().map(|s| s.name.as_str()).collect();
+        Some(json!({
+            "type": "function",
+            "function": {
+                "name": LOAD_TOOL_NAME,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "Name of the configured MCP server to load."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional filter to match specific tool names or descriptions."
+                        }
+                    },
+                    "required": ["server"]
+                }
+            }
+        }))
+    }
+
+    /// Fixed tool definition for `mcp_call`, immutable for the lifetime of this session.
+    pub(crate) fn call_tool_definition(&self) -> Option<Value> {
+        let names = self.lazy_server_names();
+        if names.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "type": "function",
+            "function": {
+                "name": CALL_TOOL_NAME,
+                "description": "Call a tool on an on-demand MCP server. Call mcp_load first if you do not yet know the server's tool names or argument schema.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "Name of the configured MCP server."
+                        },
+                        "tool": {
+                            "type": "string",
+                            "description": "Tool name reported by mcp_load."
+                        },
+                        "arguments": {
+                            "type": "object",
+                            "description": "JSON object of arguments matching the tool's parameter schema."
+                        }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }))
+    }
+
+    /// True if `name` is configured and currently idle (not yet connected).
+    pub(crate) fn is_server_idle(&self, name: &str) -> bool {
+        self.servers
+            .iter()
+            .find(|server| server.name == name)
+            .is_some_and(|server| matches!(*lock(&server.state), State::Idle))
+    }
+
+    /// Ensure `name` is connected and return its tools/status.
+    pub(crate) fn load_server(
+        &self,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<LoadOutcome, Cancelled> {
+        let Some(server) = self.servers.iter().find(|server| server.name == name) else {
+            let available = self
+                .servers
+                .iter()
+                .filter(|server| server.config.enabled)
+                .map(|server| server.name.clone())
+                .collect();
+            return Ok(LoadOutcome::Unknown { available });
+        };
+        if !server.config.enabled {
+            return Ok(LoadOutcome::Disabled);
+        }
+        let need_spawn = {
+            let mut state = lock(&server.state);
+            match &*state {
+                State::Idle | State::Failed(_) | State::NeedsLogin => {
+                    server.reported.store(false, Ordering::Relaxed);
+                    *state = State::Connecting;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if need_spawn {
+            Server::spawn_connect(server);
+        }
+        let mut state = lock(&server.state);
+        while matches!(*state, State::Connecting) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
+            state = server
+                .changed
+                .wait_timeout(state, WAIT_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Ok(match &*state {
+            State::Ready {
+                tools,
+                hidden,
+                instructions,
+            } => LoadOutcome::Ready {
+                tools: tools.clone(),
+                hidden: *hidden,
+                instructions: instructions.clone(),
+                eager: server.config.eager,
+            },
+            State::NeedsLogin => LoadOutcome::NeedsLogin,
+            State::Failed(message) => LoadOutcome::Failed(message.clone()),
+            State::Disabled => LoadOutcome::Disabled,
+            State::Idle | State::Connecting => {
+                LoadOutcome::Failed("connection did not finish".into())
+            }
+        })
+    }
+
+    /// Disconnect one enabled server and return it to idle state.
+    pub(crate) fn unload_server(&self, name: &str) -> UnloadOutcome {
+        let Some(server) = self.servers.iter().find(|server| server.name == name) else {
+            return UnloadOutcome::Unknown;
+        };
+        if !server.config.enabled {
+            return UnloadOutcome::Disabled;
+        }
+        server.attempt.fetch_add(1, Ordering::Relaxed);
+        lock(&server.client).take();
+        server.reported.store(false, Ordering::Relaxed);
+        let was_active = !matches!(*lock(&server.state), State::Idle | State::Disabled);
+        server.set(State::Idle);
+        UnloadOutcome::Unloaded { was_active }
+    }
+
+    /// Load `name` on demand and build the JSON payload returned to the model by `mcp_load`.
+    pub(crate) fn inspect_server(
+        &self,
+        name: &str,
+        query: Option<&str>,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Value, Cancelled> {
+        let outcome = self.load_server(name, cancel)?;
+        Ok(match outcome {
+            LoadOutcome::Unknown { available } => json!({
+                "error": if available.is_empty() {
+                    format!("Unknown MCP server {name:?}. No MCP servers are enabled.")
+                } else {
+                    format!("Unknown MCP server {name:?}. Available servers: {}.", available.join(", "))
+                }
+            }),
+            LoadOutcome::Disabled => json!({
+                "error": format!("MCP server {name} is disabled in config.toml.")
+            }),
+            LoadOutcome::NeedsLogin => json!({
+                "error": format!("MCP server {name} needs a sign-in: turnq mcp login {name}, or /mcp login {name} in the chat.")
+            }),
+            LoadOutcome::Failed(message) => json!({
+                "error": format!("MCP server {name} is unavailable: {message}.")
+            }),
+            LoadOutcome::Ready {
+                tools,
+                instructions,
+                eager,
+                ..
+            } => format_inspect_payload(
+                name,
+                instructions.as_deref(),
+                &tools,
+                query,
+                max_bytes,
+                eager,
+            ),
+        })
+    }
+
+    /// Ensure `server_name` is connected and look up `tool_name` (by remote name or prefixed model name).
+    pub(crate) fn resolve_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Result<Tool, String>, Cancelled> {
+        let outcome = self.load_server(server_name, cancel)?;
+        Ok(match outcome {
+            LoadOutcome::Unknown { available } => Err(if available.is_empty() {
+                format!("Unknown MCP server {server_name:?}. No MCP servers are enabled.")
+            } else {
+                format!(
+                    "Unknown MCP server {server_name:?}. Available servers: {}.",
+                    available.join(", ")
+                )
+            }),
+            LoadOutcome::Disabled => {
+                Err(format!("MCP server {server_name} is disabled in config.toml."))
+            }
+            LoadOutcome::NeedsLogin => Err(format!(
+                "MCP server {server_name} needs a sign-in: turnq mcp login {server_name}, or /mcp login {server_name} in the chat."
+            )),
+            LoadOutcome::Failed(message) => {
+                Err(format!("MCP server {server_name} is unavailable: {message}."))
+            }
+            LoadOutcome::Ready { tools, .. } => {
+                if let Some(found) = tools
+                    .iter()
+                    .find(|tool| tool.remote == tool_name || tool.name == tool_name)
+                {
+                    Ok(found.clone())
+                } else {
+                    let available: Vec<_> = tools.iter().map(|t| t.remote.as_str()).collect();
+                    Err(if available.is_empty() {
+                        format!("MCP server {server_name} offers no tools.")
+                    } else {
+                        format!(
+                            "MCP server {server_name} has no tool {tool_name:?}. Available tools: {}.",
+                            available.join(", ")
+                        )
+                    })
+                }
+            }
+        })
+    }
+
+    /// The tools of eager (`eager = true`) servers. With `wait`, first wait for
+    /// eager servers still connecting, unless `wait` is set to cancel.
     pub(crate) fn tools(&self, wait: Option<&AtomicBool>) -> Result<Vec<Tool>, Cancelled> {
         let mut tools = Vec::new();
-        for server in self.servers.iter() {
+        for server in self.servers.iter().filter(|server| server.config.eager) {
             let mut state = lock(&server.state);
             if let Some(cancel) = wait {
                 while matches!(*state, State::Connecting) {
@@ -312,7 +785,16 @@ impl Mcp {
 
     /// Wait until no server is still connecting.
     pub(crate) fn wait(&self) {
-        let _ = self.tools(Some(&AtomicBool::new(false)));
+        for server in self.servers.iter() {
+            let mut state = lock(&server.state);
+            while matches!(*state, State::Connecting) {
+                state = server
+                    .changed
+                    .wait_timeout(state, WAIT_POLL)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
     }
 
     /// What to ask the user before calling `tool`, or `None` when no approval is needed.
@@ -420,14 +902,16 @@ impl Mcp {
                 let state = lock(&server.state);
                 let (status, tools, hidden) = match &*state {
                     State::Disabled => (Status::Disabled, &[][..], 0),
+                    State::Idle => (Status::Idle, &[][..], 0),
                     State::Connecting => (Status::Connecting, &[][..], 0),
-                    State::Ready { tools, hidden } => (Status::Ready, &tools[..], *hidden),
+                    State::Ready { tools, hidden, .. } => (Status::Ready, &tools[..], *hidden),
                     State::NeedsLogin => (Status::NeedsLogin, &[][..], 0),
                     State::Failed(message) => (Status::Failed(message.clone()), &[][..], 0),
                 };
                 Report {
                     name: server.name.clone(),
                     config: server.config.clone(),
+                    description: server.catalog_description.clone(),
                     status,
                     tools: tools
                         .iter()
@@ -478,10 +962,20 @@ impl Mcp {
         let mut lines = vec!["MCP servers".to_owned()];
         for report in self.reports() {
             let kind = report.config.transport();
+            let mode = if report.config.eager {
+                "eager"
+            } else {
+                "on demand"
+            };
             match &report.status {
                 Status::Ready => {
+                    let state_label = if report.config.eager {
+                        "eager"
+                    } else {
+                        "loaded"
+                    };
                     lines.push(format!(
-                        "✓ {} · {kind} · {} · {}",
+                        "✓ {} · {kind} · {state_label} · {} · {}",
                         report.name,
                         tool_count(report.tools.len(), report.hidden),
                         approximate_tokens(report.definition_bytes)
@@ -491,6 +985,12 @@ impl Mcp {
                             report.tools.iter().map(|(name, _)| name.as_str()).collect();
                         lines.push(format!("  {}", names.join(", ")));
                     }
+                }
+                Status::Idle => {
+                    lines.push(format!(
+                        "○ {} · {kind} · {mode} · {}",
+                        report.name, report.description
+                    ));
                 }
                 Status::Connecting => {
                     lines.push(format!("… {} · {kind} · connecting", report.name))
@@ -505,9 +1005,161 @@ impl Mcp {
                 Status::Disabled => lines.push(format!("– {} · {kind} · disabled", report.name)),
             }
         }
-        lines.push("turnq mcp get NAME shows one server in detail.".into());
+        lines.push(
+            "/mcp load NAME connects now, /mcp unload NAME disconnects, turnq mcp get NAME shows details."
+                .into(),
+        );
         lines.join("\n")
     }
+}
+
+fn format_inspect_payload(
+    name: &str,
+    instructions: Option<&str>,
+    tools: &[Tool],
+    query: Option<&str>,
+    max_bytes: usize,
+    eager: bool,
+) -> Value {
+    let total = tools.len();
+    let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+    let matched: Vec<&Tool> = match trimmed_query {
+        None => tools.iter().collect(),
+        Some(q) => {
+            let tokens: Vec<String> = q
+                .split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let all_match: Vec<_> = tools
+                .iter()
+                .filter(|tool| {
+                    let haystack = format!(
+                        "{} {}",
+                        tool.remote.to_ascii_lowercase(),
+                        tool.definition["function"]["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                    );
+                    tokens.iter().all(|tok| haystack.contains(tok))
+                })
+                .collect();
+            if !all_match.is_empty() || tokens.len() <= 1 {
+                all_match
+            } else {
+                tools
+                    .iter()
+                    .filter(|tool| {
+                        let haystack = format!(
+                            "{} {}",
+                            tool.remote.to_ascii_lowercase(),
+                            tool.definition["function"]["description"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                        );
+                        tokens.iter().any(|tok| haystack.contains(tok))
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    let full_entry = |tool: &Tool| {
+        json!({
+            "name": tool.remote,
+            "description": tool.definition["function"]["description"].as_str().unwrap_or_default(),
+            "read_only": tool.read_only,
+            "parameters": tool.definition["function"]["parameters"],
+        })
+    };
+    let build = |entries: Vec<Value>, truncated: bool, hint: Option<&str>| {
+        let mut obj = serde_json::Map::new();
+        obj.insert("server".into(), json!(name));
+        if let Some(instr) = instructions.filter(|s| !s.is_empty()) {
+            obj.insert("instructions".into(), json!(instr));
+        }
+        obj.insert("tool_count".into(), json!(total));
+        if trimmed_query.is_some() {
+            obj.insert("matched_count".into(), json!(matched.len()));
+        }
+        if eager {
+            obj.insert(
+                "note".into(),
+                json!(format!(
+                    "This server is eager; its tools are also directly available as mcp__{name}__<tool>."
+                )),
+            );
+        }
+        if truncated {
+            obj.insert("truncated".into(), json!(true));
+        }
+        if let Some(h) = hint {
+            obj.insert("hint".into(), json!(h));
+        }
+        obj.insert("tools".into(), Value::Array(entries));
+        Value::Object(obj)
+    };
+
+    let full_entries: Vec<Value> = matched.iter().map(|t| full_entry(t)).collect();
+    let full_payload = build(full_entries, false, None);
+    if full_payload.to_string().len() <= max_bytes {
+        return full_payload;
+    }
+
+    // Too large for one response without a filter: return a compact directory
+    // of every tool (name + short description, no full parameter schemas) so the
+    // model can narrow with `query` without broken truncated JSON.
+    if trimmed_query.is_none() {
+        let compact_hint =
+            "Parameter schemas were omitted because this server has many tools. Call mcp_load with query to inspect the full parameter schema for the specific tools you need.";
+        let mut compact_entries = Vec::with_capacity(matched.len());
+        for tool in &matched {
+            let desc = clip_single_line(
+                tool.definition["function"]["description"]
+                    .as_str()
+                    .unwrap_or_default(),
+                100,
+            );
+            compact_entries.push(json!({
+                "name": tool.remote,
+                "description": desc,
+                "read_only": tool.read_only,
+            }));
+        }
+        let compact = build(compact_entries.clone(), true, Some(compact_hint));
+        if compact.to_string().len() <= max_bytes {
+            return compact;
+        }
+        // Still over budget: trim directory cleanly to fit.
+        let mut kept = Vec::new();
+        for entry in compact_entries {
+            kept.push(entry);
+            if build(kept.clone(), true, Some(compact_hint))
+                .to_string()
+                .len()
+                > max_bytes
+            {
+                kept.pop();
+                break;
+            }
+        }
+        return build(kept, true, Some(compact_hint));
+    }
+
+    // Filtered query still exceeded max_bytes: include as many complete tool
+    // schemas as fit inside the budget.
+    let hint =
+        "Some matching tools were omitted to stay within the output limit. Use a narrower query.";
+    let mut kept = Vec::new();
+    for tool in &matched {
+        kept.push(full_entry(tool));
+        if build(kept.clone(), true, Some(hint)).to_string().len() > max_bytes {
+            kept.pop();
+            break;
+        }
+    }
+    build(kept, true, Some(hint))
 }
 
 /// Set approval = "auto" in the server's entry of config.toml.
@@ -579,9 +1231,29 @@ impl Server {
         }
         let state = match connected {
             Ok((client, listed)) => {
+                let info = client.server_info().clone();
                 let (tools, hidden) = self.offer(listed);
+                let sample_tools = tools
+                    .iter()
+                    .take(MAX_CATALOG_SAMPLE_TOOLS)
+                    .map(|tool| tool.remote.clone())
+                    .collect();
+                save_catalog_entry(
+                    &self.name,
+                    CatalogEntry {
+                        target: self.config.target(),
+                        title: info.title,
+                        instructions: info.instructions.clone(),
+                        tool_count: Some(tools.len()),
+                        sample_tools,
+                    },
+                );
                 *slot = Some(client);
-                State::Ready { tools, hidden }
+                State::Ready {
+                    tools,
+                    hidden,
+                    instructions: info.instructions,
+                }
             }
             Err(ClientError::NeedsLogin) => State::NeedsLogin,
             Err(ClientError::Failed(message)) => State::Failed(message),
@@ -941,5 +1613,126 @@ mod tests {
         let mut relative = parse("command = 'a'\ncwd = 'servers'");
         relative.resolve("x", dir).unwrap();
         assert_eq!(relative.cwd.unwrap(), dir.join("servers"));
+        let lazy = parse("command = 'a'\ndescription = 'Docs server'");
+        assert!(!lazy.eager);
+        assert_eq!(lazy.description.as_deref(), Some("Docs server"));
+        let eager = parse("command = 'a'\neager = true");
+        assert!(eager.eager);
+    }
+
+    #[test]
+    fn catalog_description_prefers_config_then_matching_cache() {
+        let mut config: ServerConfig = toml::from_str("command = 'srv'\nargs = ['--a']").unwrap();
+        let entry = CatalogEntry {
+            target: config.target(),
+            title: Some("Widget Server".into()),
+            instructions: Some("Manage widgets\nand gizmos.".into()),
+            tool_count: Some(3),
+            sample_tools: vec!["list".into(), "get".into(), "create".into()],
+        };
+        assert_eq!(
+            derive_catalog_description("widgets", &config, Some(&entry)),
+            "Manage widgets and gizmos."
+        );
+        let no_instructions = CatalogEntry {
+            instructions: None,
+            ..entry.clone()
+        };
+        assert_eq!(
+            derive_catalog_description("widgets", &config, Some(&no_instructions)),
+            "Widget Server · 3 tools: list, get, create"
+        );
+        // Changing the command invalidates the cached description.
+        config.args.push("--b".into());
+        assert!(derive_catalog_description("widgets", &config, Some(&entry)).contains("mcp_load"));
+        // Explicit description in config.toml always wins.
+        config.description = Some("My custom widget helper".into());
+        assert_eq!(
+            derive_catalog_description("widgets", &config, Some(&entry)),
+            "My custom widget helper"
+        );
+    }
+
+    #[test]
+    fn inspect_payload_filters_and_compacts_large_tool_lists() {
+        let make_tool = |remote: &str, desc: &str, schema_pad: usize| Tool {
+            name: model_name("srv", remote),
+            remote: remote.to_owned(),
+            server: 0,
+            read_only: remote.starts_with("get"),
+            definition: json!({
+                "type": "function",
+                "function": {
+                    "name": model_name("srv", remote),
+                    "description": desc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input": {"type": "string", "description": "x".repeat(schema_pad)}
+                        }
+                    }
+                }
+            }),
+        };
+        let tools = vec![
+            make_tool("get_issue", "Fetch a GitHub issue", 300),
+            make_tool("create_pull_request", "Open a new pull request", 300),
+            make_tool("list_repos", "List repositories", 300),
+        ];
+
+        // Small budget without query falls back to a valid compact directory without parameters.
+        let compact = format_inspect_payload("github", Some("GH tools"), &tools, None, 600, false);
+        assert_eq!(compact["truncated"], true);
+        assert_eq!(compact["tool_count"], 3);
+        let listed = compact["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed[0].get("parameters").is_none());
+        assert!(compact.to_string().len() <= 600);
+
+        // Query narrows to matching tools with full parameter schemas intact.
+        let filtered = format_inspect_payload(
+            "github",
+            Some("GH tools"),
+            &tools,
+            Some("pull request"),
+            4096,
+            false,
+        );
+        assert!(filtered.get("truncated").is_none());
+        assert_eq!(filtered["matched_count"], 1);
+        let matched = filtered["tools"].as_array().unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["name"], "create_pull_request");
+        assert!(matched[0]["parameters"]["properties"]["input"].is_object());
+    }
+
+    #[test]
+    fn lazy_start_leaves_non_eager_servers_idle_and_unload_resets_state() {
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "docs".to_owned(),
+            toml::from_str("command = 'turnq-no-such-binary'\ndescription = 'Docs'").unwrap(),
+        );
+        let mcp = Mcp::start(&configs, None);
+        assert!(mcp.is_server_idle("docs"));
+        assert!(mcp.tools(None).unwrap().is_empty());
+        let load_def = mcp.load_tool_definition().unwrap();
+        assert!(load_def["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("- docs: Docs"));
+        assert_eq!(
+            load_def["function"]["parameters"]["properties"]["server"]["enum"],
+            json!(["docs"])
+        );
+        assert!(mcp.call_tool_definition().is_some());
+        assert!(matches!(
+            mcp.unload_server("docs"),
+            UnloadOutcome::Unloaded { was_active: false }
+        ));
+        assert!(matches!(
+            mcp.unload_server("missing"),
+            UnloadOutcome::Unknown
+        ));
     }
 }

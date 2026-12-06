@@ -379,6 +379,8 @@ fn extract_tool_target(tool_name: &str, partial_json: &str) -> Option<String> {
         "run_command" => &["command"],
         "glob_files" | "grep_files" => &["pattern", "path"],
         "select_adapter" => &["adapter"],
+        "mcp_load" => &["server", "query"],
+        "mcp_call" => &["tool", "server"],
         _ => &["path", "file_path", "command", "pattern"],
     };
     for key in keys {

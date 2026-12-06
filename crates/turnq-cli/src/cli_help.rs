@@ -62,8 +62,8 @@ Models:
   turnq models prune [--dry-run] [--yes] [--config FILE] [--json]
 
 Tools:
-  turnq mcp add NAME [--env KEY=VALUE]... [--approval auto|prompt] [--config FILE] -- COMMAND [ARGS...]
-  turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]... [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT] [--approval auto|prompt] [--config FILE]
+  turnq mcp add NAME [--description TEXT] [--eager] [--env KEY=VALUE]... [--approval auto|prompt] [--config FILE] -- COMMAND [ARGS...]
+  turnq mcp add NAME --url URL [--description TEXT] [--eager] [--bearer-token-env-var VAR] [--header \"Name: value\"]... [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT] [--approval auto|prompt] [--config FILE]
   turnq mcp [list] [--config FILE] [--json]
   turnq mcp get NAME [--config FILE] [--json]
   turnq mcp login | logout NAME [--config FILE]
@@ -87,8 +87,8 @@ pub fn command_help(command: &str) -> Option<&'static str> {
     match command {
         "mcp" => Some(
             "\
-Usage: turnq mcp add NAME [--env KEY=VALUE]... [--approval auto|prompt] -- COMMAND [ARGS...]
-       turnq mcp add NAME --url URL [--bearer-token-env-var VAR] [--header \"Name: value\"]...
+Usage: turnq mcp add NAME [--description TEXT] [--eager] [--env KEY=VALUE]... [--approval auto|prompt] -- COMMAND [ARGS...]
+       turnq mcp add NAME --url URL [--description TEXT] [--eager] [--bearer-token-env-var VAR] [--header \"Name: value\"]...
                      [--client-id ID] [--client-secret-env-var VAR] [--callback-port PORT]
                      [--approval auto|prompt]
        turnq mcp [list] [--json]
@@ -96,11 +96,15 @@ Usage: turnq mcp add NAME [--env KEY=VALUE]... [--approval auto|prompt] -- COMMA
        turnq mcp login | logout NAME
        turnq mcp remove NAME
 
-Connect Model Context Protocol servers. Their tools are offered to the model
-in every chat as mcp__NAME__TOOL. Servers are kept under [mcp_servers] in
-config.toml, where enabled = false turns one off and enabled_tools = [...]
+Connect Model Context Protocol servers. By default, servers load on demand so
+unused tool schemas do not consume context or slow down chat startup: the model
+sees only each server's name and short description, calls mcp_load when a task
+needs that server, and invokes its tools through mcp_call. Set eager = true (or
+pass --eager) to connect at startup and expose mcp__NAME__TOOL directly.
+Servers are kept under [mcp_servers] in config.toml, where enabled = false turns
+one off, description = \"...\" sets the catalog summary, and enabled_tools = [...]
 offers only some of its tools. After editing it, /mcp reload applies it to an
-open chat.
+open chat; /mcp load NAME and /mcp unload NAME connect or disconnect a server.
 
 TurnQ asks before the model calls a tool, unless the server marks the tool
 read-only. Choosing to always allow a server, or adding it with --approval
@@ -109,7 +113,7 @@ from then on. A run without a terminal
 cannot ask, so it declines those calls.
 
 list and get start each server, report whether it connected, and show its
-tools with the context they take. In a chat, /mcp shows the same.
+tools with the context they take. In a chat, /mcp shows each server's state.
 
 login opens the browser to sign in to a remote server that asks for it
 (OAuth), and prints the link too. The token is saved in
@@ -119,6 +123,8 @@ register an OAuth app with it for http://127.0.0.1:PORT/callback and pass
 --client-id and --callback-port.
 
 Options:
+  --description TEXT               Short summary shown to the model before loading the server
+  --eager                          Connect at startup and expose mcp__NAME__TOOL directly
   -e, --env KEY=VALUE              Environment variable for a local server
   --url URL                        URL of a remote server (streamable HTTP, or the older HTTP with SSE)
   --bearer-token-env-var VAR       Send the token in VAR as Authorization: Bearer

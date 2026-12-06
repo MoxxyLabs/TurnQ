@@ -252,7 +252,7 @@ impl Effect {
             arguments[name].as_str().map(str::to_owned)
         };
         match call["function"]["name"].as_str() {
-            None | Some("read_file" | "glob" | "grep") => Effect::None,
+            None | Some("read_file" | "glob" | "grep" | "mcp_load") => Effect::None,
             Some("edit_file" | "write_file") => match argument("path") {
                 Some(path) if !is_documentation(Path::new(&path)) => Effect::Edit(path),
                 _ => Effect::None,
@@ -1945,6 +1945,17 @@ exit $status
         ));
         assert!(matches!(
             Effect::of(&call("mcp__files__write", json!({"path": "src/a.ts"}))),
+            Effect::Other
+        ));
+        assert!(matches!(
+            Effect::of(&call("mcp_load", json!({"server": "files"}))),
+            Effect::None
+        ));
+        assert!(matches!(
+            Effect::of(&call(
+                "mcp_call",
+                json!({"server": "files", "tool": "write"})
+            )),
             Effect::Other
         ));
     }

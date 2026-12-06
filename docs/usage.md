@@ -42,7 +42,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/engine [status\|stop]` | Show or stop the local `llama-server`. |
 | `/logs [engine\|clear]` | Show recent lines from `~/.turnq/turnq.log` (or `engine.log`), or clear TurnQ's log. |
 | `/tools` | List the tools the model can call. |
-| `/mcp [login NAME \| reload]` | Show the MCP servers, whether each connected and its tools, sign in to one, or reload them after editing the config. |
+| `/mcp [load NAME \| unload NAME \| login NAME \| reload]` | Show MCP servers, connect or disconnect one on demand, sign in, or reload after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
 | `/context [SIZE] [--session]` | View or resize the context window (for example `/context 32k`). Saves to the profile unless `--session` is passed. |
 | `/resume [ID\|last\|rm ID]` | Pick or resume a saved conversation session (alias `/sessions`). |
@@ -157,11 +157,11 @@ The answer ends with a line per check: passed, failed with the exit code, or not
 
 ## MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io) servers give the model more tools. Each server you add is offered to the model in every chat, with its tools named `mcp__SERVER__TOOL`.
+[Model Context Protocol](https://modelcontextprotocol.io) servers give the model more tools. By default, servers load **on demand**: at chat startup TurnQ does not start them and gives the model only a compact catalog (each server's name and short description) plus two fixed tools, `mcp_load` and `mcp_call`. When your request needs a server, the model calls `mcp_load` to connect and inspect its schemas (without invalidating the prompt KV cache), then calls `mcp_call`. Set `eager = true` (or pass `--eager`) on a server if you want it connected at startup with direct `mcp__SERVER__TOOL` definitions.
 
 ```sh
 # A server that runs on this machine. Its own options go after --.
-turnq mcp add fs -- npx -y @modelcontextprotocol/server-filesystem ~/notes
+turnq mcp add fs --description "Read and search local notes" -- npx -y @modelcontextprotocol/server-filesystem ~/notes
 turnq mcp add search --env API_KEY=... -- uvx some-mcp-server
 turnq mcp add git --approval auto -- uvx mcp-server-git   # its tools run without asking
 
@@ -185,13 +185,15 @@ TurnQ asks before the model calls an MCP tool: allow it once, allow that tool fo
 
 The model reads text only. Images, audio and binary resources a tool returns are saved under `~/.turnq/mcp-files/`, and the model gets their path. Files there are deleted after a week.
 
-The chat connects to the servers in the background while the model loads. `/mcp` shows how each one is doing, and a server that fails is reported after your next message. After you add a server or edit its entry, `/mcp reload` connects the servers again without leaving the chat. Every tool definition is part of each request, so a server with many tools takes context from the conversation: `turnq mcp get` shows how much. `enabled_tools` offers only the tools you name.
+Lazy servers stay idle until the model calls `mcp_load` (or `mcp_call`), or until you run `/mcp load NAME` in the chat; `/mcp unload NAME` disconnects a running server. Catalog summaries come from `description` in `config.toml`, or automatically from metadata cached in `~/.turnq/mcp-catalog.json` when you run `turnq mcp add`, `list`, `get`, or load the server. Only servers with `eager = true` connect in the background at chat start and inject their full schemas into every request. `/mcp` shows each server's state, and `/mcp reload` reloads `config.toml` without leaving the chat. `enabled_tools` offers only the tools you name.
 
 ```toml
 [mcp_servers.fs]
+description = "Read and search local notes"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/notes"]
 env = { LOG_LEVEL = "warn" }
+# eager = true
 # Names as turnq mcp get fs lists them.
 enabled_tools = ["read_text_file", "search_files"]
 

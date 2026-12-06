@@ -30,7 +30,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/tools", "List tools available to the model"),
     (
         "/mcp",
-        "Show MCP servers and their tools, /mcp login NAME to sign in, /mcp reload after editing the config",
+        "Show MCP servers, /mcp load|unload NAME, /mcp login NAME, or /mcp reload",
     ),
     ("/compact", "Summarize earlier turns to free context"),
     ("/context", "View or change the context window size"),
@@ -443,6 +443,8 @@ fn handle_command<'a>(
             session.mcp.take_failures();
             console.notice(&session.mcp.summary())?
         }
+        ("mcp", ["load", name]) => mcp_load_cmd(session, console, name, cancel)?,
+        ("mcp", ["unload", name]) => mcp_unload_cmd(session, console, name)?,
         ("mcp", ["login", name]) => mcp_login(config, session, console, name, cancel)?,
         ("mcp", ["reload"]) => {
             let updated = match Config::load(Some(config.path().to_path_buf())) {
@@ -456,7 +458,7 @@ fn handle_command<'a>(
             console.notice(&match updated.mcp_servers.len() {
                 0 => format!("No MCP servers are configured in {}.", updated.path().display()),
                 count => format!(
-                    "Reloaded {count} MCP server{} from {}. /mcp shows them as they connect.",
+                    "Reloaded {count} MCP server{} from {}. /mcp shows their status.",
                     if count == 1 { "" } else { "s" },
                     updated.path().display()
                 ),
@@ -464,7 +466,7 @@ fn handle_command<'a>(
             return Ok(CommandResult::Reload(Box::new(updated)));
         }
         ("mcp", _) => console.notice(
-            "Use /mcp to see the servers, /mcp login NAME to sign in to one, or /mcp reload after editing the config.",
+            "Use /mcp to see the servers, /mcp load NAME or /mcp unload NAME to connect/disconnect, /mcp login NAME to sign in, or /mcp reload after editing the config.",
         )?,
         _ if COMMANDS.iter().any(|(known, _)| known[1..] == *name) => console.notice(&format!(
             "/{name} does not take \"{arguments}\". /help lists the commands."
@@ -474,6 +476,80 @@ fn handle_command<'a>(
         ))?,
     }
     Ok(CommandResult::Continue)
+}
+
+/// Connect one MCP server immediately and display its tools.
+fn mcp_load_cmd(
+    session: &Session,
+    console: &mut Console,
+    name: &str,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let outcome = match console.task(cancel, || session.mcp.load_server(name, cancel))? {
+        Ok(outcome) => outcome,
+        Err(crate::mcp::Cancelled) => return console.notice(&format!("Cancelled loading {name}.")),
+    };
+    let notice = match outcome {
+        crate::mcp::LoadOutcome::Unknown { available } => {
+            if available.is_empty() {
+                format!("No MCP server named {name:?}. No MCP servers are enabled.")
+            } else {
+                format!(
+                    "No MCP server named {name:?}. Configured servers: {}.",
+                    available.join(", ")
+                )
+            }
+        }
+        crate::mcp::LoadOutcome::Disabled => {
+            format!("MCP server {name} is disabled in config.toml.")
+        }
+        crate::mcp::LoadOutcome::NeedsLogin => {
+            format!("MCP server {name} needs a sign-in: /mcp login {name}")
+        }
+        crate::mcp::LoadOutcome::Failed(message) => {
+            format!("Could not connect to MCP server {name}: {message}")
+        }
+        crate::mcp::LoadOutcome::Ready { tools, hidden, .. } => {
+            let names: Vec<_> = tools
+                .iter()
+                .map(|tool| {
+                    tool.definition["function"]["name"]
+                        .as_str()
+                        .unwrap_or(tool.name.as_str())
+                        .strip_prefix(&format!("mcp__{name}__"))
+                        .unwrap_or(tool.name.as_str())
+                })
+                .collect();
+            let mut text = format!(
+                "Loaded MCP server {name} ({}).",
+                crate::mcp::tool_count(tools.len(), hidden)
+            );
+            if !names.is_empty() {
+                text.push_str(&format!("\n  {}", names.join(", ")));
+            }
+            text
+        }
+    };
+    console.notice(&notice)
+}
+
+/// Disconnect one MCP server and return it to idle state.
+fn mcp_unload_cmd(session: &Session, console: &mut Console, name: &str) -> io::Result<()> {
+    let notice = match session.mcp.unload_server(name) {
+        crate::mcp::UnloadOutcome::Unknown => {
+            format!("No MCP server named {name:?}. /mcp shows them.")
+        }
+        crate::mcp::UnloadOutcome::Disabled => {
+            format!("MCP server {name} is disabled in config.toml.")
+        }
+        crate::mcp::UnloadOutcome::Unloaded { was_active: true } => {
+            format!("Disconnected MCP server {name}. It will reconnect on demand when needed.")
+        }
+        crate::mcp::UnloadOutcome::Unloaded { was_active: false } => {
+            format!("MCP server {name} is already idle.")
+        }
+    };
+    console.notice(&notice)
 }
 
 /// Sign in to a remote MCP server in the browser, then connect to it again.

@@ -22,6 +22,8 @@ struct Options {
     client_secret_env_var: Option<String>,
     callback_port: Option<u16>,
     approval: Option<ApprovalMode>,
+    description: Option<String>,
+    eager: bool,
     positionals: Vec<String>,
 }
 
@@ -40,10 +42,12 @@ pub(crate) fn run(raw: &[&str]) -> Result<(), CliError> {
             || options.client_id.is_some()
             || options.client_secret_env_var.is_some()
             || options.callback_port.is_some()
-            || options.approval.is_some())
+            || options.approval.is_some()
+            || options.description.is_some()
+            || options.eager)
     {
         return Err(CliError::usage(
-            "--env, --url, --bearer-token-env-var, --header, --client-id, --client-secret-env-var, --callback-port and --approval belong to turnq mcp add.",
+            "--env, --url, --bearer-token-env-var, --header, --client-id, --client-secret-env-var, --callback-port, --approval, --description and --eager belong to turnq mcp add.",
         ));
     }
     match words.as_slice() {
@@ -116,6 +120,14 @@ fn parse(raw: &[&str]) -> Result<Option<Options>, CliError> {
                     _ => return Err(CliError::usage("--approval takes auto or prompt.")),
                 });
             }
+            "--description" if options.description.is_none() => {
+                let text = value(arg)?;
+                if text.trim().is_empty() {
+                    return Err(CliError::usage("--description cannot be empty."));
+                }
+                options.description = Some(text.trim().to_owned());
+            }
+            "--eager" if !options.eager => options.eager = true,
             "-H" | "--header" => {
                 let header = value(arg)?;
                 let (name, val) = header
@@ -227,6 +239,12 @@ fn add(options: &Options, name: &str, command: &[&str]) -> Result<(), CliError> 
                 table["env"] = value(inline(&options.env));
             }
         }
+        if let Some(description) = &options.description {
+            table["description"] = value(description);
+        }
+        if options.eager {
+            table["eager"] = value(true);
+        }
         if options.approval == Some(ApprovalMode::Auto) {
             table["approval"] = value("auto");
         }
@@ -250,20 +268,27 @@ fn oauth_options(options: &Options) -> bool {
 
 /// Connect to one server and say how it went.
 fn check(config: &Config, name: &str) -> Status {
-    let mcp = Mcp::start(&only(config, name), None);
+    let mcp = Mcp::connect_all(&only(config, name), None);
     mcp.wait();
     let report = mcp.reports().into_iter().next().expect("configured server");
     match &report.status {
-        Status::Ready => println!(
-            "Connected: {}. The model can use them in a new chat, or after /mcp reload in an open one.",
-            tool_count(report.tools.len(), report.hidden)
-        ),
+        Status::Ready => {
+            let mode_note = if report.config.eager {
+                "The model receives them at the start of every chat, or after /mcp reload in an open one."
+            } else {
+                "The model can load them on demand in a new chat, or after /mcp reload in an open one."
+            };
+            println!(
+                "Connected: {}. {mode_note}",
+                tool_count(report.tools.len(), report.hidden)
+            );
+        }
         Status::NeedsLogin => println!("{name} needs a sign-in. Run turnq mcp login {name}."),
         Status::Failed(message) => println!(
             "Could not connect: {}. The server stays in the config. Check it again with turnq mcp get {name}.",
             terminal_text(message)
         ),
-        Status::Connecting | Status::Disabled => {}
+        Status::Idle | Status::Connecting | Status::Disabled => {}
     }
     report.status
 }
@@ -346,13 +371,14 @@ fn remove(options: &Options, name: &str) -> Result<(), CliError> {
         Ok(())
     })
     .map_err(CliError::usage)?;
+    super::forget_catalog_entry(name);
     println!("Removed MCP server {name}.");
     Ok(())
 }
 
 fn list(options: &Options) -> Result<(), CliError> {
     let config = load(options)?;
-    let mcp = Mcp::start(&config.mcp_servers, None);
+    let mcp = Mcp::connect_all(&config.mcp_servers, None);
     mcp.wait();
     let reports = mcp.reports();
     if options.json {
@@ -404,7 +430,7 @@ fn get(options: &Options, name: &str) -> Result<(), CliError> {
             "No MCP server named {name:?}. turnq mcp list shows them."
         )));
     }
-    let mcp = Mcp::start(&servers, None);
+    let mcp = Mcp::connect_all(&servers, None);
     mcp.wait();
     let report = mcp.reports().into_iter().next().expect("one server");
     if options.json {
@@ -448,6 +474,22 @@ fn get(options: &Options, name: &str) -> Result<(), CliError> {
         }
         lines.push(format!("  oauth:   {}", parts.join(", ")));
     }
+    if let Some(description) = server
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("  desc:    {description}"));
+    }
+    lines.push(format!(
+        "  loading: {}",
+        if server.eager {
+            "eager (loaded at chat start)"
+        } else {
+            "on demand (loaded when needed via mcp_load)"
+        }
+    ));
     if server.approval == ApprovalMode::Auto {
         lines.push("  approval: auto, tools run without asking".into());
     }
@@ -475,6 +517,7 @@ fn status_line(report: &Report) -> String {
             tool_count(report.tools.len(), report.hidden),
             approximate_tokens(report.definition_bytes)
         ),
+        Status::Idle => "on demand".into(),
         Status::NeedsLogin => format!("! needs a sign-in: turnq mcp login {}", report.name),
         Status::Failed(message) => format!("✗ {message}"),
         Status::Disabled => "disabled".into(),
@@ -485,6 +528,7 @@ fn status_line(report: &Report) -> String {
 fn report_json(report: &Report, descriptions: bool) -> Value {
     let (status, error) = match &report.status {
         Status::Ready => ("connected", None),
+        Status::Idle => ("idle", None),
         Status::NeedsLogin => ("needs_login", None),
         Status::Failed(message) => ("failed", Some(message.as_str())),
         Status::Disabled => ("disabled", None),
@@ -505,7 +549,9 @@ fn report_json(report: &Report, descriptions: bool) -> Value {
         "name": report.name,
         "type": report.config.transport(),
         "target": report.config.target(),
+        "description": report.description,
         "enabled": report.config.enabled,
+        "eager": report.config.eager,
         "status": status,
         "error": error,
         "tools": tools,

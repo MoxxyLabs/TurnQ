@@ -46,9 +46,17 @@ pub(crate) struct RemoteTool {
     pub read_only: bool,
 }
 
+/// Metadata returned by the server during `initialize`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServerInfo {
+    pub title: Option<String>,
+    pub instructions: Option<String>,
+}
+
 pub(crate) struct Client {
     transport: Transport,
     next_id: u64,
+    info: ServerInfo,
 }
 
 enum Transport {
@@ -72,6 +80,7 @@ impl Client {
         let mut client = Self {
             transport,
             next_id: 1,
+            info: ServerInfo::default(),
         };
         let initialized = match client.initialize(deadline, cancel) {
             // Servers from before streamable HTTP refuse the POST and take a GET for an event stream.
@@ -94,11 +103,28 @@ impl Client {
                 "the server speaks MCP {version:?}, which TurnQ does not support"
             )));
         }
+        client.info = ServerInfo {
+            title: initialized["serverInfo"]["title"]
+                .as_str()
+                .or_else(|| initialized["serverInfo"]["name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            instructions: initialized["instructions"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
         if let Transport::Http(http) = &mut client.transport {
             http.protocol = Some(version.to_owned());
         }
         client.notify("notifications/initialized", deadline)?;
         Ok(client)
+    }
+
+    pub(crate) fn server_info(&self) -> &ServerInfo {
+        &self.info
     }
 
     fn initialize(

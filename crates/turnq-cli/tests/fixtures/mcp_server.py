@@ -35,6 +35,7 @@ def answer(message):
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fixture", "version": "1.0.0"},
+            "instructions": "Echo fixture server for testing.",
         }
     if method == "tools/list":
         return {"tools": TOOLS}

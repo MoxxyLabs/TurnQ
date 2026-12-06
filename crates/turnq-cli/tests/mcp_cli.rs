@@ -130,7 +130,8 @@ fn calls(calls: &[(&str, &str)]) -> String {
         .iter()
         .enumerate()
         .map(|(index, (name, arguments))| {
-            serde_json::json!({"index": index, "id": format!("call{index}"), "type": "function",
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            serde_json::json!({"index": index, "id": format!("call{id}"), "type": "function",
                 "function": {"name": name, "arguments": arguments}})
         })
         .collect();
@@ -142,11 +143,22 @@ fn calls(calls: &[(&str, &str)]) -> String {
 
 #[test]
 fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
-    let call = calls(&[
-        ("mcp__echo__echo", r#"{"text":"hi"}"#),
-        ("mcp__echo__fail", "{}"),
+    let load_call = calls(&[("mcp_load", r#"{"server":"echo"}"#)]);
+    let run_calls = calls(&[
+        (
+            "mcp_call",
+            r#"{"server":"echo","tool":"echo","arguments":{"text":"hi"}}"#,
+        ),
+        (
+            "mcp_call",
+            r#"{"server":"echo","tool":"fail","arguments":{}}"#,
+        ),
     ]);
-    let (url, requests) = model(vec![call, stream(r#"{"content":"Done."}"#, "stop")]);
+    let (url, requests) = model(vec![
+        load_call,
+        run_calls,
+        stream(r#"{"content":"Done."}"#, "stop"),
+    ]);
     let fixture = Fixture::new(&profile(&url));
     let script = server_script();
     let added = fixture.run(&[
@@ -172,8 +184,10 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
     let listed = json(&fixture.run(&["mcp", "list", "--json"]));
     assert_eq!(listed[0]["name"], "echo");
     assert_eq!(listed[0]["status"], "connected");
+    assert_eq!(listed[0]["eager"], false);
     assert_eq!(listed[0]["tools"], serde_json::json!(["echo", "fail"]));
     let shown = stdout(&fixture.run(&["mcp", "get", "echo"]));
+    assert!(shown.contains("loading: on demand"), "{shown}");
     assert!(shown.contains("✓ connected · 2 tools"), "{shown}");
     assert!(shown.contains("Repeat the text back."), "{shown}");
 
@@ -186,14 +200,41 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(offered, ["mcp__echo__echo", "mcp__echo__fail"]);
-    let parameters = &requests[0]["tools"][0]["function"]["parameters"];
-    assert!(parameters.get("$schema").is_none(), "{parameters}");
-    let result = &requests[1]["messages"][2];
-    assert_eq!(result["role"], "tool");
-    assert_eq!(result["content"], r#"{"output":"echo: hi"}"#);
+    assert_eq!(offered, ["mcp_call", "mcp_load"]);
+    // Catalog description cached during `turnq mcp add` is surfaced in mcp_load.
+    let load_tool = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "mcp_load")
+        .unwrap();
+    let load_desc = load_tool["function"]["description"].as_str().unwrap();
+    assert!(
+        load_desc.contains("- echo: Echo fixture server for testing."),
+        "{load_desc}"
+    );
+    // Tool definitions stay identical across steps so KV cache prefix is never invalidated.
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert_eq!(requests[0]["tools"], requests[2]["tools"]);
+
+    // mcp_load returns full tool schemas with $schema stripped.
+    let loaded_payload: Value =
+        serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(loaded_payload["server"], "echo");
+    assert_eq!(loaded_payload["tool_count"], 2);
+    assert!(
+        loaded_payload["tools"][0]["parameters"]
+            .get("$schema")
+            .is_none(),
+        "{loaded_payload}"
+    );
+
+    // mcp_call invokes read-only tools directly and respects approval for non-read-only tools.
+    let echo_result = &requests[2]["messages"][4];
+    assert_eq!(echo_result["role"], "tool");
+    assert_eq!(echo_result["content"], r#"{"output":"echo: hi"}"#);
     // fail is not read-only, and a run without a terminal cannot ask about it.
-    let declined = requests[1]["messages"][3]["content"].as_str().unwrap();
+    let declined = requests[2]["messages"][5]["content"].as_str().unwrap();
     assert!(declined.contains("needs the user's approval"), "{declined}");
     let warning = String::from_utf8_lossy(&answered.stderr);
     assert!(
@@ -206,6 +247,8 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
         "mcp",
         "add",
         "echo",
+        "--description",
+        "Custom echo helper",
         "--approval",
         "auto",
         "--",
@@ -214,13 +257,14 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
         "stdio",
     ]);
     let shown = stdout(&fixture.run(&["mcp", "get", "echo"]));
+    assert!(shown.contains("desc:    Custom echo helper"), "{shown}");
     assert!(shown.contains("approval: auto"), "{shown}");
     let wrong = fixture
         .command(&["mcp", "add", "x", "--approval", "never", "--", "python3"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("--approval takes auto or prompt."));
-    let call = calls(&[("mcp__echo__fail", "{}")]);
+    let call = calls(&[("mcp_call", r#"{"server":"echo","tool":"fail"}"#)]);
     let (url, requests) = model(vec![call, stream(r#"{"content":"Done."}"#, "stop")]);
     let config = fs::read_to_string(fixture.config()).unwrap();
     let base = config
@@ -234,6 +278,19 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
     .unwrap();
     fixture.run(&["run", "--jsonl", "Try fail"]);
     let requests = requests.join().unwrap();
+    let load_tool = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "mcp_load")
+        .unwrap();
+    assert!(
+        load_tool["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("- echo: Custom echo helper"),
+        "{load_tool}"
+    );
     assert_eq!(
         requests[1]["messages"][2]["content"],
         r#"{"error":"it broke"}"#
@@ -242,6 +299,68 @@ fn a_local_server_is_added_checked_used_by_the_model_and_removed() {
     fixture.run(&["mcp", "remove", "echo"]);
     let config = fs::read_to_string(fixture.config()).unwrap();
     assert!(!config.contains("mcp_servers"), "{config}");
+    let catalog = fs::read_to_string(fixture.root.join("mcp-catalog.json")).unwrap_or_default();
+    assert!(!catalog.contains("\"echo\""), "{catalog}");
+}
+
+#[test]
+fn a_lazy_server_is_not_started_when_the_model_does_not_use_it() {
+    let (url, requests) = model(vec![stream(r#"{"content":"Just chatting."}"#, "stop")]);
+    let mut cfg = profile(&url);
+    cfg.push_str(
+        "[mcp_servers.never]\ncommand = 'turnq-no-such-lazy-server'\ndescription = 'Unused server'\n",
+    );
+    let fixture = Fixture::new(&cfg);
+    let answered = fixture.run(&["run", "--jsonl", "Say hello"]);
+    assert!(stdout(&answered).contains("Just chatting."));
+    // Because `never` is lazy and was never loaded, TurnQ never spawned it and logged no failure.
+    let stderr = String::from_utf8_lossy(&answered.stderr);
+    assert!(
+        !stderr.contains("turnq-no-such-lazy-server") && !stderr.contains("is unavailable"),
+        "{stderr}"
+    );
+    let requests = requests.join().unwrap();
+    let offered: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["mcp_call", "mcp_load"]);
+}
+
+#[test]
+fn an_eager_server_offers_direct_tools_at_startup() {
+    let call = calls(&[("mcp__echo__echo", r#"{"text":"eager hi"}"#)]);
+    let (url, requests) = model(vec![call, stream(r#"{"content":"Done."}"#, "stop")]);
+    let fixture = Fixture::new(&profile(&url));
+    let script = server_script();
+    fixture.run(&[
+        "mcp",
+        "add",
+        "echo",
+        "--eager",
+        "--approval",
+        "auto",
+        "--",
+        "python3",
+        script.to_str().unwrap(),
+        "stdio",
+    ]);
+    let answered = fixture.run(&["run", "--jsonl", "Say hi eagerly"]);
+    assert!(stdout(&answered).contains("Done."));
+    let requests = requests.join().unwrap();
+    let offered: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["mcp__echo__echo", "mcp__echo__fail"]);
+    assert_eq!(
+        requests[1]["messages"][2]["content"],
+        r#"{"output":"echo: eager hi"}"#
+    );
 }
 
 #[test]
@@ -287,7 +406,10 @@ fn remote(mode: &[&str]) -> (Remote, String) {
 
 #[test]
 fn a_server_on_the_older_http_with_sse_transport_works() {
-    let call = calls(&[("mcp__legacy__echo", r#"{"text":"over sse"}"#)]);
+    let call = calls(&[(
+        "mcp_call",
+        r#"{"server":"legacy","tool":"echo","arguments":{"text":"over sse"}}"#,
+    )]);
     let (url, requests) = model(vec![call, stream(r#"{"content":"Done."}"#, "stop")]);
     let (_server, port) = remote(&["sse"]);
     let fixture = Fixture::new(&profile(&url));

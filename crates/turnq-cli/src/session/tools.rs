@@ -18,6 +18,8 @@ enum Host {
     Builtin(BuiltinTool),
     Adapter,
     Mcp(mcp::Tool),
+    McpLoad,
+    McpCall,
 }
 
 pub(super) struct ToolResult {
@@ -151,6 +153,23 @@ pub(crate) fn discover_with_adapters(
             host: Host::Mcp(tool),
         });
     }
+    if let (Some(load_def), Some(call_def)) = (
+        servers.load_tool_definition(),
+        servers.call_tool_definition(),
+    ) {
+        tools
+            .entry(mcp::LOAD_TOOL_NAME.to_owned())
+            .or_insert(RegisteredTool {
+                definition: load_def,
+                host: Host::McpLoad,
+            });
+        tools
+            .entry(mcp::CALL_TOOL_NAME.to_owned())
+            .or_insert(RegisteredTool {
+                definition: call_def,
+                host: Host::McpCall,
+            });
+    }
     Ok(tools)
 }
 
@@ -267,22 +286,64 @@ impl Session {
                 started_fields["arguments"] = json!(args_text);
             }
         }
-        if let Some(request) = match &tool.host {
-            Host::Mcp(remote) => self.mcp.approval(remote, &arguments),
+        let resolved_mcp_call = if matches!(&tool.host, Host::McpCall) {
+            let parsed = parse_mcp_call_args(&arguments).and_then(|(server, remote, call_args)| {
+                if self.mcp.is_server_idle(server) {
+                    let _ = out.status(&format!("Connecting to MCP server {server}"));
+                }
+                match self.mcp.resolve_tool(server, remote, cancel) {
+                    Ok(Ok(resolved)) => Ok((resolved, call_args)),
+                    Ok(Err(message)) => Err(Ok(message)),
+                    Err(mcp::Cancelled) => Err(Err(Failure::cancelled())),
+                }
+            });
+            match parsed {
+                Ok(pair) => Some(pair),
+                Err(Err(cancelled)) => return Err(cancelled),
+                Err(Ok(error)) => {
+                    out.event("tool.started", started_fields)?;
+                    let mut completed = json!({
+                        "name": name,
+                        "ok": false,
+                        "summary": clip_one_line(&error, 56),
+                    });
+                    if let Some(d) = &detail {
+                        completed["detail"] = json!(d);
+                    }
+                    if out.is_observed() {
+                        completed["output"] = json!(truncate_detail_text(&error));
+                    }
+                    out.event("tool.completed", completed)?;
+                    return Ok(ToolResult::new(
+                        id,
+                        json!({"error": error}).to_string(),
+                        false,
+                        true,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let mcp_target: Option<(&mcp::Tool, &Value)> = match (&tool.host, &resolved_mcp_call) {
+            (Host::Mcp(remote), _) => Some((remote, &arguments)),
+            (Host::McpCall, Some((remote, call_args))) => Some((remote, call_args)),
             _ => None,
-        } {
+        };
+        if let Some(request) = mcp_target.and_then(|(remote, args)| self.mcp.approval(remote, args))
+        {
             let decision = out.approve(&request)?;
             check_cancel(cancel)?;
             let refusal = match decision {
                 Decision::Allow => None,
                 Decision::AllowForChat => {
-                    if let Host::Mcp(remote) = &tool.host {
+                    if let Some((remote, _)) = mcp_target {
                         self.mcp.approve_for_chat(remote);
                     }
                     None
                 }
                 Decision::AllowServer => {
-                    if let Host::Mcp(remote) = &tool.host {
+                    if let Some((remote, _)) = mcp_target {
                         self.mcp.approve_server(remote);
                     }
                     None
@@ -349,6 +410,44 @@ impl Session {
                     .call(tool, arguments, max_bytes, cancel)
                     .map_err(|mcp::Cancelled| Failure::cancelled())?
             }
+            Host::McpLoad => {
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                let server = arguments
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let query = arguments.get("query").and_then(Value::as_str);
+                match server {
+                    Some(server) => {
+                        if self.mcp.is_server_idle(server) {
+                            let _ = out.status(&format!("Connecting to MCP server {server}"));
+                        }
+                        let payload = self
+                            .mcp
+                            .inspect_server(server, query, max_bytes, cancel)
+                            .map_err(|mcp::Cancelled| Failure::cancelled())?;
+                        (payload, Vec::new())
+                    }
+                    None => (
+                        json!({"error": "Missing required string field \"server\"."}),
+                        Vec::new(),
+                    ),
+                }
+            }
+            Host::McpCall => {
+                let (remote, call_args) = resolved_mcp_call.expect("resolved above");
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                self.mcp
+                    .call(&remote, call_args, max_bytes, cancel)
+                    .map_err(|mcp::Cancelled| Failure::cancelled())?
+            }
         };
         if !images.is_empty() && !selection.supports_vision() {
             images.clear();
@@ -356,7 +455,7 @@ impl Session {
                 Host::Builtin(BuiltinTool::ReadFile) => {
                     result = json!({"error": crate::images::VISION_DISABLED_TOOL_ERROR});
                 }
-                Host::Mcp(_) => {
+                Host::Mcp(_) | Host::McpCall => {
                     if let Some(output) = result.get("output").and_then(Value::as_str) {
                         let note = "[Visual recognition is turned off for this profile; image saved to disk only.]";
                         let combined = if output.is_empty() {
@@ -454,6 +553,19 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
         }
         "run_command" => pick("command")?.to_owned(),
         "select_adapter" => pick("adapter")?.to_owned(),
+        mcp::LOAD_TOOL_NAME => {
+            let server = pick("server")?;
+            match pick("query") {
+                Some(q) => format!("{server}: {q}"),
+                None => server.to_owned(),
+            }
+        }
+        mcp::CALL_TOOL_NAME => match (pick("server"), pick("tool")) {
+            (Some(server), Some(tool)) => format!("{server}/{tool}"),
+            (Some(server), None) => server.to_owned(),
+            (None, Some(tool)) => tool.to_owned(),
+            (None, None) => return None,
+        },
         _ => return None,
     };
     let clipped = clip_one_line(&raw, 72);
@@ -502,7 +614,45 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             return (true, Some(format!("{} files", arr.len())));
         }
     }
+    if name == mcp::LOAD_TOOL_NAME {
+        if let Some(arr) = result.get("tools").and_then(Value::as_array) {
+            let shown = arr.len();
+            if let Some(total) = result.get("tool_count").and_then(Value::as_u64) {
+                let total = total as usize;
+                if shown != total {
+                    return (true, Some(format!("{shown} of {total} tools")));
+                }
+            }
+            let noun = if shown == 1 { "tool" } else { "tools" };
+            return (true, Some(format!("{shown} {noun}")));
+        }
+    }
     (true, None)
+}
+
+fn parse_mcp_call_args(arguments: &Value) -> Result<(&str, &str, Value), Result<String, Failure>> {
+    let server = arguments
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Ok("Missing required string field \"server\".".to_owned()))?;
+    let tool = arguments
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Ok("Missing required string field \"tool\".".to_owned()))?;
+    let call_args = match arguments.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => {
+            return Err(Ok(
+                "Field \"arguments\" for mcp_call must be a JSON object.".to_owned(),
+            ));
+        }
+    };
+    Ok((server, tool, call_args))
 }
 
 const MAX_TOOL_DETAIL_BYTES: usize = 12 * 1024;
