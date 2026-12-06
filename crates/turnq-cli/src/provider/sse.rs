@@ -480,8 +480,13 @@ fn optional_string<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, 
 /// model repeats paragraphs, sentences, or cyclic blocks without calling a tool.
 #[derive(Default)]
 struct LoopGuard {
-    /// Visible text allowed before a tool call, when the turn limits it.
+    /// Visible text allowed before a tool call, when the turn limits it. Past it
+    /// the reply stops once it has said a sentence again, numbers aside: length
+    /// alone is not a loop, as a long and correct summary shows.
     stall_bytes: Option<usize>,
+    /// Sentences by their text with digits masked, and whether one came back.
+    masked_sent_counts: BTreeMap<(usize, u64), u8>,
+    said_again: bool,
     total_bytes: usize,
     bytes_since_tail_check: usize,
     tail: String,
@@ -493,8 +498,10 @@ struct LoopGuard {
 
 impl LoopGuard {
     fn stalled(&self) -> bool {
-        self.stall_bytes
-            .is_some_and(|limit| self.total_bytes > limit)
+        self.said_again
+            && self
+                .stall_bytes
+                .is_some_and(|limit| self.total_bytes > limit)
     }
 
     fn push(&mut self, delta: &str) -> bool {
@@ -527,6 +534,14 @@ impl LoopGuard {
                 && self.total_bytes >= LOOP_MIN_BYTES
             {
                 return true;
+            }
+            if self.stall_bytes.is_some() {
+                let masked: String = unit
+                    .chars()
+                    .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                    .collect();
+                self.said_again |=
+                    Self::record_unit(&mut self.masked_sent_counts, &masked, 48, 7) >= 2;
             }
         }
         if self.pending_sent.len() > 2_048 {
@@ -804,7 +819,7 @@ mod tests {
     fn a_reply_that_writes_past_its_stall_allowance_without_a_tool_call_stops_as_a_loop() {
         let sentence = |i: usize| {
             let frame = json!({"choices":[{"index":0,"delta":{"content":
-                format!("Case {i} compares watermark {} with boundary {}. ", i * 7, i * 13)}}]});
+                format!("Let me reconsider case {i}: it compares watermark {} with boundary {}. ", i * 7, i * 13)}}]});
             serde_json::to_vec(&frame).unwrap()
         };
         let emitted = std::cell::Cell::new(0);
@@ -835,6 +850,52 @@ mod tests {
             for i in 0..100 {
                 stream.accept(&sentence(i), false, &mut emit).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_long_reply_that_never_repeats_itself_is_not_stopped_by_its_allowance_alone() {
+        // A summary well past the allowance in which no sentence comes back, not
+        // even with other numbers: every line names another file, change and effect.
+        let files = [
+            "gc.py",
+            "merger.py",
+            "sessions.py",
+            "events.py",
+            "emitter.py",
+            "types.py",
+            "clock.py",
+        ];
+        let changes = [
+            "moved the watermark check",
+            "kept late events",
+            "split the retention test",
+            "renamed the bridge helper",
+            "stopped dropping empty sessions",
+        ];
+        let places = [
+            "collect", "merge", "bridge", "emit", "advance", "close", "open", "flush", "track",
+            "expire", "restore",
+        ];
+        let effects = [
+            "so sessions that touch merge once",
+            "so a late event finds its session",
+            "so the collector waits for the gap",
+        ];
+        let line = |i: usize| {
+            let text = format!(
+                "- {}: {} in {}(), {} (case {i}).\n",
+                files[i % files.len()],
+                changes[i % changes.len()],
+                places[i % places.len()],
+                effects[i % effects.len()]
+            );
+            serde_json::to_vec(&json!({"choices":[{"index":0,"delta":{"content": text}}]})).unwrap()
+        };
+        let mut emit = |_: StreamDelta<'_>| Ok(());
+        let mut stream = CompletionStream::with_loop_guard(true, Some(1_000));
+        for i in 0..150 {
+            stream.accept(&line(i), false, &mut emit).unwrap();
         }
     }
 }

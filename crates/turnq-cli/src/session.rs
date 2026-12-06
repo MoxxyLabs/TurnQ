@@ -850,6 +850,7 @@ impl Session {
                 }
                 flags.push((result.ok, result.hard_error));
                 progress.called(call);
+                progress.checked(call, &result.message);
                 current.push(result.message);
             }
             let outcomes: Vec<_> = current[results_start..]

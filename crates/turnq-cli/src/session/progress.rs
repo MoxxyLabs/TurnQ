@@ -8,7 +8,9 @@
 //! A model can also go round in circles with calls that are all new: each check is
 //! worded differently, but what the model concludes from it is the same finding with
 //! other numbers. Such a finding coming back in several steps since the last edit gets
-//! the same next step, once until a file changes.
+//! the same next step, once until a file changes. A check that shows fewer failing
+//! tests than the last comparable one, out of the same total, is progress too: words
+//! that stay the same while the count drops do not make a circle.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +43,8 @@ pub(super) struct Progress {
     findings: BTreeMap<String, usize>,
     /// Whether the turn already heard about a finding coming back since the last edit.
     circled: bool,
+    /// Failed and passed tests the last check that reported them showed.
+    tests: Option<(u64, u64)>,
 }
 
 impl Default for Progress {
@@ -51,6 +55,7 @@ impl Default for Progress {
             resume_used: false,
             findings: BTreeMap::new(),
             circled: false,
+            tests: None,
         }
     }
 }
@@ -102,6 +107,35 @@ impl Progress {
         self.resume_used = true;
     }
 
+    /// Record what a command showed. Fewer failing tests than the last check that
+    /// counted the same number of tests starts the findings over.
+    pub(super) fn checked(&mut self, call: &Value, result: &Value) {
+        if call["function"]["name"] != "run_command" {
+            return;
+        }
+        let Some(output) = result["content"]
+            .as_str()
+            .and_then(|content| serde_json::from_str::<Value>(content).ok())
+        else {
+            return;
+        };
+        let text = format!(
+            "{}\n{}",
+            output["stdout"].as_str().unwrap_or_default(),
+            output["stderr"].as_str().unwrap_or_default()
+        );
+        let Some((failed, passed)) = test_counts(&text) else {
+            return;
+        };
+        if let Some((was_failed, was_passed)) = self.tests {
+            if failed < was_failed && failed + passed == was_failed + was_passed {
+                self.findings.clear();
+                self.circled = false;
+            }
+        }
+        self.tests = Some((failed, passed));
+    }
+
     /// Record the visible text of a step that called tools. True the first time
     /// since the last edit that a finding comes back in enough steps, numbers aside.
     pub(super) fn repeats_finding(&mut self, text: &str) -> bool {
@@ -147,6 +181,25 @@ impl Unit {
         (masked.len() >= self.min_chars && distinct >= self.min_words)
             .then(|| (format!("{kind}{masked}"), self.steps))
     }
+}
+
+/// The last failed and passed test counts a test run printed, as in "3 failed,
+/// 6 passed" or "test result: FAILED. 6 passed; 3 failed". Passed must be there;
+/// a run that names no failures had none.
+fn test_counts(text: &str) -> Option<(u64, u64)> {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let last = |names: &[&str]| {
+        words
+            .windows(2)
+            .rev()
+            .find(|pair| names.contains(&pair[1]))
+            .and_then(|pair| pair[0].parse::<u64>().ok())
+    };
+    let passed = last(&["passed", "passing"])?;
+    Some((last(&["failed", "failing"]).unwrap_or(0), passed))
 }
 
 fn paragraphs(text: &str) -> impl Iterator<Item = &str> {
@@ -374,6 +427,53 @@ mod tests {
         assert!(!progress.repeats_finding(&finding(110)));
         assert!(!progress.repeats_finding(&finding(112)));
         assert!(progress.repeats_finding(&finding(114)));
+    }
+
+    fn ran(id: &str, command: &str, stdout: &str) -> (Value, Value) {
+        let result = json!({"exit_code": 1, "timed_out": false, "truncated": false,
+            "stdout": stdout, "stderr": ""});
+        (
+            call(id, "run_command", json!({"command": command})),
+            json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}),
+        )
+    }
+
+    #[test]
+    fn a_check_with_fewer_failing_tests_starts_the_findings_over() {
+        let mut progress = Progress::default();
+        for (index, failed) in [7, 5, 3, 1, 0].into_iter().enumerate() {
+            let (call, result) = ran(
+                &index.to_string(),
+                &format!("pytest -k part{index}"),
+                &format!("=== {failed} failed, {} passed in 0.31s ===", 9 - failed),
+            );
+            progress.called(&call);
+            progress.checked(&call, &result);
+            assert!(
+                !progress.repeats_finding(&finding(110 + index as u32)),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_that_do_not_compare_leave_the_findings_alone() {
+        let mut progress = Progress::default();
+        // Another suite with fewer tests, the same count, and no count at all.
+        let outputs = [
+            "7 failed, 2 passed",
+            "3 failed, 1 passed",
+            "3 failed, 1 passed",
+            "bridge=113 merged=0",
+        ];
+        let mut circling = Vec::new();
+        for (index, stdout) in outputs.into_iter().enumerate() {
+            let (call, result) = ran(&index.to_string(), &format!("check {index}"), stdout);
+            progress.called(&call);
+            progress.checked(&call, &result);
+            circling.push(progress.repeats_finding(&finding(110 + index as u32)));
+        }
+        assert_eq!(circling, [false, false, true, false]);
     }
 
     #[test]
