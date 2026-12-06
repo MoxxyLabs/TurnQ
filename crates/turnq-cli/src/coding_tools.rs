@@ -5,6 +5,7 @@
 //! only in Build mode. All paths are strictly confined to the workspace root and large
 //! outputs are truncated with head+tail preservation to protect long-context KV budgets.
 
+use crate::images::{self, ImageAttachment, ToolImage};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
@@ -68,13 +69,13 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Read a UTF-8 file inside the workspace with 1-based line numbers. Use offset and limit for large files.",
+                    "description": "Read a UTF-8 text file (with 1-based line numbers) or an image file (PNG, JPEG, WebP, GIF) inside the workspace for visual inspection. Use offset and limit for large text files.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)." },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 200)." }
+                            "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number for text files (default 1)." },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return for text files (default 200)." }
                         },
                         "required": ["path"],
                         "additionalProperties": false
@@ -170,6 +171,42 @@ impl BuiltinTool {
     }
 }
 
+pub(crate) struct ToolOutput {
+    pub payload: Value,
+    pub images: Vec<ToolImage>,
+}
+
+impl ToolOutput {
+    fn json(payload: Value) -> Self {
+        Self {
+            payload,
+            images: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn execute_with_images(
+    tool: BuiltinTool,
+    workspace: &Path,
+    arguments: &Value,
+    max_output_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<ToolOutput, String> {
+    match tool {
+        BuiltinTool::ReadFile => read_file(workspace, arguments, max_output_bytes),
+        BuiltinTool::GlobFiles => glob_files(workspace, arguments).map(ToolOutput::json),
+        BuiltinTool::GrepFiles => {
+            grep_files(workspace, arguments, max_output_bytes, cancel).map(ToolOutput::json)
+        }
+        BuiltinTool::EditFile => edit_file(workspace, arguments).map(ToolOutput::json),
+        BuiltinTool::WriteFile => write_file(workspace, arguments).map(ToolOutput::json),
+        BuiltinTool::RunCommand => {
+            run_command(workspace, arguments, max_output_bytes, cancel).map(ToolOutput::json)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn execute(
     tool: BuiltinTool,
     workspace: &Path,
@@ -177,14 +214,7 @@ pub(crate) fn execute(
     max_output_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
-    match tool {
-        BuiltinTool::ReadFile => read_file(workspace, arguments, max_output_bytes),
-        BuiltinTool::GlobFiles => glob_files(workspace, arguments),
-        BuiltinTool::GrepFiles => grep_files(workspace, arguments, max_output_bytes, cancel),
-        BuiltinTool::EditFile => edit_file(workspace, arguments),
-        BuiltinTool::WriteFile => write_file(workspace, arguments),
-        BuiltinTool::RunCommand => run_command(workspace, arguments, max_output_bytes, cancel),
-    }
+    execute_with_images(tool, workspace, arguments, max_output_bytes, cancel).map(|out| out.payload)
 }
 
 pub(crate) fn truncate_output(text: &str, max_bytes: usize) -> (String, bool) {
@@ -300,13 +330,35 @@ pub(crate) fn resolve_workspace_path(
     Ok(resolved)
 }
 
-fn read_file(workspace: &Path, args: &Value, max_output_bytes: usize) -> Result<Value, String> {
+fn read_file(
+    workspace: &Path,
+    args: &Value,
+    max_output_bytes: usize,
+) -> Result<ToolOutput, String> {
     let raw_path = args["path"]
         .as_str()
         .ok_or("read_file requires a string path.")?;
     let path = resolve_workspace_path(workspace, raw_path, true)?;
     if !path.is_file() {
         return Err(format!("Path {raw_path:?} is not a regular file."));
+    }
+    if should_read_as_image(&path) {
+        let image: ImageAttachment = images::load_file(&path)?;
+        let bytes = image.bytes.len();
+        let mime_type = image.mime_type.clone();
+        return Ok(ToolOutput {
+            payload: json!({
+                "path": raw_path,
+                "kind": "image",
+                "mime_type": mime_type,
+                "bytes": bytes,
+                "note": "Image attached below for visual inspection.",
+            }),
+            images: vec![ToolImage {
+                source: format!("read_file ({raw_path})"),
+                data: image,
+            }],
+        });
     }
     let offset = args
         .get("offset")
@@ -330,14 +382,28 @@ fn read_file(workspace: &Path, args: &Value, max_output_bytes: usize) -> Result<
         rendered.push_str(&format!("{}: {line}\n", start_idx + idx + 1));
     }
     let (content, truncated) = truncate_output(&rendered, max_output_bytes);
-    Ok(json!({
+    Ok(ToolOutput::json(json!({
         "path": raw_path,
         "offset": offset,
         "returned_lines": end_idx.saturating_sub(start_idx),
         "total_lines": total_lines,
         "truncated": truncated || end_idx < total_lines,
         "content": content,
-    }))
+    })))
+}
+
+fn should_read_as_image(path: &Path) -> bool {
+    if images::is_image_extension(path) {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    images::sniff_mime(&header[..n]).is_some()
 }
 
 fn glob_files(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -1225,5 +1291,67 @@ esac
             maybe_rewrite_with_rtk_bin("git status", None).as_ref(),
             "git status"
         );
+    }
+
+    #[test]
+    fn read_file_reads_workspace_images_for_visual_inspection_and_keeps_svg_as_text() {
+        let dir = TempDir::new();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let shot = dir.0.join("screen.png");
+        fs::write(&shot, png).unwrap();
+        let magic_only = dir.0.join("captured.bin");
+        fs::write(&magic_only, png).unwrap();
+        let svg = dir.0.join("icon.svg");
+        fs::write(&svg, "<svg></svg>\n").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let out = execute_with_images(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "screen.png"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out.payload["kind"], "image");
+        assert_eq!(out.payload["mime_type"], "image/png");
+        assert_eq!(out.payload["bytes"], png.len());
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].data.mime_type, "image/png");
+        assert_eq!(out.images[0].data.bytes, png);
+
+        // Magic-byte sniffing also handles image files saved without an image extension.
+        let sniffed = execute_with_images(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "captured.bin"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(sniffed.payload["kind"], "image");
+        assert_eq!(sniffed.images.len(), 1);
+
+        // SVG stays UTF-8 text so the model can read and edit its markup directly.
+        let svg_out = execute_with_images(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "icon.svg"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert!(svg_out.images.is_empty());
+        assert_eq!(svg_out.payload["content"], "1: <svg></svg>\n");
+
+        // Workspace confinement still blocks reading images outside the workspace root.
+        assert!(execute_with_images(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "../outside.png"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .is_err());
     }
 }

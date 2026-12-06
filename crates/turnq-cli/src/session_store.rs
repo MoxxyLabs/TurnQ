@@ -76,8 +76,10 @@ pub(crate) fn generate_id() -> String {
 pub(crate) fn derive_title(history: &[Vec<Value>]) -> String {
     for turn in history {
         for msg in turn {
-            if msg.get("role").and_then(Value::as_str) == Some("user") {
-                if let Some(content) = msg.get("content").and_then(Value::as_str) {
+            if msg.get("role").and_then(Value::as_str) == Some("user")
+                && !crate::images::is_tool_image_message(msg)
+            {
+                if let Some(content) = msg.get("content").and_then(crate::images::message_text) {
                     let single_line: String =
                         content.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !single_line.is_empty() {
@@ -126,8 +128,9 @@ fn append_turn_in(
     }
     fs::create_dir_all(dir)
         .map_err(|e| format!("Cannot create session directory {}: {e}.", dir.display()))?;
+    let stored = crate::images::strip_images_for_storage(turn);
     let mut line =
-        serde_json::to_vec(turn).map_err(|e| format!("Cannot serialize session turn: {e}."))?;
+        serde_json::to_vec(&stored).map_err(|e| format!("Cannot serialize session turn: {e}."))?;
     line.push(b'\n');
 
     let mut opts = OpenOptions::new();
@@ -172,8 +175,9 @@ fn rewrite_history_in(
         .map_err(|e| format!("Cannot create session directory {}: {e}.", dir.display()))?;
     let mut buf = Vec::new();
     for turn in history {
-        let mut line =
-            serde_json::to_vec(turn).map_err(|e| format!("Cannot serialize session turn: {e}."))?;
+        let stored = crate::images::strip_images_for_storage(turn);
+        let mut line = serde_json::to_vec(&stored)
+            .map_err(|e| format!("Cannot serialize session turn: {e}."))?;
         line.push(b'\n');
         buf.extend_from_slice(&line);
     }

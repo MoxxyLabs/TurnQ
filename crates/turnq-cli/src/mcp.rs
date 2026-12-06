@@ -364,11 +364,14 @@ impl Mcp {
         arguments: Value,
         max_output_bytes: usize,
         cancel: &AtomicBool,
-    ) -> Result<Value, Cancelled> {
+    ) -> Result<(Value, Vec<crate::images::ToolImage>), Cancelled> {
         let server = &self.servers[tool.server];
         let mut slot = lock(&server.client);
         let Some(client) = slot.as_mut() else {
-            return Ok(json!({"error": format!("MCP server {} is not connected.", server.name)}));
+            return Ok((
+                json!({"error": format!("MCP server {} is not connected.", server.name)}),
+                Vec::new(),
+            ));
         };
         let timeout = Duration::from_secs(
             server
@@ -377,17 +380,24 @@ impl Mcp {
                 .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS),
         );
         match client.call_tool(&tool.remote, arguments, Instant::now() + timeout, cancel) {
-            Ok(result) => Ok(tool_output(
-                &result,
-                max_output_bytes,
-                files_dir().as_deref(),
-            )),
+            Ok(result) => {
+                let (payload, images) = tool_output_with_images(
+                    &result,
+                    max_output_bytes,
+                    files_dir().as_deref(),
+                    &tool.name,
+                );
+                Ok((payload, images))
+            }
             Err(ClientError::Cancelled) => Err(Cancelled),
             Err(ClientError::NeedsLogin) => {
                 slot.take();
                 server.reported.store(false, Ordering::Relaxed);
                 server.set(State::NeedsLogin);
-                Ok(json!({"error": format!("MCP server {} needs a new sign-in.", server.name)}))
+                Ok((
+                    json!({"error": format!("MCP server {} needs a new sign-in.", server.name)}),
+                    Vec::new(),
+                ))
             }
             Err(ClientError::Failed(message)) => {
                 if !client.is_alive() {
@@ -395,7 +405,10 @@ impl Mcp {
                     server.reported.store(false, Ordering::Relaxed);
                     server.set(State::Failed(message.clone()));
                 }
-                Ok(json!({"error": format!("MCP server {}: {message}", server.name)}))
+                Ok((
+                    json!({"error": format!("MCP server {}: {message}", server.name)}),
+                    Vec::new(),
+                ))
             }
         }
     }
@@ -639,10 +652,16 @@ fn model_name(server: &str, tool: &str) -> String {
     format!("{}_{}", &name[..MAX_TOOL_NAME_BYTES - 9], &digest[..8])
 }
 
-/// The text of a tool result for the model. Images, audio and binary
-/// resources are saved under `files`, and the model gets their path.
-fn tool_output(result: &Value, max_bytes: usize, files: Option<&Path>) -> Value {
+/// The text of a tool result for the model, plus any decoded images for visual inspection.
+/// Images, audio and binary resources are also saved under `files` when available.
+fn tool_output_with_images(
+    result: &Value,
+    max_bytes: usize,
+    files: Option<&Path>,
+    source: &str,
+) -> (Value, Vec<crate::images::ToolImage>) {
     let mut parts = Vec::new();
+    let mut attached_images = Vec::new();
     for block in result["content"].as_array().into_iter().flatten() {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let resource = &block["resource"];
@@ -656,9 +675,16 @@ fn tool_output(result: &Value, max_bytes: usize, files: Option<&Path>) -> Value 
                 (None, None) => parts.push(format!("[resource {}]", text(&resource["uri"]))),
             },
             "resource_link" => parts.push(format!("[resource {}]", text(&block["uri"]))),
-            kind @ ("image" | "audio") => {
-                parts.push(save(files, &block["data"], &block["mimeType"], kind))
+            "image" => {
+                parts.push(save(files, &block["data"], &block["mimeType"], "image"));
+                if let Some(img) = decode_mcp_image(&block["data"], &block["mimeType"]) {
+                    attached_images.push(crate::images::ToolImage {
+                        source: source.to_owned(),
+                        data: img,
+                    });
+                }
             }
+            "audio" => parts.push(save(files, &block["data"], &block["mimeType"], "audio")),
             "" => {}
             kind => parts.push(format!("[{kind} content left out]")),
         }
@@ -672,7 +698,7 @@ fn tool_output(result: &Value, max_bytes: usize, files: Option<&Path>) -> Value 
         }
     }
     let (text, _) = coding_tools::truncate_output(&parts.join("\n"), max_bytes);
-    if result["isError"].as_bool() == Some(true) {
+    let payload = if result["isError"].as_bool() == Some(true) {
         let message = if text.is_empty() {
             "The tool failed without a message.".to_owned()
         } else {
@@ -681,7 +707,25 @@ fn tool_output(result: &Value, max_bytes: usize, files: Option<&Path>) -> Value 
         json!({"error": message})
     } else {
         json!({"output": text})
-    }
+    };
+    (payload, attached_images)
+}
+
+#[cfg(test)]
+fn tool_output(result: &Value, max_bytes: usize, files: Option<&Path>) -> Value {
+    tool_output_with_images(result, max_bytes, files, "mcp").0
+}
+
+fn decode_mcp_image(data: &Value, mime: &Value) -> Option<crate::images::ImageAttachment> {
+    let bytes = data
+        .as_str()
+        .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw).ok())?;
+    let mime = crate::images::sniff_mime(&bytes).or_else(|| {
+        mime.as_str()
+            .map(|m| m.split(';').next().unwrap_or_default().trim())
+            .filter(|m| matches!(*m, "image/png" | "image/jpeg" | "image/webp" | "image/gif"))
+    })?;
+    crate::images::ImageAttachment::new(mime, bytes).ok()
 }
 
 fn files_dir() -> Option<PathBuf> {
@@ -803,7 +847,12 @@ mod tests {
             {"type": "resource", "resource": {"uri": "file:///r", "blob": "JVBERg==", "mimeType": "application/pdf"}},
             {"type": "audio", "data": "not base64!", "mimeType": "audio/wav"}
         ]});
-        let output = tool_output(&result, 4096, Some(&directory));
+        let (output, images) =
+            tool_output_with_images(&result, 4096, Some(&directory), "mcp__browser__shot");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].source, "mcp__browser__shot");
+        assert_eq!(images[0].data.mime_type, "image/png");
+        assert_eq!(images[0].data.bytes, b"\x89PNG");
         let text = output["output"].as_str().unwrap();
         let lines: Vec<_> = text.lines().collect();
         let image = lines[0]

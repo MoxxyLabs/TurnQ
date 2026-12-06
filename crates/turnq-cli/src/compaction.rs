@@ -159,8 +159,11 @@ fn excerpts(history: &[Vec<Value>]) -> Vec<Message> {
         .enumerate()
         .filter(|(index, _)| *index == 0 || count - index < INPUT_MESSAGES)
         .map(|(_, msg)| {
-            let content = msg["content"].as_str().unwrap_or_default();
-            let text = clip(content.strip_prefix(PREFIX).unwrap_or(content), per_message);
+            let content = crate::images::message_text(&msg["content"]).unwrap_or_default();
+            let text = clip(
+                content.strip_prefix(PREFIX).unwrap_or(&content),
+                per_message,
+            );
             let text = if let Some(calls) = msg["tool_calls"].as_array() {
                 let names: Vec<_> = calls
                     .iter()

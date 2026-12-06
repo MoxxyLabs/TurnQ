@@ -107,6 +107,10 @@ impl<'a> Selection<'a> {
         }
     }
 
+    pub(crate) fn supports_vision(&self) -> bool {
+        self.backend.supports_vision()
+    }
+
     pub(crate) fn enabled_adapters(&self) -> Vec<String> {
         self.profile
             .adapters
@@ -423,10 +427,19 @@ impl Session {
     }
 
     pub fn context_usage(&self, selection: &Selection<'_>, draft: Option<&str>) -> ContextUsage {
+        let prompt = draft.map(crate::images::PromptInput::text_only);
+        self.context_usage_input(selection, prompt.as_ref())
+    }
+
+    pub(crate) fn context_usage_input(
+        &self,
+        selection: &Selection<'_>,
+        draft: Option<&crate::images::PromptInput>,
+    ) -> ContextUsage {
         let limit = effective_context_tokens(selection) as usize;
-        let draft = draft.filter(|text| !text.trim().is_empty());
+        let draft = draft.filter(|prompt| !prompt.is_empty());
         let draft_cost = draft.map_or(0, |draft| {
-            self.estimated_tokens(context_cost(&json!({"role":"user", "content":draft})))
+            self.estimated_tokens(context_cost(&draft.user_message()))
         });
         // The engine's count after the last turn is exact, an estimate covers the rest.
         if let Some(total) = self.last_usage.total.filter(|_| !self.history.is_empty()) {
@@ -548,9 +561,20 @@ impl Session {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<TurnReport, Failure> {
+        let input = crate::images::PromptInput::text_only(prompt);
+        self.generate_input(selection, &input, cancel, out)
+    }
+
+    pub(crate) fn generate_input(
+        &mut self,
+        selection: &Selection<'_>,
+        input: &crate::images::PromptInput,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<TurnReport, Failure> {
         self.clear_applied_adapter();
         out.event("turn.started", Value::Null)?;
-        match self.converse(selection, prompt, cancel, out) {
+        match self.converse(selection, input, cancel, out) {
             Ok(turn) => {
                 self.last_usage = ReportedUsage::from_response(
                     turn.usage.as_ref(),
@@ -609,14 +633,20 @@ impl Session {
     fn converse(
         &mut self,
         selection: &Selection<'_>,
-        prompt: &str,
+        input: &crate::images::PromptInput,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Turn, Failure> {
-        if prompt.trim().is_empty() {
+        if input.is_empty() {
             return Err(Failure::new(
                 "invalid_prompt",
                 "Enter a prompt with some text.",
+            ));
+        }
+        if input.has_images() && !selection.supports_vision() {
+            return Err(Failure::new(
+                "vision_disabled",
+                crate::images::VISION_DISABLED_NOTICE,
             ));
         }
         check_cancel(cancel)?;
@@ -626,7 +656,7 @@ impl Session {
         let mut routing = profile.lora_routing.as_ref().map(|settings| {
             settings.start(
                 &enabled_adapters,
-                prompt,
+                &input.text,
                 workspace_dir.as_deref(),
                 selection.manual_adapter,
                 selection.adapter.as_ref(),
@@ -640,7 +670,7 @@ impl Session {
             .collect();
         let project = self.project_instructions().cloned();
         let system = system_message(profile, project.as_ref());
-        let mut current = vec![json!({"role": "user", "content": prompt})];
+        let mut current = vec![input.user_message()];
         let outcome = self.steps(
             selection,
             &mut routing,
@@ -909,6 +939,7 @@ impl Session {
             let cut_off_at = completion.truncated.then_some(step_max_tokens);
             let results_start = current.len();
             let mut flags = Vec::with_capacity(completion.tool_calls.len());
+            let mut tool_images = Vec::new();
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
                 let workspace = self.workspace_dir().ok();
@@ -931,6 +962,7 @@ impl Session {
                     self.checks.after_tool(workspace, call, &result.message);
                 }
                 flags.push((result.ok, result.hard_error));
+                tool_images.extend(result.images);
                 current.push(result.message);
             }
             let outcomes: Vec<_> = current[results_start..]
@@ -944,6 +976,9 @@ impl Session {
                 .collect();
             if let Err(reason) = tool_loop.after_step(&completion.tool_calls, &outcomes) {
                 return Err(Failure::new("tool_loop", reason));
+            }
+            if !tool_images.is_empty() {
+                current.push(crate::images::tool_images_message(&tool_images));
             }
         }
     }
@@ -1020,7 +1055,9 @@ impl Session {
                 if now <= window.target {
                     break;
                 }
-                if mask_tool_payload(&mut self.history[turn_idx][msg_idx]) {
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                    || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
+                if masked {
                     self.anchor = None;
                     dropped = true;
                     now = self.prompt_tokens(fixed, &self.history, current);
@@ -1031,7 +1068,9 @@ impl Session {
             if now <= window.target {
                 break;
             }
-            if mask_tool_payload(&mut current[index]) {
+            let masked = mask_tool_payload(&mut current[index])
+                || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
+            if masked {
                 self.anchor = None;
                 dropped = true;
                 now = self.prompt_tokens(fixed, &self.history, current);
@@ -1045,7 +1084,9 @@ impl Session {
                 if now <= window.target {
                     break;
                 }
-                if mask_tool_payload(&mut self.history[turn_idx][msg_idx]) {
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                    || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
+                if masked {
                     self.anchor = None;
                     dropped = true;
                     now = self.prompt_tokens(fixed, &self.history, current);
@@ -1056,7 +1097,9 @@ impl Session {
             if now <= window.target {
                 break;
             }
-            if mask_tool_payload(&mut current[index]) {
+            let masked = mask_tool_payload(&mut current[index])
+                || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
+            if masked {
                 self.anchor = None;
                 dropped = true;
                 now = self.prompt_tokens(fixed, &self.history, current);
@@ -1693,6 +1736,9 @@ fn step_starts(current: &[Value]) -> Vec<usize> {
 /// A message as the engine gets it.
 fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
     let mut message = message.clone();
+    if let Some(fields) = message.as_object_mut() {
+        fields.remove("turnq_tool_images");
+    }
     if !carries_reasoning {
         strip_reasoning_from(&mut message);
     }
@@ -1746,7 +1792,7 @@ pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
 /// Bytes a message occupies in the request. Compared with a token budget through
 /// the session's measured bytes-per-token ratio.
 pub(crate) fn context_cost(value: &Value) -> usize {
-    value.to_string().len().saturating_add(8)
+    crate::images::content_context_cost(value)
 }
 
 #[cfg(test)]
@@ -2431,5 +2477,238 @@ system_prompt = "Instructions"
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn generate_input_sends_multimodal_user_message_and_records_images() {
+        let profile: Profile =
+            toml::from_str("provider='demo'\nmodel='fixture'\ncontext_tokens=4096").unwrap();
+        let sel = selection(&profile);
+        let mut session = Session::new();
+        let cancel = AtomicBool::new(false);
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let input = crate::images::PromptInput {
+            text: "Sprawdz [Image#1] i [Image#2]".into(),
+            images: vec![
+                crate::images::AttachedImage {
+                    id: 1,
+                    range: 8..17,
+                    data: crate::images::ImageAttachment::new("image/png", png.clone()).unwrap(),
+                },
+                crate::images::AttachedImage {
+                    id: 2,
+                    range: 20..29,
+                    data: crate::images::ImageAttachment::new("image/png", png).unwrap(),
+                },
+            ],
+        };
+        let mut buf = Vec::new();
+        let mut out = TurnOutput::new(&mut buf, OutputMode::Plain, 1);
+        session
+            .generate_input(&sel, &input, &cancel, &mut out)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Sprawdz [Image#1] i [Image#2]"));
+        assert!(text.contains("(2 images attached)"));
+        assert_eq!(
+            crate::images::count_images(&session.history()[0][0]["content"]),
+            2
+        );
+    }
+
+    #[test]
+    fn read_file_image_tool_call_attaches_multimodal_followup_over_http() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("turnq-sess-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(dir.join("preview.png"), png).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let handle = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                captured_srv.lock().unwrap().push(req_json);
+
+                let sse_payload = if attempt == 0 {
+                    let chunk = serde_json::to_string(&json!({
+                        "choices":[{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_img_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"preview.png\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }))
+                    .unwrap();
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                } else {
+                    let chunk = serde_json::to_string(&json!({
+                        "choices":[{
+                            "index": 0,
+                            "delta": {"content": "Looks aligned."},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .unwrap();
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse_payload.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(sse_payload.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let profile: Profile = toml::from_str(&format!(
+            "provider='local-openai-compatible'\nmodel='kern-qwen4'\ncontext_tokens=16384\ncoding_tools=true\nbase_url='http://{addr}/v1'"
+        ))
+        .unwrap();
+        let sel = Selection {
+            name: "kern-qwen4",
+            profile: &profile,
+            backend: Backend::LocalEndpoint {
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: None,
+            },
+            adapter: None,
+            manual_adapter: false,
+            disabled_adapters: BTreeSet::new(),
+            thinking: Thinking::Auto,
+            context_tokens_override: None,
+        };
+        let mut session = Session::new();
+        session.workspace_root = Some(dir.clone());
+        let cancel = AtomicBool::new(false);
+        let mut buf = Vec::new();
+        let mut out = TurnOutput::new(&mut buf, OutputMode::Plain, 1);
+        session
+            .generate(&sel, "Inspect preview.png", &cancel, &mut out)
+            .unwrap();
+        handle.join().unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let msgs = requests[1]["messages"].as_array().unwrap();
+        // Sequence: [user, assistant(tool_calls), tool(metadata), user(multimodal image)]
+        let tail = &msgs[msgs.len() - 4..];
+        assert_eq!(tail[0]["role"], "user");
+        assert_eq!(tail[1]["role"], "assistant");
+        assert_eq!(tail[2]["role"], "tool");
+        assert_eq!(tail[2]["tool_call_id"], "call_img_1");
+        assert!(tail[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"kind\":\"image\""));
+        assert_eq!(tail[3]["role"], "user");
+        assert!(
+            tail[3].get("turnq_tool_images").is_none(),
+            "internal marker must be stripped before HTTP send"
+        );
+        let parts = tail[3]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("preview.png"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // Internal history keeps the marker so /resume skips synthetic user bubbles.
+        assert!(session.history()[0]
+            .iter()
+            .any(crate::images::is_tool_image_message));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_disabled_blocks_image_prompt_and_detects_mmproj_flags() {
+        let profile: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncontext_tokens=16384\ncoding_tools=true",
+        )
+        .unwrap();
+        let make_llama = |extra: Vec<&str>| Backend::Llama {
+            engine: PathBuf::from("llama-server"),
+            model_file: PathBuf::from("kern.gguf"),
+            model_digest: None,
+            context_tokens: 16384,
+            adapters: Vec::new(),
+            options: provider::LlamaOptions {
+                extra_args: extra.into_iter().map(String::from).collect(),
+                ..provider::LlamaOptions::default()
+            },
+        };
+
+        assert!(!make_llama(vec![]).supports_vision());
+        assert!(make_llama(vec!["--mmproj", "/models/mmproj.gguf"]).supports_vision());
+        assert!(make_llama(vec!["--mmproj=/models/mmproj.gguf"]).supports_vision());
+        assert!(make_llama(vec!["-mm", "/models/mmproj.gguf"]).supports_vision());
+        assert!(
+            !make_llama(vec!["--mmproj", "/models/mmproj.gguf", "--no-mmproj"]).supports_vision()
+        );
+
+        let sel = Selection {
+            backend: make_llama(vec![]),
+            ..selection(&profile)
+        };
+        let mut session = Session::new();
+        let cancel = AtomicBool::new(false);
+        let mut buf = Vec::new();
+        let mut out = TurnOutput::new(&mut buf, OutputMode::Plain, 1);
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let input = crate::images::PromptInput {
+            text: "Check [Image#1]".into(),
+            images: vec![crate::images::AttachedImage {
+                id: 1,
+                range: 6..15,
+                data: crate::images::ImageAttachment::new("image/png", png).unwrap(),
+            }],
+        };
+        let err = session
+            .generate_input(&sel, &input, &cancel, &mut out)
+            .unwrap_err();
+        assert_eq!(err.code, "vision_disabled");
+        assert!(err.message.contains("Visual recognition is turned off"));
     }
 }

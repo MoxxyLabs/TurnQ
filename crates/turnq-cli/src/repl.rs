@@ -1,5 +1,6 @@
 use crate::config::{Config, Thinking};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
+use crate::images::PromptInput;
 use crate::provider::Backend;
 use crate::session::{Selection, Session};
 use crate::setup;
@@ -136,16 +137,19 @@ pub(crate) fn run(
     }
     loop {
         cancel.store(false, Ordering::Relaxed);
-        let Some(line) = console.read()? else {
+        let Some(input) = console.read()? else {
             return Ok(());
         };
-        if line.trim().is_empty() {
+        if input.is_empty() {
             continue;
         }
         cancel.store(false, Ordering::Relaxed);
-        let Some(command) = line.strip_prefix('/') else {
+        let command = (!input.has_images())
+            .then(|| input.text.strip_prefix('/'))
+            .flatten();
+        let Some(command) = command else {
             let before_turns = session.history().len();
-            console.generate(&mut session, &current, &line, &cancel)?;
+            console.generate(&mut session, &current, &input, &cancel)?;
             persist_after_turn(&mut meta, &current, &session, before_turns);
             for failure in session.mcp.take_failures() {
                 crate::logging::warn("mcp", &failure);
@@ -262,7 +266,7 @@ fn handle_command<'a>(
                 .map(|(command, description)| format!("{command:<11} {description}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. / opens the commands, Tab completes one.\nCtrl+C cancels a reply. Ctrl+T switches thinking. Ctrl+R shows reasoning. Ctrl+O toggles tool calls.\nPage Up, Page Down and the mouse wheel scroll. Drag over text to copy it. Click tool rows to expand.\nUp in an empty input recalls a message."))?;
+            console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
         ("update", []) => console.notice(&crate::update::check_for_repl())?,
@@ -1410,8 +1414,14 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let project = session
         .project_instructions_summary()
         .map_or_else(String::new, |files| format!("\n  Project  {files}"));
+    let vision = match &current.backend {
+        Backend::Llama { .. } if current.supports_vision() => "on",
+        Backend::Llama { .. } => "off (add --mmproj to extra_args to enable)",
+        Backend::LocalEndpoint { .. } => "server-managed",
+        Backend::Demo => "on",
+    };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -1449,13 +1459,14 @@ fn adapter(current: &Selection<'_>, session: &Session) -> String {
     }
 }
 
-fn header(current: &Selection<'_>, session: &Session, draft: Option<&str>) -> Header {
+fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput>) -> Header {
     Header {
         model: current.profile.model.clone(),
         provider: current.profile.provider.label().to_owned(),
         adapter: adapter(current, session),
-        context: session.context_usage(current, draft),
+        context: session.context_usage_input(current, draft),
         thinking: current.thinking,
+        vision: current.supports_vision(),
         speed: session.last_usage.tokens_per_second,
         timings: session.last_usage.timings,
         instructions: session.cached_project_instructions_summary(),
@@ -1481,7 +1492,7 @@ enum Console {
         input: StdinLock<'static>,
         out: StdoutLock<'static>,
         ui: StderrLock<'static>,
-        failed_input: Option<String>,
+        failed_input: Option<PromptInput>,
     },
 }
 
@@ -1524,7 +1535,7 @@ impl Console {
         }
     }
 
-    fn read(&mut self) -> io::Result<Option<String>> {
+    fn read(&mut self) -> io::Result<Option<PromptInput>> {
         match self {
             Self::Screen(chat) => chat.read(),
             Self::Plain {
@@ -1536,7 +1547,8 @@ impl Console {
             } => {
                 if let Some(failed) = failed_input.as_ref() {
                     if *tty && linear_key_input() {
-                        return terminal::recovery_line::read(failed, ui);
+                        return terminal::recovery_line::read(&failed.text, ui)
+                            .map(|opt| opt.map(PromptInput::text_only));
                     }
                 }
                 if *tty {
@@ -1551,7 +1563,7 @@ impl Console {
                         return Ok(Some(failed.clone()));
                     }
                 }
-                Ok(Some(line))
+                Ok(Some(PromptInput::text_only(line)))
             }
         }
     }
@@ -1562,7 +1574,7 @@ impl Console {
         }
     }
 
-    fn failed_input(&mut self) -> &mut Option<String> {
+    fn failed_input(&mut self) -> &mut Option<PromptInput> {
         match self {
             Self::Screen(chat) => &mut chat.failed_input,
             Self::Plain { failed_input, .. } => failed_input,
@@ -1739,16 +1751,16 @@ impl Console {
         &mut self,
         session: &mut Session,
         current: &Selection<'_>,
-        prompt: &str,
+        prompt: &PromptInput,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         let number = session.next_turn();
         let (result, tools_started) = match self {
             Self::Screen(chat) => {
-                chat.user(prompt);
+                chat.user(&prompt.text);
                 chat.header(header(current, session, Some(prompt)));
                 let (elapsed, (result, started)) = chat.stream(number, cancel, |out| {
-                    let result = session.generate(current, prompt, cancel, out);
+                    let result = session.generate_input(current, prompt, cancel, out);
                     (result, out.tools_started)
                 })?;
                 chat.finish_response(result.is_ok().then_some(elapsed));
@@ -1814,14 +1826,14 @@ impl Console {
                     writer.event(kind, data.clone())
                 };
                 let mut turn = TurnOutput::observe(number, &mut observe);
-                let result = session.generate(current, prompt, cancel, &mut turn);
+                let result = session.generate_input(current, prompt, cancel, &mut turn);
                 let started = writer.tools_started;
                 out.write_all(b"\n")?;
                 out.flush()?;
                 (result, started)
             }
         };
-        *self.failed_input() = result.as_ref().err().map(|_| prompt.to_owned());
+        *self.failed_input() = result.as_ref().err().map(|_| prompt.clone());
         self.update(current, session);
         match result {
             Ok(report) => {

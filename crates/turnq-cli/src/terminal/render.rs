@@ -441,11 +441,16 @@ impl Layout {
     }
 }
 
+struct ComposerRow {
+    text: String,
+    marks: Vec<(Range<usize>, Mark)>,
+}
+
 /// Where the parts of the chat screen go.
 struct Arrangement<'a> {
     boxed: bool,
     composer_x: usize,
-    draft: Vec<String>,
+    draft: Vec<ComposerRow>,
     caret_row: usize,
     caret_col: usize,
     visible_draft: usize,
@@ -480,8 +485,13 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
     let composer_width = width
         .saturating_sub(composer_x + 1 + usize::from(boxed))
         .max(1);
-    let (draft, caret_row, caret_col) =
-        composer(chat.editor.text(), chat.editor.cursor(), composer_width);
+    let chips = chat.editor.chip_ranges();
+    let (draft, caret_row, caret_col) = composer_with_chips(
+        chat.editor.text(),
+        chat.editor.cursor(),
+        &chips,
+        composer_width,
+    );
     let max_draft = if rows >= 14 { 3 } else { 1 };
     let visible_draft = draft.len().min(max_draft);
     let draft_start = caret_row
@@ -692,19 +702,19 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             glyphs,
         )?;
     } else {
-        for (index, text) in draft
+        for (index, row) in draft
             .iter()
             .skip(draft_start)
             .take(visible_draft)
             .enumerate()
         {
-            frame.write(
-                composer_x,
-                layout.input + index,
-                text,
+            frame.write_parts(
+                (composer_x, layout.input + index),
+                &row.text,
                 Tone::Body,
                 false,
                 glyphs,
+                Spans::marked(&row.marks),
             )?;
         }
     }
@@ -1185,42 +1195,83 @@ pub(super) fn wrapped_rows(line: &str, limit: usize) -> Vec<std::ops::Range<usiz
 }
 
 pub(super) fn composer(text: &str, cursor: usize, limit: usize) -> (Vec<String>, usize, usize) {
+    let (rows, row, col) = composer_with_chips(text, cursor, &[], limit);
+    (rows.into_iter().map(|r| r.text).collect(), row, col)
+}
+
+fn composer_with_chips(
+    text: &str,
+    cursor: usize,
+    chips: &[Range<usize>],
+    limit: usize,
+) -> (Vec<ComposerRow>, usize, usize) {
     let limit = limit.max(1);
-    let mut lines = vec![String::new()];
+    let mut lines = vec![ComposerRow {
+        text: String::new(),
+        marks: Vec::new(),
+    }];
     let mut column = 0;
     let mut caret = (0, 0);
+    let in_chip = |index: usize| chips.iter().any(|range| range.contains(&index));
     for (index, raw) in text.grapheme_indices(true) {
         if raw == "\n" {
             if index == cursor {
                 caret = (lines.len() - 1, column);
             }
-            lines.push(String::new());
+            lines.push(ComposerRow {
+                text: String::new(),
+                marks: Vec::new(),
+            });
             column = 0;
             continue;
         }
         let grapheme = if raw == "\t" { "    " } else { raw };
         let cells = width(grapheme);
         if column > 0 && column + cells > limit {
-            lines.push(String::new());
+            lines.push(ComposerRow {
+                text: String::new(),
+                marks: Vec::new(),
+            });
             column = 0;
         }
         if index == cursor {
             caret = (lines.len() - 1, column);
         }
-        lines
-            .last_mut()
-            .expect("composer always has a line")
-            .push_str(grapheme);
+        let row = lines.last_mut().expect("composer always has a line");
+        let start = row.text.len();
+        row.text.push_str(grapheme);
+        let end = row.text.len();
+        if in_chip(index) {
+            extend_chip_marks(&mut row.marks, start..end);
+        }
         column += cells;
     }
     if cursor == text.len() {
         if column >= limit {
-            lines.push(String::new());
+            lines.push(ComposerRow {
+                text: String::new(),
+                marks: Vec::new(),
+            });
             column = 0;
         }
         caret = (lines.len() - 1, column);
     }
     (lines, caret.0, caret.1)
+}
+
+fn extend_chip_marks(marks: &mut Vec<(Range<usize>, Mark)>, span: Range<usize>) {
+    let len = marks.len();
+    if len >= 2 {
+        let can_merge = matches!(&marks[len - 2], (r, Mark::Tint(Tone::Gold)) if r.end == span.start)
+            && matches!(&marks[len - 1], (r, Mark::Strong) if r.end == span.start);
+        if can_merge {
+            marks[len - 2].0.end = span.end;
+            marks[len - 1].0.end = span.end;
+            return;
+        }
+    }
+    marks.push((span.clone(), Mark::Tint(Tone::Gold)));
+    marks.push((span, Mark::Strong));
 }
 
 #[cfg(test)]
@@ -1441,6 +1492,7 @@ mod tests {
                 is_estimate: true,
             },
             thinking: Thinking::Off,
+            vision: true,
             speed: None,
             timings: None,
             instructions: None,

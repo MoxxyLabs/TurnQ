@@ -22,6 +22,7 @@ enum Host {
 
 pub(super) struct ToolResult {
     pub(super) message: Value,
+    pub(super) images: Vec<crate::images::ToolImage>,
     pub(super) ok: bool,
     pub(super) hard_error: bool,
 }
@@ -30,6 +31,22 @@ impl ToolResult {
     fn new(id: &str, content: String, ok: bool, hard_error: bool) -> Self {
         Self {
             message: json!({"role": "tool", "tool_call_id": id, "content": content}),
+            images: Vec::new(),
+            ok,
+            hard_error,
+        }
+    }
+
+    fn with_images(
+        id: &str,
+        content: String,
+        images: Vec<crate::images::ToolImage>,
+        ok: bool,
+        hard_error: bool,
+    ) -> Self {
+        Self {
+            message: json!({"role": "tool", "tool_call_id": id, "content": content}),
+            images,
             ok,
             hard_error,
         }
@@ -297,7 +314,7 @@ impl Session {
         }
         out.event("tool.started", started_fields)?;
         let started_at = std::time::Instant::now();
-        let result = match &tool.host {
+        let (mut result, mut images) = match &tool.host {
             Host::Builtin(builtin) => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))
@@ -306,18 +323,23 @@ impl Session {
                     .profile
                     .max_tool_output_bytes
                     .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
-                match coding_tools::execute(*builtin, &workspace, &arguments, max_bytes, cancel) {
-                    Ok(output) => output,
+                match coding_tools::execute_with_images(
+                    *builtin, &workspace, &arguments, max_bytes, cancel,
+                ) {
+                    Ok(output) => (output.payload, output.images),
                     Err(message) if message.starts_with("cancelled:") => {
                         return Err(Failure::cancelled());
                     }
-                    Err(message) => json!({"error": message}),
+                    Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
-            Host::Adapter => routing
-                .expect("routing availability checked")
-                .select(id, &arguments)
-                .map_err(|error| Failure::new("tool_arguments", error))?,
+            Host::Adapter => (
+                routing
+                    .expect("routing availability checked")
+                    .select(id, &arguments)
+                    .map_err(|error| Failure::new("tool_arguments", error))?,
+                Vec::new(),
+            ),
             Host::Mcp(tool) => {
                 let max_bytes = selection
                     .profile
@@ -328,6 +350,26 @@ impl Session {
                     .map_err(|mcp::Cancelled| Failure::cancelled())?
             }
         };
+        if !images.is_empty() && !selection.supports_vision() {
+            images.clear();
+            match &tool.host {
+                Host::Builtin(BuiltinTool::ReadFile) => {
+                    result = json!({"error": crate::images::VISION_DISABLED_TOOL_ERROR});
+                }
+                Host::Mcp(_) => {
+                    if let Some(output) = result.get("output").and_then(Value::as_str) {
+                        let note = "[Visual recognition is turned off for this profile; image saved to disk only.]";
+                        let combined = if output.is_empty() {
+                            note.to_owned()
+                        } else {
+                            format!("{output}\n{note}")
+                        };
+                        result["output"] = json!(combined);
+                    }
+                }
+                _ => {}
+            }
+        }
         check_cancel(cancel)?;
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
         let hard_error = result.get("error").is_some();
@@ -355,7 +397,7 @@ impl Session {
         } else {
             raw_content
         };
-        Ok(ToolResult::new(id, content, ok, hard_error))
+        Ok(ToolResult::with_images(id, content, images, ok, hard_error))
     }
 }
 
@@ -428,6 +470,17 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
         }
     }
     if name == "read_file" {
+        if result.get("kind").and_then(Value::as_str) == Some("image") {
+            let mime = result
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or("image");
+            if let Some(bytes) = result.get("bytes").and_then(Value::as_u64) {
+                let kb = bytes.div_ceil(1024);
+                return (true, Some(format!("{mime} · {kb} KB")));
+            }
+            return (true, Some(mime.to_owned()));
+        }
         if let Some(n) = result
             .get("returned_lines")
             .or_else(|| result.get("lines_returned"))

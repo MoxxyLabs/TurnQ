@@ -10,11 +10,13 @@ pub(crate) use render::SetupView;
 
 use crate::config::Thinking;
 use crate::events::{terminal_text, ApprovalRequest, Decision, TurnOutput};
+use crate::images::{self, PromptInput};
 use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
@@ -67,14 +69,16 @@ fn color_enabled() -> bool {
 struct RawTerminal {
     alternate: bool,
     mouse: bool,
+    enhanced_keys: bool,
 }
 
 impl RawTerminal {
     fn open(alternate: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let guard = Self {
+        let mut guard = Self {
             alternate,
             mouse: false,
+            enhanced_keys: false,
         };
         let stdout = io::stdout();
         if alternate {
@@ -82,6 +86,15 @@ impl RawTerminal {
             render::invalidate();
         }
         execute!(stdout.lock(), EnableBracketedPaste)?;
+        if env::var_os("TURNQ_SIMPLE_KEYS").is_none_or(|value| value != "1")
+            && execute!(
+                stdout.lock(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            guard.enhanced_keys = true;
+        }
         Ok(guard)
     }
 
@@ -99,6 +112,9 @@ impl RawTerminal {
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         let stdout = io::stdout();
+        if self.enhanced_keys {
+            let _ = execute!(stdout.lock(), PopKeyboardEnhancementFlags);
+        }
         if self.mouse {
             let _ = execute!(stdout.lock(), DisableMouseCapture);
         }
@@ -227,6 +243,7 @@ pub(crate) struct Header {
     pub(crate) adapter: String,
     pub(crate) context: ContextUsage,
     pub(crate) thinking: Thinking,
+    pub(crate) vision: bool,
     pub(crate) speed: Option<f64>,
     pub(crate) timings: Option<crate::provider::Timings>,
     pub(crate) instructions: Option<String>,
@@ -240,6 +257,7 @@ impl Header {
             adapter: display_line(&self.adapter),
             context: self.context,
             thinking: self.thinking,
+            vision: self.vision,
             speed: self.speed,
             timings: self.timings,
             instructions: self.instructions.map(|s| display_line(&s)),
@@ -305,9 +323,9 @@ pub(crate) struct Chat {
     palette: Vec<Choice>,
     palette_index: usize,
     dismissed: bool,
-    saved_draft: Option<String>,
-    pending_input: Option<String>,
-    pub(crate) failed_input: Option<String>,
+    saved_draft: Option<PromptInput>,
+    pending_input: Option<PromptInput>,
+    pub(crate) failed_input: Option<PromptInput>,
     scroll: usize,
     selection: Option<Selection>,
     /// Where the button went down, while it is held.
@@ -475,7 +493,7 @@ impl Chat {
         }
     }
 
-    pub(crate) fn read(&mut self) -> io::Result<Option<String>> {
+    pub(crate) fn read(&mut self) -> io::Result<Option<PromptInput>> {
         render::draw(self)?;
         loop {
             if let Some(line) = self.pending_input.take() {
@@ -724,7 +742,7 @@ impl Chat {
                                         .take()
                                         .filter(|_| self.editor.text().is_empty())
                                     {
-                                        self.editor.replace(line);
+                                        self.editor.replace_prompt(line);
                                         self.refresh_palette();
                                     }
                                 } else {
@@ -1254,8 +1272,85 @@ impl Chat {
     }
 
     fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            self.paste_clipboard_images_only();
+            return;
+        }
+        if let Some(paths) = images::parse_pasted_image_paths(text) {
+            if !self.header.vision {
+                self.notice(images::VISION_DISABLED_NOTICE);
+                return;
+            }
+            let mut loaded = Vec::with_capacity(paths.len());
+            for path in paths {
+                match images::load_file(&path) {
+                    Ok(image) => loaded.push(image),
+                    Err(error) => self.notice(&error),
+                }
+            }
+            if !loaded.is_empty() {
+                self.editor.insert_images(loaded);
+                self.refresh_palette();
+                return;
+            }
+        }
+        if images::looks_like_image_filename(text) {
+            match clipboard::read_images() {
+                Ok(found) if !found.is_empty() => {
+                    if !self.header.vision {
+                        self.notice(images::VISION_DISABLED_NOTICE);
+                        return;
+                    }
+                    self.editor.insert_images(found);
+                    self.refresh_palette();
+                    return;
+                }
+                Err(error) => {
+                    self.notice(&error);
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
         self.editor.paste(text);
         self.refresh_palette();
+    }
+
+    fn paste_clipboard_images_only(&mut self) {
+        match clipboard::read_images() {
+            Ok(found) if !found.is_empty() => {
+                if !self.header.vision {
+                    self.notice(images::VISION_DISABLED_NOTICE);
+                    return;
+                }
+                self.editor.insert_images(found);
+                self.refresh_palette();
+            }
+            Err(error) => self.notice(&error),
+            Ok(_) => {}
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match clipboard::read_images() {
+            Ok(found) if !found.is_empty() => {
+                if !self.header.vision {
+                    self.notice(images::VISION_DISABLED_NOTICE);
+                    return;
+                }
+                self.editor.insert_images(found);
+                self.refresh_palette();
+                return;
+            }
+            Err(error) => {
+                self.notice(&error);
+                return;
+            }
+            Ok(_) => {}
+        }
+        if let Some(text) = clipboard::read_text() {
+            self.paste(&text);
+        }
     }
 
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
@@ -1265,22 +1360,24 @@ impl Chat {
             && self.editor.text().is_empty()
         {
             if let Some(input) = &self.failed_input {
-                self.editor.replace(input.clone());
+                self.editor.replace_prompt(input.clone());
                 self.refresh_palette();
                 self.notice("Message restored. Edit it and press Enter to send it again.");
                 return KeyResult::Redraw;
             }
         }
         let control = control(key);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
         let shifted = key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Char('v' | 'V') if super_key || control => self.paste_from_clipboard(),
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
             KeyCode::Char('o') if control && !busy => return KeyResult::Activity,
             KeyCode::Char('o') if control && busy => self.toggle_live_activity(),
             KeyCode::Char('t') if control && !busy => {
-                return KeyResult::Submit("/think".to_owned())
+                return KeyResult::Submit(PromptInput::text_only("/think"))
             }
             KeyCode::Char('d') if control && !busy && self.editor.text().is_empty() => {
                 return KeyResult::Exit
@@ -1289,21 +1386,21 @@ impl Chat {
                 if self.editor.text().is_empty() {
                     self.notice("Use /exit or Ctrl+D to leave TurnQ.");
                 }
-                self.editor.take(false);
+                self.editor.take_prompt(false);
                 self.saved_draft = None;
                 self.refresh_palette();
             }
             KeyCode::Char('l') if control => render::invalidate(),
             KeyCode::Char('p') if control => {
                 if !self.editor.text().starts_with('/') {
-                    self.saved_draft = Some(self.editor.take(false));
+                    self.saved_draft = Some(self.editor.take_prompt(false));
                     self.editor.replace("/".to_owned());
                 }
                 self.refresh_palette();
             }
             KeyCode::Esc => {
                 if let Some(draft) = self.saved_draft.take() {
-                    self.editor.replace(draft);
+                    self.editor.replace_prompt(draft);
                 }
                 self.dismissed = true;
             }
@@ -1347,20 +1444,20 @@ impl Chat {
     }
 
     fn submit_input(&mut self) -> KeyResult {
-        let line = if let Some(choice) = self.selected_choice() {
-            self.editor.take(false);
-            choice.value
+        let input = if let Some(choice) = self.selected_choice() {
+            self.editor.take_prompt(false);
+            PromptInput::text_only(choice.value)
         } else {
             if self.editor.text().trim().is_empty() {
                 return KeyResult::Ignore;
             }
-            self.editor.take(true)
+            self.editor.take_prompt(true)
         };
         if let Some(draft) = self.saved_draft.take() {
-            self.editor.replace(draft);
+            self.editor.replace_prompt(draft);
         }
         self.refresh_palette();
-        KeyResult::Submit(line)
+        KeyResult::Submit(input)
     }
 
     fn selected_choice(&self) -> Option<Choice> {
@@ -1607,7 +1704,7 @@ enum KeyResult {
     Activity,
     Ignore,
     Redraw,
-    Submit(String),
+    Submit(PromptInput),
     Exit,
 }
 
@@ -1671,16 +1768,19 @@ fn turns_to_messages(history: &[Vec<serde_json::Value>]) -> Vec<Message> {
         for msg in turn {
             match msg.get("role").and_then(serde_json::Value::as_str) {
                 Some("user") => {
+                    if images::is_tool_image_message(msg) {
+                        continue;
+                    }
                     if let Some(content) = msg
                         .get("content")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(images::message_text)
                         .filter(|s| !s.is_empty())
                     {
                         if !reply.is_empty() {
                             out.push(reply);
                             reply = Message::new(Role::Assistant, "");
                         }
-                        out.push(Message::new(Role::User, content));
+                        out.push(Message::new(Role::User, &content));
                     }
                 }
                 Some("assistant") => {
@@ -1741,6 +1841,7 @@ mod tests {
                     is_estimate: true,
                 },
                 thinking: Thinking::Off,
+                vision: true,
                 speed: None,
                 timings: None,
                 instructions: None,
@@ -2218,5 +2319,98 @@ mod tests {
 
         chat.phase = Phase::Ready;
         assert!(matches!(chat.key(ctrl_o, false), KeyResult::Activity));
+    }
+
+    #[test]
+    fn pasting_image_paths_inserts_chips_at_cursor_and_deleting_chip_drops_memory() {
+        let dir = env::temp_dir().join(format!("turnq-chat-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img1 = dir.join("first.png");
+        let img2 = dir.join("second.png");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(&img1, png).unwrap();
+        std::fs::write(&img2, png).unwrap();
+
+        let mut chat = test_chat();
+        chat.paste("Sprawdz mi co jest na ");
+        chat.paste(&img1.display().to_string());
+        chat.paste(" i ");
+        chat.paste(&img2.display().to_string());
+        assert_eq!(
+            chat.editor.text(),
+            "Sprawdz mi co jest na [Image#1] i [Image#2]"
+        );
+        assert_eq!(chat.editor.image_count(), 2);
+
+        // Move left across [Image#2] and " i ", then delete [Image#1] with Backspace.
+        chat.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), false);
+        for _ in 0..3 {
+            chat.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), false);
+        }
+        chat.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), false);
+        assert_eq!(chat.editor.text(), "Sprawdz mi co jest na  i [Image#2]");
+        assert_eq!(chat.editor.image_count(), 1);
+        assert!(!chat.editor.has_image(1));
+        assert!(chat.editor.has_image(2));
+
+        // Submit carries only the surviving image #2.
+        let submitted = match chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false) {
+            KeyResult::Submit(input) => input,
+            _ => panic!("expected submit"),
+        };
+        assert_eq!(submitted.text, "Sprawdz mi co jest na  i [Image#2]");
+        assert_eq!(submitted.images.len(), 1);
+        assert_eq!(submitted.images[0].id, 2);
+        assert_eq!(chat.editor.image_count(), 0);
+
+        // Transcript highlights [Image#N] chips in user messages and restores multimodal turns.
+        chat.user("Sprawdz mi co jest na [Image#1] i [Image#2]");
+        let lines = chat.transcript(80);
+        let user_line = lines.iter().find(|l| l.role == Role::User).unwrap();
+        assert!(user_line.marks.iter().any(|(r, m)| {
+            *m == Mark::Tint(Tone::Gold) && &user_line.left[r.clone()] == "[Image#1]"
+        }));
+        assert!(user_line.marks.iter().any(|(r, m)| {
+            *m == Mark::Tint(Tone::Gold) && &user_line.left[r.clone()] == "[Image#2]"
+        }));
+
+        let restored = turns_to_messages(&[vec![submitted.user_message()]]);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].role, Role::User);
+        assert_eq!(restored[0].preview(), "Sprawdz mi co jest na  i [Image#2]");
+
+        // Ctrl+C clears draft and drops attached images; Up restores failed_input with images.
+        chat.failed_input = Some(submitted);
+        chat.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false);
+        assert_eq!(chat.editor.image_count(), 1);
+        chat.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            false,
+        );
+        assert_eq!(chat.editor.text(), "");
+        assert_eq!(chat.editor.image_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasting_image_when_vision_is_disabled_shows_notice_without_attaching_chip() {
+        let dir = env::temp_dir().join(format!("turnq-chat-novis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+        let mut chat = test_chat();
+        chat.header.vision = false;
+        chat.paste(&img.display().to_string());
+        assert_eq!(chat.editor.text(), "");
+        assert_eq!(chat.editor.image_count(), 0);
+        let notice = chat.messages.back().expect("vision notice");
+        assert_eq!(notice.role, Role::Notice);
+        assert!(notice
+            .preview()
+            .contains("Visual recognition is turned off"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

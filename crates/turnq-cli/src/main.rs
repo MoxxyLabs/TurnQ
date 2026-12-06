@@ -9,6 +9,7 @@ mod eval;
 mod events;
 mod hardware;
 mod hex;
+mod images;
 mod install;
 mod logging;
 mod mcp;

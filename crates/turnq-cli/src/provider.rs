@@ -80,6 +80,42 @@ pub enum Backend {
     },
 }
 
+impl Backend {
+    /// Whether this backend can accept multimodal `image_url` inputs.
+    ///
+    /// Managed `llama-server` profiles need `--mmproj` (or `-mm`) to enable visual
+    /// recognition; external loopback endpoints manage their own server flags.
+    pub fn supports_vision(&self) -> bool {
+        match self {
+            Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
+            Self::Demo | Self::LocalEndpoint { .. } => true,
+        }
+    }
+}
+
+fn has_mmproj_flag(extra_args: &[String]) -> bool {
+    let mut enabled = false;
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        if trimmed == "--no-mmproj" {
+            enabled = false;
+        } else if trimmed == "--mmproj" || trimmed == "-mm" {
+            if iter.next().is_some_and(|val| !val.trim().is_empty()) {
+                enabled = true;
+            }
+        } else if let Some(val) = trimmed
+            .strip_prefix("--mmproj=")
+            .or_else(|| trimmed.strip_prefix("-mm="))
+        {
+            if !val.trim().is_empty() {
+                enabled = true;
+            }
+        }
+    }
+    enabled
+}
+
 pub(crate) use managed::record_verified_artifact;
 
 pub struct Request<'a> {

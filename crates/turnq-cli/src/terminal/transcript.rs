@@ -335,6 +335,14 @@ impl Message {
                     let row = &source[range.clone()];
                     let mut line = self.line(format!("{lead} {row}"), false);
                     line.marks.push((0..lead.len(), Mark::Tint(tone)));
+                    if self.role == Role::User {
+                        let text_offset = lead.len() + 1;
+                        for chip in crate::images::find_chip_ranges(row) {
+                            let span = text_offset + chip.start..text_offset + chip.end;
+                            line.marks.push((span.clone(), Mark::Tint(Tone::Gold)));
+                            line.marks.push((span, Mark::Strong));
+                        }
+                    }
                     if self.role == Role::Notice && row.starts_with('/') {
                         let text = lead.len() + 1;
                         let command = row.find(' ').unwrap_or(row.len());
