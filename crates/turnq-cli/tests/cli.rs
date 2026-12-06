@@ -384,6 +384,29 @@ fn an_invented_tool_or_broken_arguments_are_reported_to_the_model_and_the_turn_g
         .as_str()
         .unwrap()
         .contains("valid JSON object"));
+    assert_eq!(messages[1]["tool_calls"][1]["function"]["arguments"], "{}");
+}
+
+#[test]
+fn a_call_cut_off_at_the_output_limit_goes_back_with_arguments_a_server_can_parse() {
+    const CUT_OFF: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"cut1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"big.txt\",\"content\":\"first lines"}}]},"finish_reason":"length"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![CUT_OFF, STREAM]);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "Write the file"], None);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, "Héllo".as_bytes());
+    assert!(!config.root.join("big.txt").exists());
+    let requests = server.join().unwrap();
+    let messages = &requests[1]["messages"];
+    assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], "{}");
+    assert_eq!(messages[2]["tool_call_id"], "cut1");
+    let told = messages[2]["content"].as_str().unwrap();
+    assert!(told.contains("output tokens"), "{told}");
+    assert!(told.contains("did not run"), "{told}");
+    assert!(told.contains("in parts"), "{told}");
 }
 
 #[test]

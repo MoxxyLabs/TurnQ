@@ -26,6 +26,14 @@ impl RegisteredTool {
     }
 }
 
+/// The arguments of a proposed call, when they are one JSON object.
+pub(super) fn arguments(call: &Value) -> Option<Value> {
+    call["function"]["arguments"]
+        .as_str()
+        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+        .filter(Value::is_object)
+}
+
 /// With `wait`, MCP servers still connecting are waited for, unless `wait` cancels.
 pub(crate) fn discover(
     profile: &Profile,
@@ -87,6 +95,7 @@ impl Session {
         registry: &BTreeMap<String, RegisteredTool>,
         ids: &mut BTreeSet<String>,
         routing: Option<&mut routing::Turn<'_>>,
+        cut_off_at: Option<u32>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Value, Failure> {
@@ -119,19 +128,30 @@ impl Session {
                     .to_string(),
             ));
         };
-        let Some(arguments) = call["function"]["arguments"]
-            .as_str()
-            .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
-            .filter(Value::is_object)
-        else {
+        let Some(arguments) = arguments(call) else {
+            let (summary, error) = match cut_off_at {
+                Some(limit) => {
+                    let mut error = format!(
+                        "The reply reached its limit of {limit} output tokens before this call was complete, so it did not run. Send a shorter call."
+                    );
+                    if matches!(name, "write_file" | "edit_file") {
+                        error.push_str(
+                            " Write a long file in parts: the first part with write_file, each further part with edit_file.",
+                        );
+                    }
+                    ("cut off at the output limit", error)
+                }
+                None => (
+                    "invalid arguments",
+                    "Tool arguments must be one valid JSON object.".to_owned(),
+                ),
+            };
             out.event("tool.started", json!({"name": name}))?;
             out.event(
                 "tool.completed",
-                json!({"name": name, "ok": false, "summary": "invalid arguments"}),
+                json!({"name": name, "ok": false, "summary": summary}),
             )?;
-            return Ok(reply(
-                json!({"error": "Tool arguments must be one valid JSON object."}).to_string(),
-            ));
+            return Ok(reply(json!({"error": error}).to_string()));
         };
         if matches!(&tool.host, Host::Adapter)
             && !routing.as_ref().is_some_and(|routing| routing.can_select())

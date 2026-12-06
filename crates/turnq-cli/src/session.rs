@@ -839,8 +839,9 @@ impl Session {
             if reply["content"] == "" {
                 reply["content"] = Value::Null;
             }
-            reply["tool_calls"] = json!(completion.tool_calls);
+            reply["tool_calls"] = completion.tool_calls.iter().map(replayable).collect();
             current.push(reply);
+            let cut_off_at = completion.truncated.then_some(step_max_tokens);
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
                 let workspace = self.workspace_dir().ok();
@@ -855,6 +856,7 @@ impl Session {
                     registry,
                     &mut ids,
                     routing.as_mut(),
+                    cut_off_at,
                     cancel,
                     out,
                 )?;
@@ -1491,6 +1493,18 @@ fn build_messages(
                 .map(|message| outgoing(message, carries_reasoning)),
         )
         .collect()
+}
+
+/// The call as later requests carry it. A server that renders the chat
+/// template parses the arguments of every earlier call and fails the whole
+/// request on one it cannot parse, so a call that came broken or cut off is
+/// kept with empty arguments.
+fn replayable(call: &Value) -> Value {
+    let mut call = call.clone();
+    if tools::arguments(&call).is_none() {
+        call["function"]["arguments"] = json!("{}");
+    }
+    call
 }
 
 fn strip_reasoning_from(message: &mut Value) -> bool {
