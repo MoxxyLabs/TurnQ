@@ -23,6 +23,8 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LISTED: usize = 20;
 const TAIL_BYTES: usize = 2_000;
 const SLOW_SNAPSHOT: Duration = Duration::from_secs(3);
+// What a turn may spend, before it changes anything, on learning which checks already fail.
+const BEFORE_BUDGET: Duration = Duration::from_secs(30);
 const DOC_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "adoc"];
 const TYPECHECK_SCRIPTS: &[&str] = &[
     "typecheck",
@@ -101,11 +103,13 @@ impl<'de> Deserialize<'de> for Setting {
     }
 }
 
-/// What a profile asks for: the checks to run and how long one of them may take.
+/// What a profile asks for: the checks to run, how long one of them may take,
+/// and how long a turn may run them before it changes anything.
 #[derive(Clone, Default)]
 pub(crate) struct Settings {
     kinds: Vec<Kind>,
     limit: Option<Duration>,
+    before: Duration,
 }
 
 impl Settings {
@@ -122,6 +126,9 @@ impl Settings {
             limit: profile
                 .completion_check_timeout_secs
                 .map(Duration::from_secs),
+            before: profile
+                .completion_check_before_secs
+                .map_or(BEFORE_BUDGET, Duration::from_secs),
         }
     }
 
@@ -267,14 +274,23 @@ fn is_documentation(path: &Path) -> bool {
         })
 }
 
+/// What a check gave before the turn changed its project.
+#[derive(Clone)]
+enum Before {
+    // The change was seen only after it happened, or the check did not fit
+    // the time a turn has before it changes anything.
+    Missing,
+    Measured(Run),
+    // The turn's own first check, taken after a change.
+    Late(Run),
+}
+
 struct Project {
     dir: PathBuf,
     checks: Vec<Check>,
     skipped: Vec<(Kind, String)>,
-    // `None` when the change was seen only after it happened.
-    before: Option<Vec<Run>>,
-    // `before` is this turn's own first check, taken after a change.
-    late: bool,
+    // One per check.
+    before: Vec<Before>,
     after: Vec<Run>,
     dirty: bool,
     ran: bool,
@@ -288,6 +304,8 @@ struct Turn {
     // The workspace as the last tool call left it.
     seen: Option<Snapshot>,
     rounds: usize,
+    // Time still allowed for checks before a change.
+    left: Duration,
 }
 
 impl Turn {
@@ -326,10 +344,9 @@ impl Turn {
         });
         self.projects.push(Project {
             dir: dir.to_path_buf(),
+            before: vec![Before::Missing; checks.len()],
             checks,
             skipped,
-            before: None,
-            late: false,
             after: Vec::new(),
             dirty: false,
             ran: false,
@@ -341,8 +358,7 @@ impl Turn {
 struct Carried {
     dir: PathBuf,
     snapshot: Snapshot,
-    checks: Vec<Check>,
-    runs: Vec<Run>,
+    runs: Vec<(Check, Run)>,
 }
 
 #[derive(Default)]
@@ -354,6 +370,9 @@ pub(crate) struct Tracker {
     // Checks that ran out of time, with the limit they had. They are not started
     // again in this session unless the limit is raised.
     slow: Vec<(Check, Duration)>,
+    // Checks stopped before a change, with the time they had. They are started
+    // before a change again only when a turn has more time than that left.
+    unmeasured: Vec<(Check, Duration)>,
     // `git status` was slow here once, so commands are judged by their text.
     blind: bool,
 }
@@ -361,6 +380,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub(crate) fn begin_turn(&mut self, settings: Settings) {
         self.turn = (!settings.kinds.is_empty()).then(|| Turn {
+            left: settings.before,
             settings,
             projects: Vec::new(),
             left_out: Vec::new(),
@@ -408,16 +428,18 @@ impl Tracker {
             Effect::Command(_) | Effect::Other => Vec::new(),
         };
         let settings = turn.settings.clone();
+        let mut left = turn.left;
         for dir in ahead {
             let Some((project, new)) = turn.project(&root, &dir, &self.slow) else {
                 continue;
             };
             if new {
-                self.measure(workspace, &settings, project, cancel, out)?;
+                self.measure(workspace, &settings, project, &mut left, cancel, out)?;
                 // The checks may have written files of their own.
                 turn.seen = None;
             }
         }
+        turn.left = left;
         if !matches!(effect, Effect::Edit(_)) && turn.seen.is_none() {
             turn.seen = self.snapshot(workspace);
         }
@@ -429,70 +451,73 @@ impl Tracker {
         workspace: &Path,
         settings: &Settings,
         project: &mut Project,
+        left: &mut Duration,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Cancelled> {
-        let now = self.snapshot(workspace);
-        let reused = now.as_ref().and_then(|now| {
+        let known = self.snapshot(workspace).map_or_else(Vec::new, |now| {
             self.carried
                 .iter()
-                .find(|carried| {
-                    carried.dir == project.dir
-                        && carried.checks == project.checks
-                        && carried.snapshot == *now
-                })
-                .map(|carried| carried.runs.clone())
+                .find(|carried| carried.dir == project.dir && carried.snapshot == now)
+                .map_or_else(Vec::new, |carried| carried.runs.clone())
         });
-        let mut before = match reused {
-            Some(runs) => runs,
-            None => {
-                let mut runs = Vec::with_capacity(project.checks.len());
-                for check in &project.checks {
-                    let limit = settings.limit(check.kind);
-                    runs.push(run_shown(check, limit, "before the edit", cancel, out)?);
-                }
-                if let Some(snapshot) = self.snapshot(workspace) {
-                    self.carry(&snapshot, project, &runs);
-                }
-                runs
-            }
-        };
-        // A check that cannot finish on the untouched files has no "before" to compare with.
+        let mut ran = false;
         let mut index = 0;
         while index < project.checks.len() {
-            let limit = settings.limit(project.checks[index].kind);
-            let reason = match &before[index] {
-                run if run.timed_out => Some(format!(
-                    "it did not finish in {} s before the edit",
-                    limit.as_secs()
-                )),
-                run if run.exit.is_none() => {
-                    Some(format!("it could not start: {}", tail(&run.output, 200)))
-                }
-                _ => None,
-            };
-            match reason {
-                Some(reason) => {
-                    let check = project.checks.remove(index);
-                    project.skipped.push((check.kind, reason));
-                    if before.remove(index).timed_out {
-                        self.slow.push((check, limit));
-                    }
-                }
-                None => index += 1,
+            let check = &project.checks[index];
+            if let Some((_, run)) = known.iter().find(|(carried, _)| carried == check) {
+                project.before[index] = Before::Measured(run.clone());
+                index += 1;
+                continue;
+            }
+            // The model waits while this runs, so it gets what is left of the turn's
+            // time and is not started when that has already proved too short for it.
+            let allowed = settings.limit(check.kind).min(*left);
+            let hopeless = self
+                .unmeasured
+                .iter()
+                .any(|(tried, had)| tried == check && *had >= allowed);
+            if allowed < Duration::from_secs(1) || hopeless {
+                index += 1;
+                continue;
+            }
+            let run = run_shown(check, allowed, "before the edit", cancel, out)?;
+            ran = true;
+            *left = left.saturating_sub(Duration::from_millis(run.millis));
+            if run.timed_out {
+                self.unmeasured.push((check.clone(), allowed));
+                index += 1;
+            } else if run.exit.is_none() {
+                let check = project.checks.remove(index);
+                project.before.remove(index);
+                project.skipped.push((
+                    check.kind,
+                    format!("it could not start: {}", tail(&run.output, 200)),
+                ));
+            } else {
+                project.before[index] = Before::Measured(run);
+                index += 1;
             }
         }
-        project.before = Some(before);
+        if ran {
+            if let Some(snapshot) = self.snapshot(workspace) {
+                let runs = project.checks.iter().zip(&project.before);
+                let runs = runs.filter_map(|(check, before)| match before {
+                    Before::Measured(run) => Some((check.clone(), run.clone())),
+                    _ => None,
+                });
+                self.carry(&snapshot, &project.dir, runs.collect());
+            }
+        }
         Ok(())
     }
 
-    fn carry(&mut self, snapshot: &Snapshot, project: &Project, runs: &[Run]) {
-        self.carried.retain(|carried| carried.dir != project.dir);
+    fn carry(&mut self, snapshot: &Snapshot, dir: &Path, runs: Vec<(Check, Run)>) {
+        self.carried.retain(|carried| carried.dir != dir);
         self.carried.push(Carried {
-            dir: project.dir.clone(),
+            dir: dir.to_path_buf(),
             snapshot: snapshot.clone(),
-            checks: project.checks.clone(),
-            runs: runs.to_vec(),
+            runs,
         });
     }
 
@@ -608,14 +633,22 @@ impl Tracker {
         if fresh {
             for project in turn.projects.iter_mut().filter(|project| project.dirty) {
                 let mut runs = Vec::with_capacity(project.checks.len());
-                for check in &project.checks {
+                for (index, check) in project.checks.iter().enumerate() {
                     let limit = settings.limit(check.kind);
-                    let run = run_shown(check, limit, "after the last edit", cancel, out)?;
                     // With a "before" that finished, running out of time is the turn's doing.
-                    // Without one the check is just too slow here.
-                    if run.timed_out && project.before.is_none() {
-                        self.slow.push((check.clone(), limit));
-                    }
+                    // Without one the check is just too slow here, and is not started again.
+                    let unmeasured = matches!(project.before[index], Before::Missing);
+                    let stuck = project.after.get(index);
+                    let run = match stuck.filter(|run| run.timed_out && unmeasured) {
+                        Some(run) => run.clone(),
+                        None => {
+                            let run = run_shown(check, limit, "after the last edit", cancel, out)?;
+                            if run.timed_out && unmeasured {
+                                self.slow.push((check.clone(), limit));
+                            }
+                            run
+                        }
+                    };
                     runs.push(run);
                 }
                 project.after = runs;
@@ -625,7 +658,10 @@ impl Tracker {
             turn.seen = None;
             if let Some(snapshot) = self.snapshot(workspace) {
                 for project in turn.projects.iter().filter(|project| project.ran) {
-                    self.carry(&snapshot, project, &project.after);
+                    let runs = project.checks.iter().zip(&project.after);
+                    let runs = runs.filter(|(_, run)| !run.timed_out && run.exit.is_some());
+                    let runs = runs.map(|(check, run)| (check.clone(), run.clone()));
+                    self.carry(&snapshot, &project.dir, runs.collect());
                 }
             }
         }
@@ -640,9 +676,13 @@ impl Tracker {
                     .zip(&project.after)
                     .enumerate()
                     .map(|(index, (check, after))| {
-                        let before = project.before.as_ref().and_then(|runs| runs.get(index));
+                        let (before, late) = match &project.before[index] {
+                            Before::Missing => (None, false),
+                            Before::Measured(run) => (Some(run), false),
+                            Before::Late(run) => (Some(run), true),
+                        };
                         let limit = settings.limit(check.kind);
-                        compare(check.kind, before, project.late, after, limit)
+                        compare(check.kind, before, late, after, limit)
                     })
                     .collect();
                 (project, verdicts)
@@ -676,9 +716,11 @@ impl Tracker {
             // A failure with no "before" goes back once. From here on this check is
             // compared with what the model was just shown, so only what is new returns.
             for project in turn.projects.iter_mut().filter(|project| project.ran) {
-                if project.before.is_none() {
-                    project.before = Some(project.after.clone());
-                    project.late = true;
+                for (before, after) in project.before.iter_mut().zip(&project.after) {
+                    let ended = !after.timed_out && after.exit.is_some();
+                    if matches!(before, Before::Missing) && ended {
+                        *before = Before::Late(after.clone());
+                    }
                 }
             }
             let _ = out.status("Checks failed, sent back to the model");
@@ -1035,7 +1077,7 @@ fn run_shown(
     );
     let run = run_for(check, limit, cancel)?;
     let summary = match run.exit {
-        _ if run.timed_out => "timed out".to_owned(),
+        _ if run.timed_out => format!("timed out after {} s", limit.as_secs()),
         Some(0) => "passed".to_owned(),
         Some(code) => format!("exit {code}"),
         None => "did not start".to_owned(),
@@ -1662,6 +1704,7 @@ exit $status
         Settings {
             kinds: Kind::ALL.to_vec(),
             limit: None,
+            before: Duration::from_secs(600),
         }
     }
 
@@ -2254,7 +2297,7 @@ exit $status
         let mut tracker = Tracker::default();
         tracker.begin_turn(Settings {
             kinds: vec![Kind::Typecheck],
-            limit: None,
+            ..every_check()
         });
         write(
             &mut tracker,
@@ -2367,6 +2410,173 @@ exit $status
         assert!(started.elapsed() < Duration::from_secs(8));
     }
 
+    // Does not end while a file named `hold` is in the project.
+    #[cfg(unix)]
+    fn held_tsc() -> String {
+        FAKE_TSC.replacen(
+            "top=",
+            "echo run >> tsc-runs; while [ -e hold ]; do sleep 0.05; done\ntop=",
+            1,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_too_slow_for_the_time_before_an_edit_is_stopped_and_still_runs_at_the_end() {
+        let fixture = Fixture::typescript();
+        fixture.executable("node_modules/.bin/tsc", &held_tsc());
+        let runs =
+            || fs::read_to_string(fixture.path("tsc-runs")).map_or(0, |log| log.lines().count());
+        let settings = || Settings {
+            before: Duration::from_secs(2),
+            ..every_check()
+        };
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+
+        tracker.begin_turn(settings());
+        fixture.write("hold", "");
+        edit(&mut tracker, &fixture, &mut out, "TYPE_ERROR\n");
+        fs::remove_file(fixture.path("hold")).unwrap();
+        let repair = answer(&mut tracker, &fixture, &mut out).expect("the failure goes back");
+        assert!(
+            repair.contains("TurnQ has no result from before your changes for this check"),
+            "{repair}"
+        );
+        assert_eq!(
+            runs(),
+            2,
+            "stopped before the edit, run to the end after it"
+        );
+        edit(&mut tracker, &fixture, &mut out, "export const a = 2;\n");
+        assert!(
+            answer(&mut tracker, &fixture, &mut out).is_none(),
+            "the error that is left was shown once already"
+        );
+        assert_eq!(runs(), 3);
+
+        // Stopped once with two seconds, it is not started before an edit with two again.
+        tracker.begin_turn(settings());
+        edit(&mut tracker, &fixture, &mut out, "export const a = 3;\n");
+        assert_eq!(runs(), 3);
+        drop(out);
+        let report = String::from_utf8(written).unwrap();
+        assert!(
+            report.contains(
+                "- typecheck: FAILED, 1 error (no result from before this turn to compare with)"
+            ),
+            "{report}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_check_of_a_turn_shares_the_time_before_its_edits() {
+        let fixture = Fixture::new();
+        fixture.executable("node_modules/.bin/tsc", &held_tsc());
+        for package in ["packages/api", "packages/web"] {
+            fixture.write(&format!("{package}/tsconfig.json"), "{}");
+            fixture.write(&format!("{package}/src/a.ts"), "export const a = 1;\n");
+        }
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+        tracker.begin_turn(Settings {
+            kinds: vec![Kind::Typecheck],
+            limit: None,
+            before: Duration::from_secs(1),
+        });
+        fixture.write("packages/api/hold", "");
+        let path = "packages/api/src/a.ts";
+        write(
+            &mut tracker,
+            &fixture,
+            &mut out,
+            path,
+            "export const a = 2;\n",
+        );
+        fs::remove_file(fixture.path("packages/api/hold")).unwrap();
+        let path = "packages/web/src/a.ts";
+        write(
+            &mut tracker,
+            &fixture,
+            &mut out,
+            path,
+            "export const a = 2;\n",
+        );
+        assert!(
+            !fixture.path("packages/web/tsc-runs").exists(),
+            "the first project used up the time, so nothing is started for the second"
+        );
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        drop(out);
+        let report = String::from_utf8(written).unwrap();
+        for package in ["api", "web"] {
+            assert!(
+                report.contains(&format!("- typecheck in packages/{package}: passed")),
+                "{report}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_with_no_before_that_runs_out_of_time_is_not_run_again_or_blamed_on_the_turn() {
+        let fixture = Fixture::new();
+        fixture.executable("node_modules/.bin/tsc", &held_tsc());
+        for package in ["packages/api", "packages/web"] {
+            fixture.write(&format!("{package}/tsconfig.json"), "{}");
+            fixture.write(&format!("{package}/src/a.ts"), "export const a = 1;\n");
+        }
+        fixture.write("packages/api/hold", "");
+        let runs = |package: &str| {
+            fs::read_to_string(fixture.path(&format!("packages/{package}/tsc-runs")))
+                .map_or(0, |log| log.lines().count())
+        };
+        let mut written = Vec::new();
+        let mut out = TurnOutput::new(&mut written, OutputMode::Plain, 1);
+        let mut tracker = Tracker::default();
+        tracker.begin_turn(Settings {
+            kinds: vec![Kind::Typecheck],
+            limit: Some(Duration::from_secs(1)),
+            before: Duration::ZERO,
+        });
+        for package in ["api", "web"] {
+            let path = format!("packages/{package}/src/a.ts");
+            write(&mut tracker, &fixture, &mut out, &path, "TYPE_ERROR\n");
+        }
+        let repair = answer(&mut tracker, &fixture, &mut out).expect("web is broken");
+        assert!(
+            repair.contains("typecheck in packages/api (`../../node_modules/.bin/tsc --noEmit --pretty false -p tsconfig.json`): did not finish"),
+            "{repair}"
+        );
+        let stopped = runs("api");
+        assert_eq!(runs("web"), 1, "nothing ran before the edits");
+        for package in ["api", "web"] {
+            let path = format!("packages/{package}/src/a.ts");
+            write(
+                &mut tracker,
+                &fixture,
+                &mut out,
+                &path,
+                "export const a = 2;\n",
+            );
+        }
+        assert!(answer(&mut tracker, &fixture, &mut out).is_none());
+        assert_eq!((runs("api"), runs("web")), (stopped, 2));
+        drop(out);
+        let report = String::from_utf8(written).unwrap();
+        assert!(
+            report.contains("- typecheck in packages/api: not run to the end: timed out after 1 s"),
+            "{report}"
+        );
+        assert!(
+            report.contains("- typecheck in packages/web: passed"),
+            "{report}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_check_that_ran_out_of_time_waits_for_a_higher_limit() {
@@ -2394,8 +2604,8 @@ exit $status
             "{report}"
         );
         let report = turn(Settings {
-            kinds: Kind::ALL.to_vec(),
             limit: Some(Duration::from_secs(600)),
+            ..every_check()
         });
         assert!(
             report.contains("- typecheck: failing, 1 error, none new in this turn"),

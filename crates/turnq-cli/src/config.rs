@@ -187,6 +187,7 @@ pub struct Profile {
     pub max_steps: Option<usize>,
     pub completion_check: Option<crate::completion_check::Setting>,
     pub completion_check_timeout_secs: Option<u64>,
+    pub completion_check_before_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -604,6 +605,12 @@ impl Profile {
             if !(1..=86_400).contains(&seconds) {
                 return Err("completion_check_timeout_secs must be between 1 and 86400.".into());
             }
+        }
+        if self
+            .completion_check_before_secs
+            .is_some_and(|seconds| seconds > 86_400)
+        {
+            return Err("completion_check_before_secs must be between 0 and 86400.".into());
         }
         Ok(())
     }

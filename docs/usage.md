@@ -114,17 +114,21 @@ When a turn changes files in a TypeScript project, TurnQ runs the project's chec
 
 A project is the nearest directory above a changed file that has a `tsconfig.json` or a type check script. Every project changed in the turn gets its own checks, up to eight; more are named in the report as not checked. Scripts run with the package manager whose lockfile is there (pnpm, yarn, bun, otherwise npm) and with `CI=1`.
 
-Each check runs before the first change to its project and again when the model gives its answer. TurnQ compares the two:
+Each check runs when the model gives its answer. To tell what the turn broke from what was already broken, TurnQ also runs it before the first change to its project, as far as time allows, and compares the two:
 
 - A type error that was not there before, a lint or test run that passed before and fails now, or a check that ended before and no longer ends, goes back to the model with the output. The answer is marked as not accepted, and the model gets up to two rounds to repair it.
 - Errors that were already there are reported and not sent back.
 
-"Before" is measured ahead of every edit with the file tools, and ahead of a command that reads like one that changes files (`sed -i`, a redirect into a file, `git apply`, an install, `--fix`). What a command or MCP tool really changed is read from git afterwards. When such a change was not expected, there is no "before": a failing check then goes back to the model once, marked as possibly older, and after that only what is new returns. Outside a git repository only the command's text is used.
+"Before" is measured ahead of every edit with the file tools, and ahead of a command that reads like one that changes files (`sed -i`, a redirect into a file, `git apply`, an install, `--fix`). The model waits while that runs, so a turn spends at most 30 seconds on it, shared by all its checks and projects. A check that does not end in the time it gets is stopped, and is not started before an edit again in that session. `completion_check_before_secs` sets another time, and `0` means nothing runs before an edit.
+
+What a command or MCP tool really changed is read from git afterwards. Outside a git repository only the command's text is used.
+
+When there is no "before" for a check, because it was too slow or because the change was not expected, a failure goes back to the model once, marked as possibly older. After that only what is new returns.
 
 The answer ends with a line per check: passed, failed with the exit code, or not run and why. The same results are in the `checks.completed` event.
 
 - Changes to `.md`, `.txt`, `.rst` and `.adoc` files do not start a check.
-- A type check has 180 seconds, lint 120 and tests 300. `completion_check_timeout_secs` sets one limit for all three. A check that does not end within its limit before any change is reported as not run and waits for a higher limit.
+- At the answer a type check has 180 seconds, lint 120 and tests 300. `completion_check_timeout_secs` sets one limit for all three. A check with no "before" that does not end within its limit is reported as not run to the end, and is not started again in that session until the limit is higher.
 - In a git repository, results measured on an unchanged workspace are reused as "before".
 
 `completion_check = false` turns it off. `completion_check = ["typecheck", "lint"]` runs only the checks named. It is on for every profile with `coding_tools = true`.
@@ -269,7 +273,7 @@ coding_tools = true
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_steps`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
-| `completion_check`, `completion_check_timeout_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, and the seconds one check may take. See [Completion check](#completion-check). |
+| `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |

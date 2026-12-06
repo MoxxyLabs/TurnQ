@@ -469,6 +469,73 @@ fn git_shows_what_a_script_changed_and_the_failure_goes_back_once() {
 }
 
 #[test]
+fn with_no_time_before_an_edit_a_failure_goes_back_once_as_possibly_older() {
+    let (url, model) = scripted_model(vec![
+        writes("w1", "TYPE_ERROR\n"),
+        says("Done."),
+        writes("w2", "export const a = 7;\n"),
+        says("Fixed mine. The error in legacy.ts was there before."),
+    ]);
+    let project = Project::new(&url, "completion_check_before_secs = 0\n");
+    project.write("src/legacy.ts", "TYPE_ERROR\n");
+    let result = project.run(&["run", "--jsonl", "Change a to 7."]);
+    assert!(result.status.success(), "{result:?}");
+    let requests = model.join().unwrap();
+    assert_eq!(requests.len(), 4, "sent back once, then the answer stands");
+    let repair = last_message(&requests[2])["content"].as_str().unwrap();
+    assert!(
+        repair.contains("TurnQ has no result from before your changes for this check"),
+        "{repair}"
+    );
+    assert!(repair.contains("src/a.ts(1,1): error TS2322"), "{repair}");
+    assert!(
+        repair.contains("src/legacy.ts(1,1): error TS2322"),
+        "{repair}"
+    );
+
+    let events: Vec<Value> = stdout(&result)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("decode event"))
+        .collect();
+    let by_turnq: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "tool.completed" && event["harness"] == true)
+        .map(|event| event["detail"].as_str().unwrap())
+        .collect();
+    assert_eq!(by_turnq.len(), 2, "{by_turnq:?}");
+    assert!(
+        by_turnq
+            .iter()
+            .all(|detail| detail.ends_with("after the last edit")),
+        "{by_turnq:?}"
+    );
+    let checks = events
+        .iter()
+        .find(|event| event["type"] == "checks.completed")
+        .expect("the turn ends with the checks");
+    assert_eq!(checks["repair_rounds"], 1);
+    assert_eq!(
+        (
+            &checks["checks"][0]["status"],
+            &checks["checks"][0]["broken_by_the_turn"]
+        ),
+        (&json!("failed"), &Value::Null)
+    );
+
+    let project = Project::new(
+        "http://127.0.0.1:9/v1/",
+        "completion_check_before_secs = 86401\n",
+    );
+    let result = project.run(&["run", "Change a."]);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("completion_check_before_secs must be between 0 and 86400."),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_check_that_stops_ending_after_an_edit_goes_back_within_the_configured_limit() {
     let (url, model) = scripted_model(vec![
         writes("w1", "HANG\n"),
