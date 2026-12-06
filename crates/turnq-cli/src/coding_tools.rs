@@ -1029,6 +1029,34 @@ mod tests {
     }
 
     #[test]
+    fn scoped_searches_reach_source_files_after_a_large_unrelated_directory() {
+        let dir = TempDir::new();
+        let cache = dir.0.join(".cache");
+        fs::create_dir(&cache).unwrap();
+        for i in 0..4_001 {
+            fs::write(cache.join(i.to_string()), "").unwrap();
+        }
+        let chat = dir.0.join("apps/desktop/src/chat");
+        fs::create_dir_all(&chat).unwrap();
+        fs::write(chat.join("Menu.tsx"), "user-select").unwrap();
+
+        let pattern = "apps/desktop/src/**/*.tsx";
+        let files = glob_files(&dir.0, &json!({"pattern": pattern})).unwrap();
+        let scoped = grep_files(
+            &dir.0,
+            &json!({"pattern": "user-select", "glob": pattern}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert_eq!(files["files"], json!(["apps/desktop/src/chat/Menu.tsx"]));
+        assert_eq!(scoped["matches"], 1);
+        assert_eq!(files["truncated"], false);
+        assert_eq!(scoped["truncated"], false);
+    }
+
+    #[test]
     fn truncates_large_output_preserving_head_and_tail() {
         let large = format!("HEAD-{}-TAIL", "a".repeat(20_000));
         let (out, truncated) = truncate_output(&large, 1024);

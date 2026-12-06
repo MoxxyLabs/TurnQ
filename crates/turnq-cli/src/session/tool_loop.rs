@@ -431,18 +431,21 @@ fn normalized_search_intent(name: &str, call: &Value) -> Option<String> {
     let obj = args.as_object()?;
     match name {
         "grep_files" | "grep" => {
-            let pattern = obj.get("pattern")?.as_str()?.trim().to_ascii_lowercase();
+            let pattern = obj.get("pattern")?.as_str()?;
+            let case_insensitive = obj
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let path = obj
                 .get("path")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let glob = obj
-                .get("glob")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            Some(format!("grep_files\0{pattern}\0{path}\0{glob}"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(".");
+            let glob = obj.get("glob").and_then(Value::as_str);
+            Some(
+                serde_json::json!(["grep_files", pattern, case_insensitive, path, glob])
+                    .to_string(),
+            )
         }
         "glob_files" | "glob" => {
             let pattern = obj.get("pattern")?.as_str()?.trim();
@@ -1082,7 +1085,7 @@ mod tests {
         let variants = [
             r#"{"pattern":".hero","glob":"*.css","max_results":20}"#,
             r#"{"pattern":".hero","glob":"*.css","max_results":50}"#,
-            r#"{"pattern":".hero","glob":"*.css","case_insensitive":true,"max_results":100}"#,
+            r#"{"pattern":".hero","glob":"*.css","case_insensitive":false,"max_results":100}"#,
             r#"{"pattern":".hero","glob":"*.css","max_results":200}"#,
         ];
         for (i, args) in variants[..3].iter().enumerate() {
@@ -1102,6 +1105,58 @@ mod tests {
             r#"{"path":"a.css","offset":1,"limit":80}"#,
         )];
         assert_eq!(guard.before_step(&read), Action::Run);
+    }
+
+    fn run_fixture_grep(guard: &mut ToolLoopGuard, args: Value, expected: usize) {
+        use crate::coding_tools::{execute, BuiltinTool, DEFAULT_MAX_OUTPUT_BYTES};
+        use std::{path::Path, sync::atomic::AtomicBool};
+
+        let calls = [call("grep_files", &args.to_string())];
+        assert_eq!(guard.before_step(&calls), Action::Run, "{args}");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-case");
+        let result = execute(
+            BuiltinTool::GrepFiles,
+            &workspace,
+            &args,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result["matches"], expected, "{args}");
+        guard
+            .after_step(&calls, &[ok_outcome(&result.to_string())])
+            .unwrap();
+    }
+
+    #[test]
+    fn grep_can_widen_case_after_alternating_file_filters() {
+        let mut guard = ToolLoopGuard::default();
+        for _ in 0..3 {
+            for (glob, count) in [("*.tsx", 1), ("*.ts", 0)] {
+                run_fixture_grep(
+                    &mut guard,
+                    json!({"pattern": "user-select", "glob": glob}),
+                    count,
+                );
+            }
+        }
+        for (glob, count) in [("*.tsx", 2), ("*.ts", 1)] {
+            run_fixture_grep(
+                &mut guard,
+                json!({"pattern": "user-select", "glob": glob, "case_insensitive": true}),
+                count,
+            );
+        }
+    }
+
+    #[test]
+    fn grep_preserves_regex_escapes_in_case_insensitive_mode() {
+        let mut guard = ToolLoopGuard::default();
+        let args = |pattern| json!({"pattern": pattern, "glob": "*.tsx", "case_insensitive": true});
+        for _ in 0..3 {
+            run_fixture_grep(&mut guard, args(r"^\S"), 2);
+        }
+        run_fixture_grep(&mut guard, args(r"^\s"), 0);
     }
 
     #[test]
