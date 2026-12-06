@@ -40,9 +40,11 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/model [NAME]` | Switch to another installed model, or add one. The conversation is kept. |
 | `/adapter [NAME [SCALE]\|off\|auto]` | Pin a LoRA adapter, use the base weights, or return to automatic routing. |
 | `/engine [status\|stop]` | Show or stop the local `llama-server`. |
+| `/logs [engine\|clear]` | Show recent lines from `~/.turnq/turnq.log` (or `engine.log`), or clear TurnQ's log. |
 | `/tools` | List the tools the model can call. |
 | `/mcp [login NAME \| reload]` | Show the MCP servers, whether each connected and its tools, sign in to one, or reload them after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
+| `/context [SIZE] [--session]` | View or resize the context window (for example `/context 32k`). Saves to the profile unless `--session` is passed. |
 | `/new` | Start an empty conversation. The model stays loaded. |
 | `/clear` | Clear the screen. The model keeps the conversation. |
 | `/update` | Check for a newer TurnQ release. |
@@ -71,6 +73,8 @@ For one scripted turn use `turnq run --think low PROMPT`.
 
 `context_tokens` in the profile is the size of the model's context window. The header meter and `/status` show how much of it the conversation uses. After the first reply the numbers come from the engine's own token count. Before that they are an estimate.
 
+You can resize the window on the fly with `/context` (opens a size picker) or `/context 32k` in the chat, or override it for one launch with `--context 32k` (alias `--ctx`) on `turnq`, `turnq run`, and `turnq eval`. `/context SIZE` updates the active profile in `config.toml` (add `--session` to change only the current chat). For a managed local `llama-server`, changing the active size restarts the engine with the new `--ctx-size` while keeping the conversation history.
+
 TurnQ keeps room for the reply (`max_output_tokens`). When the conversation no longer fits, it asks the model for a short summary of the oldest turns, puts the summary in their place and tells you after the reply. Each summary carries the one before it. What is left takes about a quarter of the window: the engine reads a compacted conversation again from the start, so TurnQ compacts rarely and deeply. If the model cannot write the summary, TurnQ builds one from excerpts. `/compact` does the same on request.
 
 During a turn that uses tools, TurnQ first drops the oldest tool results of that turn. The model sees a one-line note in their place and can call the tool again. A turn that fails after a tool ran stays in the conversation with a note on why it stopped, so the next message can go on from it.
@@ -85,7 +89,7 @@ A profile with `provider = "llama.cpp"` and an `engine` runs its own `llama-serv
 
 TurnQ windows share one engine. It stops when the last of them closes, and within a few seconds when TurnQ was killed. It also stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. With `TURNQ_PERSIST_ENGINE=1` the engine stays in memory after TurnQ closes, and the next start reuses it, including the prompt it has already processed. Only one engine runs at a time: switching to a different model stops the previous one first.
 
-The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file.
+The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file. TurnQ itself writes diagnostic events, errors and crash backtraces to `~/.turnq/turnq.log` (rotated at 5 MiB). Read either log with `turnq logs` (`turnq logs --engine` for `llama-server`) or `/logs` inside the chat.
 
 If the GPU runs out of memory during a reply, TurnQ says how much memory is free, stops the engine and starts it again with the next message. Close other apps that hold a lot of memory, or choose a smaller model with `/model`.
 
@@ -98,7 +102,7 @@ turnq engine stop
 
 ## Coding tools
 
-With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them, edit or write them and run commands. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
+With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them (with a parallel `.gitignore`-aware ripgrep-backed engine), edit or write them and run commands. When `rtk` is on `PATH` (installed automatically with Homebrew), shell commands are transparently rewritten through `rtk rewrite` to keep noisy command output compact; set `TURNQ_NO_RTK=1` to disable it. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
 
 A turn has no fixed step or tool-call limit while the model makes progress. If the model keeps repeating the same tool calls or fails repeatedly without progress, TurnQ steers it once and stops with `tool_loop` if it continues looping. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
@@ -296,3 +300,6 @@ Options from earlier versions that no longer exist are reported by name when the
 | `TURNQ_PERSIST_ENGINE=1` | Keep the engine in memory after TurnQ closes. It then stops only after the idle time above. |
 | `TURNQ_EPHEMERAL_ENGINE=1` | Give each TurnQ its own engine instead of a shared one. |
 | `TURNQ_NO_UPDATE_CHECK=1` | Skip the check for a newer release. |
+| `TURNQ_NO_RTK=1` | Run shell commands directly without `rtk rewrite` output compaction. |
+| `TURNQ_LOG=off` | Disable writing to `~/.turnq/turnq.log`. |
+| `TURNQ_LOG_FILE` | Override the path of TurnQ's diagnostic log file. |

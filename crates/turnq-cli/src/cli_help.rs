@@ -24,25 +24,27 @@ Account:
 
 Engine:
   turnq engine status | stop         Inspect or stop the local llama-server
+  turnq logs [--engine] [-n N]       Show TurnQ or engine diagnostic logs
   turnq doctor                       Check the config, model file, engine and memory
   turnq update                       Install a newer TurnQ release
 
 Options:
   --config FILE       Configuration path (or TURNQ_CONFIG)
   --profile NAME      Model profile (or TURNQ_PROFILE, or default_profile)
+  --context TOKENS    Override context window size for this run (e.g. 16k, 32768)
   -h, --help          Show this help (turnq COMMAND --help for one command,
                       turnq --help-all for every option)
   -V, --version       Print the version
 
-In the chat, type / to see the commands. /think switches model thinking.";
+In the chat, type / to see the commands. /think switches model thinking, /context resizes the context window.";
 
 pub const FULL_HELP: &str = "\
 TurnQ | Local chat and coding terminal for KERN models (all commands)
 
 Chat:
-  turnq [--config FILE] [--profile NAME]
-  turnq run [--config FILE] [--profile NAME] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--jsonl] PROMPT
-  turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
+  turnq [--config FILE] [--profile NAME] [--context TOKENS]
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--jsonl] PROMPT
+  turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
   turnq setup [--config FILE] [--profile NAME]
@@ -70,6 +72,7 @@ Account:
 Engine:
   turnq engine status | stop [--json]
   turnq engine dflash [--profile NAME] [--dir PATH] [--json]
+  turnq logs [--engine] [--lines N] [--path] [--clear]
   turnq doctor [--config FILE] [--profile NAME] [--json]
   turnq update [check] [--check-only] [--json]
 
@@ -161,6 +164,7 @@ Answer one prompt and exit. Pass `-` to read PROMPT from stdin.
 Options:
   --config FILE       Configuration file path
   --profile NAME      Profile name
+  --context TOKENS    Override context window size (e.g. 16k, 32768; alias --ctx)
   --think MODE        off, low, medium, high, on or auto. Overrides the
                       profile for this run
   --adapter NAME      Activate a registered LoRA adapter for this turn
@@ -184,6 +188,7 @@ Options:
   --check-timeout SECS  Timeout per check command in seconds (default 180)
   --config FILE         Configuration file path
   --profile NAME        Profile name
+  --context TOKENS      Override context window size (e.g. 16k, 32768; alias --ctx)
   --think MODE          off, low, medium, high, on or auto
   --adapter NAME        Pin a LoRA adapter or `off` for base-only evaluation
   --scale N             Adapter scale (0..2, default 1)
@@ -265,6 +270,19 @@ and register them automatically in config.toml.",
 Usage: turnq update [check] [--check-only] [--json]
 
 Check for or install a newer TurnQ release.",
+        ),
+        "logs" => Some(
+            "\
+Usage: turnq logs [--engine] [--lines N] [--path] [--clear]
+
+Read TurnQ's diagnostic and crash log (~/.turnq/turnq.log, rotated at 5 MiB)
+or the local llama-server log (~/.turnq/engine.log).
+
+Options:
+  --engine            Read llama-server's engine.log instead of turnq.log
+  -n, --lines N       Number of trailing lines to show (default 100)
+  --path              Print the resolved log file path and exit
+  --clear             Delete turnq.log and its rotated backup",
         ),
         _ => None,
     }

@@ -1,6 +1,6 @@
 //! Single validated, locked, atomic writer for `config.toml`.
 //!
-//! All configuration mutations (`setup`, `install`, `pull`, `dflash`, `/think`)
+//! All configuration mutations (`setup`, `install`, `pull`, `dflash`, `/think`, `/context`)
 //! route through this module so every candidate document is parsed
 //! by `Config::from_toml` (and optionally backend-validated) BEFORE replacing
 //! the file on disk. Any rejected mutation leaves the original bytes intact.

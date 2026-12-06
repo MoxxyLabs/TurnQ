@@ -10,6 +10,7 @@ mod events;
 mod hardware;
 mod hex;
 mod install;
+mod logging;
 mod mcp;
 mod models;
 mod portal;
@@ -44,6 +45,7 @@ struct Args {
     adapter: Option<String>,
     scale: Option<f64>,
     think: Option<config::Thinking>,
+    context: Option<u32>,
     list: bool,
     quant: Option<String>,
     from_file: Option<PathBuf>,
@@ -102,10 +104,12 @@ impl From<io::Error> for CliError {
 }
 
 fn main() -> ExitCode {
+    logging::install_panic_hook();
     match execute(env::args_os().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if !error.message.is_empty() {
+                logging::error("cli", &format!("exit={} {}", error.code, error.message));
                 eprintln!("turnq: {}", terminal_text(&error.message));
             }
             ExitCode::from(error.code)
@@ -170,9 +174,24 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             return Ok(());
         }
         ["mcp", rest @ ..] => return mcp::run_cli(rest),
+        ["logs", rest @ ..] => return logging::run_cli(rest),
         _ => {}
     }
     let args = parse_args(raw_args)?;
+    let cmd_label = args
+        .positionals
+        .first()
+        .map(String::as_str)
+        .unwrap_or("chat");
+    logging::info(
+        "startup",
+        &format!(
+            "version={} os={} arch={} command={cmd_label}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     let is_run = args
         .positionals
         .first()
@@ -226,6 +245,11 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     {
         return Err(CliError::usage(
             "--jsonl, --adapter, --scale and --think require turnq run or turnq eval.",
+        ));
+    }
+    if args.context.is_some() && !args.positionals.is_empty() && !is_run && !is_eval {
+        return Err(CliError::usage(
+            "--context requires turnq, turnq run, or turnq eval.",
         ));
     }
     if !is_eval
@@ -299,7 +323,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [] => interactive(args),
         [command] if command == "setup" => {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            setup_and_chat(path, args.profile.as_deref())
+            setup_and_chat(path, args.profile.as_deref(), None)
         }
         [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" => run_once(args),
@@ -327,15 +351,19 @@ fn interactive(args: Args) -> Result<(), CliError> {
     if setup::has_terminal()
         && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        return setup_and_chat(path, args.profile.as_deref());
+        return setup_and_chat(path, args.profile.as_deref(), args.context);
     }
     let config = Config::load(Some(path)).map_err(CliError::usage)?;
-    repl::run(config, args.profile.as_deref())
+    repl::run(config, args.profile.as_deref(), args.context)
 }
 
-fn setup_and_chat(path: PathBuf, profile: Option<&str>) -> Result<(), CliError> {
+fn setup_and_chat(
+    path: PathBuf,
+    profile: Option<&str>,
+    initial_context: Option<u32>,
+) -> Result<(), CliError> {
     if let Some((config, name)) = setup::run(path, profile)? {
-        repl::run(config, Some(&name))?;
+        repl::run(config, Some(&name), initial_context)?;
     }
     Ok(())
 }
@@ -389,6 +417,12 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.think = Some(config::Thinking::parse(&name).ok_or_else(|| {
                         CliError::usage(format!("--think takes {}.", config::Thinking::CHOICES))
                     })?);
+                    continue;
+                }
+                Some("--context" | "--ctx") if args.context.is_none() => {
+                    let raw_ctx = utf8(value("--context")?, "Context size")?;
+                    args.context =
+                        Some(config::parse_context_tokens(&raw_ctx).map_err(CliError::usage)?);
                     continue;
                 }
                 Some("--scale") if args.scale.is_none() => {
@@ -563,6 +597,11 @@ fn run_once(args: Args) -> Result<(), CliError> {
     if let Some(thinking) = args.think {
         selection.thinking = thinking;
     }
+    if let Some(context) = args.context {
+        selection
+            .set_context_tokens(context)
+            .map_err(CliError::usage)?;
+    }
     let prompt = if prompt == "-" {
         let mut bytes = Vec::new();
         io::stdin()
@@ -657,6 +696,11 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     let mut selection = Selection::new(&config, name).map_err(CliError::usage)?;
     if let Some(thinking) = args.think {
         selection.thinking = thinking;
+    }
+    if let Some(context) = args.context {
+        selection
+            .set_context_tokens(context)
+            .map_err(CliError::usage)?;
     }
     let cancel = cancel_token()?;
     let mut session = Session::new();

@@ -27,6 +27,7 @@ TEMPLATE = '''class Turnq < Formula
   end
 
   depends_on "llama.cpp"
+  depends_on "rtk"
 
   on_macos do
     on_arm do

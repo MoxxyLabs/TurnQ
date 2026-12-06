@@ -4,7 +4,7 @@ TurnQ's release installers put a single executable in your user directory. They 
 
 The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples pin `v0.1.0-alpha.5` and download the installer from the matching source tag.
 
-After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp. Homebrew installs it together with TurnQ. With the shell installer or on Windows, install it yourself (`brew install llama.cpp` on macOS). To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
+After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. With the shell installer or on Windows, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
 
 ## Homebrew (macOS and Linux)
 

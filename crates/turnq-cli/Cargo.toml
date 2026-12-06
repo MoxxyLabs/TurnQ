@@ -16,6 +16,10 @@ base64 = "0.22"
 ctrlc = "3.4"
 crossterm = "0.29"
 getrandom = "0.3"
+# Newer versions require Rust 1.88 / 1.96; keep compatible with MSRV 1.85.1.
+grep-regex = "=0.1.14"
+grep-searcher = "=0.1.16"
+ignore = "=0.4.25"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

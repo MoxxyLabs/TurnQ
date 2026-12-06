@@ -654,6 +654,10 @@ impl Managed {
         isolate_engine_signals(&mut command);
         drop(listener);
         let mut child = command.spawn().map_err(|error| {
+            crate::logging::error(
+                "engine",
+                &format!("spawn failed path={} error={error}", engine.display()),
+            );
             Error::new(
                 "engine_start",
                 format!(
@@ -662,6 +666,14 @@ impl Managed {
                 ),
             )
         })?;
+        crate::logging::info(
+            "engine",
+            &format!(
+                "spawned llama-server pid={} port={} model={model} ctx={effective_ctx}",
+                child.id(),
+                port
+            ),
+        );
         let logs = match log {
             Some(log) => EngineLog::follow(log),
             None => EngineLog::attach(child.stderr.take()),
@@ -724,6 +736,13 @@ impl Managed {
                 Ok(managed)
             }
             Err(error) => {
+                crate::logging::error(
+                    "engine",
+                    &format!(
+                        "not ready model={model} code={} {}",
+                        error.code, error.message
+                    ),
+                );
                 managed.discard();
                 Err(error)
             }

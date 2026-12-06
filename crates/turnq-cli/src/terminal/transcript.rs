@@ -557,29 +557,29 @@ impl Message {
         let hint = (width >= 48).then_some("Ctrl+O");
 
         if !self.activity_expanded {
-            // Level 0: one compact rotating line showing the latest active or completed tool call.
+            // Level 0: one compact rotating line showing the latest active or successful tool call.
+            // Failed calls stay quiet here (models often self-recover) and surface when expanded.
+            let collapsed_tone = if running > 0 {
+                Tone::Accent
+            } else {
+                Tone::Good
+            };
             let current = self
                 .activity
                 .iter()
                 .rev()
                 .find(|item| !item.done)
-                .or_else(|| self.activity.last());
+                .or_else(|| self.activity.iter().rev().find(|item| item.ok));
             let mut row = String::new();
             let mut marks = Vec::new();
             let fold = glyphs.fold_closed;
             let fold_start = row.len();
             row.push_str(fold);
-            marks.push((fold_start..row.len(), Mark::Tint(group_tone)));
+            marks.push((fold_start..row.len(), Mark::Tint(collapsed_tone)));
             row.push(' ');
             let count_start = row.len();
             row.push_str(&format!("{total} {noun}"));
             marks.push((count_start..row.len(), Mark::Tint(Tone::Body)));
-            if failed > 0 {
-                row.push(' ');
-                let fail_start = row.len();
-                row.push_str(&format!("({failed} failed)"));
-                marks.push((fail_start..row.len(), Mark::Tint(Tone::Bad)));
-            }
             if let Some(item) = current {
                 row.push_str(" · ");
                 let icon = item.status_icon(glyphs);
@@ -1065,7 +1065,8 @@ mod tests {
             .contains("▸ 2 tools · ○ run_command cargo test …"));
         assert!(!group_rows[0].left.contains("read_file"));
 
-        // Second call fails -> counter shows (1 failed) and rotates to failed result.
+        // Second call fails -> collapsed group stays quiet (no red failed badge or failed row);
+        // failure details are revealed only once the user expands the group.
         message.complete_tool(
             "run_command",
             Some("cargo test"),
@@ -1081,7 +1082,13 @@ mod tests {
             .expect("collapsed group line");
         assert!(ticker
             .left
-            .contains("▸ 2 tools (1 failed) · ✗ run_command cargo test (exit 1 · 1.24 s)"));
+            .contains("▸ 2 tools · ✓ read_file src/auth.ts (42 lines · 14 ms)"));
+        assert!(!ticker.left.contains("failed"));
+        assert!(!ticker.left.contains('✗'));
+        assert!(!ticker
+            .marks
+            .iter()
+            .any(|(_, mark)| *mark == Mark::Tint(Tone::Bad)));
 
         // Narrow terminal still clips collapsed ticker to a single line.
         let narrow = message.lines(28);
@@ -1158,6 +1165,45 @@ mod tests {
         let collapsed = message.lines(80);
         assert!(collapsed.iter().any(|l| l
             .left
-            .contains(&format!("▸ {} tools (1 failed)", MAX_ACTIVITY_ITEMS + 5))));
+            .contains(&format!("▸ {} tools", MAX_ACTIVITY_ITEMS + 5))));
+        assert!(!collapsed.iter().any(|l| l.left.contains("failed")));
+        assert!(message.toggle_activity());
+        let expanded = message.lines(80);
+        assert!(expanded.iter().any(|l| l
+            .left
+            .contains(&format!("▾ {} tools (1 failed", MAX_ACTIVITY_ITEMS + 5))));
+    }
+
+    #[test]
+    fn collapsed_group_stays_quiet_when_only_failed_tool_calls_ran() {
+        let mut message = Message::new(Role::Assistant, "Fixed it.");
+        message.start_tool("edit_file", Some("src/main.rs"), None);
+        message.complete_tool(
+            "edit_file",
+            Some("src/main.rs"),
+            false,
+            Some(5),
+            Some("old_string was not found"),
+            Some("old_string was not found in \"src/main.rs\"."),
+        );
+        let collapsed = message.lines(80);
+        let group = collapsed
+            .iter()
+            .find(|l| l.action == Some(ActivityTarget::Group))
+            .expect("collapsed group row");
+        assert_eq!(group.left.trim(), "▸ 1 tool");
+        assert!(!group
+            .marks
+            .iter()
+            .any(|(_, mark)| *mark == Mark::Tint(Tone::Bad)));
+
+        assert!(message.toggle_activity());
+        let expanded = message.lines(80);
+        assert!(expanded
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Group) && l.left.contains("(1 failed")));
+        assert!(expanded
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Item(0)) && l.left.contains("✗ edit_file")));
     }
 }

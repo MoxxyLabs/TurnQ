@@ -4,6 +4,46 @@ use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
 /// Hard per-request ceiling so a misconfigured profile cannot emit a 32K+ token runaway.
 pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 8_192;
+pub(crate) const MIN_CONTEXT_TOKENS: u32 = 128;
+
+/// Parse a user-supplied context window size such as `32768` or `32k`.
+pub fn parse_context_tokens(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Context size must be a token count like 8192 or 32k (at least 128).".into());
+    }
+    let tokens = if let Some(prefix) = trimmed
+        .strip_suffix('k')
+        .or_else(|| trimmed.strip_suffix('K'))
+    {
+        let prefix = prefix.trim();
+        let count = prefix.parse::<u32>().map_err(|_| {
+            "Context size must be a token count like 8192 or 32k (at least 128).".to_owned()
+        })?;
+        count.checked_mul(1024).ok_or_else(|| {
+            "Context size is too large. Use a token count like 32k or 131072.".to_owned()
+        })?
+    } else {
+        trimmed.parse::<u32>().map_err(|_| {
+            "Context size must be a token count like 8192 or 32k (at least 128).".to_owned()
+        })?
+    };
+    if tokens < MIN_CONTEXT_TOKENS {
+        return Err(format!(
+            "Context size must be at least {MIN_CONTEXT_TOKENS} tokens."
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Compact display label for a context size (`32K` for exact KiB multiples, raw number otherwise).
+pub fn format_context_tokens(tokens: u32) -> String {
+    if tokens >= 1024 && tokens % 1024 == 0 {
+        format!("{}K", tokens / 1024)
+    } else {
+        tokens.to_string()
+    }
+}
 
 /// Options that existed before 0.1.0-alpha.16 and are no longer read.
 const REMOVED_OPTIONS: &[&str] = &[
@@ -764,5 +804,29 @@ mod tests {
             overridden.effective_temperature_for("kern-qwen4", None),
             Some(0.6)
         );
+    }
+
+    #[test]
+    fn parses_and_formats_context_token_sizes() {
+        assert_eq!(parse_context_tokens("128"), Ok(128));
+        assert_eq!(parse_context_tokens("4096"), Ok(4096));
+        assert_eq!(parse_context_tokens("32768"), Ok(32768));
+        assert_eq!(parse_context_tokens("4k"), Ok(4096));
+        assert_eq!(parse_context_tokens("16K"), Ok(16384));
+        assert_eq!(parse_context_tokens(" 64k "), Ok(65536));
+        assert_eq!(parse_context_tokens("128K"), Ok(131072));
+
+        assert!(parse_context_tokens("").is_err());
+        assert!(parse_context_tokens("0").is_err());
+        assert!(parse_context_tokens("127").is_err());
+        assert!(parse_context_tokens("0k").is_err());
+        assert!(parse_context_tokens("-16k").is_err());
+        assert!(parse_context_tokens("32m").is_err());
+        assert!(parse_context_tokens("99999999k").is_err());
+
+        assert_eq!(format_context_tokens(4096), "4K");
+        assert_eq!(format_context_tokens(32768), "32K");
+        assert_eq!(format_context_tokens(4000), "4000");
+        assert_eq!(format_context_tokens(512), "512");
     }
 }

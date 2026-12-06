@@ -278,14 +278,6 @@ pub(crate) fn effective_context_tokens_for_model(
     crate::hardware::effective_context_tokens(configured, ram_bytes, model_size_bytes, family)
 }
 
-pub(crate) fn effective_context_tokens(
-    configured: u32,
-    ram_bytes: Option<u64>,
-    model_size_bytes: Option<u64>,
-) -> u32 {
-    effective_context_tokens_for_model(configured, ram_bytes, model_size_bytes, "")
-}
-
 pub(crate) fn idle_timeout_secs() -> u64 {
     std::env::var("TURNQ_ENGINE_IDLE_SECS")
         .ok()

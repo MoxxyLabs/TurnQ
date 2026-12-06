@@ -57,6 +57,7 @@ pub struct Selection<'a> {
     pub manual_adapter: bool,
     pub disabled_adapters: BTreeSet<String>,
     pub thinking: Thinking,
+    pub context_tokens_override: Option<u32>,
 }
 
 impl<'a> Selection<'a> {
@@ -73,7 +74,37 @@ impl<'a> Selection<'a> {
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
             thinking: profile.thinking(),
+            context_tokens_override: None,
         })
+    }
+
+    pub fn set_context_tokens(&mut self, tokens: u32) -> Result<(), String> {
+        if tokens < crate::config::MIN_CONTEXT_TOKENS {
+            return Err(format!(
+                "Context size must be at least {} tokens.",
+                crate::config::MIN_CONTEXT_TOKENS
+            ));
+        }
+        self.context_tokens_override = Some(tokens);
+        if let Backend::Llama { context_tokens, .. } = &mut self.backend {
+            *context_tokens = tokens;
+        }
+        Ok(())
+    }
+
+    pub fn configured_context_tokens(&self) -> u32 {
+        self.context_tokens_override
+            .unwrap_or_else(|| self.profile.context_tokens())
+    }
+
+    pub(crate) fn effective_max_output_tokens(&self) -> u32 {
+        let base = self.profile.effective_max_output_tokens();
+        let limit = effective_context_tokens(self);
+        if base >= limit {
+            (limit / 2).max(1)
+        } else {
+            base
+        }
     }
 
     pub(crate) fn enabled_adapters(&self) -> Vec<String> {
@@ -138,7 +169,7 @@ struct Window {
 impl Window {
     fn of(selection: &Selection<'_>) -> Self {
         let context = effective_context_tokens(selection) as usize;
-        let max_out = (selection.profile.effective_max_output_tokens() as usize)
+        let max_out = (selection.effective_max_output_tokens() as usize)
             .min(context / 2)
             .max(1);
         let limit = context.saturating_sub(max_out);
@@ -686,7 +717,7 @@ impl Session {
                 out,
             )?;
             self.compacted = compacted.or(self.compacted);
-            let step_max_tokens = profile.effective_max_output_tokens().max(1);
+            let step_max_tokens = selection.effective_max_output_tokens().max(1);
             let messages = build_messages(system, &self.history, current, carries_reasoning);
             let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
@@ -1177,7 +1208,7 @@ impl Session {
                     messages: &messages,
                     tools: definitions,
                     adapter: None,
-                    max_tokens: Some(profile.effective_max_output_tokens()),
+                    max_tokens: Some(selection.effective_max_output_tokens()),
                     temperature: selection.effective_temperature(),
                     seed: profile.seed,
                     include_usage: false,
@@ -1379,10 +1410,10 @@ impl Session {
         let thinking = selection.thinking.quiet();
         let max_tokens = if thinking == Thinking::Off {
             (reply as u32)
-                .min(profile.effective_max_output_tokens())
+                .min(selection.effective_max_output_tokens())
                 .max(1)
         } else {
-            profile.effective_max_output_tokens()
+            selection.effective_max_output_tokens()
         };
         let mut text = String::new();
         let result = self.provider.generate_with_status(
@@ -1688,13 +1719,14 @@ pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
             ..
         } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
-            provider::daemon::effective_context_tokens(
+            provider::daemon::effective_context_tokens_for_model(
                 *context_tokens,
                 provider::daemon::host_ram_bytes(),
                 model_bytes,
+                &selection.profile.model,
             )
         }
-        _ => selection.profile.context_tokens(),
+        _ => selection.configured_context_tokens(),
     }
 }
 
@@ -1718,6 +1750,7 @@ mod tests {
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
+            context_tokens_override: None,
         }
     }
 
@@ -2266,6 +2299,7 @@ system_prompt = "Instructions"
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
+            context_tokens_override: None,
         };
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
@@ -2350,5 +2384,39 @@ system_prompt = "Instructions"
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
+    }
+
+    #[test]
+    fn context_override_updates_limit_backend_and_clamps_output_tokens() {
+        let profile: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='fixture'\ncontext_tokens=16384\nmax_output_tokens=4096\nbase_url='http://127.0.0.1:8080/v1'",
+        )
+        .unwrap();
+        let mut sel = Selection {
+            backend: Backend::Llama {
+                engine: PathBuf::from("llama-server"),
+                model_file: PathBuf::from("fixture.gguf"),
+                model_digest: None,
+                context_tokens: 16384,
+                adapters: Vec::new(),
+                options: provider::LlamaOptions::default(),
+            },
+            ..selection(&profile)
+        };
+        assert_eq!(effective_context_tokens(&sel), 16384);
+        assert_eq!(sel.effective_max_output_tokens(), 4096);
+
+        assert!(sel.set_context_tokens(64).is_err());
+
+        sel.set_context_tokens(2048).unwrap();
+        assert_eq!(effective_context_tokens(&sel), 2048);
+        assert_eq!(sel.effective_max_output_tokens(), 1024);
+        assert!(matches!(
+            sel.backend,
+            Backend::Llama {
+                context_tokens: 2048,
+                ..
+            }
+        ));
     }
 }

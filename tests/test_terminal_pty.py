@@ -580,6 +580,26 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("Always check styles.css before editing.", messages[0]["content"])
             self.assertEqual(messages[1], {"role": "user", "content": "Fix layout"})
 
+    def test_slash_context_picker_and_cli_override_in_tui(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-ctx-tui-") as temporary:
+            root = Path(temporary)
+            cfg_path = write_config(root, DEMO)
+            with Terminal(root, args=("--context", "16k"), cols=100, rows=28) as terminal:
+                terminal.expect("offline-demo", "Message TurnQ")
+                terminal.send("/status\r")
+                terminal.expect("Context  0/16384 tokens")
+                # Open the /context picker; initial selection is 16K, Down picks 32K.
+                terminal.send("/context\r")
+                terminal.expect("Context", "16K", "active", "32K")
+                terminal.send(b"\x1b[B\r")
+                terminal.expect("Context set to 32K (32768 tokens).")
+                terminal.send("/status\r")
+                terminal.expect("Context  0/32768 tokens")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+            saved = tomllib.loads(cfg_path.read_text())
+            self.assertEqual(saved["profiles"]["demo"]["context_tokens"], 32768)
+
 
 if __name__ == "__main__":
     unittest.main()

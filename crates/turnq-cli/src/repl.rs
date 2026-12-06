@@ -25,12 +25,14 @@ const COMMANDS: &[(&str, &str)] = &[
         "Show active LoRA adapters and enable, disable, or pin them",
     ),
     ("/engine", "Show or stop the local llama-server"),
+    ("/logs", "Show TurnQ or engine log tail"),
     ("/tools", "List tools available to the model"),
     (
         "/mcp",
         "Show MCP servers and their tools, /mcp login NAME to sign in, /mcp reload after editing the config",
     ),
     ("/compact", "Summarize earlier turns to free context"),
+    ("/context", "View or change the context window size"),
     ("/new", "Start an empty conversation"),
     ("/clear", "Clear the view and keep the model context"),
     ("/update", "Check for a newer TurnQ release"),
@@ -39,12 +41,21 @@ const COMMANDS: &[(&str, &str)] = &[
 
 const ADD_MODEL: &str = "Add a model…";
 
-pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), CliError> {
+pub(crate) fn run(
+    config: Config,
+    explicit_profile: Option<&str>,
+    initial_context: Option<u32>,
+) -> Result<(), CliError> {
     let mut config = config;
     let name = config
         .initial_profile(explicit_profile)
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
+    if let Some(context) = initial_context {
+        current
+            .set_context_tokens(context)
+            .map_err(CliError::usage)?;
+    }
     let mut session = Session::new();
     session.project_instructions();
     session.mcp = crate::mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
@@ -52,6 +63,16 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
     let cancel = cancel_token()?;
     console.palette(&config, &current);
     console.set_prewarm(session.warm_up(&current));
+    crate::logging::info(
+        "session",
+        &format!(
+            "opened profile={} model={} provider={} ctx={}",
+            current.name,
+            current.profile.model,
+            current.profile.provider.label(),
+            crate::session::effective_context_tokens(&current)
+        ),
+    );
     if let Some(notice) = crate::update::startup_update_notice() {
         console.notice(&notice)?;
     }
@@ -67,6 +88,7 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         let Some(command) = line.strip_prefix('/') else {
             console.generate(&mut session, &current, &line, &cancel)?;
             for failure in session.mcp.take_failures() {
+                crate::logging::warn("mcp", &failure);
                 console.notice(&failure)?;
             }
             continue;
@@ -100,6 +122,7 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         let adapter = current.adapter.take();
         let manual = current.manual_adapter;
         let disabled = std::mem::take(&mut current.disabled_adapters);
+        let context_override = current.context_tokens_override;
         drop(current);
         config = updated;
         let usable = Selection::new(&config, &target).map(|_| ());
@@ -123,10 +146,6 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
                 ))
             })?;
         current = Selection::new(&config, key).map_err(CliError::usage)?;
-        let backend_changed = current.backend != previous_backend;
-        if backend_changed {
-            session.provider.stop();
-        }
         if changed {
             session.model_changed();
         } else {
@@ -136,6 +155,13 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
                 .into_iter()
                 .filter(|name| current.profile.adapters.contains(name))
                 .collect();
+            if let Some(ctx) = context_override {
+                let _ = current.set_context_tokens(ctx);
+            }
+        }
+        let backend_changed = current.backend != previous_backend;
+        if backend_changed {
+            session.provider.stop();
         }
         console.update(&current, &session);
         console.palette(&config, &current);
@@ -200,6 +226,13 @@ fn handle_command<'a>(
             }
         }
         ("engine", _) => console.notice("Use /engine, /engine status or /engine stop.")?,
+        ("logs", []) => show_logs(console, false)?,
+        ("logs", ["engine"]) => show_logs(console, true)?,
+        ("logs", ["clear"]) => match crate::logging::clear_logs() {
+            Ok(msg) => console.notice(&msg)?,
+            Err(err) => console.notice(&err)?,
+        },
+        ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
             session.clear_history();
             session.project_instructions();
@@ -222,6 +255,16 @@ fn handle_command<'a>(
                 Err(error) => console.notice(&failure_text(&error))?,
             }
         }
+        ("context" | "ctx", []) => return select_context(config, current, session, console),
+        ("context" | "ctx", [size]) => {
+            return apply_context_arg(config, current, session, console, size, false);
+        }
+        ("context" | "ctx", [size, "--session"] | ["--session", size]) => {
+            return apply_context_arg(config, current, session, console, size, true);
+        }
+        ("context" | "ctx", _) => console.notice(
+            "Use /context to choose a size, or /context SIZE (for example /context 32k or /context 16384). Add --session to change only this chat.",
+        )?,
         ("model", []) => {
             let mut choices: Vec<_> = config
                 .profiles
@@ -439,6 +482,264 @@ fn set_thinking(
 fn split_argument(text: &str) -> (&str, &str) {
     text.split_once(char::is_whitespace)
         .map_or((text, ""), |(word, tail)| (word, tail.trim_start()))
+}
+
+fn show_logs(console: &mut Console, engine: bool) -> io::Result<()> {
+    let path = if engine {
+        crate::provider::daemon::engine_log_path()
+    } else {
+        crate::logging::log_path()
+    };
+    let Some(path) = path else {
+        return console.notice("Could not resolve the log file path.");
+    };
+    match crate::logging::read_tail(&path, 25) {
+        Ok(Some(tail)) => console.notice(&format!("{}\n{tail}", path.display())),
+        Ok(None) => console.notice(&format!("No log entries yet at {}", path.display())),
+        Err(err) => console.notice(&err),
+    }
+}
+
+const CONTEXT_PRESETS: &[u32] = &[4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
+
+struct ContextBounds {
+    recommended: Option<u32>,
+    native_max: Option<u32>,
+    effective_cap: Option<u32>,
+    model_bytes: Option<u64>,
+    managed_llama: bool,
+}
+
+fn context_bounds(current: &Selection<'_>) -> ContextBounds {
+    match &current.backend {
+        Backend::Llama { model_file, .. } => {
+            let model_bytes = model_file.metadata().ok().map(|m| m.len());
+            let ram = crate::provider::daemon::host_ram_bytes();
+            let family =
+                crate::hardware::ModelFamily::from_hint(&current.profile.model, model_bytes);
+            let native_max = family.native_max_context();
+            let recommended = crate::hardware::recommended_context_tokens(ram, model_bytes, family);
+            let effective_cap =
+                crate::hardware::effective_context_tokens(native_max, ram, model_bytes, family);
+            ContextBounds {
+                recommended: Some(recommended),
+                native_max: Some(native_max),
+                effective_cap: Some(effective_cap),
+                model_bytes,
+                managed_llama: true,
+            }
+        }
+        _ => ContextBounds {
+            recommended: None,
+            native_max: None,
+            effective_cap: None,
+            model_bytes: None,
+            managed_llama: false,
+        },
+    }
+}
+
+fn context_presets(current: &Selection<'_>, bounds: &ContextBounds) -> Vec<u32> {
+    let active = crate::session::effective_context_tokens(current);
+    let mut presets: Vec<u32> = CONTEXT_PRESETS
+        .iter()
+        .copied()
+        .filter(|&n| bounds.effective_cap.is_none_or(|cap| n <= cap))
+        .collect();
+    if let Some(cap) = bounds.effective_cap {
+        if cap >= crate::config::MIN_CONTEXT_TOKENS {
+            presets.push(cap);
+        }
+    }
+    presets.push(active);
+    presets.sort_unstable();
+    presets.dedup();
+    presets
+}
+
+fn select_context(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<CommandResult> {
+    let bounds = context_bounds(current);
+    let active = crate::session::effective_context_tokens(current);
+    let presets = context_presets(current, &bounds);
+    let initial = presets
+        .iter()
+        .position(|&tokens| tokens == active)
+        .unwrap_or(0);
+    let choices: Vec<_> = presets
+        .iter()
+        .map(|&tokens| {
+            let label = crate::config::format_context_tokens(tokens);
+            let mut parts = Vec::new();
+            if tokens == active {
+                parts.push("● active".to_owned());
+            }
+            parts.push(format!("{tokens} tokens"));
+            if bounds.recommended == Some(tokens) {
+                parts.push("recommended".to_owned());
+            }
+            Choice::new(label, parts.join(" · "))
+        })
+        .collect();
+    let Some(index) = console.select("Context", &choices, initial)? else {
+        return Ok(CommandResult::Continue);
+    };
+    set_context(config, current, session, console, presets[index], false)
+}
+
+fn apply_context_arg(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+    raw: &str,
+    session_only: bool,
+) -> io::Result<CommandResult> {
+    let requested = match crate::config::parse_context_tokens(raw) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            console.notice(&error)?;
+            return Ok(CommandResult::Continue);
+        }
+    };
+    set_context(config, current, session, console, requested, session_only)
+}
+
+fn set_context(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+    requested: u32,
+    session_only: bool,
+) -> io::Result<CommandResult> {
+    let bounds = context_bounds(current);
+    let current_effective = crate::session::effective_context_tokens(current);
+    let effective_requested = if bounds.managed_llama {
+        crate::provider::daemon::effective_context_tokens_for_model(
+            requested,
+            crate::provider::daemon::host_ram_bytes(),
+            bounds.model_bytes,
+            &current.profile.model,
+        )
+    } else {
+        requested
+    };
+    let req_label = crate::config::format_context_tokens(requested);
+    let target = effective_requested;
+    let target_label = crate::config::format_context_tokens(target);
+
+    let clamp_reason = if target < requested {
+        if bounds
+            .native_max
+            .is_some_and(|max| requested > max && target == max)
+        {
+            Some(format!("model's {target_label} native limit"))
+        } else {
+            Some(format!(
+                "{target_label} limit for this machine's RAM (set TURNQ_ALLOW_UNSAFE_CTX=1 to allow larger contexts)"
+            ))
+        }
+    } else {
+        None
+    };
+
+    if target == current_effective {
+        if let Some(reason) = clamp_reason {
+            console.notice(&format!(
+                "Context stays at {target_label} ({target} tokens): {req_label} exceeds the {reason}."
+            ))?;
+            return Ok(CommandResult::Continue);
+        }
+        if session_only
+            || (current.profile.context_tokens() == target
+                && current.context_tokens_override.is_none())
+        {
+            console.notice(&format!(
+                "Context is already {target_label} ({target} tokens)."
+            ))?;
+            return Ok(CommandResult::Continue);
+        }
+    }
+
+    let clamp_note = clamp_reason.map_or_else(String::new, |reason| {
+        format!(" Capped from {req_label} due to the {reason}.")
+    });
+    let engine_will_restart = bounds.managed_llama && target != current_effective;
+    let engine_note = if engine_will_restart && session.provider.is_ready() {
+        " Restarting llama-server."
+    } else {
+        ""
+    };
+
+    if session_only {
+        let _ = current.set_context_tokens(target);
+        if engine_will_restart {
+            session.provider.stop();
+        }
+        console.update(current, session);
+        console.notice(&format!(
+            "Context set to {target_label} ({target} tokens) for this session.{engine_note}{clamp_note}"
+        ))?;
+        return Ok(if engine_will_restart {
+            CommandResult::ProfileChanged
+        } else {
+            CommandResult::Continue
+        });
+    }
+
+    let profile = current.name.to_owned();
+    let mut adjusted_output: Option<u32> = None;
+    let saved = crate::config_store::update(config.path(), Some(&profile), |doc| {
+        let table = doc
+            .get_mut("profiles")
+            .and_then(|profiles| profiles.get_mut(&profile))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(|| format!("Profile {profile:?} is missing from the configuration."))?;
+        table.insert("context_tokens", toml_edit::value(i64::from(target)));
+        if let Some(existing_max_out) = table
+            .get("max_output_tokens")
+            .and_then(toml_edit::Item::as_integer)
+        {
+            if existing_max_out >= i64::from(target) {
+                let next_out = (target / 2).max(1);
+                table.insert("max_output_tokens", toml_edit::value(i64::from(next_out)));
+                adjusted_output = Some(next_out);
+            }
+        }
+        Ok(())
+    });
+    match saved {
+        Ok(((), updated)) => {
+            current.context_tokens_override = None;
+            let out_note = adjusted_output.map_or_else(String::new, |n| {
+                format!(" Adjusted max_output_tokens to {n}.")
+            });
+            console.notice(&format!(
+                "Context set to {target_label} ({target} tokens).{out_note}{engine_note}{clamp_note}"
+            ))?;
+            Ok(CommandResult::Reload(Box::new(updated)))
+        }
+        Err(error) => {
+            let _ = current.set_context_tokens(target);
+            if engine_will_restart {
+                session.provider.stop();
+            }
+            console.update(current, session);
+            console.notice(&format!(
+                "Context set to {target_label} ({target} tokens) for this session.{engine_note}{clamp_note}\nCould not save it to the profile: {error}"
+            ))?;
+            Ok(if engine_will_restart {
+                CommandResult::ProfileChanged
+            } else {
+                CommandResult::Continue
+            })
+        }
+    }
 }
 
 fn set_adapter(
@@ -1108,6 +1409,16 @@ impl Console {
             .collect();
         choices.push(Choice::new("/think medium", "Reason before answering"));
         choices.push(Choice::new("/think off", "Answer directly"));
+        let bounds = context_bounds(current);
+        for tokens in context_presets(current, &bounds) {
+            let label = crate::config::format_context_tokens(tokens).to_ascii_lowercase();
+            let detail = if bounds.recommended == Some(tokens) {
+                format!("{tokens} tokens · recommended")
+            } else {
+                format!("{tokens} tokens")
+            };
+            choices.push(Choice::new(format!("/context {label}"), detail));
+        }
         for (name, profile) in &config.profiles {
             if valid_alias(name) {
                 choices.push(Choice::new(format!("/model {name}"), &profile.model));
@@ -1118,6 +1429,10 @@ impl Console {
             "Install KERN or use a local GGUF",
         ));
         choices.push(Choice::new("/engine stop", "Unload the model from memory"));
+        choices.push(Choice::new(
+            "/logs engine",
+            "Show recent llama-server log lines",
+        ));
         if current.profile.lora_routing.is_some() {
             choices.push(Choice::new(
                 "/adapters auto",
@@ -1235,7 +1550,7 @@ impl Console {
                 if report.truncated {
                     self.notice(&format!(
                         "The reply stopped at the output limit ({} tokens). Send \"continue\" to get the rest, or raise max_output_tokens in the profile.",
-                        current.profile.effective_max_output_tokens()
+                        current.effective_max_output_tokens()
                     ))?;
                 }
             }
@@ -1243,6 +1558,10 @@ impl Console {
                 if error.code == "cancelled" {
                     self.notice("Generation cancelled.")?;
                 } else {
+                    crate::logging::error(
+                        "turn",
+                        &format!("code={} {}", error.code, error.message),
+                    );
                     self.notice(&failure_text(&error))?;
                 }
                 if let Some(compaction) = session.take_compaction() {

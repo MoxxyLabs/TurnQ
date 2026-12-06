@@ -53,11 +53,21 @@ file = "base.gguf"
     /// Sends one message per line. Returns the output and what the engine was
     /// asked, without the warm-up.
     fn session(&self, lines: &[String]) -> (Output, Vec<Value>) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_turnq"))
+        self.session_with_args(&[], lines)
+    }
+
+    fn session_with_args(&self, extra_args: &[&str], lines: &[String]) -> (Output, Vec<Value>) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_turnq"));
+        command
             .env_remove("TURNQ_PROFILE")
             .env("TURNQ_STATE_DIR", self.0.join("state"))
+            .env("TURNQ_ALLOW_UNSAFE_CTX", "1")
             .arg("--config")
-            .arg(self.0.join("config.toml"))
+            .arg(self.0.join("config.toml"));
+        for arg in extra_args {
+            command.arg(arg);
+        }
+        let mut child = command
             .current_dir(&self.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -73,7 +83,7 @@ file = "base.gguf"
             .unwrap();
         let output = child.wait_with_output().unwrap();
         let requests = fs::read_to_string(self.0.join("requests.jsonl"))
-            .unwrap()
+            .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|request| request["body"]["messages"][0]["content"] != "Hi")
@@ -386,4 +396,141 @@ fn a_long_message_is_counted_and_compaction_waits_for_the_count() {
     let counted = counted(&fixture);
     assert_eq!(counted.first(), Some(&tokens(9)));
     assert_eq!(counted.last(), Some(&tokens(11)));
+}
+
+#[test]
+fn slash_context_resizes_engine_persists_config_and_keeps_history() {
+    let fixture = Fixture::new("");
+    let (output, requests) = fixture.session(&[
+        "First message".to_owned(),
+        "/context 16k".to_owned(),
+        "/status".to_owned(),
+        "Second message".to_owned(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Context set to 16K (16384 tokens)."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("/16384 tokens"), "{stderr}");
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["ctx_size"], 8192);
+    assert_eq!(requests[1]["ctx_size"], 16384);
+    assert_ne!(
+        requests[0]["pid"], requests[1]["pid"],
+        "changing context should restart llama-server"
+    );
+    // Conversation history survives the context resize and engine restart.
+    let second_msgs = messages(&requests[1]);
+    assert_eq!(second_msgs.len(), 3);
+    assert_eq!(second_msgs[0]["content"], "First message");
+    assert_eq!(second_msgs[2]["content"], "Second message");
+
+    let saved = fs::read_to_string(fixture.0.join("config.toml")).unwrap();
+    assert!(saved.contains("context_tokens = 16384"), "{saved}");
+}
+
+#[test]
+fn slash_context_session_only_leaves_config_untouched_and_survives_think_reload() {
+    let fixture = Fixture::new("");
+    let (output, requests) = fixture.session(&[
+        "Turn one".to_owned(),
+        "/context 4k --session".to_owned(),
+        "/think low".to_owned(),
+        "/status".to_owned(),
+        "Turn two".to_owned(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Context set to 4K (4096 tokens) for this session."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("/4096 tokens"), "{stderr}");
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["ctx_size"], 8192);
+    assert_eq!(requests[1]["ctx_size"], 4096);
+
+    // Config still has the original context_tokens (while reasoning was saved).
+    let saved = fs::read_to_string(fixture.0.join("config.toml")).unwrap();
+    assert!(saved.contains("context_tokens = 8192"), "{saved}");
+    assert!(saved.contains(r#"reasoning = "low""#), "{saved}");
+}
+
+#[test]
+fn slash_context_adjusts_max_output_tokens_when_shrinking_below_it() {
+    let fixture = Fixture::new("");
+    // Fixture starts with context_tokens = 8192, max_output_tokens = 2048.
+    let (output, requests) =
+        fixture.session(&["/context 1024".to_owned(), "Short prompt".to_owned()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Context set to 1K (1024 tokens). Adjusted max_output_tokens to 512."),
+        "{stderr}"
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["ctx_size"], 1024);
+    assert_eq!(requests[0]["body"]["max_tokens"], 512);
+
+    let saved = fs::read_to_string(fixture.0.join("config.toml")).unwrap();
+    assert!(saved.contains("context_tokens = 1024"), "{saved}");
+    assert!(saved.contains("max_output_tokens = 512"), "{saved}");
+}
+
+#[test]
+fn cli_context_flag_overrides_interactive_and_run_without_editing_config() {
+    let fixture = Fixture::new("");
+    let (output, requests) = fixture.session_with_args(
+        &["--context", "4k"],
+        &["/status".to_owned(), "Hello".to_owned()],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("/4096 tokens"), "{stderr}");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["ctx_size"], 4096);
+
+    // Also test `turnq run --ctx 16k`
+    let run_out = Command::new(env!("CARGO_BIN_EXE_turnq"))
+        .env_remove("TURNQ_PROFILE")
+        .env("TURNQ_STATE_DIR", fixture.0.join("state"))
+        .env("TURNQ_ALLOW_UNSAFE_CTX", "1")
+        .args(["run", "--config"])
+        .arg(fixture.0.join("config.toml"))
+        .args(["--ctx", "16k", "One shot"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(run_out.status.success(), "{run_stderr}");
+
+    let all_requests: Vec<Value> = fs::read_to_string(fixture.0.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|request| request["body"]["messages"][0]["content"] != "Hi")
+        .collect();
+    assert_eq!(all_requests.len(), 2);
+    assert_eq!(all_requests[1]["ctx_size"], 16384);
+
+    // Config remained unchanged at 8192.
+    let saved = fs::read_to_string(fixture.0.join("config.toml")).unwrap();
+    assert!(saved.contains("context_tokens = 8192"), "{saved}");
+
+    // Invalid subcommand & invalid size produce exit code 2.
+    let bad_cmd = Command::new(env!("CARGO_BIN_EXE_turnq"))
+        .args(["doctor", "--context", "4k"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cmd.status.code(), Some(2));
+
+    let bad_val = Command::new(env!("CARGO_BIN_EXE_turnq"))
+        .args(["run", "--context", "64", "Hi"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_val.status.code(), Some(2));
 }

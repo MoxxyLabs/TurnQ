@@ -5,19 +5,24 @@
 //! only in Build mode. All paths are strictly confined to the workspace root and large
 //! outputs are truncated with head+tail preservation to protect long-context KV budgets.
 
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::sinks::UTF8;
+use grep_searcher::{BinaryDetection, SearcherBuilder};
+use ignore::{WalkBuilder, WalkState};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_READ_LIMIT: usize = 2_000;
 const DEFAULT_READ_LIMIT: usize = 200;
-const MAX_WALK_ENTRIES: usize = 4_000;
 const MAX_GLOB_MATCHES: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_GREP_RESULTS: usize = 50;
@@ -80,7 +85,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Find workspace files matching a glob pattern (supports *, **, and ?). Skips .git, node_modules, target, and build caches.",
+                    "description": "Find workspace files matching a glob pattern (supports *, **, and ?). Respects .gitignore and skips .git, node_modules, target, and build caches.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -96,14 +101,14 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Search UTF-8 workspace files for a text substring. Returns path:line: content matches.",
+                    "description": "Fast parallel search across workspace files for a regex or literal text pattern (respects .gitignore). Returns compact matches grouped by file.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "pattern": { "type": "string", "description": "Non-empty text pattern to search for." },
+                            "pattern": { "type": "string", "description": "Non-empty regex or literal text pattern to search for." },
                             "path": { "type": "string", "description": "Optional workspace-relative file or subdirectory." },
                             "glob": { "type": "string", "description": "Optional filename/path glob filter such as '*.ts'." },
-                            "case_insensitive": { "type": "boolean", "description": "Match ASCII case-insensitively." },
+                            "case_insensitive": { "type": "boolean", "description": "Match case-insensitively." },
                             "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum matching lines to return (default 50)." }
                         },
                         "required": ["pattern"],
@@ -349,15 +354,28 @@ fn glob_files(workspace: &Path, args: &Value) -> Result<Value, String> {
     let root = workspace
         .canonicalize()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
-    let mut matches = Vec::new();
-    let mut walked = 0;
-    walk_workspace(&base, &mut walked, &mut |entry| {
-        if matches.len() >= MAX_GLOB_MATCHES {
-            return;
-        }
-        if let Ok(rel) = entry.strip_prefix(&root) {
+    let matches = Mutex::new(Vec::new());
+    let truncated = AtomicBool::new(false);
+    let count = AtomicUsize::new(0);
+
+    walk_builder(&base).build_parallel().run(|| {
+        let root = &root;
+        let matches = &matches;
+        let truncated = &truncated;
+        let count = &count;
+        Box::new(move |entry| {
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                return WalkState::Continue;
+            };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let file_name = entry
+            let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -367,15 +385,30 @@ fn glob_files(workspace: &Path, args: &Value) -> Result<Value, String> {
                 simple_glob_match(pattern, &file_name) || path_glob_match(pattern, &rel_str)
             };
             if hit {
-                matches.push(rel_str);
+                let prev = count.fetch_add(1, Ordering::Relaxed);
+                if prev >= MAX_GLOB_MATCHES {
+                    truncated.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                matches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(rel_str);
             }
-        }
+            WalkState::Continue
+        })
     });
+
+    let mut matches = matches
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     matches.sort();
+    let is_truncated = truncated.load(Ordering::Relaxed) || matches.len() > MAX_GLOB_MATCHES;
+    matches.truncate(MAX_GLOB_MATCHES);
     Ok(json!({
         "pattern": pattern,
         "count": matches.len(),
-        "truncated": matches.len() >= MAX_GLOB_MATCHES || walked >= MAX_WALK_ENTRIES,
+        "truncated": is_truncated,
         "files": matches,
     }))
 }
@@ -426,32 +459,37 @@ fn grep_files(
         Some(sub) if !sub.trim().is_empty() => resolve_workspace_path(workspace, sub, true)?,
         _ => root.clone(),
     };
-    let needle = if case_insensitive {
-        pattern.to_ascii_lowercase()
-    } else {
-        pattern.to_owned()
+
+    let matcher = match RegexMatcherBuilder::new()
+        .case_insensitive(case_insensitive)
+        .line_terminator(Some(b'\n'))
+        .build(pattern)
+    {
+        Ok(matcher) => matcher,
+        Err(_) => RegexMatcherBuilder::new()
+            .fixed_strings(true)
+            .case_insensitive(case_insensitive)
+            .line_terminator(Some(b'\n'))
+            .build(pattern)
+            .map_err(|error| format!("Invalid search pattern {pattern:?}: {error}."))?,
     };
 
-    let mut files = Vec::new();
-    if target.is_file() {
-        files.push(target);
-    } else {
-        let mut walked = 0;
-        walk_workspace(&target, &mut walked, &mut |entry| {
-            files.push(entry.to_path_buf());
-        });
-    }
-    files.sort();
+    let grouped: Mutex<BTreeMap<String, Vec<(u64, String)>>> = Mutex::new(BTreeMap::new());
+    let hit_count = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
 
-    let mut hits = Vec::new();
-    let mut hit_count = 0;
-    let mut truncated = false;
-    for path in files {
+    let search_one = |path: &Path| -> WalkState {
         if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled: grep interrupted.".into());
+            cancelled.store(true, Ordering::Relaxed);
+            return WalkState::Quit;
+        }
+        if hit_count.load(Ordering::Relaxed) >= max_results {
+            truncated.store(true, Ordering::Relaxed);
+            return WalkState::Quit;
         }
         let Ok(rel) = path.strip_prefix(&root) else {
-            continue;
+            return WalkState::Continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if let Some(filter) = glob_filter {
@@ -465,71 +503,102 @@ fn grep_files(
                 simple_glob_match(filter, &file_name) || path_glob_match(filter, &rel_str)
             };
             if !matched {
-                continue;
+                return WalkState::Continue;
             }
         }
         let Ok(meta) = path.metadata() else {
-            continue;
+            return WalkState::Continue;
         };
         if meta.len() > MAX_GREP_FILE_BYTES {
-            continue;
+            return WalkState::Continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        for (idx, line) in text.lines().enumerate() {
-            let found = if case_insensitive {
-                line.to_ascii_lowercase().contains(&needle)
-            } else {
-                line.contains(&needle)
-            };
-            if found {
-                hits.push(format!("{rel_str}:{}: {line}", idx + 1));
-                hit_count += 1;
-                if hit_count >= max_results {
-                    truncated = true;
-                    break;
+
+        let mut file_hits: Vec<(u64, String)> = Vec::new();
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .build();
+        let _ = searcher.search_path(
+            &matcher,
+            path,
+            UTF8(|line_num, line| {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Ok(false);
                 }
-            }
-        }
-        if truncated {
-            break;
-        }
-    }
-
-    let joined = hits.join("\n");
-    let (rendered, bytes_truncated) = truncate_output(&joined, max_output_bytes);
-    let mut payload = json!({
-        "pattern": pattern,
-        "matches": hit_count,
-        "truncated": truncated || bytes_truncated,
-        "output": rendered,
-    });
-    if hit_count == 0 && looks_like_regex(pattern) {
-        payload["note"] = json!(
-            "grep_files searches literal substrings (not regular expressions). Try a plain substring or inspect files with read_file."
+                let prev = hit_count.fetch_add(1, Ordering::Relaxed);
+                if prev >= max_results {
+                    hit_count.store(max_results, Ordering::Relaxed);
+                    truncated.store(true, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                let clean = line.trim_end_matches(['\r', '\n']);
+                file_hits.push((line_num, clean.to_owned()));
+                if prev + 1 >= max_results {
+                    truncated.store(true, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                Ok(true)
+            }),
         );
-    }
-    Ok(payload)
-}
+        if !file_hits.is_empty() {
+            grouped
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(rel_str)
+                .or_default()
+                .extend(file_hits);
+        }
+        if cancelled.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
+            WalkState::Quit
+        } else {
+            WalkState::Continue
+        }
+    };
 
-fn looks_like_regex(pattern: &str) -> bool {
-    pattern.contains(".*")
-        || pattern.contains(".+")
-        || pattern.contains("\\s")
-        || pattern.contains("\\d")
-        || pattern.contains("\\w")
-        || pattern.contains("\\b")
-        || pattern.contains("\\.")
-        || pattern.contains('|')
-        || pattern.starts_with('^')
-        || pattern.ends_with('$')
+    if target.is_file() {
+        let _ = search_one(&target);
+    } else {
+        walk_builder(&target).build_parallel().run(|| {
+            let search_one = &search_one;
+            Box::new(move |entry| {
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                search_one(entry.path())
+            })
+        });
+    }
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("cancelled: grep interrupted.".into());
+    }
+
+    let grouped = grouped
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut rendered_blocks = Vec::with_capacity(grouped.len());
+    let mut total_matches = 0usize;
+    for (rel_path, mut lines) in grouped {
+        lines.sort_by_key(|(line_num, _)| *line_num);
+        let mut block = String::from(&rel_path);
+        for (line_num, line) in lines {
+            total_matches += 1;
+            block.push_str(&format!("\n  {line_num}: {line}"));
+        }
+        rendered_blocks.push(block);
+    }
+    let joined = rendered_blocks.join("\n");
+    let (rendered, bytes_truncated) = truncate_output(&joined, max_output_bytes);
+    Ok(json!({
+        "pattern": pattern,
+        "matches": total_matches,
+        "truncated": truncated.load(Ordering::Relaxed) || bytes_truncated,
+        "output": rendered,
+    }))
 }
 
 fn edit_file(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -612,13 +681,14 @@ fn run_command(
         .canonicalize()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
+    let effective_command = maybe_rewrite_with_rtk(command_text);
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.args(["/C", command_text]);
+        c.args(["/C", effective_command.as_ref()]);
         c
     } else {
         let mut c = Command::new("sh");
-        c.args(["-c", command_text]);
+        c.args(["-c", effective_command.as_ref()]);
         c
     };
     cmd.current_dir(&root)
@@ -733,6 +803,65 @@ pub(crate) fn kill_with_children(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn rtk_binary() -> Option<PathBuf> {
+    if std::env::var("TURNQ_NO_RTK").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if let Some(custom) = std::env::var_os("TURNQ_RTK_BIN") {
+        if !custom.is_empty() {
+            return Some(PathBuf::from(custom));
+        }
+    }
+    if cfg!(test) {
+        return None;
+    }
+    static HAS_RTK: OnceLock<bool> = OnceLock::new();
+    let available = *HAS_RTK.get_or_init(|| {
+        Command::new("rtk")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    available.then(|| PathBuf::from("rtk"))
+}
+
+fn maybe_rewrite_with_rtk(command_text: &str) -> Cow<'_, str> {
+    let rtk = rtk_binary();
+    maybe_rewrite_with_rtk_bin(command_text, rtk.as_deref())
+}
+
+fn maybe_rewrite_with_rtk_bin<'a>(command_text: &'a str, rtk: Option<&Path>) -> Cow<'a, str> {
+    let trimmed = command_text.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("rtk ") || trimmed == "rtk" {
+        return Cow::Borrowed(command_text);
+    }
+    let Some(rtk) = rtk else {
+        return Cow::Borrowed(command_text);
+    };
+    let Ok(output) = Command::new(rtk)
+        .args(["rewrite", command_text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Cow::Borrowed(command_text);
+    };
+    // rtk rewrite exits with 0 or 3 when a token-saving rewrite applies,
+    // and exits with 1 when the command should run unchanged.
+    if !matches!(output.status.code(), Some(0 | 3)) {
+        return Cow::Borrowed(command_text);
+    }
+    let rewritten = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if rewritten.is_empty() {
+        return Cow::Borrowed(command_text);
+    }
+    Cow::Owned(rewritten)
+}
+
 fn should_skip_dir(name: &str) -> bool {
     matches!(
         name,
@@ -740,38 +869,32 @@ fn should_skip_dir(name: &str) -> bool {
     )
 }
 
-fn walk_workspace(dir: &Path, walked: &mut usize, visit: &mut impl FnMut(&Path)) {
-    if *walked >= MAX_WALK_ENTRIES {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut items: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    items.sort();
-    for path in items {
-        if *walked >= MAX_WALK_ENTRIES {
-            return;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default();
-            if !should_skip_dir(&name) {
-                walk_workspace(&path, walked, visit);
+fn walk_builder(base: &Path) -> WalkBuilder {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let mut builder = WalkBuilder::new(base);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .require_git(false)
+        .threads(threads)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-        } else if meta.is_file() {
-            *walked += 1;
-            visit(&path);
-        }
-    }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = entry.file_name().to_string_lossy();
+                return !should_skip_dir(&name);
+            }
+            true
+        });
+    builder
 }
 
 pub(crate) fn simple_glob_match(pattern: &str, text: &str) -> bool {
@@ -989,10 +1112,16 @@ mod tests {
     }
 
     #[test]
-    fn grep_files_rejects_unknown_arguments_and_notes_regex_misses() {
+    fn grep_files_supports_regex_literal_fallback_gitignore_and_grouped_output() {
         let dir = TempDir::new();
         let cancel = AtomicBool::new(false);
-        fs::write(dir.0.join("app.css"), ".card {\n  display: flex;\n}\n").unwrap();
+        fs::write(dir.0.join(".gitignore"), "ignored.css\n").unwrap();
+        fs::write(
+            dir.0.join("app.css"),
+            ".card {\n  display: flex;\n  display: grid;\n  calc(1 + 2)\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join("ignored.css"), ".secret { display: flex; }\n").unwrap();
 
         let err = execute(
             BuiltinTool::GrepFiles,
@@ -1008,18 +1137,93 @@ mod tests {
         );
         assert!(err.contains("read_file"), "{err}");
 
-        let regex_miss = execute(
+        // Regex search works natively, skips .gitignore entries, and groups hits by file.
+        let regex_hit = execute(
             BuiltinTool::GrepFiles,
             &dir.0,
-            &json!({"pattern": "display:\\s*flex", "glob": "*.css"}),
+            &json!({"pattern": "display:\\s*(flex|grid)", "glob": "*.css"}),
             DEFAULT_MAX_OUTPUT_BYTES,
             &cancel,
         )
         .unwrap();
-        assert_eq!(regex_miss["matches"], 0);
-        assert!(regex_miss["note"]
+        assert_eq!(regex_hit["matches"], 2);
+        let out = regex_hit["output"].as_str().unwrap();
+        assert_eq!(out, "app.css\n  2:   display: flex;\n  3:   display: grid;");
+
+        // Invalid regex syntax falls back cleanly to literal matching.
+        let literal_fallback = execute(
+            BuiltinTool::GrepFiles,
+            &dir.0,
+            &json!({"pattern": "calc(1 +", "glob": "*.css"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(literal_fallback["matches"], 1);
+        assert!(literal_fallback["output"]
             .as_str()
-            .unwrap_or("")
-            .contains("literal substrings"));
+            .unwrap()
+            .contains("4:   calc(1 + 2)"));
+
+        // glob_files also respects .gitignore.
+        let globbed = execute(
+            BuiltinTool::GlobFiles,
+            &dir.0,
+            &json!({"pattern": "*.css"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(globbed["files"], json!(["app.css"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rtk_rewrite_handles_exit_0_exit_3_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let fake_rtk = dir.0.join("fake-rtk.sh");
+        fs::write(
+            &fake_rtk,
+            r#"#!/bin/sh
+case "$2" in
+  "git status")
+    printf 'echo rewritten-exit-0\n'
+    exit 0
+    ;;
+  "cargo test")
+    printf 'echo rewritten-exit-3\n'
+    exit 3
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rtk, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            maybe_rewrite_with_rtk_bin("git status", Some(&fake_rtk)).as_ref(),
+            "echo rewritten-exit-0"
+        );
+        assert_eq!(
+            maybe_rewrite_with_rtk_bin("cargo test", Some(&fake_rtk)).as_ref(),
+            "echo rewritten-exit-3"
+        );
+        assert_eq!(
+            maybe_rewrite_with_rtk_bin("echo untouched", Some(&fake_rtk)).as_ref(),
+            "echo untouched"
+        );
+        assert_eq!(
+            maybe_rewrite_with_rtk_bin("rtk git status", Some(&fake_rtk)).as_ref(),
+            "rtk git status"
+        );
+        assert_eq!(
+            maybe_rewrite_with_rtk_bin("git status", None).as_ref(),
+            "git status"
+        );
     }
 }

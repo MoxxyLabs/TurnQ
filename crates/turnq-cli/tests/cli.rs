@@ -934,3 +934,79 @@ fn grouped_help_subcommand_help_and_doctor_json_work_offline() {
     let good_json: Value = serde_json::from_slice(&good.stdout).unwrap();
     assert_eq!(good_json["ok"], true);
 }
+
+#[test]
+fn turnq_logs_records_startup_errors_and_clears_cleanly() {
+    let state = ConfigFile::new("");
+    let state_dir = state.root.join("state");
+
+    // Trigger a CLI error so TurnQ writes both a startup and an error record.
+    let bad = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args([
+            "--config",
+            state.root.join("missing.toml").to_str().unwrap(),
+            "run",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let path_out = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["logs", "--path"])
+        .output()
+        .unwrap();
+    assert!(path_out.status.success());
+    let expected_path = state_dir.join("turnq.log");
+    assert_eq!(
+        String::from_utf8_lossy(&path_out.stdout).trim(),
+        expected_path.to_str().unwrap()
+    );
+
+    let logs_out = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["logs", "--lines", "20"])
+        .output()
+        .unwrap();
+    assert!(logs_out.status.success());
+    let log_text = String::from_utf8_lossy(&logs_out.stdout);
+    assert!(log_text.contains("[INFO]"), "{log_text}");
+    assert!(log_text.contains("startup:"), "{log_text}");
+    assert!(log_text.contains("[ERROR]"), "{log_text}");
+    assert!(log_text.contains("cli: exit=2"), "{log_text}");
+
+    // /logs in piped chat displays the recorded log tail.
+    let ok_cfg = ConfigFile::new(
+        "schema = 1\ndefault_profile = \"demo\"\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n",
+    );
+    let mut chat = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["--config", ok_cfg.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chat.stdin
+        .take()
+        .unwrap()
+        .write_all(b"/logs\n/exit\n")
+        .unwrap();
+    let chat_out = chat.wait_with_output().unwrap();
+    assert!(chat_out.status.success());
+    let chat_err = String::from_utf8_lossy(&chat_out.stderr);
+    assert!(
+        chat_err.contains("session: opened profile=demo"),
+        "{chat_err}"
+    );
+
+    let clear_out = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["logs", "--clear"])
+        .output()
+        .unwrap();
+    assert!(clear_out.status.success());
+    assert!(!expected_path.exists());
+}

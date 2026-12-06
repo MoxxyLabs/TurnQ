@@ -144,7 +144,7 @@ impl ToolLoopGuard {
             }
             if self.empty_search_streak >= EMPTY_SEARCH_STREAK_LIMIT {
                 return self.steer_search_spin(
-                    "Skipped search: several consecutive searches returned no matches. Note that grep_files matches literal substrings (not regex). Stop searching and inspect a relevant file with read_file or give your final answer.",
+                    "Skipped search: several consecutive searches returned no matches. Stop searching and inspect a relevant file with read_file or give your final answer.",
                 );
             }
             if self.search_streak >= MAX_CONSECUTIVE_SEARCH_STEPS {

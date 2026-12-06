@@ -70,7 +70,13 @@ class Server(BaseHTTPRequestHandler):
 
     def record(self, body, prompt, outcome):
         with log_lock, log.open("a", encoding="utf-8") as file:
-            file.write(json.dumps({"body": body, "prompt_tokens": prompt, "outcome": outcome}) + "\n")
+            file.write(json.dumps({
+                "body": body,
+                "prompt_tokens": prompt,
+                "outcome": outcome,
+                "ctx_size": args.ctx_size,
+                "pid": os.getpid(),
+            }) + "\n")
 
     def do_POST(self):
         counting = args.counts and self.path in ("/apply-template", "/tokenize")
