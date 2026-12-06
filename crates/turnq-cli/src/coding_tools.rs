@@ -644,7 +644,8 @@ fn run_command(
     }))
 }
 
-/// Reads a pipe on its own thread and keeps the first `cap` bytes. The sender is
+/// Reads a pipe to its end on its own thread and keeps the first `cap` bytes, so
+/// a command that prints more is not cut off by a closed pipe. The sender is
 /// dropped when the pipe ends.
 fn keep_output(
     pipe: Option<impl Read + Send + 'static>,
@@ -660,12 +661,12 @@ fn keep_output(
         };
         let mut chunk = [0_u8; 16 * 1024];
         while let Ok(read) = pipe.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
             let mut kept = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let room = cap.saturating_sub(kept.len()).min(read);
             kept.extend_from_slice(&chunk[..room]);
-            if read == 0 || kept.len() == cap {
-                break;
-            }
         }
     });
     kept
@@ -931,5 +932,22 @@ mod tests {
             (&json!(0), &json!(false))
         );
         assert_eq!(result["stdout"], "started\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_lets_a_command_end_that_prints_more_than_is_kept() {
+        let dir = TempDir::new();
+        let result = execute(
+            BuiltinTool::RunCommand,
+            &dir.0,
+            &json!({"command": "seq 1 200000 && echo finished >&2"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result["exit_code"], 0, "{}", result["stderr"]);
+        assert_eq!(result["stderr"], "finished\n");
+        assert_eq!(result["truncated"], true);
     }
 }
