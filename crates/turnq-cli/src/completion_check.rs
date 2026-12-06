@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1153,18 +1153,18 @@ fn run_for(check: &Check, timeout: Duration, cancel: &AtomicBool) -> Result<Run,
     let deadline = started + timeout;
     let (exit, timed_out) = loop {
         if cancel.load(Ordering::Relaxed) {
-            kill(&mut child);
+            coding_tools::kill_with_children(&mut child);
             return Err(Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false),
             Ok(None) if Instant::now() >= deadline => {
-                kill(&mut child);
+                coding_tools::kill_with_children(&mut child);
                 break (None, true);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
-                kill(&mut child);
+                coding_tools::kill_with_children(&mut child);
                 break (None, false);
             }
         }
@@ -1180,29 +1180,6 @@ fn run_for(check: &Check, timeout: Duration, cancel: &AtomicBool) -> Result<Run,
         output: strip_ansi(&String::from_utf8_lossy(&bytes)),
         millis: started.elapsed().as_millis() as u64,
     })
-}
-
-// The command is a shell that started a package manager that started the tool.
-// Killing only the shell leaves the rest running and the pipe open.
-fn kill(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn strip_ansi(text: &str) -> String {

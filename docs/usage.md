@@ -102,6 +102,8 @@ With `coding_tools = true` the model can work in the directory where you started
 
 `max_steps` limits how many times the model may continue after tool calls in one turn. Without it the limit is 1000, and it can be set as high as 10000. A turn that reaches it stops with `tool_budget`, and sending "continue" lets the model go on. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
+A command has 30 seconds unless the model asks for more, up to 300. At that limit TurnQ stops it together with every process it started. A process the command leaves running in the background, such as a dev server, keeps running, and TurnQ does not wait for it.
+
 ### Completion check
 
 When a turn changes files in a TypeScript project, TurnQ runs the project's checks itself before it accepts the answer, so the result does not depend on the model remembering to run them or on how it read their output. It does not matter how the files changed: with the file tools, with a shell command or with an MCP tool.

@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -23,6 +24,7 @@ const DEFAULT_GREP_RESULTS: usize = 50;
 const MAX_GREP_RESULTS: usize = 200;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_CMD_TIMEOUT_SECS: u64 = 300;
+const LEFT_RUNNING_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinTool {
@@ -582,41 +584,29 @@ fn run_command(
         c.args(["-c", command_text]);
         c
     };
-    let mut child = cmd
-        .current_dir(&root)
+    cmd.current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|error| format!("Cannot launch command: {error}."))?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe
-                .take((max_output_bytes.saturating_mul(4) as u64).max(65_536))
-                .read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe
-                .take((max_output_bytes.saturating_mul(4) as u64).max(65_536))
-                .read_to_end(&mut buf);
-        }
-        buf
-    });
+    let cap = max_output_bytes.saturating_mul(4).max(65_536);
+    let (reading, read) = mpsc::channel::<()>();
+    let stdout_kept = keep_output(child.stdout.take(), cap, reading.clone());
+    let stderr_kept = keep_output(child.stderr.take(), cap, reading);
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_with_children(&mut child);
             return Err("cancelled: command interrupted.".into());
         }
         match child.try_wait() {
@@ -624,8 +614,7 @@ fn run_command(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_with_children(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -634,10 +623,15 @@ fn run_command(
         }
     };
 
-    let stdout_raw =
-        String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr_raw =
-        String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    // A process the command left running can hold its output open: do not wait for it.
+    let _ = read.recv_timeout(LEFT_RUNNING_WAIT);
+    let taken = |kept: &Mutex<Vec<u8>>| {
+        let bytes =
+            std::mem::take(&mut *kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let stdout_raw = taken(&stdout_kept);
+    let stderr_raw = taken(&stderr_kept);
     let half = (max_output_bytes / 2).max(256);
     let (stdout, out_trunc) = truncate_output(&stdout_raw, half);
     let (stderr, err_trunc) = truncate_output(&stderr_raw, half);
@@ -648,6 +642,57 @@ fn run_command(
         "stdout": stdout,
         "stderr": stderr,
     }))
+}
+
+/// Reads a pipe on its own thread and keeps the first `cap` bytes. The sender is
+/// dropped when the pipe ends.
+fn keep_output(
+    pipe: Option<impl Read + Send + 'static>,
+    cap: usize,
+    reading: mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&kept);
+    std::thread::spawn(move || {
+        let _reading = reading;
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut chunk = [0_u8; 16 * 1024];
+        while let Ok(read) = pipe.read(&mut chunk) {
+            let mut kept = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let room = cap.saturating_sub(kept.len()).min(read);
+            kept.extend_from_slice(&chunk[..room]);
+            if read == 0 || kept.len() == cap {
+                break;
+            }
+        }
+    });
+    kept
+}
+
+/// Kills a command with the processes it started. The command is a shell, and
+/// killing only the shell leaves the rest running with its output still open.
+/// On Unix the command has to run in its own process group.
+pub(crate) fn kill_with_children(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -847,5 +892,44 @@ mod tests {
         .unwrap();
         assert_eq!(ok["exit_code"], 0);
         assert!(ok["stdout"].as_str().unwrap().contains("kern-ready"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_stops_at_its_time_limit_with_everything_it_started() {
+        let dir = TempDir::new();
+        let started = Instant::now();
+        let result = execute(
+            BuiltinTool::RunCommand,
+            &dir.0,
+            &json!({"command": "echo started; sleep 30 & wait", "timeout_secs": 1}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "{result}");
+        assert_eq!(result["timed_out"], true);
+        assert_eq!(result["stdout"], "started\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_does_not_wait_for_a_process_it_left_running() {
+        let dir = TempDir::new();
+        let started = Instant::now();
+        let result = execute(
+            BuiltinTool::RunCommand,
+            &dir.0,
+            &json!({"command": "sleep 20 & echo started"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "{result}");
+        assert_eq!(
+            (&result["exit_code"], &result["timed_out"]),
+            (&json!(0), &json!(false))
+        );
+        assert_eq!(result["stdout"], "started\n");
     }
 }
