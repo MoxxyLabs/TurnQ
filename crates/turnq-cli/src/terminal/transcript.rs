@@ -12,18 +12,72 @@ use std::time::Duration;
 const MAX_DISPLAY_BYTES: usize = 120 * 1024;
 const MAX_REASONING_BYTES: usize = 48 * 1024;
 const MAX_ACTIVITY_ITEMS: usize = 128;
+const MAX_TOOL_DETAIL_BYTES: usize = 12 * 1024;
 const LIVE_THINKING_TAIL_LINES: usize = 8;
 pub(super) const GUTTER: usize = 2;
 pub(super) const CODE_INDENT: &str = "    ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivityTarget {
+    Group,
+    Item(usize),
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ActivityItem {
     pub name: String,
     pub detail: Option<String>,
     pub summary: Option<String>,
+    pub arguments: Option<String>,
+    pub output: Option<String>,
     pub done: bool,
     pub ok: bool,
     pub duration_ms: Option<u64>,
+    pub expanded: bool,
+}
+
+impl ActivityItem {
+    pub(super) fn status_icon(&self, glyphs: &Glyphs) -> &'static str {
+        if !self.done {
+            glyphs.hollow
+        } else if self.ok {
+            glyphs.ok
+        } else {
+            glyphs.fail
+        }
+    }
+
+    pub(super) fn status_tone(&self) -> Tone {
+        if !self.done {
+            Tone::Accent
+        } else if self.ok {
+            Tone::Good
+        } else {
+            Tone::Bad
+        }
+    }
+
+    pub(super) fn meta_text(&self) -> Option<String> {
+        if !self.done {
+            return None;
+        }
+        let mut meta = Vec::new();
+        if let Some(summary) = &self.summary {
+            meta.push(summary.clone());
+        }
+        if let Some(ms) = self.duration_ms {
+            meta.push(format_duration(Duration::from_millis(ms)));
+        }
+        (!meta.is_empty()).then(|| meta.join(" · "))
+    }
+
+    pub(super) fn picker_label(&self, glyphs: &Glyphs) -> String {
+        let icon = self.status_icon(glyphs);
+        match &self.detail {
+            Some(detail) => format!("{icon} {} {detail}", self.name),
+            None => format!("{icon} {}", self.name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +95,11 @@ pub(crate) struct Message {
     reasoning: Text,
     reasoning_bytes: usize,
     activity: Vec<ActivityItem>,
+    activity_pruned: usize,
+    activity_pruned_failed: usize,
     needs_paragraph_break: bool,
     pub expanded: bool,
+    pub activity_expanded: bool,
     pub elapsed: Option<Duration>,
 }
 
@@ -60,6 +117,8 @@ pub(super) struct Line {
     /// The message the row belongs to and its place among that message's rows.
     /// Set for the rows of the conversation on screen.
     pub origin: Option<(usize, usize)>,
+    /// Interactive fold target when the user clicks this row.
+    pub action: Option<ActivityTarget>,
 }
 
 impl Message {
@@ -71,8 +130,11 @@ impl Message {
             reasoning: Text::default(),
             reasoning_bytes: 0,
             activity: Vec::new(),
+            activity_pruned: 0,
+            activity_pruned_failed: 0,
             needs_paragraph_break: false,
             expanded: false,
+            activity_expanded: false,
             elapsed: None,
         };
         message.append(text);
@@ -102,20 +164,21 @@ impl Message {
         self.reasoning_bytes
     }
 
-    pub fn start_tool(&mut self, name: &str, detail: Option<&str>) {
+    pub fn start_tool(&mut self, name: &str, detail: Option<&str>, arguments: Option<&str>) {
         if !self.text.value.is_empty() {
             self.needs_paragraph_break = true;
         }
-        if self.activity.len() >= MAX_ACTIVITY_ITEMS {
-            self.activity.remove(0);
-        }
+        self.evict_oldest_activity_if_full();
         self.activity.push(ActivityItem {
             name: sanitize_inline(name),
             detail: detail.map(sanitize_inline).filter(|s| !s.is_empty()),
             summary: None,
+            arguments: arguments.and_then(sanitize_multiline),
+            output: None,
             done: false,
             ok: true,
             duration_ms: None,
+            expanded: false,
         });
     }
 
@@ -126,16 +189,23 @@ impl Message {
         ok: bool,
         duration_ms: Option<u64>,
         summary: Option<&str>,
+        output: Option<&str>,
     ) {
         let clean_name = sanitize_inline(name);
         let clean_detail = detail.map(sanitize_inline).filter(|s| !s.is_empty());
         let clean_summary = summary.map(sanitize_inline).filter(|s| !s.is_empty());
-        if let Some(item) = self
+        let clean_output = output.and_then(sanitize_multiline);
+        let matched = self
             .activity
-            .iter_mut()
-            .rev()
-            .find(|item| !item.done && item.name == clean_name)
-        {
+            .iter()
+            .rposition(|item| !item.done && item.name == clean_name && item.detail == clean_detail)
+            .or_else(|| {
+                self.activity
+                    .iter()
+                    .rposition(|item| !item.done && item.name == clean_name)
+            });
+        if let Some(index) = matched {
+            let item = &mut self.activity[index];
             item.done = true;
             item.ok = ok;
             item.duration_ms = duration_ms;
@@ -143,23 +213,65 @@ impl Message {
                 item.detail = clean_detail;
             }
             item.summary = clean_summary;
+            item.output = clean_output;
             return;
         }
-        if self.activity.len() >= MAX_ACTIVITY_ITEMS {
-            self.activity.remove(0);
-        }
+        self.evict_oldest_activity_if_full();
         self.activity.push(ActivityItem {
             name: clean_name,
             detail: clean_detail,
             summary: clean_summary,
+            arguments: None,
+            output: clean_output,
             done: true,
             ok,
             duration_ms,
+            expanded: false,
         });
+    }
+
+    fn evict_oldest_activity_if_full(&mut self) {
+        if self.activity.len() >= MAX_ACTIVITY_ITEMS {
+            let removed = self.activity.remove(0);
+            self.activity_pruned = self.activity_pruned.saturating_add(1);
+            if removed.done && !removed.ok {
+                self.activity_pruned_failed = self.activity_pruned_failed.saturating_add(1);
+            }
+        }
     }
 
     pub fn has_reasoning(&self) -> bool {
         !self.reasoning.value.is_empty()
+    }
+    pub fn has_activity(&self) -> bool {
+        !self.activity.is_empty()
+    }
+    pub fn activity_count(&self) -> usize {
+        self.activity_pruned.saturating_add(self.activity.len())
+    }
+    pub fn activity_failed_count(&self) -> usize {
+        self.activity_pruned_failed.saturating_add(
+            self.activity
+                .iter()
+                .filter(|item| item.done && !item.ok)
+                .count(),
+        )
+    }
+    pub fn activity_running_count(&self) -> usize {
+        self.activity.iter().filter(|item| !item.done).count()
+    }
+    pub fn activity_items(&self) -> &[ActivityItem] {
+        &self.activity
+    }
+    pub fn toggle_activity(&mut self) -> bool {
+        self.activity_expanded = !self.activity_expanded;
+        self.activity_expanded
+    }
+    pub fn toggle_activity_item(&mut self, index: usize) -> Option<bool> {
+        let item = self.activity.get_mut(index)?;
+        self.activity_expanded = true;
+        item.expanded = !item.expanded;
+        Some(item.expanded)
     }
     pub fn is_empty(&self) -> bool {
         self.text.value.is_empty() && !self.has_reasoning() && self.activity.is_empty()
@@ -177,6 +289,7 @@ impl Message {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn lines(&self, width: usize) -> Vec<Line> {
         self.lines_with_mode(width, false, &Glyphs::UNICODE)
     }
@@ -259,6 +372,7 @@ impl Message {
             heading: true,
             muted: false,
             origin: None,
+            action: None,
         }];
         if elapsed_on_own_line {
             lines.push(Line {
@@ -271,6 +385,7 @@ impl Message {
                 heading: false,
                 muted: true,
                 origin: None,
+                action: None,
             });
         }
         if self.has_reasoning() {
@@ -307,60 +422,7 @@ impl Message {
             }
         }
         if !self.activity.is_empty() {
-            for item in &self.activity {
-                let icon = if !item.done {
-                    "▸"
-                } else if item.ok {
-                    "✓"
-                } else {
-                    "✗"
-                };
-                let mut row = format!("{icon} {}", item.name);
-                let named = row.len();
-                if let Some(detail) = &item.detail {
-                    row.push(' ');
-                    row.push_str(detail);
-                }
-                let detailed = row.len();
-                if !item.done {
-                    row.push_str(" …");
-                } else {
-                    let mut meta = Vec::new();
-                    if let Some(summary) = &item.summary {
-                        meta.push(summary.clone());
-                    }
-                    if let Some(ms) = item.duration_ms {
-                        meta.push(format_duration(Duration::from_millis(ms)));
-                    }
-                    if !meta.is_empty() {
-                        row.push_str(&format!(" ({})", meta.join(" · ")));
-                    }
-                }
-                let tone = if !item.done {
-                    Tone::Accent
-                } else if item.ok {
-                    Tone::Good
-                } else {
-                    Tone::Bad
-                };
-                for (index, wrapped) in render::wrap(&row, inner).into_iter().enumerate() {
-                    let mut line = self.line(format!("{:GUTTER$}{wrapped}", ""), true);
-                    if index == 0 {
-                        for (bytes, tone) in [
-                            (0..icon.len(), tone),
-                            (icon.len()..named, Tone::Body),
-                            (named..detailed, Tone::Soft),
-                        ] {
-                            let end = bytes.end.min(wrapped.len());
-                            if bytes.start < end && wrapped.is_char_boundary(end) {
-                                line.marks
-                                    .push((bytes.start + GUTTER..end + GUTTER, Mark::Tint(tone)));
-                            }
-                        }
-                    }
-                    lines.push(line);
-                }
-            }
+            self.render_activity(&mut lines, width, inner, glyphs);
         }
         if !self.text.value.is_empty() {
             let text = &self.text.value;
@@ -480,6 +542,273 @@ impl Message {
         lines
     }
 
+    fn render_activity(&self, lines: &mut Vec<Line>, width: usize, inner: usize, glyphs: &Glyphs) {
+        let total = self.activity_count();
+        let failed = self.activity_failed_count();
+        let running = self.activity_running_count();
+        let noun = if total == 1 { "tool" } else { "tools" };
+        let group_tone = if running > 0 {
+            Tone::Accent
+        } else if failed > 0 {
+            Tone::Bad
+        } else {
+            Tone::Good
+        };
+        let hint = (width >= 48).then_some("Ctrl+O");
+
+        if !self.activity_expanded {
+            // Level 0: one compact rotating line showing the latest active or completed tool call.
+            let current = self
+                .activity
+                .iter()
+                .rev()
+                .find(|item| !item.done)
+                .or_else(|| self.activity.last());
+            let mut row = String::new();
+            let mut marks = Vec::new();
+            let fold = glyphs.fold_closed;
+            let fold_start = row.len();
+            row.push_str(fold);
+            marks.push((fold_start..row.len(), Mark::Tint(group_tone)));
+            row.push(' ');
+            let count_start = row.len();
+            row.push_str(&format!("{total} {noun}"));
+            marks.push((count_start..row.len(), Mark::Tint(Tone::Body)));
+            if failed > 0 {
+                row.push(' ');
+                let fail_start = row.len();
+                row.push_str(&format!("({failed} failed)"));
+                marks.push((fail_start..row.len(), Mark::Tint(Tone::Bad)));
+            }
+            if let Some(item) = current {
+                row.push_str(" · ");
+                let icon = item.status_icon(glyphs);
+                let icon_start = row.len();
+                row.push_str(icon);
+                marks.push((icon_start..row.len(), Mark::Tint(item.status_tone())));
+                row.push(' ');
+                let name_start = row.len();
+                row.push_str(&item.name);
+                marks.push((name_start..row.len(), Mark::Tint(Tone::Body)));
+                if let Some(detail) = &item.detail {
+                    row.push(' ');
+                    let detail_start = row.len();
+                    row.push_str(detail);
+                    marks.push((detail_start..row.len(), Mark::Tint(Tone::Soft)));
+                }
+                if !item.done {
+                    row.push(' ');
+                    let ell_start = row.len();
+                    row.push_str(glyphs.ellipsis);
+                    marks.push((ell_start..row.len(), Mark::Tint(Tone::Accent)));
+                } else if let Some(meta) = item.meta_text() {
+                    row.push_str(&format!(" ({meta})"));
+                }
+            }
+            let avail = match hint {
+                Some(h) => inner.saturating_sub(render::width(h) + 2).max(1),
+                None => inner,
+            };
+            let clipped = render::clip(&row, avail, glyphs);
+            let mut line = self.line(format!("{:GUTTER$}{clipped}", ""), true);
+            line.right = hint.map(ToOwned::to_owned);
+            line.action = Some(ActivityTarget::Group);
+            for (bytes, mark) in marks {
+                let end = bytes.end.min(clipped.len());
+                if bytes.start < end
+                    && clipped.is_char_boundary(bytes.start)
+                    && clipped.is_char_boundary(end)
+                {
+                    line.marks.push((bytes.start + GUTTER..end + GUTTER, mark));
+                }
+            }
+            lines.push(line);
+            return;
+        }
+
+        // Level 1: expanded group header + individual tool call rows.
+        let mut header = String::new();
+        let mut header_marks = Vec::new();
+        let fold = glyphs.fold_open;
+        let fold_start = header.len();
+        header.push_str(fold);
+        header_marks.push((fold_start..header.len(), Mark::Tint(group_tone)));
+        header.push(' ');
+        let count_start = header.len();
+        header.push_str(&format!("{total} {noun}"));
+        header_marks.push((count_start..header.len(), Mark::Tint(Tone::Body)));
+
+        let mut summary_parts: Vec<(String, Option<Tone>)> = Vec::new();
+        if running > 0 {
+            summary_parts.push((format!("{running} running"), Some(Tone::Accent)));
+        }
+        if failed > 0 {
+            summary_parts.push((format!("{failed} failed"), Some(Tone::Bad)));
+        }
+        let total_ms: u64 = self
+            .activity
+            .iter()
+            .filter_map(|item| item.duration_ms)
+            .sum();
+        if total_ms > 0 {
+            summary_parts.push((format_duration(Duration::from_millis(total_ms)), None));
+        }
+        if self.activity_pruned > 0 {
+            summary_parts.push((format!("last {}", self.activity.len()), None));
+        }
+        if !summary_parts.is_empty() {
+            header.push_str(" (");
+            for (idx, (part, tone)) in summary_parts.into_iter().enumerate() {
+                if idx > 0 {
+                    header.push_str(" · ");
+                }
+                let start = header.len();
+                header.push_str(&part);
+                if let Some(tone) = tone {
+                    header_marks.push((start..header.len(), Mark::Tint(tone)));
+                }
+            }
+            header.push(')');
+        }
+        let avail = match hint {
+            Some(h) => inner.saturating_sub(render::width(h) + 2).max(1),
+            None => inner,
+        };
+        let clipped_header = render::clip(&header, avail, glyphs);
+        let mut header_line = self.line(format!("{:GUTTER$}{clipped_header}", ""), true);
+        header_line.right = hint.map(ToOwned::to_owned);
+        header_line.action = Some(ActivityTarget::Group);
+        for (bytes, mark) in header_marks {
+            let end = bytes.end.min(clipped_header.len());
+            if bytes.start < end
+                && clipped_header.is_char_boundary(bytes.start)
+                && clipped_header.is_char_boundary(end)
+            {
+                header_line
+                    .marks
+                    .push((bytes.start + GUTTER..end + GUTTER, mark));
+            }
+        }
+        lines.push(header_line);
+
+        let aside = glyphs.aside;
+        let item_room = inner.saturating_sub(4).max(1);
+        for (item_idx, item) in self.activity.iter().enumerate() {
+            let icon = item.status_icon(glyphs);
+            let mut row = format!("{icon} {}", item.name);
+            let named = row.len();
+            if let Some(detail) = &item.detail {
+                row.push(' ');
+                row.push_str(detail);
+            }
+            let detailed = row.len();
+            if !item.done {
+                row.push(' ');
+                row.push_str(glyphs.ellipsis);
+            } else if let Some(meta) = item.meta_text() {
+                row.push_str(&format!(" ({meta})"));
+            }
+            let item_fold = if item.expanded {
+                glyphs.fold_open
+            } else {
+                glyphs.fold_closed
+            };
+            let tone = item.status_tone();
+            for (wrap_idx, wrapped) in render::wrap(&row, item_room).into_iter().enumerate() {
+                let prefix = if wrap_idx == 0 {
+                    format!("{:GUTTER$}{aside} {item_fold} ", "")
+                } else {
+                    format!("{:GUTTER$}{aside}   ", "")
+                };
+                let prefix_len = prefix.len();
+                let mut line = self.line(format!("{prefix}{wrapped}"), true);
+                line.action = Some(ActivityTarget::Item(item_idx));
+                line.marks
+                    .push((GUTTER..GUTTER + aside.len(), Mark::Tint(Tone::Rule)));
+                if wrap_idx == 0 {
+                    let fold_start = GUTTER + aside.len() + 1;
+                    line.marks.push((
+                        fold_start..fold_start + item_fold.len(),
+                        Mark::Tint(Tone::Muted),
+                    ));
+                    for (bytes, tint) in [
+                        (0..icon.len(), tone),
+                        (icon.len()..named, Tone::Body),
+                        (named..detailed, Tone::Soft),
+                    ] {
+                        let end = bytes.end.min(wrapped.len());
+                        if bytes.start < end && wrapped.is_char_boundary(end) {
+                            line.marks.push((
+                                bytes.start + prefix_len..end + prefix_len,
+                                Mark::Tint(tint),
+                            ));
+                        }
+                    }
+                }
+                lines.push(line);
+            }
+
+            if item.expanded {
+                self.render_activity_item_details(lines, inner, glyphs, item);
+            }
+        }
+    }
+
+    fn render_activity_item_details(
+        &self,
+        lines: &mut Vec<Line>,
+        inner: usize,
+        glyphs: &Glyphs,
+        item: &ActivityItem,
+    ) {
+        let aside = glyphs.aside;
+        let prefix = format!("{:GUTTER$}{aside}   {aside} ", "");
+        let outer_bar = GUTTER..GUTTER + aside.len();
+        let inner_bar_start = GUTTER + aside.len() + 3;
+        let inner_bar = inner_bar_start..inner_bar_start + aside.len();
+        let room = inner.saturating_sub(6).max(1);
+
+        let push_bar_line = |lines: &mut Vec<Line>, text: &str, tint: Tone| {
+            let mut line = self.line(format!("{prefix}{text}"), true);
+            line.marks.push((outer_bar.clone(), Mark::Tint(Tone::Rule)));
+            line.marks.push((inner_bar.clone(), Mark::Tint(Tone::Rule)));
+            if !text.is_empty() {
+                line.marks
+                    .push((prefix.len()..line.left.len(), Mark::Tint(tint)));
+            }
+            lines.push(line);
+        };
+
+        let mut wrote_any = false;
+        if let Some(args) = &item.arguments {
+            wrote_any = true;
+            push_bar_line(lines, "args", Tone::Gold);
+            for raw_line in args.split('\n') {
+                let expanded = raw_line.replace('\t', "    ");
+                for range in render::wrapped_rows(&expanded, room) {
+                    push_bar_line(lines, &expanded[range], Tone::Soft);
+                }
+            }
+        }
+        if let Some(output) = &item.output {
+            wrote_any = true;
+            let label_tone = if item.ok { Tone::Gold } else { Tone::Bad };
+            push_bar_line(lines, "output", label_tone);
+            for raw_line in output.split('\n') {
+                let expanded = raw_line.replace('\t', "    ");
+                for range in render::wrapped_rows(&expanded, room) {
+                    push_bar_line(lines, &expanded[range], Tone::Soft);
+                }
+            }
+        } else if !item.done {
+            wrote_any = true;
+            push_bar_line(lines, &format!("running{}", glyphs.ellipsis), Tone::Accent);
+        }
+        if !wrote_any {
+            push_bar_line(lines, "(no arguments or output recorded)", Tone::Muted);
+        }
+    }
+
     fn line(&self, left: String, muted: bool) -> Line {
         Line {
             links: Vec::new(),
@@ -491,6 +820,7 @@ impl Message {
             heading: false,
             muted,
             origin: None,
+            action: None,
         }
     }
 }
@@ -530,6 +860,7 @@ impl Line {
             heading: false,
             muted: false,
             origin: None,
+            action: None,
         }
     }
 }
@@ -581,6 +912,22 @@ fn clip_links(
 
 fn sanitize_inline(text: &str) -> String {
     terminal_text(text).replace(['\n', '\t'], " ")
+}
+
+fn sanitize_multiline(text: &str) -> Option<String> {
+    let cleaned = terminal_text(text).replace("\r\n", "\n");
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_TOOL_DETAIL_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_TOOL_DETAIL_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}\n… [truncated]", &trimmed[..end]))
 }
 
 pub(super) fn format_duration(elapsed: Duration) -> String {
@@ -674,5 +1021,143 @@ mod tests {
         assert!(item.marks.iter().any(
             |(bytes, mark)| *mark == Mark::Strong && &item.left[bytes.clone()] == "cargo test"
         ));
+    }
+
+    #[test]
+    fn tool_calls_group_into_one_rotating_line_and_expand_in_two_levels() {
+        let mut message = Message::new(Role::Assistant, "");
+        message.start_tool(
+            "read_file",
+            Some("src/auth.ts"),
+            Some("{\n  \"path\": \"src/auth.ts\"\n}"),
+        );
+        // Level 0 (collapsed): 1 running tool on a single line.
+        let step1 = message.lines(80);
+        let group_rows: Vec<_> = step1
+            .iter()
+            .filter(|l| l.action == Some(ActivityTarget::Group))
+            .collect();
+        assert_eq!(group_rows.len(), 1);
+        assert!(group_rows[0]
+            .left
+            .contains("▸ 1 tool · ○ read_file src/auth.ts …"));
+        assert_eq!(group_rows[0].right.as_deref(), Some("Ctrl+O"));
+
+        message.complete_tool(
+            "read_file",
+            Some("src/auth.ts"),
+            true,
+            Some(14),
+            Some("42 lines"),
+            Some("1: export function verify() {}"),
+        );
+        // Second call starts -> single line rotates in place to show the new call.
+        message.start_tool(
+            "run_command",
+            Some("cargo test"),
+            Some("{\n  \"command\": \"cargo test\"\n}"),
+        );
+        let step2 = message.lines(80);
+        let group_rows: Vec<_> = step2.iter().filter(|l| l.action.is_some()).collect();
+        assert_eq!(group_rows.len(), 1, "collapsed group must stay one line");
+        assert!(group_rows[0]
+            .left
+            .contains("▸ 2 tools · ○ run_command cargo test …"));
+        assert!(!group_rows[0].left.contains("read_file"));
+
+        // Second call fails -> counter shows (1 failed) and rotates to failed result.
+        message.complete_tool(
+            "run_command",
+            Some("cargo test"),
+            false,
+            Some(1240),
+            Some("exit 1"),
+            Some("exit_code: 1\ntest auth::verify ... FAILED"),
+        );
+        let step3 = message.lines(80);
+        let ticker = step3
+            .iter()
+            .find(|l| l.action == Some(ActivityTarget::Group))
+            .expect("collapsed group line");
+        assert!(ticker
+            .left
+            .contains("▸ 2 tools (1 failed) · ✗ run_command cargo test (exit 1 · 1.24 s)"));
+
+        // Narrow terminal still clips collapsed ticker to a single line.
+        let narrow = message.lines(28);
+        assert_eq!(
+            narrow
+                .iter()
+                .filter(|l| l.action == Some(ActivityTarget::Group))
+                .count(),
+            1
+        );
+
+        // Level 1: expanding group shows header + each tool call item, but hides args/output.
+        assert!(message.toggle_activity());
+        let expanded = message.lines(80);
+        assert!(expanded
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Group)
+                && l.left.contains("▾ 2 tools (1 failed · 1.25 s)")));
+        assert!(expanded
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Item(0))
+                && l.left
+                    .contains("│ ▸ ✓ read_file src/auth.ts (42 lines · 14 ms)")));
+        assert!(expanded
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Item(1))
+                && l.left
+                    .contains("│ ▸ ✗ run_command cargo test (exit 1 · 1.24 s)")));
+        assert!(!expanded
+            .iter()
+            .any(|l| l.left.contains("export function verify")));
+        assert!(!expanded
+            .iter()
+            .any(|l| l.left.contains("test auth::verify")));
+
+        // Level 2: expanding item 1 reveals its full arguments and output inline.
+        assert_eq!(message.toggle_activity_item(1), Some(true));
+        let detail = message.lines(80);
+        assert!(detail
+            .iter()
+            .any(|l| l.action == Some(ActivityTarget::Item(1))
+                && l.left.contains("│ ▾ ✗ run_command cargo test")));
+        assert!(detail.iter().any(|l| l.left.contains("│   │ args")));
+        assert!(detail
+            .iter()
+            .any(|l| l.left.contains("\"command\": \"cargo test\"")));
+        assert!(detail.iter().any(|l| l.left.contains("│   │ output")));
+        assert!(detail
+            .iter()
+            .any(|l| l.left.contains("test auth::verify ... FAILED")));
+        // Item 0 stays folded.
+        assert!(!detail
+            .iter()
+            .any(|l| l.left.contains("export function verify")));
+
+        // ASCII mode uses plain ASCII markers.
+        let ascii = message.lines_with_mode(80, false, &Glyphs::ASCII);
+        assert!(ascii.iter().any(|l| l.left.contains("v 2 tools")));
+        assert!(ascii.iter().any(|l| l.left.contains("| > + read_file")));
+        assert!(ascii.iter().any(|l| l.left.contains("| v x run_command")));
+    }
+
+    #[test]
+    fn activity_pruning_preserves_total_and_failed_counts() {
+        let mut message = Message::new(Role::Assistant, "");
+        for idx in 0..(MAX_ACTIVITY_ITEMS + 5) {
+            let name = format!("tool_{idx}");
+            message.start_tool(&name, None, None);
+            message.complete_tool(&name, None, idx != 0, Some(1), None, None);
+        }
+        assert_eq!(message.activity_count(), MAX_ACTIVITY_ITEMS + 5);
+        assert_eq!(message.activity_failed_count(), 1);
+        assert_eq!(message.activity_items().len(), MAX_ACTIVITY_ITEMS);
+        let collapsed = message.lines(80);
+        assert!(collapsed.iter().any(|l| l
+            .left
+            .contains(&format!("▸ {} tools (1 failed)", MAX_ACTIVITY_ITEMS + 5))));
     }
 }

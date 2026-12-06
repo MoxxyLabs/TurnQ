@@ -15,6 +15,12 @@ const EXACT_CYCLE_MAX_PERIOD: usize = 4;
 const EXACT_CYCLE_REPEATS: usize = 3;
 const CALL_ONLY_CYCLE_MAX_PERIOD: usize = 3;
 const CALL_ONLY_CYCLE_REPEATS: usize = 5;
+const INTENT_CYCLE_MAX_PERIOD: usize = 3;
+const INTENT_CYCLE_REPEATS: usize = 3;
+const SAME_SEARCH_OUTPUT_REPEATS: usize = 4;
+const EMPTY_SEARCH_STREAK_LIMIT: usize = 6;
+const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 12;
+const SAME_READ_CONTENT_REPEATS: usize = 4;
 const MAX_STEERS: usize = 2;
 const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 8;
 const MAX_CONSECUTIVE_FAILED_STEPS: usize = 12;
@@ -37,6 +43,8 @@ pub(super) struct ToolOutcome<'a> {
 #[derive(Clone, Copy)]
 struct StepRecord {
     calls: Fingerprint,
+    intent: Fingerprint,
+    has_normalized_intent: bool,
     results: Fingerprint,
 }
 
@@ -44,24 +52,62 @@ struct StepRecord {
 pub(super) struct ToolLoopGuard {
     recent: VecDeque<StepRecord>,
     steered_hashes: Vec<Fingerprint>,
+    steered_intents: Vec<Fingerprint>,
+    steered_search_spin: bool,
+    steered_read_path: Option<Fingerprint>,
     steers: usize,
     hard_error_streak: usize,
     failed_streak: usize,
+    search_streak: usize,
+    empty_search_streak: usize,
+    last_search_output: Option<Fingerprint>,
+    same_search_output_streak: usize,
+    last_read_payload: Option<(Fingerprint, Fingerprint)>,
+    same_read_payload_streak: usize,
 }
 
 impl ToolLoopGuard {
     /// Inspect the calls a model just proposed before running them.
     pub(super) fn before_step(&mut self, calls: &[Value]) -> Action {
         let next = hash_calls(calls);
-        if !self.steered_hashes.is_empty() {
+        let (next_intent, has_normalized_intent) = hash_call_intent(calls);
+        let is_search = is_search_step(calls);
+        let read_path = single_read_path_hash(calls);
+
+        if !self.steered_hashes.is_empty()
+            || !self.steered_intents.is_empty()
+            || self.steered_search_spin
+            || self.steered_read_path.is_some()
+        {
             if self.steered_hashes.contains(&next) {
                 return Action::Stop(
                     "The model kept repeating the same tool calls without making progress.",
                 );
             }
+            if has_normalized_intent && self.steered_intents.contains(&next_intent) {
+                return Action::Stop(
+                    "The model kept repeating the same search calls with slightly changed options without making progress.",
+                );
+            }
+            if self.steered_search_spin && is_search {
+                return Action::Stop(
+                    "The model kept running search calls without making progress.",
+                );
+            }
+            if let (Some(steered), Some(proposed)) = (self.steered_read_path, read_path) {
+                if steered == proposed {
+                    return Action::Stop(
+                        "The model kept re-reading the same file without making progress.",
+                    );
+                }
+            }
             self.steered_hashes.clear();
+            self.steered_intents.clear();
+            self.steered_search_spin = false;
+            self.steered_read_path = None;
         }
-        let period = detect_cycle(
+
+        if let Some(period) = detect_cycle(
             &self.recent,
             next,
             EXACT_CYCLE_MAX_PERIOD,
@@ -76,19 +122,79 @@ impl ToolLoopGuard {
                 CALL_ONLY_CYCLE_REPEATS,
                 false,
             )
-        });
-        let Some(period) = period else {
-            return Action::Run;
-        };
+        }) {
+            return self.steer_cycle(period, false);
+        }
+
+        if let Some(period) = detect_intent_cycle(
+            &self.recent,
+            next_intent,
+            has_normalized_intent,
+            INTENT_CYCLE_MAX_PERIOD,
+            INTENT_CYCLE_REPEATS,
+        ) {
+            return self.steer_cycle(period, true);
+        }
+
+        if is_search {
+            if self.same_search_output_streak >= SAME_SEARCH_OUTPUT_REPEATS {
+                return self.steer_search_spin(
+                    "Skipped repeated search: your recent searches returned the exact same output. Stop searching with slightly changed options and open a relevant file with read_file, edit it, or give your final answer.",
+                );
+            }
+            if self.empty_search_streak >= EMPTY_SEARCH_STREAK_LIMIT {
+                return self.steer_search_spin(
+                    "Skipped search: several consecutive searches returned no matches. Note that grep_files matches literal substrings (not regex). Stop searching and inspect a relevant file with read_file or give your final answer.",
+                );
+            }
+            if self.search_streak >= MAX_CONSECUTIVE_SEARCH_STEPS {
+                return self.steer_search_spin(
+                    "Skipped search: you ran many consecutive searches without reading or editing any file. Open the most relevant file with read_file, apply your change, or give your final answer.",
+                );
+            }
+        }
+
+        if let (Some(proposed), Some((last_path, _))) = (read_path, self.last_read_payload) {
+            if proposed == last_path && self.same_read_payload_streak >= SAME_READ_CONTENT_REPEATS {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept re-reading the same file without making progress.",
+                    );
+                }
+                self.steers += 1;
+                self.steered_read_path = Some(proposed);
+                self.same_read_payload_streak = 0;
+                return Action::Steer(
+                    "Skipped repeated read_file: your recent reads of this file returned the exact same content. Use the lines you already read to edit the file or give your final answer.",
+                );
+            }
+        }
+
+        Action::Run
+    }
+
+    fn steer_cycle(&mut self, period: usize, normalized_intent: bool) -> Action {
         if self.steers >= MAX_STEERS {
-            return Action::Stop(
-                "The model kept repeating the same tool calls without making progress.",
-            );
+            return Action::Stop(if normalized_intent {
+                "The model kept repeating the same search calls with slightly changed options without making progress."
+            } else {
+                "The model kept repeating the same tool calls without making progress."
+            });
         }
         self.steers += 1;
         let start = self.recent.len() - period;
         self.steered_hashes = self.recent.range(start..).map(|step| step.calls).collect();
-        if period == 1 {
+        self.steered_intents = self
+            .recent
+            .range(start..)
+            .filter(|step| step.has_normalized_intent)
+            .map(|step| step.intent)
+            .collect();
+        if normalized_intent {
+            Action::Steer(
+                "Skipped repeated search call: you already ran this search multiple times while only changing options or context. Open the matching file with read_file, edit it, or give your final answer.",
+            )
+        } else if period == 1 {
             Action::Steer(
                 "Skipped repeated tool call: you already ran this exact call multiple times without progress. Try a different approach or give your final answer.",
             )
@@ -99,19 +205,72 @@ impl ToolLoopGuard {
         }
     }
 
+    fn steer_search_spin(&mut self, message: &'static str) -> Action {
+        if self.steers >= MAX_STEERS {
+            return Action::Stop(
+                "The model kept running unproductive search calls without making progress.",
+            );
+        }
+        self.steers += 1;
+        self.steered_search_spin = true;
+        self.search_streak = 0;
+        self.empty_search_streak = 0;
+        self.same_search_output_streak = 0;
+        Action::Steer(message)
+    }
+
     /// Record a completed tool step and check for an unbroken streak of failures.
     pub(super) fn after_step(
         &mut self,
         calls: &[Value],
         outcomes: &[ToolOutcome<'_>],
     ) -> Result<(), &'static str> {
+        let (intent, has_normalized_intent) = hash_call_intent(calls);
         if self.recent.len() >= MAX_RECENT_STEPS {
             self.recent.pop_front();
         }
         self.recent.push_back(StepRecord {
             calls: hash_calls(calls),
+            intent,
+            has_normalized_intent,
             results: hash_results(outcomes),
         });
+
+        if is_search_step(calls) {
+            self.search_streak += 1;
+            let (output_fp, all_empty) = summarize_search_outcomes(calls, outcomes);
+            if all_empty {
+                self.empty_search_streak += 1;
+                self.last_search_output = None;
+                self.same_search_output_streak = 0;
+            } else {
+                self.empty_search_streak = 0;
+                if self.last_search_output == Some(output_fp) {
+                    self.same_search_output_streak += 1;
+                } else {
+                    self.last_search_output = Some(output_fp);
+                    self.same_search_output_streak = 1;
+                }
+            }
+        } else {
+            self.search_streak = 0;
+            self.empty_search_streak = 0;
+            self.last_search_output = None;
+            self.same_search_output_streak = 0;
+        }
+
+        if let Some(read_payload) = single_nonempty_read_payload(calls, outcomes) {
+            if self.last_read_payload == Some(read_payload) {
+                self.same_read_payload_streak += 1;
+            } else {
+                self.last_read_payload = Some(read_payload);
+                self.same_read_payload_streak = 1;
+            }
+        } else {
+            self.last_read_payload = None;
+            self.same_read_payload_streak = 0;
+        }
+
         let any_ok = outcomes.iter().any(|outcome| outcome.ok);
         let all_hard_error = !outcomes.is_empty() && outcomes.iter().all(|o| o.hard_error);
         if any_ok {
@@ -132,6 +291,40 @@ impl ToolLoopGuard {
         }
         Ok(())
     }
+}
+
+fn detect_intent_cycle(
+    recent: &VecDeque<StepRecord>,
+    next_intent: Fingerprint,
+    next_has_normalized: bool,
+    max_period: usize,
+    repeats: usize,
+) -> Option<usize> {
+    let n = recent.len();
+    for period in 1..=max_period {
+        let needed = period * repeats;
+        if n < needed {
+            continue;
+        }
+        if recent[n - period].intent != next_intent {
+            continue;
+        }
+        let mut any_normalized = next_has_normalized;
+        let mut repeated = true;
+        for offset in 0..(period * (repeats - 1)) {
+            let later = recent[n - 1 - offset];
+            let earlier = recent[n - 1 - offset - period];
+            any_normalized |= later.has_normalized_intent || earlier.has_normalized_intent;
+            if later.intent != earlier.intent {
+                repeated = false;
+                break;
+            }
+        }
+        if repeated && any_normalized {
+            return Some(period);
+        }
+    }
+    None
 }
 
 fn detect_cycle(
@@ -200,6 +393,498 @@ fn hash_results(outcomes: &[ToolOutcome<'_>]) -> Fingerprint {
 fn hash_str(hasher: &mut Sha256, text: &str) {
     hasher.update((text.len() as u64).to_le_bytes());
     hasher.update(text.as_bytes());
+}
+
+fn parse_args(call: &Value) -> Option<Value> {
+    call["function"]["arguments"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+}
+
+/// Normalizes calls whose intent stays the same when only context/window/limit
+/// options change (such as `grep_files` or shell `grep`/`rg`). Returns whether
+/// any call in the step was normalized beyond its exact arguments.
+fn hash_call_intent(calls: &[Value]) -> (Fingerprint, bool) {
+    let mut hasher = Sha256::new();
+    let mut normalized_any = false;
+    hasher.update((calls.len() as u64).to_le_bytes());
+    for call in calls {
+        let name = call["function"]["name"].as_str().unwrap_or("");
+        if let Some(intent) = normalized_search_intent(name, call) {
+            normalized_any = true;
+            hash_str(&mut hasher, "search-intent");
+            hash_str(&mut hasher, &intent);
+            continue;
+        }
+        hash_str(&mut hasher, name);
+        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+        match serde_json::from_str::<Value>(raw_args) {
+            Ok(parsed) => hash_str(&mut hasher, &parsed.to_string()),
+            Err(_) => hash_str(&mut hasher, raw_args.trim()),
+        }
+    }
+    (hasher.finalize().into(), normalized_any)
+}
+
+fn normalized_search_intent(name: &str, call: &Value) -> Option<String> {
+    let args = parse_args(call)?;
+    let obj = args.as_object()?;
+    match name {
+        "grep_files" | "grep" => {
+            let pattern = obj.get("pattern")?.as_str()?.trim().to_ascii_lowercase();
+            let path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let glob = obj
+                .get("glob")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            Some(format!("grep_files\0{pattern}\0{path}\0{glob}"))
+        }
+        "glob_files" | "glob" => {
+            let pattern = obj.get("pattern")?.as_str()?.trim();
+            let path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            Some(format!("glob_files\0{pattern}\0{path}"))
+        }
+        "run_command" => {
+            let command = obj.get("command")?.as_str()?;
+            normalize_shell_grep_command(command)
+        }
+        _ => None,
+    }
+}
+
+fn is_search_step(calls: &[Value]) -> bool {
+    !calls.is_empty() && calls.iter().all(is_search_call)
+}
+
+fn is_search_call(call: &Value) -> bool {
+    let name = call["function"]["name"].as_str().unwrap_or("");
+    match name {
+        "grep_files" | "grep" | "glob_files" | "glob" => true,
+        "run_command" => parse_args(call)
+            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+            .is_some_and(|cmd| is_shell_search_command(&cmd)),
+        _ => false,
+    }
+}
+
+fn is_shell_search_command(command: &str) -> bool {
+    if normalize_shell_grep_command(command).is_some() {
+        return true;
+    }
+    let Some(stages) = split_readonly_pipeline(command) else {
+        return false;
+    };
+    let Some(first) = stages.first() else {
+        return false;
+    };
+    let tokens = shell_words(first);
+    let Some(cmd) = command_basename(&tokens) else {
+        return false;
+    };
+    matches!(cmd, "find" | "fd") && !tokens.iter().any(|t| t == "-exec" || t == "-delete")
+}
+
+/// Normalizes a read-only shell grep/rg/git-grep command by dropping context,
+/// count, and formatting flags (such as `-C 5`, `-A 3`, `-B 3`, `-m 50`) and
+/// trailing display/pagination pipes (`| head`, `| tail`, `| sed -n`).
+fn normalize_shell_grep_command(command: &str) -> Option<String> {
+    let stages = split_readonly_pipeline(command)?;
+    let first = stages.first()?;
+    let tokens = shell_words(first);
+    let (family, rest_idx) = match command_basename(&tokens)? {
+        "grep" | "egrep" | "fgrep" => ("grep", 1),
+        "rg" | "ripgrep" => ("rg", 1),
+        "ag" | "ack" => ("ag", 1),
+        "git" if tokens.get(1).map(String::as_str) == Some("grep") => ("grep", 2),
+        _ => return None,
+    };
+    let mut kept = vec![family.to_owned()];
+    let mut idx = rest_idx;
+    let mut after_double_dash = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if after_double_dash {
+            kept.push(tok.to_owned());
+            idx += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if is_context_or_limit_flag_with_arg(tok) {
+            idx += 2;
+            continue;
+        }
+        if is_context_or_limit_flag_inline(tok) || is_display_grep_flag(tok) {
+            idx += 1;
+            continue;
+        }
+        // Combined short flags like `-rnC` or `-rnC5`.
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 2 {
+            let flags = &tok[1..];
+            if let Some(skip_next) = classify_short_flag_cluster(flags) {
+                idx += if skip_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        kept.push(tok.to_owned());
+        idx += 1;
+    }
+    (kept.len() > 1).then(|| kept.join("\0"))
+}
+
+fn split_readonly_pipeline(command: &str) -> Option<Vec<String>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut stages = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escape {
+            current.push(ch);
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            current.push(ch);
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '>' | ';' | '&' => return None,
+            '|' => {
+                if chars.get(i + 1) == Some(&'|') {
+                    return None;
+                }
+                stages.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        stages.push(current.trim().to_owned());
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    // Every trailing stage must be a read-only viewer/filter pipe.
+    for stage in &stages[1..] {
+        let words = shell_words(stage);
+        let cmd = command_basename(&words)?;
+        let readonly_pipe = match cmd {
+            "head" | "tail" | "cut" | "sort" | "uniq" | "wc" | "cat" | "nl" | "grep" | "egrep"
+            | "fgrep" | "rg" | "awk" => true,
+            "sed" => !words
+                .iter()
+                .any(|w| w == "-i" || w.starts_with("-i") || w == "--in-place"),
+            _ => false,
+        };
+        if !readonly_pipe {
+            return None;
+        }
+    }
+    Some(stages)
+}
+
+fn shell_words(stage: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut has_token = false;
+    for ch in stage.chars() {
+        if escape {
+            current.push(ch);
+            has_token = true;
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            has_token = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(current);
+    }
+    out
+}
+
+fn command_basename(tokens: &[String]) -> Option<&str> {
+    let first = tokens.first()?.as_str();
+    Some(first.rsplit('/').next().unwrap_or(first))
+}
+
+fn is_context_or_limit_flag_with_arg(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-C" | "-A"
+            | "-B"
+            | "-m"
+            | "--context"
+            | "--after-context"
+            | "--before-context"
+            | "--max-count"
+            | "--max-columns"
+            | "--color"
+    )
+}
+
+fn is_context_or_limit_flag_inline(tok: &str) -> bool {
+    if tok.starts_with('-') && tok.len() >= 2 && tok[1..].chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    for prefix in [
+        "-C",
+        "-A",
+        "-B",
+        "-m",
+        "--context=",
+        "--after-context=",
+        "--before-context=",
+        "--max-count=",
+        "--max-columns=",
+        "--color=",
+    ] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_display_grep_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-n" | "-H"
+            | "-h"
+            | "-I"
+            | "-i"
+            | "-r"
+            | "-R"
+            | "-E"
+            | "-F"
+            | "-P"
+            | "-w"
+            | "-o"
+            | "-l"
+            | "-L"
+            | "-c"
+            | "-s"
+            | "-q"
+            | "--line-number"
+            | "--with-filename"
+            | "--no-filename"
+            | "--no-heading"
+            | "--heading"
+            | "--ignore-case"
+            | "--smart-case"
+            | "--fixed-strings"
+            | "--extended-regexp"
+            | "--files-with-matches"
+            | "--count"
+            | "--vimgrep"
+    )
+}
+
+/// Returns `Some(true)` if a short flag cluster like `-rnC` consumes the next
+/// token as its numeric argument, `Some(false)` if it is self-contained (like
+/// `-rni` or `-rnC5`), or `None` if it contains an unknown/semantic flag.
+fn classify_short_flag_cluster(flags: &str) -> Option<bool> {
+    let chars: Vec<char> = flags.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, 'C' | 'A' | 'B' | 'm') {
+            let rest = &chars[i + 1..];
+            if rest.is_empty() {
+                return Some(true);
+            }
+            if rest.iter().all(|c| c.is_ascii_digit()) {
+                return Some(false);
+            }
+            return None;
+        }
+        if !matches!(
+            ch,
+            'n' | 'H'
+                | 'h'
+                | 'I'
+                | 'i'
+                | 'r'
+                | 'R'
+                | 'E'
+                | 'F'
+                | 'P'
+                | 'w'
+                | 'o'
+                | 'l'
+                | 'L'
+                | 'c'
+                | 's'
+                | 'q'
+        ) {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+/// Summarizes search outcomes while ignoring echoed input fields (`pattern`,
+/// `path`, `glob`) so identical or empty results across varied search calls
+/// hash identically.
+fn summarize_search_outcomes(calls: &[Value], outcomes: &[ToolOutcome<'_>]) -> (Fingerprint, bool) {
+    let mut hasher = Sha256::new();
+    let mut all_empty = !outcomes.is_empty();
+    hasher.update((outcomes.len() as u64).to_le_bytes());
+    for (idx, outcome) in outcomes.iter().enumerate() {
+        let name = calls
+            .get(idx)
+            .and_then(|c| c["function"]["name"].as_str())
+            .unwrap_or("");
+        hash_str(&mut hasher, name);
+        let parsed = serde_json::from_str::<Value>(outcome.content).ok();
+        match (name, parsed.as_ref()) {
+            ("grep_files" | "grep", Some(val)) if val.get("error").is_none() => {
+                let matches = val.get("matches").and_then(Value::as_u64).unwrap_or(0);
+                let output = val.get("output").and_then(Value::as_str).unwrap_or("");
+                if matches > 0 || !output.trim().is_empty() {
+                    all_empty = false;
+                }
+                hasher.update(matches.to_le_bytes());
+                hash_str(&mut hasher, output);
+            }
+            ("glob_files" | "glob", Some(val)) if val.get("error").is_none() => {
+                let files = val
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if !files.is_empty() {
+                    all_empty = false;
+                }
+                hash_str(&mut hasher, &files);
+            }
+            ("run_command", Some(val)) if val.get("error").is_none() => {
+                let exit = val.get("exit_code").and_then(Value::as_i64).unwrap_or(-1);
+                let stdout = val.get("stdout").and_then(Value::as_str).unwrap_or("");
+                let stderr = val.get("stderr").and_then(Value::as_str).unwrap_or("");
+                if !stdout.trim().is_empty() || !stderr.trim().is_empty() {
+                    all_empty = false;
+                }
+                hasher.update(exit.to_le_bytes());
+                hash_str(&mut hasher, stdout);
+                hash_str(&mut hasher, stderr);
+            }
+            _ => {
+                if !outcome.content.trim().is_empty() {
+                    all_empty = false;
+                }
+                hash_str(&mut hasher, outcome.content);
+            }
+        }
+    }
+    (hasher.finalize().into(), all_empty)
+}
+
+fn single_read_path_hash(calls: &[Value]) -> Option<Fingerprint> {
+    if calls.len() != 1 {
+        return None;
+    }
+    if calls[0]["function"]["name"].as_str() != Some("read_file") {
+        return None;
+    }
+    let args = parse_args(&calls[0])?;
+    let path = args.get("path")?.as_str()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, path);
+    Some(hasher.finalize().into())
+}
+
+fn single_nonempty_read_payload(
+    calls: &[Value],
+    outcomes: &[ToolOutcome<'_>],
+) -> Option<(Fingerprint, Fingerprint)> {
+    let path_hash = single_read_path_hash(calls)?;
+    let outcome = outcomes.first()?;
+    if !outcome.ok {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(outcome.content).ok()?;
+    let content = parsed.get("content")?.as_str()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, content);
+    Some((path_hash, hasher.finalize().into()))
 }
 
 #[cfg(test)]
@@ -363,5 +1048,161 @@ mod tests {
                 .after_step(&test_cmd, &[exit_fail_outcome("test failed")])
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn catches_shell_grep_loop_varying_only_context_flags() {
+        let mut guard = ToolLoopGuard::default();
+        let cmds = [
+            r#"{"command":"grep -rn -C 2 '.card' styles.css"}"#,
+            r#"{"command":"grep -rn -C 5 '.card' styles.css"}"#,
+            r#"{"command":"grep -rn -A 5 -B 5 '.card' styles.css | head -n 40"}"#,
+            r#"{"command":"grep -rn --context=10 '.card' styles.css"}"#,
+            r#"{"command":"grep -rn -C20 '.card' styles.css"}"#,
+        ];
+        for (i, args) in cmds[..3].iter().enumerate() {
+            let c = [call("run_command", args)];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"exit_code": 0, "stdout": format!("context {i}"), "stderr": ""});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        // 4th variation with only different context flags -> steers.
+        let fourth = [call("run_command", cmds[3])];
+        assert!(matches!(guard.before_step(&fourth), Action::Steer(_)));
+        // Ignoring steer with yet another context size -> stops.
+        let fifth = [call("run_command", cmds[4])];
+        assert!(matches!(guard.before_step(&fifth), Action::Stop(_)));
+    }
+
+    #[test]
+    fn catches_grep_files_loop_varying_only_options_and_allows_read_recovery() {
+        let mut guard = ToolLoopGuard::default();
+        let variants = [
+            r#"{"pattern":".hero","glob":"*.css","max_results":20}"#,
+            r#"{"pattern":".hero","glob":"*.css","max_results":50}"#,
+            r#"{"pattern":".hero","glob":"*.css","case_insensitive":true,"max_results":100}"#,
+            r#"{"pattern":".hero","glob":"*.css","max_results":200}"#,
+        ];
+        for (i, args) in variants[..3].iter().enumerate() {
+            let c = [call("grep_files", args)];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"pattern": ".hero", "matches": i + 1, "output": format!("a.css:{i}: .hero")});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        let fourth = [call("grep_files", variants[3])];
+        assert!(matches!(guard.before_step(&fourth), Action::Steer(_)));
+
+        // Switching to read_file recovers cleanly.
+        let read = [call(
+            "read_file",
+            r#"{"path":"a.css","offset":1,"limit":80}"#,
+        )];
+        assert_eq!(guard.before_step(&read), Action::Run);
+    }
+
+    #[test]
+    fn catches_empty_search_spin_and_identical_search_outputs() {
+        // 6 consecutive empty searches with distinct patterns -> 7th steers, 8th stops.
+        let mut guard = ToolLoopGuard::default();
+        for i in 0..6 {
+            let c = [call(
+                "grep_files",
+                &format!(r#"{{"pattern":"missing_{i}","glob":"*.css"}}"#),
+            )];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"pattern": format!("missing_{i}"), "matches": 0, "output": ""});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        let seventh = [call(
+            "grep_files",
+            r#"{"pattern":"missing_6","glob":"*.css"}"#,
+        )];
+        assert!(matches!(guard.before_step(&seventh), Action::Steer(_)));
+        let eighth = [call(
+            "grep_files",
+            r#"{"pattern":"missing_7","glob":"*.css"}"#,
+        )];
+        assert!(matches!(guard.before_step(&eighth), Action::Stop(_)));
+
+        // 4 distinct searches returning the exact same non-empty output -> 5th steers.
+        let mut guard = ToolLoopGuard::default();
+        for i in 0..4 {
+            let c = [call(
+                "grep_files",
+                &format!(r#"{{"pattern":"query_{i}","glob":"*.css"}}"#),
+            )];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"pattern": format!("query_{i}"), "matches": 1, "output": "app.css:10: .card {}"});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        let fifth = [call(
+            "grep_files",
+            r#"{"pattern":"query_4","glob":"*.css"}"#,
+        )];
+        assert!(matches!(guard.before_step(&fifth), Action::Steer(_)));
+    }
+
+    #[test]
+    fn catches_prolonged_search_only_spin_even_with_varying_results() {
+        let mut guard = ToolLoopGuard::default();
+        for i in 0..12 {
+            let c = [call(
+                "grep_files",
+                &format!(r#"{{"pattern":"prop_{i}","glob":"*.css"}}"#),
+            )];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"pattern": format!("prop_{i}"), "matches": 1, "output": format!("app.css:{i}: prop_{i}")});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        let thirteenth = [call(
+            "grep_files",
+            r#"{"pattern":"prop_12","glob":"*.css"}"#,
+        )];
+        assert!(matches!(guard.before_step(&thirteenth), Action::Steer(_)));
+        let fourteenth = [call("run_command", r#"{"command":"rg prop_13 src/"}"#)];
+        assert!(matches!(guard.before_step(&fourteenth), Action::Stop(_)));
+    }
+
+    #[test]
+    fn catches_repeated_same_file_read_with_identical_nonempty_content() {
+        let mut guard = ToolLoopGuard::default();
+        for limit in [40, 60, 80, 120] {
+            let c = [call(
+                "read_file",
+                &format!(r#"{{"path":"styles.css","offset":1,"limit":{limit}}}"#),
+            )];
+            assert_eq!(guard.before_step(&c), Action::Run);
+            let out = json!({"path": "styles.css", "offset": 1, "returned_lines": 2, "content": "1: .a {}\n2: .b {}\n"});
+            guard
+                .after_step(&c, &[ok_outcome(&out.to_string())])
+                .unwrap();
+        }
+        let fifth = [call(
+            "read_file",
+            r#"{"path":"styles.css","offset":1,"limit":200}"#,
+        )];
+        assert!(matches!(guard.before_step(&fifth), Action::Steer(_)));
+        let sixth = [call(
+            "read_file",
+            r#"{"path":"styles.css","offset":1,"limit":300}"#,
+        )];
+        assert!(matches!(guard.before_step(&sixth), Action::Stop(_)));
+    }
+
+    #[test]
+    fn mutating_redirections_are_not_classified_as_readonly_searches() {
+        assert!(normalize_shell_grep_command("grep -rn -C 3 '.card' src/").is_some());
+        assert!(normalize_shell_grep_command("grep '.card' src/ > out.txt").is_none());
+        assert!(normalize_shell_grep_command("grep '.card' src/ | sed -i 's/a/b/'").is_none());
     }
 }

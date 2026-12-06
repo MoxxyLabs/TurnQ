@@ -30,7 +30,7 @@ use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use transcript::{Line, Message, Role};
+use transcript::{ActivityTarget, Line, Message, Role};
 
 const MAX_MESSAGES: usize = 160;
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
@@ -130,6 +130,10 @@ struct Glyphs {
     caret: &'static str,
     filled: &'static str,
     empty: &'static str,
+    fold_closed: &'static str,
+    fold_open: &'static str,
+    ok: &'static str,
+    fail: &'static str,
     /// Top left, top right, bottom left, bottom right.
     corners: [&'static str; 4],
 }
@@ -148,6 +152,10 @@ impl Glyphs {
         caret: "▍",
         filled: "━",
         empty: "┄",
+        fold_closed: "▸",
+        fold_open: "▾",
+        ok: "✓",
+        fail: "✗",
         corners: ["╭", "╮", "╰", "╯"],
     };
     const ASCII: Self = Self {
@@ -163,6 +171,10 @@ impl Glyphs {
         caret: "_",
         filled: "#",
         empty: ".",
+        fold_closed: ">",
+        fold_open: "v",
+        ok: "+",
+        fail: "x",
         corners: ["+", "+", "+", "+"],
     };
 
@@ -217,6 +229,7 @@ pub(crate) struct Header {
     pub(crate) thinking: Thinking,
     pub(crate) speed: Option<f64>,
     pub(crate) timings: Option<crate::provider::Timings>,
+    pub(crate) instructions: Option<String>,
 }
 
 impl Header {
@@ -229,6 +242,7 @@ impl Header {
             thinking: self.thinking,
             speed: self.speed,
             timings: self.timings,
+            instructions: self.instructions.map(|s| display_line(&s)),
         }
     }
 }
@@ -289,6 +303,8 @@ pub(crate) struct Chat {
     selection: Option<Selection>,
     /// Where the button went down, while it is held.
     drag: Option<Spot>,
+    /// Whether the pointer moved while the button was held.
+    dragged: bool,
     phase: Phase,
     turn_started: Option<Instant>,
     status_detail: Option<String>,
@@ -319,6 +335,7 @@ impl Chat {
             scroll: 0,
             selection: None,
             drag: None,
+            dragged: false,
             phase: Phase::Ready,
             turn_started: None,
             status_detail: None,
@@ -406,6 +423,7 @@ impl Chat {
                         KeyResult::Ignore if !deselected => continue,
                         KeyResult::Ignore | KeyResult::Redraw => {}
                         KeyResult::Reasoning => self.toggle_reasoning()?,
+                        KeyResult::Activity => self.toggle_activity()?,
                     }
                 }
                 Event::Mouse(mouse) => {
@@ -671,6 +689,7 @@ impl Chat {
     fn deselect(&mut self) {
         self.selection = None;
         self.drag = None;
+        self.dragged = false;
     }
 
     /// Handles the wheel and the left button. Returns whether the screen changed.
@@ -681,12 +700,14 @@ impl Chat {
             MouseEventKind::ScrollDown => self.scroll_rows(false, WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
+                self.dragged = false;
                 self.drag = render::body(self)
                     .filter(|body| body.rows.contains(&row))
                     .and_then(|_| self.spot(mouse.column, mouse.row));
                 return Ok(true);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
+                self.dragged = true;
                 // Past an edge of the conversation a drag scrolls it by a row.
                 match render::body(self) {
                     Some(body) if row < body.rows.start => self.scroll_rows(true, 1),
@@ -696,6 +717,11 @@ impl Chat {
             }
             MouseEventKind::Up(MouseButton::Left) if self.drag.is_some() => {
                 self.drag = None;
+                let was_click = !std::mem::take(&mut self.dragged);
+                if was_click && self.click_activity(mouse.row) {
+                    self.selection = None;
+                    return Ok(true);
+                }
                 match self.selected_text() {
                     Some(text) => clipboard::copy(&text)?,
                     None => self.selection = None,
@@ -711,6 +737,48 @@ impl Chat {
             }
         }
         Ok(true)
+    }
+
+    /// Toggles the tool call group or individual tool call under a clicked screen row.
+    fn click_activity(&mut self, screen_row: u16) -> bool {
+        let Some(body) = render::body(self) else {
+            return false;
+        };
+        let row = usize::from(screen_row);
+        if !body.rows.contains(&row) {
+            return false;
+        }
+        let visible_idx = row - body.rows.start;
+        let lines = self.visible(body.width, body.rows.len());
+        let Some(line) = lines.get(visible_idx) else {
+            return false;
+        };
+        let (Some((msg_idx, _)), Some(action)) = (line.origin, line.action) else {
+            return false;
+        };
+        let Some(message) = self.messages.get_mut(msg_idx) else {
+            return false;
+        };
+        match action {
+            ActivityTarget::Group => {
+                message.toggle_activity();
+            }
+            ActivityTarget::Item(item_idx) => {
+                if message.toggle_activity_item(item_idx).is_none() {
+                    return false;
+                }
+            }
+        }
+        self.clamp_scroll();
+        true
+    }
+
+    fn clamp_scroll(&mut self) {
+        let Some(body) = render::body(self) else {
+            return;
+        };
+        let total = self.transcript(body.width).len();
+        self.scroll = self.scroll.min(total.saturating_sub(body.rows.len()));
     }
 
     fn scroll_rows(&mut self, up: bool, rows: usize) {
@@ -821,8 +889,15 @@ impl Chat {
                 }
                 return;
             }
-            (TurnChunk::ToolStarted { name, detail }, Some(reply)) => {
-                reply.start_tool(&name, detail.as_deref());
+            (
+                TurnChunk::ToolStarted {
+                    name,
+                    detail,
+                    arguments,
+                },
+                Some(reply),
+            ) => {
+                reply.start_tool(&name, detail.as_deref(), arguments.as_deref());
                 let label = match detail {
                     Some(d) => format!("Running {name} {d}"),
                     None => format!("Running {name}"),
@@ -837,6 +912,7 @@ impl Chat {
                     ok,
                     duration_ms,
                     summary,
+                    output,
                 },
                 Some(reply),
             ) => {
@@ -846,6 +922,7 @@ impl Chat {
                     ok,
                     duration_ms,
                     summary.as_deref(),
+                    output.as_deref(),
                 );
                 self.status_detail = None;
                 (Phase::Thinking, true)
@@ -910,9 +987,127 @@ impl Chat {
             .messages
             .iter()
             .skip(index + 1)
-            .map(|message| message.lines(width).len() + 1)
+            .map(|message| message.lines_with_mode(width, false, &self.glyphs).len() + 1)
             .sum();
         Ok(())
+    }
+
+    pub(crate) fn toggle_activity(&mut self) -> io::Result<()> {
+        let responses: Vec<_> = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| message.has_activity())
+            .map(|(index, message)| {
+                let count = message.activity_count();
+                let noun = if count == 1 { "tool" } else { "tools" };
+                let action = if message.activity_expanded {
+                    "Inspect / collapse"
+                } else {
+                    "Expand"
+                };
+                (
+                    index,
+                    Choice::new(message.preview(), format!("{count} {noun} · {action}")),
+                )
+            })
+            .collect();
+        let index = match responses.as_slice() {
+            [] => {
+                self.notice("No reply in this conversation has tool calls.");
+                return Ok(());
+            }
+            [(index, _)] => *index,
+            _ => {
+                let choices: Vec<_> = responses.iter().map(|(_, choice)| choice.clone()).collect();
+                let Some(selected) = self.select("Tool calls", &choices, 0)? else {
+                    return Ok(());
+                };
+                responses[selected].0
+            }
+        };
+        self.interact_activity(index)
+    }
+
+    fn interact_activity(&mut self, index: usize) -> io::Result<()> {
+        if !self.messages[index].activity_expanded {
+            self.messages[index].activity_expanded = true;
+            self.scroll_to_activity(index, ActivityTarget::Group);
+            return Ok(());
+        }
+        let count = self.messages[index].activity_count();
+        let noun = if count == 1 { "tool" } else { "tools" };
+        let mut choices = vec![Choice::new(
+            "Collapse tool calls",
+            format!("Fold {count} {noun} into one line"),
+        )];
+        for item in self.messages[index].activity_items() {
+            let toggle = if item.expanded {
+                "Hide full call"
+            } else {
+                "View full call"
+            };
+            let detail = match item.meta_text() {
+                Some(meta) => format!("{meta} · {toggle}"),
+                None if !item.done => format!("running · {toggle}"),
+                None => toggle.to_owned(),
+            };
+            choices.push(Choice::new(item.picker_label(&self.glyphs), detail));
+        }
+        let Some(selected) = self.select("Tool calls", &choices, 0)? else {
+            return Ok(());
+        };
+        if selected == 0 {
+            self.messages[index].activity_expanded = false;
+            self.clamp_scroll();
+        } else {
+            let item_idx = selected - 1;
+            self.messages[index].toggle_activity_item(item_idx);
+            self.scroll_to_activity(index, ActivityTarget::Item(item_idx));
+        }
+        Ok(())
+    }
+
+    fn toggle_live_activity(&mut self) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.has_activity())
+        {
+            message.toggle_activity();
+            self.clamp_scroll();
+        }
+    }
+
+    fn scroll_to_activity(&mut self, index: usize, target: ActivityTarget) {
+        let width = render::frame_width(self.dimensions.0);
+        let after_lines: usize = self
+            .messages
+            .iter()
+            .skip(index + 1)
+            .map(|message| message.lines_with_mode(width, false, &self.glyphs).len() + 1)
+            .sum();
+        let msg_lines =
+            self.messages[index].lines_with_mode(width, self.is_live(index), &self.glyphs);
+        let Some(body) = render::body(self) else {
+            self.scroll = after_lines;
+            return;
+        };
+        let viewport = body.rows.len().max(1);
+        let target_row = msg_lines
+            .iter()
+            .position(|line| line.action == Some(target))
+            .unwrap_or(0);
+        let rows_below_target = msg_lines.len().saturating_sub(target_row);
+        let from_bottom = after_lines.saturating_add(rows_below_target);
+        if from_bottom > viewport {
+            self.scroll = from_bottom.saturating_sub(viewport);
+        } else {
+            self.scroll = after_lines;
+        }
+        self.clamp_scroll();
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -992,6 +1187,8 @@ impl Chat {
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
+            KeyCode::Char('o') if control && !busy => return KeyResult::Activity,
+            KeyCode::Char('o') if control && busy => self.toggle_live_activity(),
             KeyCode::Char('t') if control && !busy => {
                 return KeyResult::Submit("/think".to_owned())
             }
@@ -1166,6 +1363,7 @@ impl Chat {
             heading: false,
             muted: true,
             origin: None,
+            action: None,
         })
     }
 
@@ -1229,6 +1427,7 @@ enum TurnChunk {
     ToolStarted {
         name: String,
         detail: Option<String>,
+        arguments: Option<String>,
     },
     ToolCompleted {
         name: String,
@@ -1236,7 +1435,23 @@ enum TurnChunk {
         ok: bool,
         duration_ms: Option<u64>,
         summary: Option<String>,
+        output: Option<String>,
     },
+}
+
+fn read_tool_payload(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim_end();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Null => None,
+        other => serde_json::to_string_pretty(other)
+            .ok()
+            .map(|s| s.trim_end().to_owned())
+            .filter(|s| !s.is_empty()),
+    }
 }
 
 impl TurnChunk {
@@ -1252,9 +1467,11 @@ impl TurnChunk {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let arguments = read_tool_payload(fields.get("arguments"));
             return Some(Self::ToolStarted {
                 name: name.to_owned(),
                 detail,
+                arguments,
             });
         }
         if kind == "tool.completed" {
@@ -1276,12 +1493,14 @@ impl TurnChunk {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let output = read_tool_payload(fields.get("output"));
             return Some(Self::ToolCompleted {
                 name: name.to_owned(),
                 detail,
                 ok,
                 duration_ms,
                 summary,
+                output,
             });
         }
         let text = fields
@@ -1299,6 +1518,7 @@ impl TurnChunk {
 
 enum KeyResult {
     Reasoning,
+    Activity,
     Ignore,
     Redraw,
     Submit(String),
@@ -1355,6 +1575,7 @@ mod tests {
                 thinking: Thinking::Off,
                 speed: None,
                 timings: None,
+                instructions: None,
             },
             messages: VecDeque::new(),
             editor: Editor::default(),
@@ -1368,6 +1589,7 @@ mod tests {
             scroll: 0,
             selection: None,
             drag: None,
+            dragged: false,
             phase: Phase::Ready,
             turn_started: None,
             status_detail: None,
@@ -1454,22 +1676,26 @@ mod tests {
             .iter()
             .any(|l| l.left.contains("Calling read_file")));
 
-        // Tool begins executing -> renders running row + live spinner below non-empty message
+        // Tool begins executing -> renders collapsed rotating ticker + live spinner below message
         let started = TurnChunk::read(
             "tool.started",
-            &serde_json::json!({ "name": "read_file", "detail": "src/auth.ts" }),
+            &serde_json::json!({
+                "name": "read_file",
+                "detail": "src/auth.ts",
+                "arguments": "{\n  \"path\": \"src/auth.ts\"\n}"
+            }),
         )
         .unwrap();
         chat.delta(started);
         let mid_lines = chat.transcript(80);
         assert!(mid_lines
             .iter()
-            .any(|l| l.left.contains("▸ read_file src/auth.ts")));
+            .any(|l| l.left.contains("▸ 1 tool · ○ read_file src/auth.ts …")));
         assert!(mid_lines
             .iter()
             .any(|l| l.left.contains("Running read_file src/auth.ts")));
 
-        // Tool completes -> updates row to checkmark + reactivates Thinking spinner for step 2
+        // Tool completes -> updates rotating row to checkmark + reactivates Thinking spinner for step 2
         let done = TurnChunk::read(
             "tool.completed",
             &serde_json::json!({
@@ -1477,7 +1703,8 @@ mod tests {
                 "detail": "src/auth.ts",
                 "ok": true,
                 "duration_ms": 14,
-                "summary": "42 lines"
+                "summary": "42 lines",
+                "output": "1: export function verify() {}"
             }),
         )
         .unwrap();
@@ -1486,8 +1713,35 @@ mod tests {
         let after_tool = chat.transcript(80);
         assert!(after_tool.iter().any(|l| l
             .left
-            .contains("✓ read_file src/auth.ts (42 lines · 14 ms)")));
+            .contains("▸ 1 tool · ✓ read_file src/auth.ts (42 lines · 14 ms)")));
         assert!(after_tool.iter().any(|l| l.left.contains("Generating…")));
+
+        // Second tool starts and completes -> rotates the same single line in place
+        chat.delta(
+            TurnChunk::read(
+                "tool.started",
+                &serde_json::json!({ "name": "edit_file", "detail": "src/auth.ts" }),
+            )
+            .unwrap(),
+        );
+        let second_live = chat.transcript(80);
+        assert!(second_live
+            .iter()
+            .any(|l| l.left.contains("▸ 2 tools · ○ edit_file src/auth.ts …")));
+        assert_eq!(second_live.iter().filter(|l| l.action.is_some()).count(), 1);
+        chat.delta(
+            TurnChunk::read(
+                "tool.completed",
+                &serde_json::json!({
+                    "name": "edit_file",
+                    "detail": "src/auth.ts",
+                    "ok": true,
+                    "duration_ms": 5,
+                    "summary": "1 edit"
+                }),
+            )
+            .unwrap(),
+        );
 
         // Step 2 final reply arrives and turn finishes
         chat.delta(TurnChunk::Text("Fixed the condition.".into()));
@@ -1496,7 +1750,8 @@ mod tests {
         let final_lines = chat.transcript(80);
         assert!(final_lines.iter().any(|l| l
             .left
-            .contains("✓ read_file src/auth.ts (42 lines · 14 ms)")));
+            .contains("▸ 2 tools · ✓ edit_file src/auth.ts (1 edit · 5 ms)")));
+        assert!(!final_lines.iter().any(|l| l.left.contains("read_file")));
         assert!(final_lines.iter().any(|l| l.left == "  Checking auth.ts"));
         assert!(final_lines
             .iter()
@@ -1685,5 +1940,114 @@ mod tests {
             text.starts_with("note 21\n\nnote 22") && text.ends_with("note 28\n\nnote 29"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn clicking_tool_rows_toggles_group_and_individual_call_while_dragging_still_selects() {
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+
+        let mut chat = test_chat();
+        chat.user("Inspect notes");
+        chat.push(Role::Assistant, "");
+        chat.delta(
+            TurnChunk::read(
+                "tool.started",
+                &serde_json::json!({
+                    "name": "read_file",
+                    "detail": "notes.txt",
+                    "arguments": "{\n  \"path\": \"notes.txt\"\n}"
+                }),
+            )
+            .unwrap(),
+        );
+        chat.delta(
+            TurnChunk::read(
+                "tool.completed",
+                &serde_json::json!({
+                    "name": "read_file",
+                    "detail": "notes.txt",
+                    "ok": true,
+                    "duration_ms": 9,
+                    "summary": "2 lines",
+                    "output": "1: hello\n2: world"
+                }),
+            )
+            .unwrap(),
+        );
+        chat.delta(TurnChunk::Text("All read.".into()));
+        chat.phase = Phase::Ready;
+        chat.finish_response(Some(Duration::from_millis(200)));
+
+        let body = render::body(&chat).expect("body");
+        let find_row = |chat: &Chat, needle: &str| -> u16 {
+            let visible = chat.visible(body.width, body.rows.len());
+            let idx = visible
+                .iter()
+                .position(|l| l.left.contains(needle))
+                .unwrap_or_else(|| panic!("row containing {needle:?} not found"));
+            (body.rows.start + idx) as u16
+        };
+
+        // Click the collapsed group line -> expands to Level 1 (list of calls).
+        let group_row = find_row(&chat, "▸ 1 tool");
+        chat.mouse(mouse(down, 6, group_row)).unwrap();
+        chat.mouse(mouse(up, 6, group_row)).unwrap();
+        assert!(chat.messages.back().unwrap().activity_expanded);
+        assert!(chat
+            .transcript(body.width)
+            .iter()
+            .any(|l| l.left.contains("│ ▸ ✓ read_file notes.txt")));
+        assert!(!chat
+            .transcript(body.width)
+            .iter()
+            .any(|l| l.left.contains("1: hello")));
+
+        // Click the tool call row -> expands to Level 2 (args + output).
+        let item_row = find_row(&chat, "│ ▸ ✓ read_file notes.txt");
+        chat.mouse(mouse(down, 8, item_row)).unwrap();
+        chat.mouse(mouse(up, 8, item_row)).unwrap();
+        let level2 = chat.transcript(body.width);
+        assert!(level2
+            .iter()
+            .any(|l| l.left.contains("\"path\": \"notes.txt\"")));
+        assert!(level2.iter().any(|l| l.left.contains("1: hello")));
+
+        // Dragging on the group header selects text instead of collapsing it.
+        let header_row = find_row(&chat, "▾ 1 tool");
+        chat.mouse(mouse(down, 4, header_row)).unwrap();
+        chat.mouse(mouse(drag, 12, header_row)).unwrap();
+        assert!(chat.messages.back().unwrap().activity_expanded);
+        assert!(chat.selected_text().is_some());
+
+        // Clicking the group header cleanly collapses back to Level 0.
+        chat.mouse(mouse(down, 6, header_row)).unwrap();
+        chat.mouse(mouse(up, 6, header_row)).unwrap();
+        assert!(!chat.messages.back().unwrap().activity_expanded);
+    }
+
+    #[test]
+    fn ctrl_o_toggles_live_activity_while_busy_and_dispatches_activity_when_idle() {
+        let mut chat = test_chat();
+        chat.user("Run checks");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Working;
+        chat.delta(
+            TurnChunk::read(
+                "tool.started",
+                &serde_json::json!({ "name": "read_file", "detail": "a.rs" }),
+            )
+            .unwrap(),
+        );
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(!chat.messages.back().unwrap().activity_expanded);
+        assert!(matches!(chat.key(ctrl_o, true), KeyResult::Redraw));
+        assert!(chat.messages.back().unwrap().activity_expanded);
+        assert!(matches!(chat.key(ctrl_o, true), KeyResult::Redraw));
+        assert!(!chat.messages.back().unwrap().activity_expanded);
+
+        chat.phase = Phase::Ready;
+        assert!(matches!(chat.key(ctrl_o, false), KeyResult::Activity));
     }
 }

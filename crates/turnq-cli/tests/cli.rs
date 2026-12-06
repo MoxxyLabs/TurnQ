@@ -367,6 +367,76 @@ fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
 }
 
 #[test]
+fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
+    let grep_call = |id: usize, ctx: usize| -> &'static str {
+        Box::leak(
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"grep{id}\",\"type\":\"function\",\"function\":{{\"name\":\"run_command\",\"arguments\":\"{{\\\"command\\\":\\\"grep -n -C {ctx} card styles.css\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\r\n\r\ndata: [DONE]\r\n\r\n"
+            )
+            .into_boxed_str(),
+        )
+    };
+    let replies = vec![
+        grep_call(0, 2),
+        grep_call(1, 5),
+        grep_call(2, 10),
+        grep_call(3, 15),
+        grep_call(4, 20),
+    ];
+    let (url, server) = mocked_endpoint("200 OK", replies);
+    let config = coding_config(&url);
+    fs::write(
+        config.root.join("styles.css"),
+        ".card {\n  display: flex;\n}\n",
+    )
+    .unwrap();
+    let result = run(
+        &config.path(),
+        &["run", "--jsonl", "Fix the CSS card layout."],
+        None,
+    );
+    assert!(!result.status.success());
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    let steered = requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        steered.contains("Skipped repeated search call"),
+        "{steered}"
+    );
+}
+
+#[test]
+fn project_agents_md_is_attached_to_system_prompt_at_conversation_start() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = ConfigFile::new(&format!(
+        "{}system_prompt = \"Base profile prompt.\"\n",
+        local_config(&url)
+    ));
+    fs::write(
+        config.root.join("AGENTS.md"),
+        "Use Tailwind tokens and run pnpm test before finishing.",
+    )
+    .unwrap();
+    let result = run(&config.path(), &["run", "Hello"], None);
+    assert!(result.status.success(), "{result:?}");
+    let requests = server.join().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.contains("Base profile prompt."), "{system}");
+    assert!(system.contains("## AGENTS.md"), "{system}");
+    assert!(
+        system.contains("Use Tailwind tokens and run pnpm test before finishing."),
+        "{system}"
+    );
+    assert_eq!(messages[1], json!({"role": "user", "content": "Hello"}));
+}
+
+#[test]
 fn model_can_read_a_workspace_file_and_continue_its_turn() {
     let (url, server) = mocked_endpoint("200 OK", vec![READ_FILE_STREAM, STREAM]);
     let config = coding_config(&url);

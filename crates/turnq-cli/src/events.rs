@@ -92,6 +92,10 @@ impl<'a> TurnOutput<'a> {
         }
     }
 
+    pub(crate) fn is_observed(&self) -> bool {
+        matches!(self.sink, Target::Observer(_))
+    }
+
     pub fn status(&mut self, text: &str) -> io::Result<()> {
         if let Target::Observer(sink) = &mut self.sink {
             sink("status.updated", &json!({ "text": text }))?;

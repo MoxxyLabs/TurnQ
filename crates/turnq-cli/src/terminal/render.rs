@@ -981,7 +981,11 @@ fn welcome(frame: &mut Frame, chat: &Chat, start: usize, height: usize) -> io::R
         (true, false) => &["You can type now.", "/help lists the commands"],
         (false, false) => &["Runs on this machine.", "/help lists the commands"],
     };
-    let text_width = hints
+    let mut hint_lines: Vec<String> = hints.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(instructions) = &chat.header.instructions {
+        hint_lines.push(clip(&format!("Instructions: {instructions}"), room, glyphs));
+    }
+    let text_width = hint_lines
         .iter()
         .map(|hint| width(hint))
         .chain([width(&title)])
@@ -995,18 +999,23 @@ fn welcome(frame: &mut Frame, chat: &Chat, start: usize, height: usize) -> io::R
     let x = left + gap;
     let y = top + art.len().saturating_sub(3) / 2;
     frame.write(x, y, &title, Tone::Body, true, glyphs)?;
-    for (index, hint) in hints.iter().enumerate() {
+    for (index, hint) in hint_lines.iter().enumerate() {
         if y + 1 + index >= start + height {
             break;
         }
         // Commands stand out from the sentence around them.
         let mut marks = Vec::new();
-        let mut offset = 0;
-        for word in hint.split(' ') {
-            if word.starts_with('/') {
-                marks.push((offset..offset + word.len(), Mark::Tint(Tone::Accent)));
+        if let Some(rest) = hint.strip_prefix("Instructions: ") {
+            let start = "Instructions: ".len();
+            marks.push((start..start + rest.len(), Mark::Tint(Tone::Soft)));
+        } else {
+            let mut offset = 0;
+            for word in hint.split(' ') {
+                if word.starts_with('/') {
+                    marks.push((offset..offset + word.len(), Mark::Tint(Tone::Accent)));
+                }
+                offset += word.len() + 1;
             }
-            offset += word.len() + 1;
         }
         frame.write_parts(
             (x, y + 1 + index),
@@ -1434,6 +1443,7 @@ mod tests {
             thinking: Thinking::Off,
             speed: None,
             timings: None,
+            instructions: None,
         }
     }
 

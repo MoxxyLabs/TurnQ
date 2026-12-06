@@ -616,6 +616,7 @@ fn run_task(
             backend: selection.backend.clone(),
             adapter: selection.adapter.clone(),
             manual_adapter: selection.manual_adapter,
+            disabled_adapters: selection.disabled_adapters.clone(),
             thinking: selection.thinking,
         };
 

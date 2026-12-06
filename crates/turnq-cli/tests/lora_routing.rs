@@ -411,3 +411,47 @@ fn the_engine_reads_the_system_prompt_and_tools_before_the_first_message() {
     }
     assert_eq!(turn["cache_prompt"], true);
 }
+
+#[test]
+fn slash_adapters_shows_active_adapters_and_toggles_them_on_and_off() {
+    let fixture = Fixture::new(
+        r#"
+[profiles.local.lora_routing]
+default = "off"
+[[profiles.local.lora_routing.rules]]
+contains = ["css"]
+adapter = "frontend"
+scale = 1.0
+"#,
+        "base",
+    );
+    let output = fixture.session(
+        "fix css button\n/adapters\n/adapters disable frontend\n/adapters\nfix css button\n/adapters enable frontend\nfix css button\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LoRA adapters"), "{stderr}");
+    assert!(
+        stderr.contains("● active (auto @ 1)"),
+        "expected active indicator in /adapters output:\n{stderr}"
+    );
+    assert!(stderr.contains("Disabled adapter frontend"), "{stderr}");
+    assert!(
+        stderr.contains("○ disabled · Enter to enable"),
+        "expected disabled indicator in /adapters output:\n{stderr}"
+    );
+    assert!(stderr.contains("Enabled adapter frontend"), "{stderr}");
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    // Turn 1: frontend enabled -> scale 1.0
+    assert_eq!(scales(&requests[0]), (1.0, 0.0));
+    // Turn 2: frontend disabled -> base weights (0.0, 0.0)
+    assert_eq!(scales(&requests[1]), (0.0, 0.0));
+    // Turn 3: frontend re-enabled -> scale 1.0
+    assert_eq!(scales(&requests[2]), (1.0, 0.0));
+}

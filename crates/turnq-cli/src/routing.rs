@@ -112,14 +112,14 @@ impl Routing {
         Ok(())
     }
 
-    pub(crate) fn start<'a>(
-        &'a self,
-        aliases: &'a [String],
+    pub(crate) fn start(
+        &self,
+        aliases: &[String],
         prompt: &str,
         workspace: Option<&Path>,
         manual: bool,
         manual_adapter: Option<&AdapterSelection>,
-    ) -> Turn<'a> {
+    ) -> Turn {
         let prompt = if manual || self.rules.is_empty() {
             String::new()
         } else {
@@ -131,7 +131,7 @@ impl Routing {
                 reason: "manual",
             }
         } else {
-            let matched = self.matching_rule(&prompt, workspace);
+            let matched = self.matching_rule(&prompt, workspace, aliases);
             let (alias, scale, reason) = matched.map_or_else(
                 || {
                     (
@@ -149,28 +149,32 @@ impl Routing {
                     (rule.adapter.as_str(), rule.scale, reason)
                 },
             );
-            Decision {
-                adapter: target(alias, scale, aliases)
-                    .expect("routing validated at profile selection"),
-                reason,
-            }
+            // If the configured default adapter was disabled at runtime, fall back to base weights.
+            let adapter = target(alias, scale, aliases).unwrap_or(None);
+            Decision { adapter, reason }
         };
         Turn {
-            aliases,
+            aliases: aliases.to_vec(),
             decision,
             pending: true,
-            model_allowed: self.model_select && !manual,
+            model_allowed: self.model_select && !manual && !aliases.is_empty(),
             selection_call: None,
         }
     }
 
-    fn matching_rule(&self, prompt: &str, workspace: Option<&Path>) -> Option<&Rule> {
+    fn matching_rule(
+        &self,
+        prompt: &str,
+        workspace: Option<&Path>,
+        enabled_aliases: &[String],
+    ) -> Option<&Rule> {
         self.rules.iter().find(|rule| {
-            (rule.contains.is_empty()
-                || rule
-                    .contains
-                    .iter()
-                    .any(|phrase| prompt.contains(&phrase.to_lowercase())))
+            (rule.adapter == OFF || enabled_aliases.contains(&rule.adapter))
+                && (rule.contains.is_empty()
+                    || rule
+                        .contains
+                        .iter()
+                        .any(|phrase| prompt.contains(&phrase.to_lowercase())))
                 && (rule.files.is_empty()
                     || workspace.is_some_and(|dir| {
                         rule.files
@@ -209,15 +213,15 @@ impl Routing {
     }
 }
 
-pub(crate) struct Turn<'a> {
-    aliases: &'a [String],
+pub(crate) struct Turn {
+    aliases: Vec<String>,
     decision: Decision,
     pending: bool,
     model_allowed: bool,
     selection_call: Option<String>,
 }
 
-impl Turn<'_> {
+impl Turn {
     pub(crate) fn adapter(&self) -> Option<&AdapterSelection> {
         self.decision.adapter.as_ref()
     }
@@ -255,7 +259,7 @@ impl Turn<'_> {
                     .ok_or("Adapter scale must be a number from 0 to 2.")
             })
             .transpose()?;
-        let adapter = target(alias, scale, self.aliases)?;
+        let adapter = target(alias, scale, &self.aliases)?;
         self.decision = Decision {
             adapter,
             reason: "model",
@@ -371,5 +375,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_adapters_are_skipped_by_rules_default_and_model_select() {
+        let routing: Routing = toml::from_str(
+            r#"
+            default = "nextjs16"
+            model_select = true
+            [[rules]]
+            contains = ["css"]
+            adapter = "nextjs16"
+            scale = 1.0
+            [[rules]]
+            contains = ["css"]
+            adapter = "tailwind"
+            scale = 0.8
+            "#,
+        )
+        .unwrap();
+        // With nextjs16 disabled, rule falls through to tailwind.
+        let enabled = vec!["tailwind".to_owned()];
+        let turn = routing.start(&enabled, "fix css spacing", None, false, None);
+        assert_eq!(
+            turn.adapter().map(|a| (a.alias.as_str(), a.scale)),
+            Some(("tailwind", 0.8))
+        );
+        // With all adapters disabled, default falls back to base weights and model_select is off.
+        let none: Vec<String> = Vec::new();
+        let fallback = routing.start(&none, "unrelated prompt", None, false, None);
+        assert!(fallback.adapter().is_none());
+        assert!(!fallback.can_select());
     }
 }

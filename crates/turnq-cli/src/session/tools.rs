@@ -62,6 +62,12 @@ pub(super) fn skip_repeated_call(
         started["detail"] = json!(d);
         completed["detail"] = json!(d);
     }
+    if out.is_observed() {
+        if let Some(raw_args) = format_raw_call_arguments(call) {
+            started["arguments"] = json!(raw_args);
+        }
+        completed["output"] = json!(truncate_detail_text(message));
+    }
     out.event("tool.started", started)?;
     out.event("tool.completed", completed)?;
     Ok(json!({
@@ -85,6 +91,15 @@ pub(crate) fn discover(
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
+    discover_with_adapters(profile, &profile.adapters, servers, wait)
+}
+
+pub(crate) fn discover_with_adapters(
+    profile: &Profile,
+    enabled_adapters: &[String],
+    servers: &Mcp,
+    wait: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
     let mut tools = BTreeMap::new();
     if profile.coding_tools {
         for tool in BuiltinTool::ALL {
@@ -97,15 +112,15 @@ pub(crate) fn discover(
             );
         }
     }
-    if let Some(routing) = profile
-        .lora_routing
-        .as_ref()
-        .filter(|routing| (profile.tools || profile.coding_tools) && routing.model_select)
-    {
+    if let Some(routing) = profile.lora_routing.as_ref().filter(|routing| {
+        (profile.tools || profile.coding_tools)
+            && routing.model_select
+            && !enabled_adapters.is_empty()
+    }) {
         tools.insert(
             routing::TOOL_NAME.into(),
             RegisteredTool {
-                definition: routing.tool_definition(&profile.adapters),
+                definition: routing.tool_definition(enabled_adapters),
                 host: Host::Adapter,
             },
         );
@@ -139,7 +154,7 @@ impl Session {
         call: &Value,
         registry: &BTreeMap<String, RegisteredTool>,
         ids: &mut BTreeSet<String>,
-        routing: Option<&mut routing::Turn<'_>>,
+        routing: Option<&mut routing::Turn>,
         cut_off_at: Option<u32>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
@@ -161,15 +176,23 @@ impl Session {
         // so it can correct itself instead of failing the whole turn.
         let Some(tool) = registry.get(name) else {
             let known: Vec<_> = registry.keys().map(String::as_str).collect();
-            out.event("tool.started", json!({"name": name}))?;
-            out.event(
-                "tool.completed",
-                json!({"name": name, "ok": false, "summary": "unknown tool"}),
-            )?;
+            let err_text = format!(
+                "Unknown tool {name:?}. Available tools: {}.",
+                known.join(", ")
+            );
+            let mut started = json!({"name": name});
+            let mut completed = json!({"name": name, "ok": false, "summary": "unknown tool"});
+            if out.is_observed() {
+                if let Some(raw_args) = format_raw_call_arguments(call) {
+                    started["arguments"] = json!(raw_args);
+                }
+                completed["output"] = json!(truncate_detail_text(&err_text));
+            }
+            out.event("tool.started", started)?;
+            out.event("tool.completed", completed)?;
             return Ok(ToolResult::new(
                 id,
-                json!({"error": format!("Unknown tool {name:?}. Available tools: {}.", known.join(", "))})
-                    .to_string(),
+                json!({"error": err_text}).to_string(),
                 false,
                 true,
             ));
@@ -192,11 +215,16 @@ impl Session {
                     "Tool arguments must be one valid JSON object.".to_owned(),
                 ),
             };
-            out.event("tool.started", json!({"name": name}))?;
-            out.event(
-                "tool.completed",
-                json!({"name": name, "ok": false, "summary": summary}),
-            )?;
+            let mut started = json!({"name": name});
+            let mut completed = json!({"name": name, "ok": false, "summary": summary});
+            if out.is_observed() {
+                if let Some(raw_args) = format_raw_call_arguments(call) {
+                    started["arguments"] = json!(raw_args);
+                }
+                completed["output"] = json!(truncate_detail_text(&error));
+            }
+            out.event("tool.started", started)?;
+            out.event("tool.completed", completed)?;
             return Ok(ToolResult::new(
                 id,
                 json!({"error": error}).to_string(),
@@ -216,6 +244,11 @@ impl Session {
         let mut started_fields = json!({"name": name});
         if let Some(d) = &detail {
             started_fields["detail"] = json!(d);
+        }
+        if out.is_observed() {
+            if let Some(args_text) = format_tool_arguments(&arguments) {
+                started_fields["arguments"] = json!(args_text);
+            }
         }
         if let Some(request) = match &tool.host {
             Host::Mcp(remote) => self.mcp.approval(remote, &arguments),
@@ -248,6 +281,9 @@ impl Session {
                 let mut completed = json!({"name": name, "ok": false, "summary": summary});
                 if let Some(d) = &detail {
                     completed["detail"] = json!(d);
+                }
+                if out.is_observed() {
+                    completed["output"] = json!(truncate_detail_text(message));
                 }
                 out.event("tool.completed", completed)?;
                 return Ok(ToolResult::new(
@@ -307,6 +343,11 @@ impl Session {
         if let Some(s) = &summary {
             completed_fields["summary"] = json!(s);
         }
+        if out.is_observed() {
+            if let Some(output_text) = format_tool_output(name, &result) {
+                completed_fields["output"] = json!(output_text);
+            }
+        }
         out.event("tool.completed", completed_fields)?;
         let raw_content = result.to_string();
         let content = if let Some(limit) = selection.profile.max_tool_output_bytes {
@@ -362,7 +403,7 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 path.to_owned()
             }
         }
-        "glob" | "grep" => {
+        "glob" | "glob_files" | "grep" | "grep_files" => {
             let pat = pick("pattern")?;
             match pick("path") {
                 Some(p) => format!("{pat} in {p}"),
@@ -387,19 +428,123 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
         }
     }
     if name == "read_file" {
-        if let Some(n) = result.get("lines_returned").and_then(Value::as_u64) {
+        if let Some(n) = result
+            .get("returned_lines")
+            .or_else(|| result.get("lines_returned"))
+            .and_then(Value::as_u64)
+        {
             return (true, Some(format!("{n} lines")));
         }
     }
-    if name == "grep" {
+    if matches!(name, "grep" | "grep_files") {
+        if let Some(n) = result.get("matches").and_then(Value::as_u64) {
+            return (true, Some(format!("{n} matches")));
+        }
         if let Some(arr) = result.get("matches").and_then(Value::as_array) {
             return (true, Some(format!("{} matches", arr.len())));
         }
     }
-    if name == "glob" {
+    if matches!(name, "glob" | "glob_files") {
         if let Some(arr) = result.get("files").and_then(Value::as_array) {
             return (true, Some(format!("{} files", arr.len())));
         }
     }
     (true, None)
+}
+
+const MAX_TOOL_DETAIL_BYTES: usize = 12 * 1024;
+
+fn truncate_detail_text(raw: &str) -> String {
+    let trimmed = raw.trim_end();
+    if trimmed.len() <= MAX_TOOL_DETAIL_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_TOOL_DETAIL_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… [truncated]", &trimmed[..end])
+}
+
+fn format_raw_call_arguments(call: &Value) -> Option<String> {
+    if let Some(parsed) = arguments(call) {
+        return format_tool_arguments(&parsed);
+    }
+    let raw = call["function"]["arguments"].as_str()?.trim();
+    (!raw.is_empty()).then(|| truncate_detail_text(raw))
+}
+
+fn format_tool_arguments(args: &Value) -> Option<String> {
+    if args.as_object().is_some_and(|obj| obj.is_empty()) {
+        return None;
+    }
+    let pretty = serde_json::to_string_pretty(args).ok()?;
+    let trimmed = pretty.trim();
+    (!trimmed.is_empty()).then(|| truncate_detail_text(trimmed))
+}
+
+fn format_tool_output(name: &str, result: &Value) -> Option<String> {
+    if let Some(err) = result.get("error").and_then(Value::as_str) {
+        let trimmed = err.trim();
+        return (!trimmed.is_empty()).then(|| truncate_detail_text(trimmed));
+    }
+    if name == "run_command" {
+        let mut sections = Vec::new();
+        if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
+            sections.push(format!("exit_code: {code}"));
+        }
+        if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            sections.push("timed_out: true".to_owned());
+        }
+        if let Some(stdout) = result
+            .get("stdout")
+            .and_then(Value::as_str)
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+        {
+            sections.push(stdout.to_owned());
+        }
+        if let Some(stderr) = result
+            .get("stderr")
+            .and_then(Value::as_str)
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+        {
+            sections.push(format!("stderr:\n{stderr}"));
+        }
+        if !sections.is_empty() {
+            return Some(truncate_detail_text(&sections.join("\n")));
+        }
+    }
+    if name == "read_file" {
+        if let Some(content) = result.get("content").and_then(Value::as_str) {
+            let trimmed = content.trim_end();
+            if !trimmed.is_empty() {
+                return Some(truncate_detail_text(trimmed));
+            }
+        }
+    }
+    if matches!(name, "grep" | "grep_files") {
+        if let Some(output) = result.get("output").and_then(Value::as_str) {
+            let trimmed = output.trim_end();
+            return Some(if trimmed.is_empty() {
+                "(no matches)".to_owned()
+            } else {
+                truncate_detail_text(trimmed)
+            });
+        }
+    }
+    if matches!(name, "glob" | "glob_files") {
+        if let Some(files) = result.get("files").and_then(Value::as_array) {
+            let lines: Vec<_> = files.iter().filter_map(Value::as_str).collect();
+            return Some(if lines.is_empty() {
+                "(no matching files)".to_owned()
+            } else {
+                truncate_detail_text(&lines.join("\n"))
+            });
+        }
+    }
+    let pretty = serde_json::to_string_pretty(result).ok()?;
+    let trimmed = pretty.trim();
+    (!trimmed.is_empty()).then(|| truncate_detail_text(trimmed))
 }

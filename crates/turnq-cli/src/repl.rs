@@ -18,10 +18,11 @@ const COMMANDS: &[(&str, &str)] = &[
         "Set how much the model thinks: off, low, medium, high",
     ),
     ("/reasoning", "View or hide the reasoning behind a reply"),
+    ("/activity", "Expand or inspect tool calls in a reply"),
     ("/model", "Switch to another installed model"),
     (
-        "/adapter",
-        "Choose automatic routing, a specific LoRA, or base weights",
+        "/adapters",
+        "Show active LoRA adapters and enable, disable, or pin them",
     ),
     ("/engine", "Show or stop the local llama-server"),
     ("/tools", "List tools available to the model"),
@@ -45,6 +46,7 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         .map_err(CliError::usage)?;
     let mut current = Selection::new(&config, name).map_err(CliError::usage)?;
     let mut session = Session::new();
+    session.project_instructions();
     session.mcp = crate::mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     let mut console = Console::open(&current, &session)?;
     let cancel = cancel_token()?;
@@ -97,6 +99,7 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
         let previous_backend = current.backend.clone();
         let adapter = current.adapter.take();
         let manual = current.manual_adapter;
+        let disabled = std::mem::take(&mut current.disabled_adapters);
         drop(current);
         config = updated;
         let usable = Selection::new(&config, &target).map(|_| ());
@@ -120,19 +123,26 @@ pub(crate) fn run(config: Config, explicit_profile: Option<&str>) -> Result<(), 
                 ))
             })?;
         current = Selection::new(&config, key).map_err(CliError::usage)?;
+        let backend_changed = current.backend != previous_backend;
+        if backend_changed {
+            session.provider.stop();
+        }
         if changed {
-            if current.backend != previous_backend {
-                session.provider.stop();
-            }
             session.model_changed();
         } else {
             current.adapter = adapter;
             current.manual_adapter = manual;
+            current.disabled_adapters = disabled
+                .into_iter()
+                .filter(|name| current.profile.adapters.contains(name))
+                .collect();
         }
         console.update(&current, &session);
         console.palette(&config, &current);
         if changed {
             console.notice(&status(&current, &mut session))?;
+        }
+        if changed || backend_changed {
             console.set_prewarm(session.warm_up(&current));
         }
     }
@@ -164,7 +174,7 @@ fn handle_command<'a>(
                 .map(|(command, description)| format!("{command:<11} {description}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. / opens the commands, Tab completes one.\nCtrl+C cancels a reply. Ctrl+T switches thinking. Ctrl+R shows reasoning.\nPage Up, Page Down and the mouse wheel scroll. Drag over text to copy it.\nUp in an empty input recalls a message."))?;
+            console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. / opens the commands, Tab completes one.\nCtrl+C cancels a reply. Ctrl+T switches thinking. Ctrl+R shows reasoning. Ctrl+O toggles tool calls.\nPage Up, Page Down and the mouse wheel scroll. Drag over text to copy it. Click tool rows to expand.\nUp in an empty input recalls a message."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
         ("update", []) => console.notice(&crate::update::check_for_repl())?,
@@ -177,6 +187,7 @@ fn handle_command<'a>(
             Thinking::CHOICES
         ))?,
         ("reasoning", []) => console.reasoning()?,
+        ("activity", []) => console.activity()?,
         ("engine", [] | ["status"]) => {
             let st = crate::provider::daemon::status();
             console.notice(crate::provider::daemon::render_status(&st).trim_end())?;
@@ -191,6 +202,7 @@ fn handle_command<'a>(
         ("engine", _) => console.notice("Use /engine, /engine status or /engine stop.")?,
         ("new", []) => {
             session.clear_history();
+            session.project_instructions();
             session.clear_applied_adapter();
             console.clear()?;
             console.update(current, session);
@@ -269,38 +281,16 @@ fn handle_command<'a>(
                 ))?,
             }
         }
-        ("adapter", []) => {
-            let mut choices = Vec::new();
-            if current.profile.lora_routing.is_some() {
-                choices.push(Choice::new("auto", "Follow this profile's routing rules"));
-            }
-            choices.push(Choice::new("off", "Pin base model weights"));
-            choices.extend(
-                current
-                    .profile
-                    .adapters
-                    .iter()
-                    .map(|name| Choice::new(name, "Pin this GGUF LoRA")),
-            );
-            let active = if current.profile.lora_routing.is_some() && !current.manual_adapter {
-                "auto"
-            } else {
-                current
-                    .adapter
-                    .as_ref()
-                    .map_or("off", |adapter| &adapter.alias)
-            };
-            let selected = choices
-                .iter()
-                .position(|choice| choice.label() == active)
-                .unwrap_or(0);
-            if let Some(index) = console.select("LoRA adapter", &choices, selected)? {
-                if index != selected {
-                    set_adapter(current, session, choices[index].label(), None, console)?;
-                }
-            }
+        ("adapter" | "adapters", []) => {
+            return manage_adapters(config, current, session, console);
         }
-        ("adapter", [name] | [name, _]) => {
+        ("adapter" | "adapters", ["enable" | "on", name]) => {
+            return enable_adapter(config, current, session, name, console);
+        }
+        ("adapter" | "adapters", ["disable" | "off", name]) => {
+            disable_adapter(current, session, name, console)?;
+        }
+        ("adapter" | "adapters", [name] | [name, _]) => {
             set_adapter(current, session, name, words.get(1).copied(), console)?
         }
         ("tools", []) => {
@@ -482,6 +472,7 @@ fn set_adapter(
         .and_then(|scale| select_adapter(current, session, name, scale).map(|()| scale));
     match result {
         Ok(scale) => {
+            current.disabled_adapters.remove(name);
             current.manual_adapter = true;
             session.clear_applied_adapter();
             console.update(current, session);
@@ -489,6 +480,303 @@ fn set_adapter(
         }
         Err(error) => console.notice(&error),
     }
+}
+
+enum AdapterMenuEntry {
+    Auto,
+    Off,
+    Loaded(String),
+    Unattached(String),
+}
+
+fn manage_adapters(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<CommandResult> {
+    let unattached: Vec<String> = if matches!(current.backend, Backend::Llama { .. }) {
+        config
+            .registered_adapters_with_base()
+            .into_iter()
+            .filter(|(alias, base, _)| {
+                base == &current.profile.model && !current.profile.adapters.contains(alias)
+            })
+            .map(|(alias, _, _)| alias)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if current.profile.adapters.is_empty() && unattached.is_empty() {
+        console.notice(&format!(
+            "No LoRA adapters are configured for profile {}.",
+            current.name
+        ))?;
+        return Ok(CommandResult::Continue);
+    }
+
+    let has_routing = current.profile.lora_routing.is_some();
+    let applied_auto = (!current.manual_adapter)
+        .then(|| session.applied_adapter().and_then(|d| d.adapter.as_ref()))
+        .flatten();
+    let enabled_count = current.enabled_adapters().len();
+    let total_loaded = current.profile.adapters.len();
+
+    let mut entries = Vec::new();
+    let mut choices = Vec::new();
+    let mut initial = 0;
+
+    if has_routing {
+        let active = !current.manual_adapter;
+        if active {
+            initial = choices.len();
+        }
+        let detail = if active {
+            match applied_auto {
+                Some(sel) => format!(
+                    "● active ({} @ {}, {enabled_count}/{total_loaded} enabled)",
+                    sel.alias, sel.scale
+                ),
+                None => format!("● active ({enabled_count}/{total_loaded} enabled)"),
+            }
+        } else {
+            format!("○ Automatic routing ({enabled_count}/{total_loaded} enabled)")
+        };
+        entries.push(AdapterMenuEntry::Auto);
+        choices.push(Choice::new("auto", detail));
+    }
+
+    let off_active = if has_routing {
+        current.manual_adapter && current.adapter.is_none()
+    } else {
+        current.adapter.is_none()
+    };
+    if off_active {
+        initial = choices.len();
+    }
+    let off_detail = if off_active {
+        "● active · All LoRA adapters off (base model)"
+    } else {
+        "○ Disable all LoRA adapters (pin base model)"
+    };
+    entries.push(AdapterMenuEntry::Off);
+    choices.push(Choice::new("off", off_detail));
+
+    for name in &current.profile.adapters {
+        let is_disabled = current.disabled_adapters.contains(name);
+        let pinned = current
+            .adapter
+            .as_ref()
+            .filter(|sel| (!has_routing || current.manual_adapter) && sel.alias == *name);
+        let auto_hit = applied_auto.filter(|sel| sel.alias == *name);
+        if pinned.is_some() {
+            initial = choices.len();
+        }
+        let detail = if is_disabled {
+            "○ disabled · Enter to enable".to_owned()
+        } else if let Some(sel) = pinned {
+            format!("● active (pinned @ {}) · Enter to turn off", sel.scale)
+        } else if let Some(sel) = auto_hit {
+            format!("● active (auto @ {}) · Enter to pin or disable", sel.scale)
+        } else if has_routing {
+            "● enabled (auto) · Enter to pin or disable".to_owned()
+        } else {
+            "○ off · Enter to enable".to_owned()
+        };
+        entries.push(AdapterMenuEntry::Loaded(name.clone()));
+        choices.push(Choice::new(name, detail));
+    }
+
+    for name in unattached {
+        entries.push(AdapterMenuEntry::Unattached(name.clone()));
+        choices.push(Choice::new(
+            name,
+            "○ installed (not in profile) · Enter to enable",
+        ));
+    }
+
+    let Some(selected) = console.select("LoRA adapters", &choices, initial)? else {
+        return Ok(CommandResult::Continue);
+    };
+
+    match &entries[selected] {
+        AdapterMenuEntry::Auto => {
+            set_adapter(current, session, "auto", None, console)?;
+            Ok(CommandResult::Continue)
+        }
+        AdapterMenuEntry::Off => {
+            set_adapter(current, session, "off", None, console)?;
+            Ok(CommandResult::Continue)
+        }
+        AdapterMenuEntry::Loaded(name) => {
+            let name = name.clone();
+            if current.disabled_adapters.contains(&name) {
+                return enable_adapter(config, current, session, &name, console);
+            }
+            let is_pinned = current
+                .adapter
+                .as_ref()
+                .is_some_and(|sel| (!has_routing || current.manual_adapter) && sel.alias == name);
+            if !has_routing {
+                if is_pinned {
+                    set_adapter(current, session, "off", None, console)?;
+                } else {
+                    set_adapter(current, session, &name, None, console)?;
+                }
+                return Ok(CommandResult::Continue);
+            }
+            // Routing profile: let the user choose between pinning, disabling, or returning to auto.
+            let actions = if is_pinned {
+                vec![
+                    Choice::new("Turn off (base model)", "Pin base model weights"),
+                    Choice::new("Disable adapter", "Exclude from automatic routing"),
+                    Choice::new("Return to auto", "Let routing choose enabled adapters"),
+                ]
+            } else {
+                vec![
+                    Choice::new(format!("Pin {name}"), "Use this adapter on every turn"),
+                    Choice::new(
+                        format!("Disable {name}"),
+                        "Exclude from automatic routing for this session",
+                    ),
+                ]
+            };
+            let Some(action) = console.select(&format!("Adapter {name}"), &actions, 0)? else {
+                return Ok(CommandResult::Continue);
+            };
+            if is_pinned {
+                match action {
+                    0 => set_adapter(current, session, "off", None, console)?,
+                    1 => disable_adapter(current, session, &name, console)?,
+                    _ => set_adapter(current, session, "auto", None, console)?,
+                }
+            } else if action == 0 {
+                set_adapter(current, session, &name, None, console)?;
+            } else {
+                disable_adapter(current, session, &name, console)?;
+            }
+            Ok(CommandResult::Continue)
+        }
+        AdapterMenuEntry::Unattached(name) => {
+            let name = name.clone();
+            enable_adapter(config, current, session, &name, console)
+        }
+    }
+}
+
+fn enable_adapter(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    name: &str,
+    console: &mut Console,
+) -> io::Result<CommandResult> {
+    if current.profile.adapters.iter().any(|alias| alias == name) {
+        let was_disabled = current.disabled_adapters.remove(name);
+        if current.profile.lora_routing.is_none() {
+            set_adapter(current, session, name, None, console)?;
+        } else {
+            console.update(current, session);
+            if was_disabled {
+                console.notice(&format!("Enabled adapter {name}."))?;
+            } else {
+                console.notice(&format!(
+                    "Adapter {name} is already enabled. Use /adapters {name} to pin it."
+                ))?;
+            }
+        }
+        return Ok(CommandResult::Continue);
+    }
+
+    if !matches!(current.backend, Backend::Llama { .. }) {
+        console.notice("LoRA adapters require a managed llama.cpp profile.")?;
+        return Ok(CommandResult::Continue);
+    }
+
+    let registered = config.registered_adapters_with_base();
+    let Some((_, base, _)) = registered.iter().find(|(alias, _, _)| alias == name) else {
+        console.notice(&format!(
+            "No adapter named {name:?}. Use /adapters to list available adapters."
+        ))?;
+        return Ok(CommandResult::Continue);
+    };
+    if base != &current.profile.model {
+        console.notice(&format!(
+            "Adapter {name:?} targets {base:?}, but this profile uses {:?}.",
+            current.profile.model
+        ))?;
+        return Ok(CommandResult::Continue);
+    }
+
+    let profile = current.name.to_owned();
+    let adapter_name = name.to_owned();
+    let saved = crate::config_store::update(config.path(), Some(&profile), |doc| {
+        let table = doc
+            .get_mut("profiles")
+            .and_then(|profiles| profiles.get_mut(&profile))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(|| format!("Profile {profile:?} is missing from the configuration."))?;
+        let mut array = table
+            .get("adapters")
+            .and_then(toml_edit::Item::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !array.iter().any(|v| v.as_str() == Some(&adapter_name)) {
+            array.push(adapter_name.as_str());
+        }
+        table.insert(
+            "adapters",
+            toml_edit::Item::Value(toml_edit::Value::Array(array)),
+        );
+        Ok(())
+    });
+    match saved {
+        Ok(((), updated)) => {
+            console.notice(&format!(
+                "Enabled adapter {name} in profile {profile}. Reloading engine."
+            ))?;
+            Ok(CommandResult::Reload(Box::new(updated)))
+        }
+        Err(error) => {
+            console.notice(&format!("Cannot enable adapter {name}: {error}"))?;
+            Ok(CommandResult::Continue)
+        }
+    }
+}
+
+fn disable_adapter(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    name: &str,
+    console: &mut Console,
+) -> io::Result<()> {
+    if !current.profile.adapters.iter().any(|alias| alias == name) {
+        return console.notice(&format!(
+            "Adapter {name:?} is not enabled on profile {}.",
+            current.name
+        ));
+    }
+    current.disabled_adapters.insert(name.to_owned());
+    let unpinned = current
+        .adapter
+        .as_ref()
+        .is_some_and(|sel| sel.alias == name);
+    if unpinned {
+        current.adapter = None;
+        if current.profile.lora_routing.is_some() {
+            current.manual_adapter = false;
+        }
+    }
+    if session
+        .applied_adapter()
+        .and_then(|d| d.adapter.as_ref())
+        .is_some_and(|sel| sel.alias == name)
+    {
+        session.clear_applied_adapter();
+    }
+    console.update(current, session);
+    console.notice(&format!("Disabled adapter {name} for this session."))
 }
 
 fn switch_profile<'a>(
@@ -551,8 +839,11 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
             Some(format!("\n  Prefill  {summary}{counts}"))
         })
         .unwrap_or_default();
+    let project = session
+        .project_instructions_summary()
+        .map_or_else(String::new, |files| format!("\n  Project  {files}"));
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -575,10 +866,16 @@ fn adapter(current: &Selection<'_>, session: &Session) -> String {
     if current.manual_adapter {
         format!("manual · {}", label(current.adapter.as_ref()))
     } else if current.profile.lora_routing.is_some() {
-        session.applied_adapter().map_or_else(
+        let disabled = current.disabled_adapters.len();
+        let base = session.applied_adapter().map_or_else(
             || "auto".to_owned(),
             |decision| format!("auto · {}", label(decision.adapter.as_ref())),
-        )
+        );
+        if disabled > 0 {
+            format!("{base} ({disabled} off)")
+        } else {
+            base
+        }
     } else {
         label(current.adapter.as_ref())
     }
@@ -593,6 +890,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&str>) -> He
         thinking: current.thinking,
         speed: session.last_usage.tokens_per_second,
         timings: session.last_usage.timings,
+        instructions: session.cached_project_instructions_summary(),
     }
 }
 
@@ -740,6 +1038,15 @@ impl Console {
         }
     }
 
+    fn activity(&mut self) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => chat.toggle_activity(),
+            _ => self.notice(
+                "Tool calls are printed as they run here. Use --jsonl to capture them in a script.",
+            ),
+        }
+    }
+
     fn add_model(&mut self, path: PathBuf) -> io::Result<Option<(Config, String)>> {
         if let Self::Screen(chat) = self {
             chat.suspend();
@@ -813,15 +1120,15 @@ impl Console {
         choices.push(Choice::new("/engine stop", "Unload the model from memory"));
         if current.profile.lora_routing.is_some() {
             choices.push(Choice::new(
-                "/adapter auto",
+                "/adapters auto",
                 "Follow this profile's LoRA routing rules",
             ));
         }
         if !current.profile.adapters.is_empty() {
-            choices.push(Choice::new("/adapter off", "Pin base model weights"));
+            choices.push(Choice::new("/adapters off", "Pin base model weights"));
         }
         for name in &current.profile.adapters {
-            choices.push(Choice::new(format!("/adapter {name}"), "GGUF LoRA"));
+            choices.push(Choice::new(format!("/adapters {name}"), "GGUF LoRA"));
         }
         chat.set_palette(choices);
     }

@@ -210,10 +210,16 @@ class Model:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(body)
+                deltas = pending.pop(0)
                 frames = [
-                    {"choices": [{"index": 0, "delta": delta}]} for delta in pending.pop(0)
+                    {"choices": [{"index": 0, "delta": delta}]} for delta in deltas
                 ]
-                frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                finish = (
+                    "tool_calls"
+                    if any("tool_calls" in delta for delta in deltas)
+                    else "stop"
+                )
+                frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
                 if usage:
                     frames.append({"choices": [], **usage})
                 stream = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
@@ -488,6 +494,91 @@ class TerminalTests(unittest.TestCase):
                 self.assertNotIn(b"\x1b[?1006h", terminal.raw)
                 terminal.send(b"\x04")
                 self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_tool_calls_group_in_one_line_and_expand_via_ctrl_o_and_click(self):
+        def mouse(button, column, row, final="M"):
+            return f"\x1b[<{button};{column + 1};{row + 1}{final}"
+
+        call_a = [{
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_a",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'},
+            }]
+        }]
+        call_b = [{
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_b",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path":"b.txt"}'},
+            }]
+        }]
+        final = [{"content": "Both files checked."}]
+        with Model(call_a, call_b, final) as model, \
+                tempfile.TemporaryDirectory(prefix="turnq-tools-ui-") as temporary:
+            root = Path(temporary)
+            (root / "a.txt").write_text("alpha content\n")
+            (root / "b.txt").write_text("beta content\n")
+            write_config(
+                root,
+                'schema = 1\ndefault_profile = "local"\n[profiles.local]\n'
+                'provider = "local-openai-compatible"\n'
+                f'base_url = "{model.url}"\nmodel = "fixture"\ncoding_tools = true\n',
+            )
+            with Terminal(root, cols=100, rows=28) as terminal:
+                terminal.expect("fixture is ready", "Message TurnQ")
+                terminal.send("Check both files\r")
+                # Level 0: single collapsed rotating row showing the latest call (b.txt).
+                terminal.expect("▸ 2 tools", "read_file b.txt", "Ctrl+O", "Both files checked.", "Enter send")
+                self.assertNotIn("a.txt", terminal.screen.text())
+                self.assertNotIn("alpha content", terminal.screen.text())
+
+                # Level 1: Ctrl+O expands the group to list all tool calls without cluttering with payloads.
+                terminal.send(b"\x0f")
+                terminal.expect("▾ 2 tools", "read_file a.txt", "read_file b.txt", absent=["alpha content"])
+
+                # Level 2: Ctrl+O again opens the picker; Down selects read_file a.txt and Enter expands it.
+                terminal.send(b"\x0f")
+                terminal.expect("Tool calls", "Collapse tool calls", "read_file a.txt")
+                terminal.send(b"\x1b[B\r")
+                terminal.expect("args", '"path": "a.txt"', "output", "alpha content")
+                self.assertNotIn("beta content", terminal.screen.text())
+
+                # Clicking the group header collapses the whole section back to 1 line.
+                header_line = terminal.line("▾ 2 tools")
+                header_row = terminal.screen.lines().index(header_line)
+                col = header_line.index("▾")
+                terminal.send(mouse(0, col, header_row) + mouse(0, col, header_row, "m"))
+                terminal.expect("▸ 2 tools", "read_file b.txt", absent=["alpha content", "read_file a.txt"])
+
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_project_agents_md_shows_on_welcome_status_and_reaches_model(self):
+        with Model([{"content": "Understood."}]) as model, \
+                tempfile.TemporaryDirectory(prefix="turnq-agents-") as temporary:
+            root = Path(temporary)
+            (root / "AGENTS.md").write_text("Always check styles.css before editing.\n")
+            write_config(
+                root,
+                'schema = 1\ndefault_profile = "local"\n[profiles.local]\n'
+                'provider = "local-openai-compatible"\n'
+                f'base_url = "{model.url}"\nmodel = "fixture"\n',
+            )
+            with Terminal(root, cols=100, rows=28) as terminal:
+                terminal.expect("fixture is ready", "Instructions: AGENTS.md", "Message TurnQ")
+                terminal.send("/status\r")
+                terminal.expect("Project  AGENTS.md")
+                terminal.send("Fix layout\r")
+                terminal.expect("Understood.", "Enter send")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+            messages = model.requests[0]["messages"]
+            self.assertEqual(messages[0]["role"], "system")
+            self.assertIn("Always check styles.css before editing.", messages[0]["content"])
+            self.assertEqual(messages[1], {"role": "user", "content": "Fix layout"})
 
 
 if __name__ == "__main__":

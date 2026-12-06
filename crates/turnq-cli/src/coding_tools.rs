@@ -386,6 +386,24 @@ fn grep_files(
     max_output_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    if let Some(obj) = args.as_object() {
+        let unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| {
+                !matches!(
+                    *k,
+                    "pattern" | "path" | "glob" | "case_insensitive" | "max_results"
+                )
+            })
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "Unknown argument(s) for grep_files: {}. Supported arguments: pattern, path, glob, case_insensitive, max_results. Use read_file with offset/limit to inspect surrounding lines.",
+                unknown.join(", ")
+            ));
+        }
+    }
     let pattern = args["pattern"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -487,12 +505,31 @@ fn grep_files(
 
     let joined = hits.join("\n");
     let (rendered, bytes_truncated) = truncate_output(&joined, max_output_bytes);
-    Ok(json!({
+    let mut payload = json!({
         "pattern": pattern,
         "matches": hit_count,
         "truncated": truncated || bytes_truncated,
         "output": rendered,
-    }))
+    });
+    if hit_count == 0 && looks_like_regex(pattern) {
+        payload["note"] = json!(
+            "grep_files searches literal substrings (not regular expressions). Try a plain substring or inspect files with read_file."
+        );
+    }
+    Ok(payload)
+}
+
+fn looks_like_regex(pattern: &str) -> bool {
+    pattern.contains(".*")
+        || pattern.contains(".+")
+        || pattern.contains("\\s")
+        || pattern.contains("\\d")
+        || pattern.contains("\\w")
+        || pattern.contains("\\b")
+        || pattern.contains("\\.")
+        || pattern.contains('|')
+        || pattern.starts_with('^')
+        || pattern.ends_with('$')
 }
 
 fn edit_file(workspace: &Path, args: &Value) -> Result<Value, String> {
@@ -949,5 +986,40 @@ mod tests {
         assert_eq!(result["exit_code"], 0, "{}", result["stderr"]);
         assert_eq!(result["stderr"], "finished\n");
         assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn grep_files_rejects_unknown_arguments_and_notes_regex_misses() {
+        let dir = TempDir::new();
+        let cancel = AtomicBool::new(false);
+        fs::write(dir.0.join("app.css"), ".card {\n  display: flex;\n}\n").unwrap();
+
+        let err = execute(
+            BuiltinTool::GrepFiles,
+            &dir.0,
+            &json!({"pattern": "display", "glob": "*.css", "context": 3}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Unknown argument(s) for grep_files: context"),
+            "{err}"
+        );
+        assert!(err.contains("read_file"), "{err}");
+
+        let regex_miss = execute(
+            BuiltinTool::GrepFiles,
+            &dir.0,
+            &json!({"pattern": "display:\\s*flex", "glob": "*.css"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(regex_miss["matches"], 0);
+        assert!(regex_miss["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("literal substrings"));
     }
 }

@@ -1071,10 +1071,15 @@ fn run_shown(
     let name = check.kind.name();
     let detail = format!("{} · {when}", check.command);
     let _ = out.status(&format!("Running {name} {when}"));
-    let _ = out.event(
-        "tool.started",
-        json!({"name": name, "detail": detail, "harness": true}),
-    );
+    let mut started_fields = json!({"name": name, "detail": detail, "harness": true});
+    if out.is_observed() {
+        started_fields["arguments"] = json!(format!(
+            "command: {}\ndir: {}\nstage: {when}",
+            check.command,
+            check.dir.display()
+        ));
+    }
+    let _ = out.event("tool.started", started_fields);
     let run = run_for(check, limit, cancel)?;
     let summary = match run.exit {
         _ if run.timed_out => format!("timed out after {} s", limit.as_secs()),
@@ -1082,17 +1087,29 @@ fn run_shown(
         Some(code) => format!("exit {code}"),
         None => "did not start".to_owned(),
     };
-    let _ = out.event(
-        "tool.completed",
-        json!({
-            "name": name,
-            "detail": detail,
-            "ok": run.exit == Some(0),
-            "duration_ms": run.millis,
-            "summary": summary,
-            "harness": true,
-        }),
-    );
+    let mut completed_fields = json!({
+        "name": name,
+        "detail": detail,
+        "ok": run.exit == Some(0),
+        "duration_ms": run.millis,
+        "summary": summary,
+        "harness": true,
+    });
+    if out.is_observed() {
+        let mut out_text = run.output.trim_end().to_owned();
+        if out_text.len() > 12 * 1024 {
+            let mut end = 12 * 1024;
+            while end > 0 && !out_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out_text.truncate(end);
+            out_text.push_str("\n… [truncated]");
+        }
+        if !out_text.is_empty() {
+            completed_fields["output"] = json!(out_text);
+        }
+    }
+    let _ = out.event("tool.completed", completed_fields);
     Ok(run)
 }
 
