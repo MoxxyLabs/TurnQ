@@ -425,7 +425,17 @@ fn resolve_existing_image_path(raw: &str) -> Option<PathBuf> {
     }
     let decoded = if let Some(rest) = unquoted.strip_prefix("file://") {
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode(rest)
+        let decoded = percent_decode(rest);
+        if cfg!(windows)
+            && decoded.len() >= 3
+            && decoded.as_bytes()[0] == b'/'
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            decoded[1..].to_owned()
+        } else {
+            decoded
+        }
     } else if let Some(rest) = unquoted.strip_prefix("~/") {
         let home = env::var_os("HOME")?;
         let mut p = PathBuf::from(home);
@@ -457,6 +467,10 @@ fn strip_matching_quotes(s: &str) -> &str {
 }
 
 fn split_shell_tokens(input: &str) -> Vec<String> {
+    split_shell_tokens_for_platform(input, cfg!(windows))
+}
+
+fn split_shell_tokens_for_platform(input: &str, windows: bool) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
@@ -466,7 +480,12 @@ fn split_shell_tokens(input: &str) -> Vec<String> {
             Some(q) if ch == q => quote = None,
             Some('"') if ch == '\\' => {
                 if let Some(&next) = chars.peek() {
-                    if matches!(next, '"' | '\\' | '$' | '`') {
+                    let escapable = if windows {
+                        next == '"'
+                    } else {
+                        matches!(next, '"' | '\\' | '$' | '`')
+                    };
+                    if escapable {
                         current.push(chars.next().unwrap());
                     } else {
                         current.push(ch);
@@ -479,7 +498,17 @@ fn split_shell_tokens(input: &str) -> Vec<String> {
             None => match ch {
                 '\'' | '"' => quote = Some(ch),
                 '\\' => {
-                    if let Some(next) = chars.next() {
+                    if windows {
+                        if let Some(&next) = chars.peek() {
+                            if matches!(next, ' ' | '\t' | '"' | '\'') {
+                                current.push(chars.next().unwrap());
+                            } else {
+                                current.push(ch);
+                            }
+                        } else {
+                            current.push(ch);
+                        }
+                    } else if let Some(next) = chars.next() {
                         current.push(next);
                     }
                 }
@@ -650,5 +679,19 @@ mod tests {
         assert_eq!(parse_pasted_image_paths("/nonexistent/image.png"), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_shell_tokens_preserves_windows_backslashes_while_unescaping_spaces() {
+        let escaped = r"C:\Users\RUNNER~1\AppData\Local\Temp\shot\ one.png";
+        assert_eq!(
+            split_shell_tokens_for_platform(escaped, true),
+            vec![r"C:\Users\RUNNER~1\AppData\Local\Temp\shot one.png"]
+        );
+        let quoted = r#"'C:\Users\a\shot one.png' "C:\Users\a\shot_two.jpg""#;
+        assert_eq!(
+            split_shell_tokens_for_platform(quoted, true),
+            vec![r"C:\Users\a\shot one.png", r"C:\Users\a\shot_two.jpg"]
+        );
     }
 }
