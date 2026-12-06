@@ -4,6 +4,11 @@
 //! commands last changed anything. Reading a file again that nothing has touched since
 //! is not. A reply may write `STALL_BYTES` of visible text past the last progress;
 //! after that the stream stops as a loop and the turn resumes once with a next step.
+//!
+//! A model can also go round in circles with calls that are all new: each check is
+//! worded differently, but what the model concludes from it is the same finding with
+//! other numbers. Such a finding coming back in several steps since the last edit gets
+//! the same next step, once until a file changes.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Passing benchmark runs stayed under 3.5 KB; the looping KERN run wrote 33 KB.
 pub(super) const STALL_BYTES: usize = 12 * 1024;
 const LISTED_PATHS: usize = 8;
+/// Steps a paragraph or a sentence must come back in before it counts as circling,
+/// with the length and distinct words that make it a finding rather than a remark.
+/// They match the stream's repetition check.
+const PARAGRAPH: Unit = Unit {
+    min_chars: 60,
+    min_words: 8,
+    steps: 3,
+};
+const SENTENCE: Unit = Unit {
+    min_chars: 48,
+    min_words: 7,
+    steps: 4,
+};
+const MAX_FINDINGS: usize = 1_024;
 
 pub(super) struct Progress {
     /// Calls made since the last call that could change files.
@@ -18,6 +37,10 @@ pub(super) struct Progress {
     stall_left: usize,
     /// A resume is used up until the turn makes progress again.
     resume_used: bool,
+    /// Findings since the last edit, by how many steps wrote them.
+    findings: BTreeMap<String, usize>,
+    /// Whether the turn already heard about a finding coming back since the last edit.
+    circled: bool,
 }
 
 impl Default for Progress {
@@ -26,6 +49,8 @@ impl Default for Progress {
             seen: BTreeSet::new(),
             stall_left: STALL_BYTES,
             resume_used: false,
+            findings: BTreeMap::new(),
+            circled: false,
         }
     }
 }
@@ -53,6 +78,10 @@ impl Progress {
         if changes_files(name) {
             self.seen.clear();
         }
+        if matches!(name, "edit_file" | "write_file") {
+            self.findings.clear();
+            self.circled = false;
+        }
         self.seen.insert(signature);
         if new {
             self.stall_left = STALL_BYTES;
@@ -72,6 +101,78 @@ impl Progress {
         self.stall_left = STALL_BYTES;
         self.resume_used = true;
     }
+
+    /// Record the visible text of a step that called tools. True the first time
+    /// since the last edit that a finding comes back in enough steps, numbers aside.
+    pub(super) fn repeats_finding(&mut self, text: &str) -> bool {
+        let mut step = BTreeSet::new();
+        for paragraph in paragraphs(text) {
+            step.extend(PARAGRAPH.key(paragraph, 'p'));
+        }
+        for sentence in sentences(text) {
+            step.extend(SENTENCE.key(sentence, 's'));
+        }
+        if self.findings.len() + step.len() > MAX_FINDINGS {
+            self.findings.retain(|_, steps| *steps > 1);
+        }
+        let mut circling = false;
+        for (key, needed) in step {
+            let steps = self.findings.entry(key).or_default();
+            *steps += 1;
+            circling |= *steps >= needed;
+        }
+        let first = circling && !self.circled;
+        self.circled |= circling;
+        first
+    }
+}
+
+struct Unit {
+    min_chars: usize,
+    min_words: usize,
+    steps: usize,
+}
+
+impl Unit {
+    /// The unit with whitespace collapsed and digits masked, with the number of
+    /// steps it must come back in, when it is long and varied enough to count.
+    fn key(&self, raw: &str, kind: char) -> Option<(String, usize)> {
+        let words: Vec<&str> = raw.split_whitespace().collect();
+        let distinct = words.iter().collect::<BTreeSet<_>>().len();
+        let masked: String = words
+            .join(" ")
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '#' } else { c })
+            .collect();
+        (masked.len() >= self.min_chars && distinct >= self.min_words)
+            .then(|| (format!("{kind}{masked}"), self.steps))
+    }
+}
+
+fn paragraphs(text: &str) -> impl Iterator<Item = &str> {
+    text.split("\n\n").flat_map(|part| part.split("\r\n\r\n"))
+}
+
+/// Sentences end at a line break, or at . ! ? followed by whitespace.
+fn sentences(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let end = match byte {
+            b'\n' => Some(index),
+            b'.' | b'!' | b'?' if bytes.get(index + 1).is_some_and(u8::is_ascii_whitespace) => {
+                Some(index + 1)
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            out.push(&text[start..end]);
+            start = index + 1;
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 fn changes_files(tool: &str) -> bool {
@@ -248,6 +349,47 @@ mod tests {
         assert!(!progress.can_resume());
         progress.called(&call("2", "edit_file", json!({"path": "a.py"})));
         assert!(progress.can_resume());
+    }
+
+    /// A finding as KERN wrote it again and again in the run that timed out.
+    fn finding(bridge: u32) -> String {
+        format!(
+            "Bridge at {bridge} still did not merge A, so session {bridge} matched neither of the two windows.\n\nTry {} next.",
+            bridge + 1
+        )
+    }
+
+    #[test]
+    fn a_finding_that_comes_back_in_three_steps_with_other_numbers_is_circling() {
+        let mut progress = Progress::default();
+        assert!(!progress.repeats_finding(&finding(113)));
+        // Within one step a finding counts once; commands do not reset the count.
+        progress.called(&call("1", "run_command", json!({"command": "echo 1"})));
+        let twice = format!("{}\n\n{}", finding(108), finding(107));
+        assert!(!progress.repeats_finding(&twice));
+        assert!(progress.repeats_finding(&finding(111)));
+        // It is reported once until a file changes.
+        assert!(!progress.repeats_finding(&finding(109)));
+        progress.called(&call("2", "edit_file", json!({"path": "a.py"})));
+        assert!(!progress.repeats_finding(&finding(110)));
+        assert!(!progress.repeats_finding(&finding(112)));
+        assert!(progress.repeats_finding(&finding(114)));
+    }
+
+    #[test]
+    fn findings_that_move_on_and_short_remarks_are_not_circling() {
+        let mut progress = Progress::default();
+        let findings = [
+            "Two sessions exist and none of them merged, so the merge never ran.",
+            "The late event at t=7 arrives after watermark 9, so the merger drops it.",
+            "The collector reclaimed session 1 at watermark 9, before the event came.",
+            "Retention 5 is shorter than the gap of 10, which is why the session goes.",
+            "It compares created_at=3 with the watermark instead of the last event.",
+        ];
+        for finding in findings {
+            let step = format!("{finding}\n\nLet me check that from another angle.");
+            assert!(!progress.repeats_finding(&step), "{step}");
+        }
     }
 
     #[test]

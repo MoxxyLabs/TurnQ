@@ -718,7 +718,10 @@ impl Session {
                     // A stall is resumed once with a next step. A second stall before
                     // the turn made any progress since then ends it.
                     let resumed = progress.can_resume();
-                    out.event("loop.detected", json!({"resumed": resumed}))?;
+                    out.event(
+                        "loop.detected",
+                        json!({"resumed": resumed, "reason": "output"}),
+                    )?;
                     if !resumed {
                         let mut message = format!(
                             "{} It stalled again without progress after one resume.",
@@ -860,6 +863,18 @@ impl Session {
                 .collect();
             if let Err(reason) = tool_loop.after_step(&completion.tool_calls, &outcomes) {
                 return Err(Failure::new("tool_loop", reason));
+            }
+            // Every call is answered first, so the tool contract holds; then a model
+            // that keeps coming back to the same finding gets the same next step as
+            // after a stall.
+            if coding && progress.repeats_finding(&text) && progress.can_resume() {
+                progress.resume();
+                out.event(
+                    "loop.detected",
+                    json!({"resumed": true, "reason": "repeated_findings"}),
+                )?;
+                let _ = out.status("Same finding again, steering model");
+                current.push(json!({"role": "user", "content": progress::next_step(current)}));
             }
         }
     }

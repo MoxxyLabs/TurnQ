@@ -126,6 +126,20 @@ fn rumination(sentences: usize) -> Vec<String> {
         .collect()
 }
 
+/// A name without digits: 0 is "a", 25 is "z", 26 is "ba".
+fn letters(mut n: usize) -> String {
+    let mut name = Vec::new();
+    loop {
+        name.push(b'a' + (n % 26) as u8);
+        n /= 26;
+        if n == 0 {
+            break;
+        }
+    }
+    name.reverse();
+    String::from_utf8(name).unwrap()
+}
+
 /// The visible text of the stalled reply ends in three copies of one paragraph,
 /// which is how the recorded KERN run finally tripped the repetition check.
 fn rumination_then_repeats(sentences: usize) -> Vec<String> {
@@ -279,7 +293,9 @@ fn a_coding_turn_that_stops_making_progress_is_resumed_once_with_a_concrete_next
 #[test]
 fn a_long_coding_turn_that_keeps_making_progress_is_not_stopped() {
     // Thirty steps that each explain a little and read a new file write far more
-    // than the allowance in all, but every step moves the turn forward.
+    // than the allowance in all, but every step moves the turn forward. Each step
+    // writes about its own part, named in letters: notes that differ only in their
+    // numbers would be the same finding coming back.
     let files: Vec<(String, String)> = (0..30)
         .map(|i| (format!("part{i}.txt"), format!("part {i}\n")))
         .collect();
@@ -293,7 +309,7 @@ fn a_long_coding_turn_that_keeps_making_progress_is_not_stopped() {
         .map(|i| {
             let note: String = rumination(20)
                 .into_iter()
-                .map(|sentence| sentence.replace("case", &format!("part {i} case")))
+                .map(|sentence| sentence.replace("case", &format!("part {} case", letters(i))))
                 .collect();
             calls(
                 &note,
@@ -472,4 +488,374 @@ fn cancelling_when_a_stall_is_detected_stops_the_turn_before_the_resume() {
     assert_eq!(received.lock().unwrap().len(), 2);
     assert!(seen.iter().any(|kind| kind == "loop.detected"));
     assert_eq!(seen.last().map(String::as_str), Some("turn.cancelled"));
+}
+
+/// Runs `replies` as one coding turn in a workspace holding app.txt.
+fn turn(
+    replies: Vec<String>,
+) -> (
+    Result<TurnReport, Failure>,
+    Vec<Value>,
+    Vec<Value>,
+    Workspace,
+) {
+    let workspace = Workspace::new(&[("app.txt", "watermark = min(sources)\n")]);
+    let (url, received) = model_server(replies);
+    let profile = profile(&url, "");
+    let mut session = Session::new();
+    session.workspace_root = Some(workspace.0.clone());
+    let cancel = AtomicBool::new(false);
+    let mut log = Vec::new();
+    let report = session.generate(
+        &selection(&profile, &url),
+        "Fix the session window bugs.",
+        &cancel,
+        &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+    );
+    let requests = received.lock().unwrap().clone();
+    (report, events(&log), requests, workspace)
+}
+
+fn check(text: &str, id: &str, command: &str) -> String {
+    calls(text, id, "run_command", json!({ "command": command }))
+}
+
+fn loops(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "loop.detected")
+        .cloned()
+        .collect()
+}
+
+fn last_user_message(request: &Value) -> String {
+    user_messages(request).last().cloned().unwrap_or_default()
+}
+
+/// What KERN wrote before each check in the run that timed out: the same finding
+/// every time, only with other numbers.
+fn same_finding(bridge: u32) -> String {
+    format!(
+        "Bridge at {bridge} still did not merge A: {bridge} is past {}, so it is not within A, \
+         and below {}, so it matched neither.\n\nTry {} next.",
+        bridge - 3,
+        bridge + 2,
+        bridge + 1
+    )
+}
+
+#[test]
+fn different_checks_that_keep_finding_the_same_thing_are_a_stall() {
+    // Every check is a new command and prints other numbers, so neither the calls
+    // nor their results repeat; only the model's finding goes round in circles.
+    let probe = |id: &str, bridge: u32| {
+        check(
+            &same_finding(bridge),
+            id,
+            &format!("echo bridge={bridge} sessions=2 merged=0"),
+        )
+    };
+    let (report, events, requests, workspace) = turn(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        probe("c1", 113),
+        probe("c2", 108),
+        probe("c3", 111),
+        probe("c4", 109),
+        calls(
+            "",
+            "w1",
+            "write_file",
+            json!({"path": "app.txt", "content": "watermark = max(sources)\n"}),
+        ),
+        check("Checking the fix.", "c5", "echo 9 passed"),
+        says(&["Fixed the watermark.".into()]),
+    ]);
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    let detected = loops(&events);
+    assert_eq!(detected.len(), 1, "{detected:?}");
+    assert_eq!(detected[0]["resumed"], true);
+    assert_eq!(detected[0]["reason"], "repeated_findings");
+    // The third time the finding comes back, TurnQ answers the check as usual and
+    // then names the next step, once.
+    assert!(!last_user_message(&requests[3]).contains("Next step"));
+    assert!(last_user_message(&requests[4]).contains("Next step"));
+    let messages = requests[4]["messages"].as_array().unwrap();
+    let answered = &messages[messages.len() - 2];
+    assert_eq!(answered["role"], "tool");
+    assert_eq!(answered["tool_call_id"], "c3");
+    assert_eq!(requests.len(), 8);
+    assert_eq!(workspace.read("app.txt"), "watermark = max(sources)\n");
+}
+
+#[test]
+fn a_diagnostic_series_whose_checks_narrow_the_cause_runs_without_a_resume() {
+    // Every check exits 0, like the stalled ones, but each prints something the
+    // turn had not seen, and the model's findings move on with them.
+    let (report, events, requests, workspace) = turn(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        check(
+            "Two sessions exist and none of them merged, so the merge never ran.\n\n\
+             Next I check whether the late event reaches the merger at all.",
+            "c1",
+            "echo sessions=2 merged=0",
+        ),
+        check(
+            "The late event at t=7 arrives after watermark 9, so the merger drops it.\n\n\
+             Next I check what the garbage collector does with session 1.",
+            "c2",
+            "echo late event t=7 arrives after watermark 9",
+        ),
+        check(
+            "The collector reclaimed session 1 at watermark 9, before the event came.\n\n\
+             Next I compare the retention with the gap between the two sessions.",
+            "c3",
+            "echo gc reclaimed session 1 at watermark 9",
+        ),
+        check(
+            "Retention 5 is shorter than the gap of 10, which is why the session goes.\n\n\
+             Next I look at which timestamp the collector compares.",
+            "c4",
+            "echo retention 5 is shorter than gap 10",
+        ),
+        check(
+            "It compares created_at=3 with the watermark instead of the last event.\n\n\
+             One more check to confirm that this is the whole cause.",
+            "c5",
+            "echo session 1 created_at=3 compared with watermark 9",
+        ),
+        check(
+            "Confirmed: the collector compares created_at with the watermark.\n\n\
+             I will change it to use the last event time.",
+            "c6",
+            "echo cause: gc compares created_at with the watermark",
+        ),
+        calls(
+            "",
+            "w1",
+            "write_file",
+            json!({"path": "app.txt", "content": "watermark = max(sources)\n"}),
+        ),
+        check("Checking the fix.", "c7", "echo all checks pass"),
+        says(&["Fixed the watermark.".into()]),
+    ]);
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    assert!(loops(&events).is_empty(), "{:?}", loops(&events));
+    assert_eq!(requests.len(), 10);
+    assert_eq!(workspace.read("app.txt"), "watermark = max(sources)\n");
+}
+
+#[test]
+fn a_long_final_summary_after_a_checked_fix_is_not_cut() {
+    // A thorough answer just under the allowance, with distinct lines, as a model
+    // writes after it fixed and checked the code.
+    let summary: Vec<String> = (0..110)
+        .map(|i| {
+            format!(
+                "- Finding {i}: session {} now keeps late event {} because the retention window starts at its end.\n",
+                i * 3,
+                i * 7
+            )
+        })
+        .collect();
+    let written: usize = summary.iter().map(String::len).sum();
+    assert!(
+        written > ALLOWANCE * 3 / 4 && written < ALLOWANCE,
+        "{written}"
+    );
+    let (report, events, requests, _workspace) = turn(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        calls(
+            "",
+            "w1",
+            "write_file",
+            json!({"path": "app.txt", "content": "watermark = max(sources)\n"}),
+        ),
+        check("Checking the fix.", "c1", "echo 9 passed"),
+        says(&summary),
+    ]);
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    assert!(loops(&events).is_empty(), "{:?}", loops(&events));
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn cancelling_when_a_finding_comes_back_stops_the_turn_before_the_next_step() {
+    let workspace = Workspace::new(&[("app.txt", "watermark = min(sources)\n")]);
+    let probe =
+        |id: &str, bridge: u32| check(&same_finding(bridge), id, &format!("echo bridge={bridge}"));
+    let (url, received) = model_server(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        probe("c1", 113),
+        probe("c2", 108),
+        probe("c3", 111),
+        says(&["Fixed.".into()]),
+    ]);
+    let profile = profile(&url, "");
+    let mut session = Session::new();
+    session.workspace_root = Some(workspace.0.clone());
+    let cancel = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut sink = |kind: &str, _: &Value| {
+        seen.push(kind.to_owned());
+        if kind == "loop.detected" {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    let error = session
+        .generate(
+            &selection(&profile, &url),
+            "Fix the session window bugs.",
+            &cancel,
+            &mut TurnOutput::observe(1, &mut sink),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.code, "cancelled");
+    assert_eq!(received.lock().unwrap().len(), 4);
+    assert_eq!(seen.last().map(String::as_str), Some("turn.cancelled"));
+}
+
+/// The visible text the user got after the last tool result.
+fn final_answer(events: &[Value]) -> String {
+    let start = events
+        .iter()
+        .rposition(|event| event["type"] == "tool.completed")
+        .map_or(0, |index| index + 1);
+    events[start..]
+        .iter()
+        .filter(|event| event["type"] == "text.delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect()
+}
+
+#[test]
+fn steps_worded_alike_whose_results_show_real_progress_run_without_a_resume() {
+    // Each step says the same thing with other numbers, but every check shows
+    // fewer failing tests: the turn is getting somewhere, so nothing steps in.
+    let progress_note = |failed: u32, passed: u32| {
+        format!(
+            "The suite now reports {failed} failed and {passed} passed, so the last change \
+             helped and the cause is narrower.\n\nNext I fix the following failure and run \
+             the suite again."
+        )
+    };
+    let mut replies = vec![calls("", "r1", "read_file", json!({"path": "app.txt"}))];
+    for (index, failed) in [7u32, 5, 3, 1].into_iter().enumerate() {
+        let passed = 9 - failed;
+        replies.push(check(
+            &progress_note(failed, passed),
+            &format!("c{index}"),
+            &format!("echo {failed} failed, {passed} passed"),
+        ));
+    }
+    replies.push(check(&progress_note(1, 8), "c4", "echo 0 failed, 9 passed"));
+    replies.push(says(&["All 9 tests pass now.".into()]));
+    let (report, events, requests, _workspace) = turn(replies);
+
+    let nudged: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| last_user_message(request).contains("Next step"))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        loops(&events).is_empty(),
+        "{:?}; forced next step in requests {nudged:?}: {:?}",
+        loops(&events),
+        nudged
+            .first()
+            .map(|&index| last_user_message(&requests[index]))
+    );
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !last_user_message(request).contains("Next step")),
+        "a request carried a forced next step"
+    );
+    assert_eq!(requests.len(), 7);
+}
+
+#[test]
+fn a_correct_summary_longer_than_the_allowance_reaches_the_user_whole() {
+    // A summary after a checked fix, past the stall allowance in bytes, with no
+    // sentence repeated: every line names another file, function and effect.
+    let files = [
+        "app/gc.py",
+        "app/merger.py",
+        "app/sessions.py",
+        "app/events.py",
+        "app/emitter.py",
+        "app/types.py",
+        "app/clock.py",
+    ];
+    let changes = [
+        "moved the watermark check",
+        "kept late events",
+        "split the retention test",
+        "renamed the bridge helper",
+        "stopped dropping empty sessions",
+    ];
+    let places = [
+        "collect", "merge", "bridge", "emit", "advance", "close", "open", "flush", "track",
+        "expire", "restore",
+    ];
+    let effects = [
+        "so sessions that touch merge once",
+        "so a late event finds its session",
+        "so the collector waits for the gap",
+    ];
+    let mut summary: Vec<String> = (0..150)
+        .map(|i| {
+            format!(
+                "- {}: {} in {}(), {} (case {i}).\n",
+                files[i % files.len()],
+                changes[i % changes.len()],
+                places[i % places.len()],
+                effects[i % effects.len()]
+            )
+        })
+        .collect();
+    let ending = "That is everything this turn changed, and all 9 tests pass.";
+    summary.push(ending.into());
+    let whole: String = summary.concat();
+    assert!(whole.len() > ALLOWANCE, "{} bytes", whole.len());
+    let (report, events, requests, _workspace) = turn(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        calls(
+            "",
+            "w1",
+            "write_file",
+            json!({"path": "app.txt", "content": "watermark = max(sources)\n"}),
+        ),
+        check("Checking the fix.", "c1", "echo 9 passed"),
+        says(&summary),
+    ]);
+
+    let shown = final_answer(&events);
+    assert!(
+        loops(&events).is_empty(),
+        "{:?}; the user got {} of {} bytes, ending {:?}; turn: {:?}",
+        loops(&events),
+        shown.len(),
+        whole.len(),
+        &shown[shown.len().saturating_sub(80)..],
+        report.as_ref().err().map(|e| (&e.code, &e.message))
+    );
+    assert!(
+        report.is_ok(),
+        "{:?}",
+        report.as_ref().err().map(|e| (&e.code, &e.message))
+    );
+    assert_eq!(requests.len(), 4);
+    assert!(
+        shown.ends_with(ending),
+        "ends with: {:?}",
+        &shown[shown.len().saturating_sub(120)..]
+    );
+    assert_eq!(shown, whole);
 }

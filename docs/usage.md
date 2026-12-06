@@ -104,6 +104,8 @@ A turn has no fixed step or tool-call limit while the model makes progress. If t
 
 A model can get stuck going over the same analysis without doing anything. TurnQ stops a reply that repeats itself, and in a coding turn also one that writes about 12 KB of text since the turn last made progress. A call counts as progress unless the turn already made the same call since files last changed, so reading a file again that nothing has touched does not count. TurnQ then resumes the turn: the files, the conversation and the results of earlier tool calls stay, nothing is run again, and the model is told the one next step, such as making the fix, running the tests or giving its answer. If the model stalls again before it has made any progress since, the turn stops with `loop_detected` and says what it changed. Sending "continue" lets the model go on from there.
 
+A model can also go round in circles while every call is new: each check is a different command, but it keeps reaching the same finding, with only the numbers changed. When a paragraph of the model's text comes back in three steps, or a sentence in four, since files last changed, TurnQ answers the step's tool calls as usual and then gives the same one next step. This happens once until a file changes, and the turn does not stop because of it.
+
 A command has 30 seconds unless the model asks for more, up to 300. At that limit TurnQ stops it together with every process it started. A process the command leaves running in the background, such as a dev server, keeps running, and TurnQ does not wait for it.
 
 ### Completion check
@@ -217,7 +219,7 @@ turnq run --jsonl 'List the files here'
 | `checks.failed` | `repair_round` and `checks` as below, when an answer goes back to the model |
 | `checks.completed` | `repair_rounds` and `checks`: one entry per check with `project`, `kind`, `status` (`passed`, `failed` or `not_run`), `summary`, and for a check that ran `command`, `exit_code`, `duration_ms` and `broken_by_the_turn` |
 | `context.compacted` | `before_estimated_tokens`, `after_estimated_tokens` |
-| `loop.detected` | `resumed`: `true` when TurnQ resumes the turn with a next step, `false` when the turn stops. See [Coding tools](#coding-tools). |
+| `loop.detected` | `resumed`: `true` when TurnQ resumes the turn with a next step, `false` when the turn stops. `reason`: `output` when a reply repeated itself or wrote too long without progress, `repeated_findings` when the model reached the same finding in several steps. See [Coding tools](#coding-tools). |
 | `turn.completed` | `usage` and `tokens_per_second` when the engine reports them |
 | `turn.failed` | `code`, `message` |
 | `turn.cancelled` | |
