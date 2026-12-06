@@ -20,10 +20,55 @@ enum Host {
     Mcp(mcp::Tool),
 }
 
-impl RegisteredTool {
-    pub(super) fn is_mcp(&self) -> bool {
-        matches!(self.host, Host::Mcp(_))
+pub(super) struct ToolResult {
+    pub(super) message: Value,
+    pub(super) ok: bool,
+    pub(super) hard_error: bool,
+}
+
+impl ToolResult {
+    fn new(id: &str, content: String, ok: bool, hard_error: bool) -> Self {
+        Self {
+            message: json!({"role": "tool", "tool_call_id": id, "content": content}),
+            ok,
+            hard_error,
+        }
     }
+}
+
+pub(super) fn skip_repeated_call(
+    call: &Value,
+    ids: &mut BTreeSet<String>,
+    message: &str,
+    out: &mut TurnOutput<'_>,
+) -> Result<Value, Failure> {
+    let id = call["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Failure::new("tool_call", "A proposed tool call is missing its ID."))?;
+    if !ids.insert(id.to_owned()) {
+        return Err(Failure::new(
+            "tool_call",
+            "A proposed tool call repeats an ID.",
+        ));
+    }
+    let name = call["function"]["name"]
+        .as_str()
+        .ok_or_else(|| Failure::new("tool_call", "A proposed tool call is missing its name."))?;
+    let detail = arguments(call).and_then(|args| summarize_tool_args(name, &args));
+    let mut started = json!({"name": name});
+    let mut completed = json!({"name": name, "ok": false, "summary": "repeated call skipped"});
+    if let Some(d) = &detail {
+        started["detail"] = json!(d);
+        completed["detail"] = json!(d);
+    }
+    out.event("tool.started", started)?;
+    out.event("tool.completed", completed)?;
+    Ok(json!({
+        "role": "tool",
+        "tool_call_id": id,
+        "content": json!({"error": message}).to_string(),
+    }))
 }
 
 /// The arguments of a proposed call, when they are one JSON object.
@@ -98,7 +143,7 @@ impl Session {
         cut_off_at: Option<u32>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<ToolResult, Failure> {
         let id = call["id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -112,8 +157,6 @@ impl Session {
         let name = call["function"]["name"].as_str().ok_or_else(|| {
             Failure::new("tool_call", "A proposed tool call is missing its name.")
         })?;
-        let reply =
-            |content: String| json!({"role": "tool", "tool_call_id": id, "content": content});
         // A local model sometimes invents a tool or sends broken JSON. Tell it
         // so it can correct itself instead of failing the whole turn.
         let Some(tool) = registry.get(name) else {
@@ -123,9 +166,12 @@ impl Session {
                 "tool.completed",
                 json!({"name": name, "ok": false, "summary": "unknown tool"}),
             )?;
-            return Ok(reply(
+            return Ok(ToolResult::new(
+                id,
                 json!({"error": format!("Unknown tool {name:?}. Available tools: {}.", known.join(", "))})
                     .to_string(),
+                false,
+                true,
             ));
         };
         let Some(arguments) = arguments(call) else {
@@ -151,7 +197,12 @@ impl Session {
                 "tool.completed",
                 json!({"name": name, "ok": false, "summary": summary}),
             )?;
-            return Ok(reply(json!({"error": error}).to_string()));
+            return Ok(ToolResult::new(
+                id,
+                json!({"error": error}).to_string(),
+                false,
+                true,
+            ));
         };
         if matches!(&tool.host, Host::Adapter)
             && !routing.as_ref().is_some_and(|routing| routing.can_select())
@@ -199,9 +250,12 @@ impl Session {
                     completed["detail"] = json!(d);
                 }
                 out.event("tool.completed", completed)?;
-                return Ok(reply(
+                return Ok(ToolResult::new(
+                    id,
                     json!({"error": format!("{message} Do not call it again. Answer the user instead.")})
                         .to_string(),
+                    false,
+                    true,
                 ));
             }
         }
@@ -240,6 +294,7 @@ impl Session {
         };
         check_cancel(cancel)?;
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let hard_error = result.get("error").is_some();
         let (ok, summary) = summarize_tool_result(name, &result);
         let mut completed_fields = json!({
             "name": name,
@@ -259,7 +314,7 @@ impl Session {
         } else {
             raw_content
         };
-        Ok(reply(content))
+        Ok(ToolResult::new(id, content, ok, hard_error))
     }
 }
 

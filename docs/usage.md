@@ -100,7 +100,7 @@ turnq engine stop
 
 With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them, edit or write them and run commands. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
 
-`max_steps` limits how many times the model may continue after tool calls in one turn. Without it the limit is 1000, and it can be set as high as 10000. A turn that reaches it stops with `tool_budget`, and sending "continue" lets the model go on. `max_tool_output_bytes` limits how much of a tool's output the model receives.
+A turn has no fixed step or tool-call limit while the model makes progress. If the model keeps repeating the same tool calls or fails repeatedly without progress, TurnQ steers it once and stops with `tool_loop` if it continues looping. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
 A command has 30 seconds unless the model asks for more, up to 300. At that limit TurnQ stops it together with every process it started. A process the command leaves running in the background, such as a dev server, keeps running, and TurnQ does not wait for it.
 
@@ -274,7 +274,7 @@ coding_tools = true
 | `reasoning` | `off`, `low`, `medium`, `high`, `on` or `auto`. See [Thinking](#thinking). |
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
-| `coding_tools`, `max_steps`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
+| `coding_tools`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
 | `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |

@@ -268,15 +268,15 @@ fn a_long_prompt_is_refused_only_when_plain_text_would_not_fit() {
 }
 
 #[test]
-fn a_turn_that_hits_the_step_limit_stays_in_the_conversation() {
-    let fixture = Fixture::new("coding_tools = true\nmax_steps = 3");
+fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
+    let fixture = Fixture::new("coding_tools = true");
     fs::write(fixture.0.join("f1.txt"), "the only line\n").unwrap();
     let (output, requests) = fixture.session(&["LOOP".to_owned(), "What did you read?".to_owned()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("tool_budget"), "{stderr}");
-    assert_eq!(requests.len(), 4);
-    let roles: Vec<_> = messages(&requests[3])
+    assert!(stderr.contains("tool_loop"), "{stderr}");
+    assert_eq!(requests.len(), 6);
+    let roles: Vec<_> = messages(&requests[5])
         .iter()
         .map(|message| message["role"].as_str().unwrap())
         .collect();
@@ -289,19 +289,27 @@ fn a_turn_that_hits_the_step_limit_stays_in_the_conversation() {
             "assistant",
             "tool",
             "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
             "user"
         ]
     );
-    let kept = messages(&requests[3]);
+    let kept = messages(&requests[5]);
     assert!(kept[2]["content"]
         .as_str()
         .unwrap()
         .contains("the only line"));
+    assert!(kept[8]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Skipped repeated tool call"));
     assert_eq!(
-        kept[5]["content"],
-        "[Turn interrupted. This turn reached its model step or tool call limit.]"
+        kept[9]["content"],
+        "[Turn interrupted. The model kept repeating the same tool calls without making progress.]"
     );
-    assert_eq!(kept[6]["content"], "What did you read?");
+    assert_eq!(kept[10]["content"], "What did you read?");
 }
 
 /// What the engine counted before requests were sent, in order.

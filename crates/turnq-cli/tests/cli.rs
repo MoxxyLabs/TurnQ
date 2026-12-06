@@ -271,13 +271,14 @@ fn provider_failure_closes_jsonl_once() {
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
-/// A model reply that reads notes.txt once for each of the given call IDs.
+/// A model reply that reads notes.txt at a distinct offset for each call ID.
 fn reads(ids: std::ops::Range<usize>) -> &'static str {
     let calls: Vec<String> = ids
         .enumerate()
         .map(|(index, id)| {
+            let offset = id + 1;
             format!(
-                "{{\"index\":{index},\"id\":\"read{id}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"notes.txt\\\"}}\"}}}}"
+                "{{\"index\":{index},\"id\":\"read{id}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"notes.txt\\\",\\\"offset\\\":{offset},\\\"limit\\\":1}}\"}}}}"
             )
         })
         .collect();
@@ -290,23 +291,34 @@ fn reads(ids: std::ops::Range<usize>) -> &'static str {
     )
 }
 
+/// A model reply that reads notes.txt with identical arguments.
+fn same_read(id: usize) -> &'static str {
+    Box::leak(
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"same{id}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"notes.txt\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\r\n\r\ndata: [DONE]\r\n\r\n"
+        )
+        .into_boxed_str(),
+    )
+}
+
 #[test]
-fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_the_number_of_calls() {
+fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_legacy_max_steps() {
     let mut replies: Vec<&'static str> = (0..45).map(|step| reads(step..step + 1)).collect();
     replies.push(STREAM);
     let (url, server) = mocked_endpoint("200 OK", replies);
-    let config = coding_config(&url);
-    let result = run(&config.path(), &["run", "Read the notes many times."], None);
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(server.join().unwrap().len(), 46);
-
-    // Nine calls in one step, where the limit used to be two calls per step.
-    let (url, server) = mocked_endpoint("200 OK", vec![reads(0..9), STREAM]);
+    // Legacy `max_steps` in older config files is accepted and ignored.
     let config = ConfigFile::new(&format!(
         "{}coding_tools = true\nmax_steps = 4\n",
         local_config(&url)
     ));
     fs::write(config.root.join("notes.txt"), NOTES).unwrap();
+    let result = run(&config.path(), &["run", "Read the notes many times."], None);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(server.join().unwrap().len(), 46);
+
+    // Nine calls in one step run without a call-count cap.
+    let (url, server) = mocked_endpoint("200 OK", vec![reads(0..9), STREAM]);
+    let config = coding_config(&url);
     let result = run(&config.path(), &["run", "Read the notes."], None);
     assert!(result.status.success(), "{result:?}");
     let requests = server.join().unwrap();
@@ -317,6 +329,41 @@ fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_the_number_of_calls() {
         .filter(|message| message["role"] == "tool")
         .count();
     assert_eq!(results, 9);
+}
+
+#[test]
+fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
+    // Model recovers after the skipped-call steer.
+    let replies = vec![
+        same_read(0),
+        same_read(1),
+        same_read(2),
+        same_read(3),
+        STREAM,
+    ];
+    let (url, server) = mocked_endpoint("200 OK", replies);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "Read notes."], None);
+    assert!(result.status.success(), "{result:?}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    let last_tool = requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        last_tool.contains("Skipped repeated tool call"),
+        "{last_tool}"
+    );
+
+    // Model ignores the steer and keeps repeating -> stops with tool_loop.
+    let replies: Vec<_> = (0..5).map(same_read).collect();
+    let (url, server) = mocked_endpoint("200 OK", replies);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "--jsonl", "Read notes."], None);
+    assert!(!result.status.success());
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
+    assert_eq!(server.join().unwrap().len(), 5);
 }
 
 #[test]

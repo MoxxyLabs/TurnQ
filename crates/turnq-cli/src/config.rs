@@ -184,7 +184,9 @@ pub struct Profile {
     #[serde(default)]
     pub coding_tools: bool,
     pub max_tool_output_bytes: Option<usize>,
-    pub max_steps: Option<usize>,
+    /// Ignored. Kept so older config.toml files written by `turnq install` still load.
+    #[allow(dead_code)]
+    max_steps: Option<usize>,
     pub completion_check: Option<crate::completion_check::Setting>,
     pub completion_check_timeout_secs: Option<u64>,
     pub completion_check_before_secs: Option<u64>,
@@ -594,11 +596,6 @@ impl Profile {
         if let Some(limit) = self.max_tool_output_bytes {
             if !(256..=1_048_576).contains(&limit) {
                 return Err("max_tool_output_bytes must be between 256 and 1048576 bytes.".into());
-            }
-        }
-        if let Some(steps) = self.max_steps {
-            if !(1..=10_000).contains(&steps) {
-                return Err("max_steps must be between 1 and 10000.".into());
             }
         }
         if let Some(seconds) = self.completion_check_timeout_secs {

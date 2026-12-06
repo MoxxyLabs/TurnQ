@@ -603,7 +603,6 @@ fn failure_text(error: &crate::session::Failure) -> String {
             " Run turnq doctor to check the engine and the model file."
         }
         "connection" | "transport" => " Check that the local server is running, then send again.",
-        "tool_budget" => " Send \"continue\" to let the model go on.",
         _ => "",
     };
     format!("{} ({}){next_step}", error.message, error.code)

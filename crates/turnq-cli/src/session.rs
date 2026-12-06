@@ -1,3 +1,4 @@
+mod tool_loop;
 mod tools;
 
 use crate::compaction;
@@ -13,9 +14,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_MODEL_STEPS: usize = 4;
-const MAX_TOOL_CALLS: usize = 8;
-const MAX_CODING_STEPS: usize = 1000;
 // Prompt JSON bytes per token, used to size a prompt against the token budget.
 // Prose, code and JSON run at 3 to 4 bytes a token. Until the engine reports a
 // real count this is a guess: the engine rejects a prompt that is too long, and
@@ -49,7 +47,6 @@ const KEEP_RECENT_STEPS: usize = 3;
 const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
 const MAX_LOOP_STEERS: usize = 2;
-const HARD_MAX_TURN_OUTPUT_TOKENS: usize = 65_536;
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -591,14 +588,13 @@ impl Session {
     ) -> Result<Turn, Failure> {
         let profile = selection.profile;
         let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
-        let mut called = 0;
         let mut ids = BTreeSet::new();
         let mut usage = None;
         let mut tokens_per_second = None;
         let mut timings = None;
         let mut overflows = 0;
         let mut loop_steers = 0;
-        let mut turn_output_tokens = 0_usize;
+        let mut tool_loop = tool_loop::ToolLoopGuard::default();
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
         // KERN and Qwen templates keep reasoning across tool calls within the active
@@ -607,19 +603,9 @@ impl Session {
         let carries_reasoning = profile.provider == ProviderKind::Llama;
         let shows_reasoning = profile.should_include_reasoning();
 
-        // A coding turn is bounded by its steps alone, so a model that sends
-        // several calls in one step is not cut short for it.
-        let (steps, calls) = if let Some(custom) = profile.max_steps {
-            (custom, usize::MAX)
-        } else if profile.coding_tools || registry.values().any(tools::RegisteredTool::is_mcp) {
-            (MAX_CODING_STEPS, usize::MAX)
-        } else {
-            (MAX_MODEL_STEPS, MAX_TOOL_CALLS)
-        };
         self.checks
             .begin_turn(completion_check::Settings::of(profile));
-        let mut step = 0;
-        while step < steps {
+        loop {
             check_cancel(cancel)?;
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
@@ -642,17 +628,7 @@ impl Session {
                 out,
             )?;
             self.compacted = compacted.or(self.compacted);
-            let remaining_turn = HARD_MAX_TURN_OUTPUT_TOKENS.saturating_sub(turn_output_tokens);
-            if remaining_turn == 0 {
-                return Err(Failure::new(
-                    "output_budget",
-                    "This turn reached its output token limit.",
-                ));
-            }
-            let step_max_tokens = profile
-                .effective_max_output_tokens()
-                .min(remaining_turn as u32)
-                .max(1);
+            let step_max_tokens = profile.effective_max_output_tokens().max(1);
             let messages = build_messages(system, &self.history, current, carries_reasoning);
             let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
@@ -734,9 +710,7 @@ impl Session {
                     continue;
                 }
                 Err(error) if error.code == "loop_detected" => {
-                    let approx_out = (text.len() + reasoning.len()).div_ceil(3);
-                    turn_output_tokens = turn_output_tokens.saturating_add(approx_out.max(1));
-                    if loop_steers >= MAX_LOOP_STEERS || step + 1 >= steps {
+                    if loop_steers >= MAX_LOOP_STEERS {
                         return Err(error.into());
                     }
                     loop_steers += 1;
@@ -754,27 +728,11 @@ impl Session {
                         json!({"role": "assistant", "content": "[Stopped repetitive output.]"}),
                     );
                     current.push(json!({"role": "user", "content": nudge}));
-                    step += 1;
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
             check_cancel(cancel)?;
-            let step_out = completion
-                .usage
-                .as_ref()
-                .and_then(|u| u["completion_tokens"].as_u64())
-                .or_else(|| completion.timings.and_then(|t| t.predicted_n))
-                .map(|n| n as usize)
-                .unwrap_or_else(|| {
-                    let tool_bytes: usize = completion
-                        .tool_calls
-                        .iter()
-                        .map(|c| c.to_string().len())
-                        .sum();
-                    (text.len() + reasoning.len() + tool_bytes).div_ceil(3)
-                });
-            turn_output_tokens = turn_output_tokens.saturating_add(step_out);
             if let Some(prompt_tokens) = completion
                 .usage
                 .as_ref()
@@ -809,13 +767,12 @@ impl Session {
                 let repair = match self.workspace_dir() {
                     Ok(workspace) => self
                         .checks
-                        .at_final_answer(&workspace, step + 1 < steps, cancel, out)
+                        .at_final_answer(&workspace, true, cancel, out)
                         .map_err(|completion_check::Cancelled| Failure::cancelled())?,
                     Err(_) => None,
                 };
                 if let Some(repair) = repair {
                     current.push(json!({"role": "user", "content": repair}));
-                    step += 1;
                     continue;
                 }
                 return Ok(Turn {
@@ -829,19 +786,27 @@ impl Session {
                 });
             }
 
-            called += completion.tool_calls.len();
-            if step + 1 == steps || called > calls {
-                return Err(Failure::new(
-                    "tool_budget",
-                    "This turn reached its model step or tool call limit.",
-                ));
-            }
+            let steer = match tool_loop.before_step(&completion.tool_calls) {
+                tool_loop::Action::Run => None,
+                tool_loop::Action::Steer(message) => Some(message),
+                tool_loop::Action::Stop(reason) => return Err(Failure::new("tool_loop", reason)),
+            };
             if reply["content"] == "" {
                 reply["content"] = Value::Null;
             }
             reply["tool_calls"] = completion.tool_calls.iter().map(replayable).collect();
             current.push(reply);
+            if let Some(message) = steer {
+                let _ = out.status("Repeated tool call detected, steering model");
+                for call in &completion.tool_calls {
+                    check_cancel(cancel)?;
+                    current.push(tools::skip_repeated_call(call, &mut ids, message, out)?);
+                }
+                continue;
+            }
             let cut_off_at = completion.truncated.then_some(step_max_tokens);
+            let results_start = current.len();
+            let mut flags = Vec::with_capacity(completion.tool_calls.len());
             for call in &completion.tool_calls {
                 check_cancel(cancel)?;
                 let workspace = self.workspace_dir().ok();
@@ -861,13 +826,24 @@ impl Session {
                     out,
                 )?;
                 if let Some(workspace) = &workspace {
-                    self.checks.after_tool(workspace, call, &result);
+                    self.checks.after_tool(workspace, call, &result.message);
                 }
-                current.push(result);
+                flags.push((result.ok, result.hard_error));
+                current.push(result.message);
             }
-            step += 1;
+            let outcomes: Vec<_> = current[results_start..]
+                .iter()
+                .zip(flags)
+                .map(|(message, (ok, hard_error))| tool_loop::ToolOutcome {
+                    content: message["content"].as_str().unwrap_or(""),
+                    ok,
+                    hard_error,
+                })
+                .collect();
+            if let Err(reason) = tool_loop.after_step(&completion.tool_calls, &outcomes) {
+                return Err(Failure::new("tool_loop", reason));
+            }
         }
-        unreachable!("every model step ends or continues to a bounded tool call")
     }
 
     /// Make the next request fit the context. Old tool results of the running
