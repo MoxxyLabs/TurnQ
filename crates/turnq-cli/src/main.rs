@@ -19,6 +19,7 @@ mod repl;
 mod reply_links;
 mod routing;
 mod session;
+mod session_store;
 mod setup;
 mod terminal;
 mod update;
@@ -46,6 +47,8 @@ struct Args {
     scale: Option<f64>,
     think: Option<config::Thinking>,
     context: Option<u32>,
+    continue_last: bool,
+    last: bool,
     list: bool,
     quant: Option<String>,
     from_file: Option<PathBuf>,
@@ -175,6 +178,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         }
         ["mcp", rest @ ..] => return mcp::run_cli(rest),
         ["logs", rest @ ..] => return logging::run_cli(rest),
+        ["sessions", rest @ ..] => return session_store::run_cli(rest),
         _ => {}
     }
     let args = parse_args(raw_args)?;
@@ -200,6 +204,10 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "eval");
+    let is_resume = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "resume");
     let is_install = args
         .positionals
         .first()
@@ -247,10 +255,18 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--jsonl, --adapter, --scale and --think require turnq run or turnq eval.",
         ));
     }
-    if args.context.is_some() && !args.positionals.is_empty() && !is_run && !is_eval {
+    if args.context.is_some() && !args.positionals.is_empty() && !is_run && !is_eval && !is_resume {
         return Err(CliError::usage(
-            "--context requires turnq, turnq run, or turnq eval.",
+            "--context requires turnq, turnq resume, turnq run, or turnq eval.",
         ));
+    }
+    if args.continue_last && !args.positionals.is_empty() {
+        return Err(CliError::usage(
+            "--continue (-c) starts the chat directly and cannot be combined with a subcommand.",
+        ));
+    }
+    if args.last && !is_resume {
+        return Err(CliError::usage("--last requires turnq resume."));
     }
     if !is_eval
         && (args.suite.is_some()
@@ -321,6 +337,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     }
     match args.positionals.as_slice() {
         [] => interactive(args),
+        [command, ..] if command == "resume" => run_resume(args),
         [command] if command == "setup" => {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
             setup_and_chat(path, args.profile.as_deref(), None)
@@ -348,13 +365,80 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
 
 fn interactive(args: Args) -> Result<(), CliError> {
     let path = config::resolve_path(args.config).map_err(CliError::usage)?;
-    if setup::has_terminal()
+    if !args.continue_last
+        && setup::has_terminal()
         && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
         return setup_and_chat(path, args.profile.as_deref(), args.context);
     }
     let config = Config::load(Some(path)).map_err(CliError::usage)?;
-    repl::run(config, args.profile.as_deref(), args.context)
+    if args.continue_last {
+        let cwd = env::current_dir().ok();
+        let saved = session_store::resolve_latest(cwd.as_deref(), None).ok_or_else(|| {
+            CliError::usage("No saved sessions found. Start a chat with `turnq`.")
+        })?;
+        let saved_profile = config
+            .profiles
+            .contains_key(&saved.profile)
+            .then(|| saved.profile.clone());
+        let profile = args.profile.as_deref().or(saved_profile.as_deref());
+        return repl::run(
+            config,
+            profile,
+            args.context,
+            repl::StartupResume::Loaded(saved),
+        );
+    }
+    repl::run(
+        config,
+        args.profile.as_deref(),
+        args.context,
+        repl::StartupResume::None,
+    )
+}
+
+fn run_resume(args: Args) -> Result<(), CliError> {
+    let config = Config::load(args.config).map_err(CliError::usage)?;
+    let cwd = env::current_dir().ok();
+    let startup = match args.positionals.as_slice() {
+        [_] if args.last || !terminal::enabled() => {
+            let saved = session_store::resolve_latest(cwd.as_deref(), None).ok_or_else(|| {
+                CliError::usage("No saved sessions found. Start a chat with `turnq`.")
+            })?;
+            repl::StartupResume::Loaded(saved)
+        }
+        [_] => {
+            if session_store::list(None).is_empty() {
+                return Err(CliError::usage(
+                    "No saved sessions found. Start a chat with `turnq`.",
+                ));
+            }
+            repl::StartupResume::Pick
+        }
+        [_, target] if *target == "last" => {
+            let saved = session_store::resolve_latest(cwd.as_deref(), None).ok_or_else(|| {
+                CliError::usage("No saved sessions found. Start a chat with `turnq`.")
+            })?;
+            repl::StartupResume::Loaded(saved)
+        }
+        [_, query] => {
+            let saved = session_store::resolve_by_query(query).map_err(CliError::usage)?;
+            repl::StartupResume::Loaded(saved)
+        }
+        _ => {
+            return Err(CliError::usage(
+                "Use `turnq resume [ID | --last]` to resume a saved session.",
+            ));
+        }
+    };
+    let saved_profile = match &startup {
+        repl::StartupResume::Loaded(saved) if config.profiles.contains_key(&saved.profile) => {
+            Some(saved.profile.clone())
+        }
+        _ => None,
+    };
+    let profile = args.profile.as_deref().or(saved_profile.as_deref());
+    repl::run(config, profile, args.context, startup)
 }
 
 fn setup_and_chat(
@@ -363,7 +447,12 @@ fn setup_and_chat(
     initial_context: Option<u32>,
 ) -> Result<(), CliError> {
     if let Some((config, name)) = setup::run(path, profile)? {
-        repl::run(config, Some(&name), initial_context)?;
+        repl::run(
+            config,
+            Some(&name),
+            initial_context,
+            repl::StartupResume::None,
+        )?;
     }
     Ok(())
 }
@@ -371,7 +460,6 @@ fn setup_and_chat(
 /// Commands that existed before 0.1.0-alpha.16, with what to use now.
 fn removed_command(command: &str) -> Option<String> {
     let instead = match command {
-        "resume" => "Saved sessions were removed. Start a chat with turnq.",
         "verify" | "foundry" => {
             "This command was removed. TurnQ now covers chat, eval, models and login."
         }
@@ -423,6 +511,14 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     let raw_ctx = utf8(value("--context")?, "Context size")?;
                     args.context =
                         Some(config::parse_context_tokens(&raw_ctx).map_err(CliError::usage)?);
+                    continue;
+                }
+                Some("--continue" | "-c") if !args.continue_last => {
+                    args.continue_last = true;
+                    continue;
+                }
+                Some("--last") if !args.last => {
+                    args.last = true;
                     continue;
                 }
                 Some("--scale") if args.scale.is_none() => {

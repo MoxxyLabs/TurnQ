@@ -512,6 +512,19 @@ impl Session {
         self.project_instructions = None;
     }
 
+    pub fn history(&self) -> &[Vec<Value>] {
+        &self.history
+    }
+
+    pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
+        self.history = history;
+        self.last_usage = ReportedUsage::default();
+        self.ratio = None;
+        self.anchor = None;
+        self.compacted = None;
+        self.applied_adapter = None;
+    }
+
     /// Token counts and the measured ratio belong to one model's tokenizer.
     pub fn model_changed(&mut self) {
         self.last_usage = ReportedUsage::default();

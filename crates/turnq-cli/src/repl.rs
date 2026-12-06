@@ -33,6 +33,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/compact", "Summarize earlier turns to free context"),
     ("/context", "View or change the context window size"),
+    ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
     ("/clear", "Clear the view and keep the model context"),
     ("/update", "Check for a newer TurnQ release"),
@@ -41,10 +42,39 @@ const COMMANDS: &[(&str, &str)] = &[
 
 const ADD_MODEL: &str = "Add a model…";
 
+pub(crate) enum StartupResume {
+    None,
+    Pick,
+    Loaded(crate::session_store::SessionSummary),
+}
+
+struct SessionMeta {
+    id: String,
+    title: Option<String>,
+    created_at_ms: u64,
+    cwd: PathBuf,
+    total_turns: usize,
+    total_messages: usize,
+}
+
+impl SessionMeta {
+    fn fresh() -> Self {
+        Self {
+            id: crate::session_store::generate_id(),
+            title: None,
+            created_at_ms: crate::session_store::now_ms(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            total_turns: 0,
+            total_messages: 0,
+        }
+    }
+}
+
 pub(crate) fn run(
     config: Config,
     explicit_profile: Option<&str>,
     initial_context: Option<u32>,
+    startup_resume: StartupResume,
 ) -> Result<(), CliError> {
     let mut config = config;
     let name = config
@@ -57,24 +87,52 @@ pub(crate) fn run(
             .map_err(CliError::usage)?;
     }
     let mut session = Session::new();
+    let mut meta = SessionMeta::fresh();
+    let mut resumed_ui: Option<(Vec<Vec<serde_json::Value>>, Option<terminal::HistoryPager>)> =
+        None;
+    let mut resumed_notice: Option<String> = None;
+    let mut open_picker_on_start = false;
+    match startup_resume {
+        StartupResume::None => {}
+        StartupResume::Pick => open_picker_on_start = true,
+        StartupResume::Loaded(summary) => {
+            let budget = resume_byte_budget(&current);
+            let resumed =
+                crate::session_store::load_for_resume(summary, budget).map_err(CliError::usage)?;
+            let (notice, ui_turns, pager) = install_resumed(&mut meta, &mut session, resumed);
+            resumed_notice = Some(notice);
+            resumed_ui = Some((ui_turns, pager));
+        }
+    }
     session.project_instructions();
     session.mcp = crate::mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     let mut console = Console::open(&current, &session)?;
     let cancel = cancel_token()?;
+    if let Some((ui_turns, pager)) = resumed_ui {
+        console.restore_history(&ui_turns, pager);
+        console.update(&current, &session);
+    }
     console.palette(&config, &current);
     console.set_prewarm(session.warm_up(&current));
     crate::logging::info(
         "session",
         &format!(
-            "opened profile={} model={} provider={} ctx={}",
+            "opened id={} profile={} model={} provider={} ctx={}",
+            meta.id,
             current.name,
             current.profile.model,
             current.profile.provider.label(),
             crate::session::effective_context_tokens(&current)
         ),
     );
+    if let Some(notice) = resumed_notice {
+        console.notice(&notice)?;
+    }
     if let Some(notice) = crate::update::startup_update_notice() {
         console.notice(&notice)?;
+    }
+    if open_picker_on_start {
+        resume_picker(&mut meta, &current, &mut session, &mut console)?;
     }
     loop {
         cancel.store(false, Ordering::Relaxed);
@@ -86,7 +144,9 @@ pub(crate) fn run(
         }
         cancel.store(false, Ordering::Relaxed);
         let Some(command) = line.strip_prefix('/') else {
+            let before_turns = session.history().len();
             console.generate(&mut session, &current, &line, &cancel)?;
+            persist_after_turn(&mut meta, &current, &session, before_turns);
             for failure in session.mcp.take_failures() {
                 crate::logging::warn("mcp", &failure);
                 console.notice(&failure)?;
@@ -98,6 +158,7 @@ pub(crate) fn run(
             &config,
             &mut current,
             &mut session,
+            &mut meta,
             &mut console,
             &cancel,
         )? {
@@ -187,6 +248,7 @@ fn handle_command<'a>(
     config: &'a Config,
     current: &mut Selection<'a>,
     session: &mut Session,
+    meta: &mut SessionMeta,
     console: &mut Console,
     cancel: &AtomicBool,
 ) -> io::Result<CommandResult> {
@@ -237,10 +299,33 @@ fn handle_command<'a>(
             session.clear_history();
             session.project_instructions();
             session.clear_applied_adapter();
+            *meta = SessionMeta::fresh();
             console.clear()?;
             console.update(current, session);
             console.notice("New conversation started.")?;
         }
+        ("resume" | "sessions", []) => {
+            resume_picker(meta, current, session, console)?;
+        }
+        ("resume" | "sessions", ["last"]) => {
+            match crate::session_store::resolve_latest(Some(&meta.cwd), Some(&meta.id)) {
+                Some(summary) => apply_resumed_session(meta, current, session, console, summary)?,
+                None => console.notice("No other saved sessions found.")?,
+            }
+        }
+        ("resume" | "sessions", ["rm" | "delete", query]) => {
+            match crate::session_store::delete(query) {
+                Ok(id) => console.notice(&format!("Deleted session {id}."))?,
+                Err(error) => console.notice(&error)?,
+            }
+        }
+        ("resume" | "sessions", [query]) => match crate::session_store::resolve_by_query(query) {
+            Ok(summary) => apply_resumed_session(meta, current, session, console, summary)?,
+            Err(error) => console.notice(&error)?,
+        },
+        ("resume" | "sessions", _) => console.notice(
+            "Use /resume to choose a saved session, /resume last, /resume ID, or /resume rm ID.",
+        )?,
         ("clear", []) => {
             console.clear_view()?;
             console.notice(
@@ -251,7 +336,10 @@ fn handle_command<'a>(
             let result = console.task(cancel, || session.compact(current, cancel))?;
             console.update(current, session);
             match result {
-                Ok(notice) => console.notice(&notice)?,
+                Ok(notice) => {
+                    persist_rewrite(meta, current, session);
+                    console.notice(&notice)?;
+                }
                 Err(error) => console.notice(&failure_text(&error))?,
             }
         }
@@ -498,6 +586,185 @@ fn show_logs(console: &mut Console, engine: bool) -> io::Result<()> {
         Ok(None) => console.notice(&format!("No log entries yet at {}", path.display())),
         Err(err) => console.notice(&err),
     }
+}
+
+fn resume_byte_budget(current: &Selection<'_>) -> usize {
+    (crate::session::effective_context_tokens(current) as usize).saturating_mul(5)
+}
+
+fn install_resumed(
+    meta: &mut SessionMeta,
+    session: &mut Session,
+    resumed: crate::session_store::ResumedSession,
+) -> (
+    String,
+    Vec<Vec<serde_json::Value>>,
+    Option<terminal::HistoryPager>,
+) {
+    let summary = resumed.summary;
+    let turns = summary.turns;
+    let title = summary.title.clone();
+    let id = summary.id.clone();
+    meta.id = summary.id.clone();
+    meta.title = Some(summary.title.clone());
+    meta.created_at_ms = summary.created_at_ms;
+    meta.cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&summary.cwd));
+    meta.total_turns = summary.turns;
+    meta.total_messages = summary.messages;
+
+    session.restore_history(resumed.model_turns);
+    let pager = resumed.ui_has_more.then(|| terminal::HistoryPager {
+        session_id: summary.id,
+        next_end_offset: resumed.ui_older_offset,
+        loaded_turns: resumed.ui_turns.len(),
+        total_turns: summary.turns,
+        banner_present: false,
+    });
+    let turn_word = if turns == 1 { "turn" } else { "turns" };
+    let notice = format!("Resumed session {id} ({turns} {turn_word}) · {title}");
+    (notice, resumed.ui_turns, pager)
+}
+
+fn persist_after_turn(
+    meta: &mut SessionMeta,
+    current: &Selection<'_>,
+    session: &Session,
+    before_turns: usize,
+) {
+    let history = session.history();
+    if history.is_empty() {
+        return;
+    }
+    if history.len() == before_turns + 1 {
+        let Some(latest_turn) = history.last() else {
+            return;
+        };
+        meta.total_turns = meta.total_turns.saturating_add(1);
+        meta.total_messages = meta.total_messages.saturating_add(latest_turn.len());
+        let title = meta
+            .title
+            .get_or_insert_with(|| crate::session_store::derive_title(history))
+            .clone();
+        let summary = crate::session_store::build_summary(
+            &meta.id,
+            title,
+            meta.created_at_ms,
+            &meta.cwd,
+            current.name,
+            &current.profile.model,
+            meta.total_turns,
+            meta.total_messages,
+        );
+        if let Err(err) = crate::session_store::append_turn(&summary, latest_turn) {
+            crate::logging::warn("session", &format!("append failed id={} {err}", meta.id));
+        }
+    } else if history.len() != before_turns {
+        persist_rewrite(meta, current, session);
+    }
+}
+
+fn persist_rewrite(meta: &mut SessionMeta, current: &Selection<'_>, session: &Session) {
+    let history = session.history();
+    if history.is_empty() {
+        return;
+    }
+    meta.total_turns = history.len();
+    meta.total_messages = session.history_count();
+    let title = meta
+        .title
+        .get_or_insert_with(|| crate::session_store::derive_title(history))
+        .clone();
+    let summary = crate::session_store::build_summary(
+        &meta.id,
+        title,
+        meta.created_at_ms,
+        &meta.cwd,
+        current.name,
+        &current.profile.model,
+        meta.total_turns,
+        meta.total_messages,
+    );
+    if let Err(err) = crate::session_store::rewrite_history(&summary, history) {
+        crate::logging::warn("session", &format!("rewrite failed id={} {err}", meta.id));
+    }
+}
+
+fn resume_picker(
+    meta: &mut SessionMeta,
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let cwd_norm = crate::session_store::normalize_cwd(&meta.cwd);
+    let mut entries = crate::session_store::list(None);
+    if entries.is_empty() {
+        return console.notice("No saved sessions yet.");
+    }
+    // Put sessions from the current directory first, preserving recency inside each bucket.
+    entries.sort_by(|a, b| {
+        let a_here = a.cwd == cwd_norm;
+        let b_here = b.cwd == cwd_norm;
+        b_here
+            .cmp(&a_here)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
+    let initial = entries.iter().position(|s| s.id == meta.id).unwrap_or(0);
+    let choices: Vec<_> = entries
+        .iter()
+        .map(|s| {
+            let age = crate::session_store::format_relative_age(s.updated_at_ms);
+            let turn_word = if s.turns == 1 { "turn" } else { "turns" };
+            let where_tag = if s.cwd == cwd_norm {
+                "this dir".to_owned()
+            } else {
+                std::path::Path::new(&s.cwd)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| s.cwd.clone())
+            };
+            let active = if s.id == meta.id {
+                "● current · "
+            } else {
+                ""
+            };
+            Choice::new(
+                s.title.clone(),
+                format!(
+                    "{active}{} {turn_word} · {age} · {where_tag} · {}",
+                    s.turns, s.id
+                ),
+            )
+        })
+        .collect();
+    let Some(index) = console.select("Sessions", &choices, initial)? else {
+        return Ok(());
+    };
+    let chosen = entries[index].clone();
+    if chosen.id == meta.id {
+        return console.notice("Already in this session.");
+    }
+    apply_resumed_session(meta, current, session, console, chosen)
+}
+
+fn apply_resumed_session(
+    meta: &mut SessionMeta,
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+    summary: crate::session_store::SessionSummary,
+) -> io::Result<()> {
+    let budget = resume_byte_budget(current);
+    let resumed = match crate::session_store::load_for_resume(summary, budget) {
+        Ok(resumed) => resumed,
+        Err(error) => return console.notice(&error),
+    };
+    let id = resumed.summary.id.clone();
+    let turns = resumed.summary.turns;
+    let (notice, ui_turns, pager) = install_resumed(meta, session, resumed);
+    console.restore_history(&ui_turns, pager);
+    console.update(current, session);
+    crate::logging::info("session", &format!("resumed id={id} turns={turns}"));
+    console.notice(&notice)
 }
 
 const CONTEXT_PRESETS: &[u32] = &[4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
@@ -1375,6 +1642,16 @@ impl Console {
         }
     }
 
+    fn restore_history(
+        &mut self,
+        history: &[Vec<serde_json::Value>],
+        pager: Option<terminal::HistoryPager>,
+    ) {
+        if let Self::Screen(chat) = self {
+            chat.restore_history(history, pager);
+        }
+    }
+
     fn select(
         &mut self,
         title: &str,
@@ -1429,6 +1706,10 @@ impl Console {
             "Install KERN or use a local GGUF",
         ));
         choices.push(Choice::new("/engine stop", "Unload the model from memory"));
+        choices.push(Choice::new(
+            "/resume last",
+            "Resume the most recent saved session",
+        ));
         choices.push(Choice::new(
             "/logs engine",
             "Show recent llama-server log lines",

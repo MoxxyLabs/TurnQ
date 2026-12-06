@@ -998,7 +998,7 @@ fn turnq_logs_records_startup_errors_and_clears_cleanly() {
     assert!(chat_out.status.success());
     let chat_err = String::from_utf8_lossy(&chat_out.stderr);
     assert!(
-        chat_err.contains("session: opened profile=demo"),
+        chat_err.contains("session: opened id=") && chat_err.contains("profile=demo"),
         "{chat_err}"
     );
 
@@ -1009,4 +1009,134 @@ fn turnq_logs_records_startup_errors_and_clears_cleanly() {
         .unwrap();
     assert!(clear_out.status.success());
     assert!(!expected_path.exists());
+}
+
+#[test]
+fn sessions_auto_save_and_resume_across_cli_and_repl() {
+    let cfg = ConfigFile::new(
+        "schema = 1\ndefault_profile = \"demo\"\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n",
+    );
+    let state_dir = cfg.root.join("state");
+
+    // 1. First chat creates a saved session automatically.
+    let mut chat1 = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["--config", cfg.path().to_str().unwrap()])
+        .current_dir(&cfg.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chat1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"First topic about auth\nFollow up on tokens\n/exit\n")
+        .unwrap();
+    assert!(chat1.wait_with_output().unwrap().status.success());
+
+    // 2. Second chat creates another saved session.
+    let mut chat2 = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["--config", cfg.path().to_str().unwrap()])
+        .current_dir(&cfg.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chat2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Second topic about css\n/exit\n")
+        .unwrap();
+    assert!(chat2.wait_with_output().unwrap().status.success());
+
+    // 3. `turnq sessions --json` lists both sessions.
+    let list_out = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["sessions", "--all", "--json"])
+        .current_dir(&cfg.root)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let listed: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let first_id = listed
+        .iter()
+        .find(|s| s["title"] == "First topic about auth")
+        .expect("first session")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let suffix = &first_id[first_id.len() - 6..];
+
+    // 4. Resume first session by suffix and continue with a third turn.
+    let mut resumed = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["--config", cfg.path().to_str().unwrap(), "resume", suffix])
+        .current_dir(&cfg.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    resumed
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/status\nThird turn on auth\n/status\n/exit\n")
+        .unwrap();
+    let res_out = resumed.wait_with_output().unwrap();
+    let res_err = String::from_utf8_lossy(&res_out.stderr);
+    assert!(res_out.status.success(), "{res_err}");
+    assert!(res_err.contains("Resumed session"), "{res_err}");
+    assert!(res_err.contains("4 messages"), "{res_err}");
+    assert!(res_err.contains("6 messages"), "{res_err}");
+
+    // 5. `turnq --continue` picks up the newly updated session (6 messages).
+    let mut cont = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["--config", cfg.path().to_str().unwrap(), "-c"])
+        .current_dir(&cfg.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cont.stdin
+        .take()
+        .unwrap()
+        .write_all(b"/status\n/exit\n")
+        .unwrap();
+    let cont_out = cont.wait_with_output().unwrap();
+    let cont_err = String::from_utf8_lossy(&cont_out.stderr);
+    assert!(cont_out.status.success(), "{cont_err}");
+    assert!(cont_err.contains(&first_id), "{cont_err}");
+    assert!(cont_err.contains("6 messages"), "{cont_err}");
+
+    // 6. Delete one session and clear the rest.
+    let rm = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["sessions", "rm", suffix])
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+
+    let clear = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["sessions", "clear"])
+        .output()
+        .unwrap();
+    assert!(clear.status.success());
+
+    let empty_list = binary()
+        .env("TURNQ_STATE_DIR", &state_dir)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    let after: Vec<Value> = serde_json::from_slice(&empty_list.stdout).unwrap();
+    assert!(after.is_empty());
 }

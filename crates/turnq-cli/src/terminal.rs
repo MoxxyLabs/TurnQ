@@ -284,6 +284,14 @@ struct Overlay<'a> {
     selected: usize,
 }
 
+pub(crate) struct HistoryPager {
+    pub session_id: String,
+    pub next_end_offset: u64,
+    pub loaded_turns: usize,
+    pub total_turns: usize,
+    pub banner_present: bool,
+}
+
 pub(crate) struct Chat {
     terminal: Option<RawTerminal>,
     dimensions: (usize, usize),
@@ -291,6 +299,7 @@ pub(crate) struct Chat {
     glyphs: Glyphs,
     header: Header,
     messages: VecDeque<Message>,
+    history_pager: Option<HistoryPager>,
     editor: Editor,
     overlay: Option<Menu>,
     palette: Vec<Choice>,
@@ -324,6 +333,7 @@ impl Chat {
             glyphs: Glyphs::current(),
             header: header.cleaned(),
             messages: VecDeque::new(),
+            history_pager: None,
             editor: Editor::default(),
             overlay: None,
             palette: Vec::new(),
@@ -386,8 +396,83 @@ impl Chat {
 
     pub(crate) fn clear_view(&mut self) {
         self.messages.clear();
+        self.history_pager = None;
         self.scroll = 0;
         self.deselect();
+    }
+
+    pub(crate) fn restore_history(
+        &mut self,
+        history: &[Vec<serde_json::Value>],
+        pager: Option<HistoryPager>,
+    ) {
+        self.clear_view();
+        if let Some(mut pager) = pager {
+            let remaining = pager.total_turns.saturating_sub(pager.loaded_turns);
+            let banner = older_history_banner(remaining);
+            self.messages.push_back(Message::new(Role::Notice, &banner));
+            pager.banner_present = true;
+            self.history_pager = Some(pager);
+        }
+        for msg in turns_to_messages(history) {
+            self.push_message(msg);
+        }
+        self.scroll = 0;
+    }
+
+    fn load_older_history_chunk(&mut self) -> bool {
+        let Some(pager) = self.history_pager.as_mut() else {
+            return false;
+        };
+        if pager.next_end_offset == 0 {
+            self.history_pager = None;
+            return false;
+        }
+        let Ok(page) = crate::session_store::read_turns_before(
+            &pager.session_id,
+            pager.next_end_offset,
+            crate::session_store::UI_CHUNK_TURNS,
+            None,
+        ) else {
+            return false;
+        };
+        if page.turns.is_empty() {
+            if pager.banner_present && !self.messages.is_empty() {
+                self.messages.pop_front();
+            }
+            self.history_pager = None;
+            return false;
+        }
+        let added_turns = page.turns.len();
+        let older_messages = turns_to_messages(&page.turns);
+        if pager.banner_present && !self.messages.is_empty() {
+            self.messages.pop_front();
+            pager.banner_present = false;
+        }
+        for msg in older_messages.into_iter().rev() {
+            self.messages.push_front(msg);
+        }
+        pager.loaded_turns = pager.loaded_turns.saturating_add(added_turns);
+        pager.next_end_offset = page.start_offset;
+        if page.has_more {
+            let remaining = pager.total_turns.saturating_sub(pager.loaded_turns);
+            let banner = older_history_banner(remaining);
+            self.messages
+                .push_front(Message::new(Role::Notice, &banner));
+            pager.banner_present = true;
+        } else {
+            self.history_pager = None;
+        }
+        self.deselect();
+        true
+    }
+
+    fn push_message(&mut self, message: Message) {
+        self.messages.push_back(message);
+        if self.history_pager.is_none() && self.messages.len() > MAX_MESSAGES {
+            self.messages.pop_front();
+            self.deselect();
+        }
     }
 
     pub(crate) fn read(&mut self) -> io::Result<Option<String>> {
@@ -787,6 +872,11 @@ impl Chat {
         };
         if up {
             self.scroll = self.scroll.saturating_add(rows);
+            let total = self.transcript(body.width).len();
+            let max_scroll = total.saturating_sub(body.rows.len());
+            if self.scroll >= max_scroll && self.history_pager.is_some() {
+                self.load_older_history_chunk();
+            }
         }
         // Page Up can leave the offset past the first row.
         let total = self.transcript(body.width).len();
@@ -1218,14 +1308,10 @@ impl Chat {
                 self.dismissed = true;
             }
             KeyCode::PageUp => {
-                self.scroll = self
-                    .scroll
-                    .saturating_add(self.dimensions.1.saturating_sub(10).max(3))
+                self.scroll_rows(true, self.dimensions.1.saturating_sub(10).max(3));
             }
             KeyCode::PageDown => {
-                self.scroll = self
-                    .scroll
-                    .saturating_sub(self.dimensions.1.saturating_sub(10).max(3))
+                self.scroll_rows(false, self.dimensions.1.saturating_sub(10).max(3));
             }
             KeyCode::End if self.scroll > 0 && self.editor.text().is_empty() => self.scroll = 0,
             KeyCode::Enter if !shifted && busy => {
@@ -1553,6 +1639,88 @@ fn nonzero_size(cols: u16, rows: u16) -> (usize, usize) {
     )
 }
 
+fn older_history_banner(remaining_turns: usize) -> String {
+    if remaining_turns > 0 {
+        let word = if remaining_turns == 1 {
+            "turn"
+        } else {
+            "turns"
+        };
+        format!("↑ {remaining_turns} earlier {word} in this session · scroll up to load more")
+    } else {
+        "↑ Earlier turns in this session · scroll up to load more".to_owned()
+    }
+}
+
+fn turns_to_messages(history: &[Vec<serde_json::Value>]) -> Vec<Message> {
+    let mut out = Vec::new();
+    for turn in history {
+        let mut reply = Message::new(Role::Assistant, "");
+        let mut tool_outputs: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for msg in turn {
+            if msg.get("role").and_then(serde_json::Value::as_str) == Some("tool") {
+                if let (Some(id), Some(content)) = (
+                    msg.get("tool_call_id").and_then(serde_json::Value::as_str),
+                    msg.get("content").and_then(serde_json::Value::as_str),
+                ) {
+                    tool_outputs.insert(id, content);
+                }
+            }
+        }
+        for msg in turn {
+            match msg.get("role").and_then(serde_json::Value::as_str) {
+                Some("user") => {
+                    if let Some(content) = msg
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !reply.is_empty() {
+                            out.push(reply);
+                            reply = Message::new(Role::Assistant, "");
+                        }
+                        out.push(Message::new(Role::User, content));
+                    }
+                }
+                Some("assistant") => {
+                    if let Some(reasoning) = msg
+                        .get("reasoning_content")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        reply.append_reasoning(reasoning);
+                    }
+                    if let Some(calls) = msg.get("tool_calls").and_then(serde_json::Value::as_array)
+                    {
+                        for call in calls {
+                            let name = call["function"]["name"].as_str().unwrap_or("tool");
+                            let raw_args = call["function"]["arguments"].as_str();
+                            let call_id = call["id"].as_str();
+                            let out_text = call_id.and_then(|id| tool_outputs.get(id).copied());
+                            let ok = out_text.is_none_or(|o| !o.contains("\"error\""));
+                            reply.start_tool(name, None, raw_args);
+                            reply.complete_tool(name, None, ok, None, None, out_text);
+                        }
+                    }
+                    if let Some(content) = msg
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        reply.append(content);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !reply.is_empty() {
+            out.push(reply);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,6 +1764,7 @@ mod tests {
             spinner_tick: 0,
             prewarm: None,
             prewarm_last: None,
+            history_pager: None,
         }
     }
 

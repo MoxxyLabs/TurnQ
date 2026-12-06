@@ -45,7 +45,8 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/mcp [login NAME \| reload]` | Show the MCP servers, whether each connected and its tools, sign in to one, or reload them after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
 | `/context [SIZE] [--session]` | View or resize the context window (for example `/context 32k`). Saves to the profile unless `--session` is passed. |
-| `/new` | Start an empty conversation. The model stays loaded. |
+| `/resume [ID\|last\|rm ID]` | Pick or resume a saved conversation session (alias `/sessions`). |
+| `/new` | Start an empty conversation. The model stays loaded and the previous session stays saved. |
 | `/clear` | Clear the screen. The model keeps the conversation. |
 | `/update` | Check for a newer TurnQ release. |
 | `/exit` | Close TurnQ. |
@@ -74,6 +75,21 @@ For one scripted turn use `turnq run --think low PROMPT`.
 `context_tokens` in the profile is the size of the model's context window. The header meter and `/status` show how much of it the conversation uses. After the first reply the numbers come from the engine's own token count. Before that they are an estimate.
 
 You can resize the window on the fly with `/context` (opens a size picker) or `/context 32k` in the chat, or override it for one launch with `--context 32k` (alias `--ctx`) on `turnq`, `turnq run`, and `turnq eval`. `/context SIZE` updates the active profile in `config.toml` (add `--session` to change only the current chat). For a managed local `llama-server`, changing the active size restarts the engine with the new `--ctx-size` while keeping the conversation history.
+
+## Sessions
+
+Every chat with at least one turn is saved automatically under `~/.turnq/sessions/` (keeping up to the 100 most recent sessions as lightweight metadata plus append-only JSONL turns). Long sessions load in newest-first chunks so resuming opens immediately, and scrolling up in the chat lazily loads earlier chunks from disk. Resume where you left off from the shell or inside the chat:
+
+```sh
+turnq --continue             # or turnq -c: resume the latest session in this directory
+turnq resume                 # open the session picker in the terminal
+turnq resume ID              # resume by full ID or unique prefix/suffix
+turnq sessions               # list saved sessions (--all for every directory, --json)
+turnq sessions rm ID         # delete one saved session
+turnq sessions clear         # delete all saved sessions
+```
+
+Inside the chat, `/resume` opens the session picker, `/resume last` switches to the most recent other session, and `/new` starts a fresh session while keeping the previous one saved.
 
 TurnQ keeps room for the reply (`max_output_tokens`). When the conversation no longer fits, it asks the model for a short summary of the oldest turns, puts the summary in their place and tells you after the reply. Each summary carries the one before it. What is left takes about a quarter of the window: the engine reads a compacted conversation again from the start, so TurnQ compacts rarely and deeply. If the model cannot write the summary, TurnQ builds one from excerpts. `/compact` does the same on request.
 

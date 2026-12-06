@@ -600,6 +600,74 @@ class TerminalTests(unittest.TestCase):
             saved = tomllib.loads(cfg_path.read_text())
             self.assertEqual(saved["profiles"]["demo"]["context_tokens"], 32768)
 
+    def test_continue_and_slash_resume_restore_session_in_tui(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-resume-tui-") as temporary:
+            root = Path(temporary)
+            write_config(root, DEMO)
+            with Terminal(root, cols=100, rows=28) as terminal:
+                terminal.expect("offline-demo", "Message TurnQ")
+                terminal.send("Remember secret zebra\r")
+                terminal.expect("You wrote: Remember secret zebra", "Enter send")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+            with Terminal(root, args=("--continue",), cols=100, rows=28) as terminal:
+                terminal.expect(
+                    "▌ Remember secret zebra",
+                    "You wrote: Remember secret zebra",
+                    "Resumed session",
+                )
+                terminal.send("/resume\r")
+                terminal.expect("Sessions", "Remember secret zebra", "current")
+                terminal.send(b"\x1b")
+                terminal.expect("Message TurnQ", absent=["Sessions"])
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
+    def test_long_session_resumes_newest_chunk_and_loads_older_on_scroll_up(self):
+        with tempfile.TemporaryDirectory(prefix="turnq-chunk-tui-") as temporary:
+            root = Path(temporary)
+            write_config(root, DEMO)
+            # Pre-seed an 18-turn JSONL session directly under ~/.turnq/sessions.
+            sessions_dir = root / ".turnq" / "sessions"
+            sessions_dir.mkdir(parents=True, exist_ok=True)
+            sid = "20261206-210000-abcdef"
+            turns = [
+                [
+                    {"role": "user", "content": f"marker-turn-{i:02d}"},
+                    {"role": "assistant", "content": f"answer-turn-{i:02d}"},
+                ]
+                for i in range(18)
+            ]
+            (sessions_dir / f"{sid}.jsonl").write_text(
+                "\n".join(json.dumps(t) for t in turns) + "\n",
+                encoding="utf-8",
+            )
+            (sessions_dir / f"{sid}.meta.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "id": sid,
+                    "title": "marker-turn-00",
+                    "created_at_ms": 1796587200000,
+                    "updated_at_ms": 1796587200000,
+                    "cwd": str(root.resolve()),
+                    "profile": "demo",
+                    "model": "offline-demo",
+                    "turns": 18,
+                    "messages": 36,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with Terminal(root, args=("--continue",), cols=100, rows=28) as terminal:
+                # Immediately shows the newest turn without loading turn-00 yet.
+                terminal.expect("marker-turn-17", "answer-turn-17", "Resumed session")
+                # Page Up repeatedly until we hit the top and lazily pull the older chunk.
+                for _ in range(10):
+                    terminal.send(b"\x1b[5~")
+                terminal.expect("marker-turn-00", "answer-turn-00")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

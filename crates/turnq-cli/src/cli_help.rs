@@ -5,6 +5,9 @@ TurnQ | Local chat and coding terminal for KERN models
 
 Chat:
   turnq                              Start a chat (the first run sets up a model)
+  turnq --continue (-c)              Continue the most recent saved session
+  turnq resume [ID | --last]         Pick or resume a saved session
+  turnq sessions [list | rm | clear] List or clean up saved sessions
   turnq run PROMPT                   Answer one prompt and exit (pass - to read stdin)
   turnq eval --suite FILE            Evaluate a suite in isolated git worktrees
 
@@ -42,7 +45,9 @@ pub const FULL_HELP: &str = "\
 TurnQ | Local chat and coding terminal for KERN models (all commands)
 
 Chat:
-  turnq [--config FILE] [--profile NAME] [--context TOKENS]
+  turnq [--config FILE] [--profile NAME] [--context TOKENS] [--continue|-c]
+  turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS]
+  turnq sessions [list | rm ID | clear] [--all] [--json]
   turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--jsonl] PROMPT
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
@@ -283,6 +288,27 @@ Options:
   -n, --lines N       Number of trailing lines to show (default 100)
   --path              Print the resolved log file path and exit
   --clear             Delete turnq.log and its rotated backup",
+        ),
+        "resume" => Some(
+            "\
+Usage: turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS]
+       turnq --continue (-c) [--config FILE] [--profile NAME] [--context TOKENS]
+
+Resume a saved conversation from ~/.turnq/sessions/. With no ID in a terminal,
+opens the session picker. Pass an ID (or unique prefix/suffix) or --last to
+resume directly.",
+        ),
+        "sessions" => Some(
+            "\
+Usage: turnq sessions [list] [--all] [--json]
+       turnq sessions rm|delete ID [--json]
+       turnq sessions clear [--json]
+
+Inspect or delete saved TurnQ chat sessions (~/.turnq/sessions/).
+
+Options:
+  -a, --all           Show sessions from every directory (default: current directory first)
+  --json              Emit machine-readable JSON",
         ),
         _ => None,
     }
