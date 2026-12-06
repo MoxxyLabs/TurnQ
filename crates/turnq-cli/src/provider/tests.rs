@@ -119,6 +119,7 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         include_reasoning: false,
         thinking: Thinking::Auto,
         loop_guard: false,
+        stall_bytes: None,
     }
 }
 

@@ -93,6 +93,9 @@ pub struct Request<'a> {
     pub include_reasoning: bool,
     pub thinking: crate::config::Thinking,
     pub loop_guard: bool,
+    /// With `loop_guard`, the visible text the reply may write before a tool
+    /// call. Past it the stream stops as a loop.
+    pub stall_bytes: Option<usize>,
 }
 
 /// What every turn of a conversation starts with, for the engine to read before
@@ -121,6 +124,7 @@ impl Opening {
             include_reasoning: false,
             thinking: self.thinking,
             loop_guard: false,
+            stall_bytes: None,
         }
     }
 }
@@ -665,6 +669,7 @@ impl Connection {
             body,
             include_reasoning: request.include_reasoning,
             loop_guard: request.loop_guard,
+            stall_bytes: request.stall_bytes,
         };
         let mut result = transport.runtime.block_on(wait_or_cancel(
             stream_request(transport, wire_request, cancel, &mut emit),
@@ -885,6 +890,7 @@ struct HttpRequest<'a> {
     body: Value,
     include_reasoning: bool,
     loop_guard: bool,
+    stall_bytes: Option<usize>,
 }
 
 async fn stream_request(
@@ -918,7 +924,7 @@ async fn stream_request(
         return Err(status_error(response).await);
     }
     let mut parser = Sse::default();
-    let mut completion = CompletionStream::with_loop_guard(wire.loop_guard);
+    let mut completion = CompletionStream::with_loop_guard(wire.loop_guard, wire.stall_bytes);
     while let Some(bytes) = response.chunk().await.map_err(|_| {
         Error::new(
             "stream_interrupted",

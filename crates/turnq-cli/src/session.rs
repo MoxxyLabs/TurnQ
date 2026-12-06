@@ -1,3 +1,6 @@
+mod progress;
+#[cfg(test)]
+mod stall_tests;
 mod tool_loop;
 mod tools;
 
@@ -46,7 +49,6 @@ const DROPPED_EDIT_TEXT: &str =
 const KEEP_RECENT_STEPS: usize = 3;
 const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
-const MAX_LOOP_STEERS: usize = 2;
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -593,7 +595,6 @@ impl Session {
         let mut tokens_per_second = None;
         let mut timings = None;
         let mut overflows = 0;
-        let mut loop_steers = 0;
         let mut tool_loop = tool_loop::ToolLoopGuard::default();
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
@@ -602,6 +603,9 @@ impl Session {
         // turns in `self.history` strip reasoning so stale thoughts never bloat context.
         let carries_reasoning = profile.provider == ProviderKind::Llama;
         let shows_reasoning = profile.should_include_reasoning();
+        // Only a coding turn has a way to make progress other than answering.
+        let coding = profile.coding_tools;
+        let mut progress = progress::Progress::default();
 
         self.checks
             .begin_turn(completion_check::Settings::of(profile));
@@ -650,6 +654,7 @@ impl Session {
                         include_reasoning: carries_reasoning || shows_reasoning,
                         thinking: selection.thinking,
                         loop_guard: true,
+                        stall_bytes: coding.then(|| progress.stall_bytes()),
                     },
                     cancel,
                     Some(&mut |status: &str| {
@@ -710,19 +715,30 @@ impl Session {
                     continue;
                 }
                 Err(error) if error.code == "loop_detected" => {
-                    if loop_steers >= MAX_LOOP_STEERS {
-                        return Err(error.into());
+                    // A stall is resumed once with a next step. A second stall before
+                    // the turn made any progress since then ends it.
+                    let resumed = progress.can_resume();
+                    out.event("loop.detected", json!({"resumed": resumed}))?;
+                    if !resumed {
+                        let mut message = format!(
+                            "{} It stalled again without progress after one resume.",
+                            error.message
+                        );
+                        if coding {
+                            message = format!("{message} {}", progress::changed_files(current));
+                        }
+                        return Err(Failure::new("loop_detected", message));
                     }
-                    loop_steers += 1;
+                    progress.resume();
                     self.anchor = None;
                     if !text.is_empty() {
                         let _ = out.text("\n\n");
                     }
                     let _ = out.status("Repetitive text detected, steering model");
-                    let nudge = if profile.coding_tools {
-                        "You started repeating yourself without calling a tool. Stop thinking out loud. Either call a tool now to make progress or give a brief final answer based only on what you verified."
+                    let nudge = if coding {
+                        progress::next_step(current)
                     } else {
-                        "You started repeating yourself. Stop repeating and give a concise final answer."
+                        "You started repeating yourself. Stop repeating and give a concise final answer.".to_owned()
                     };
                     current.push(
                         json!({"role": "assistant", "content": "[Stopped repetitive output.]"}),
@@ -733,6 +749,7 @@ impl Session {
                 Err(error) => return Err(error.into()),
             };
             check_cancel(cancel)?;
+            progress.wrote(text.len());
             if let Some(prompt_tokens) = completion
                 .usage
                 .as_ref()
@@ -829,6 +846,7 @@ impl Session {
                     self.checks.after_tool(workspace, call, &result.message);
                 }
                 flags.push((result.ok, result.hard_error));
+                progress.called(call);
                 current.push(result.message);
             }
             let outcomes: Vec<_> = current[results_start..]
@@ -1126,6 +1144,7 @@ impl Session {
                     include_reasoning: false,
                     thinking: selection.thinking,
                     loop_guard: false,
+                    stall_bytes: None,
                 },
                 cancel,
                 Some(&mut |status: &str| {
@@ -1341,6 +1360,7 @@ impl Session {
                 include_reasoning: false,
                 thinking,
                 loop_guard: true,
+                stall_bytes: None,
             },
             cancel,
             None,

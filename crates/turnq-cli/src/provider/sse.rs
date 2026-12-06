@@ -112,9 +112,14 @@ struct ToolCall {
 }
 
 impl CompletionStream {
-    pub(super) fn with_loop_guard(enabled: bool) -> Self {
+    /// With `stall_bytes`, a reply that writes more visible text than that
+    /// before a tool call also counts as a loop.
+    pub(super) fn with_loop_guard(enabled: bool, stall_bytes: Option<usize>) -> Self {
         Self {
-            loop_guard: enabled.then(LoopGuard::default),
+            loop_guard: enabled.then(|| LoopGuard {
+                stall_bytes,
+                ..LoopGuard::default()
+            }),
             ..Self::default()
         }
     }
@@ -224,6 +229,12 @@ impl CompletionStream {
                                     return Err(Error::new(
                                         "loop_detected",
                                         "Model output entered a repetitive loop without calling a tool.",
+                                    ));
+                                }
+                                if guard.stalled() {
+                                    return Err(Error::new(
+                                        "loop_detected",
+                                        "Model output went on without calling a tool or making progress.",
                                     ));
                                 }
                             }
@@ -469,6 +480,8 @@ fn optional_string<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, 
 /// model repeats paragraphs, sentences, or cyclic blocks without calling a tool.
 #[derive(Default)]
 struct LoopGuard {
+    /// Visible text allowed before a tool call, when the turn limits it.
+    stall_bytes: Option<usize>,
     total_bytes: usize,
     bytes_since_tail_check: usize,
     tail: String,
@@ -479,6 +492,11 @@ struct LoopGuard {
 }
 
 impl LoopGuard {
+    fn stalled(&self) -> bool {
+        self.stall_bytes
+            .is_some_and(|limit| self.total_bytes > limit)
+    }
+
     fn push(&mut self, delta: &str) -> bool {
         self.total_bytes = self.total_bytes.saturating_add(delta.len());
         self.bytes_since_tail_check = self.bytes_since_tail_check.saturating_add(delta.len());
@@ -756,7 +774,7 @@ mod tests {
         assert!(tail_guard.push(cycle_unit));
 
         // Single repeated filler word ("word " * 400) never false-positives.
-        let mut stream = CompletionStream::with_loop_guard(true);
+        let mut stream = CompletionStream::with_loop_guard(true, None);
         let filler = "word ".repeat(400);
         let frame = serde_json::to_vec(
             &json!({"choices":[{"index":0,"delta":{"content":filler},"finish_reason":"stop"}]}),
@@ -767,7 +785,7 @@ mod tests {
         stream.finish().unwrap();
 
         // Once a tool call starts, loop guard disengages for any earlier text.
-        let mut tool_stream = CompletionStream::with_loop_guard(true);
+        let mut tool_stream = CompletionStream::with_loop_guard(true, None);
         let repeated_chunk = format!("{para_a}\n\n{para_a}\n\n");
         let f1 = serde_json::to_vec(
             &json!({"choices":[{"index":0,"delta":{"content":repeated_chunk}}]}),
@@ -780,5 +798,43 @@ mod tests {
         tool_stream.accept(&f1, false, &mut emit).unwrap();
         tool_stream.accept(&f2, false, &mut emit).unwrap();
         assert_eq!(tool_stream.finish().unwrap().tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_reply_that_writes_past_its_stall_allowance_without_a_tool_call_stops_as_a_loop() {
+        let sentence = |i: usize| {
+            let frame = json!({"choices":[{"index":0,"delta":{"content":
+                format!("Case {i} compares watermark {} with boundary {}. ", i * 7, i * 13)}}]});
+            serde_json::to_vec(&frame).unwrap()
+        };
+        let emitted = std::cell::Cell::new(0);
+        let mut emit = |delta: StreamDelta<'_>| {
+            if let StreamDelta::Text(text) = delta {
+                emitted.set(emitted.get() + text.len());
+            }
+            Ok(())
+        };
+        let mut stalled = CompletionStream::with_loop_guard(true, Some(1_000));
+        let error = (0..100)
+            .find_map(|i| stalled.accept(&sentence(i), false, &mut emit).err())
+            .unwrap();
+        assert_eq!(error.code, "loop_detected");
+        assert!(error.message.contains("without calling a tool"));
+        assert!(emitted.get() <= 1_000, "{}", emitted.get());
+
+        // Without an allowance, or once a tool call starts, the same text is fine.
+        for allowance in [None, Some(1_000)] {
+            let mut stream = CompletionStream::with_loop_guard(true, allowance);
+            if allowance.is_some() {
+                let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1",
+                    "type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]});
+                stream
+                    .accept(&serde_json::to_vec(&call).unwrap(), false, &mut emit)
+                    .unwrap();
+            }
+            for i in 0..100 {
+                stream.accept(&sentence(i), false, &mut emit).unwrap();
+            }
+        }
     }
 }
