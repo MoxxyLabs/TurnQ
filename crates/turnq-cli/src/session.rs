@@ -739,7 +739,7 @@ impl Session {
                     }
                     let _ = out.status("Repetitive text detected, steering model");
                     let nudge = if coding {
-                        progress::next_step(current)
+                        progress::next_step(current, self.test_command().as_deref())
                     } else {
                         "You started repeating yourself. Stop repeating and give a concise final answer.".to_owned()
                     };
@@ -868,16 +868,40 @@ impl Session {
             // Every call is answered first, so the tool contract holds; then a model
             // that keeps coming back to the same finding gets the same next step as
             // after a stall.
-            if coding && progress.repeats_finding(&text) && progress.can_resume() {
-                progress.resume();
-                out.event(
-                    "loop.detected",
-                    json!({"resumed": true, "reason": "repeated_findings"}),
-                )?;
-                let _ = out.status("Same finding again, steering model");
-                current.push(json!({"role": "user", "content": progress::next_step(current)}));
+            // If the finding still comes back after that, the resume did not help and
+            // the turn ends, as after a second stall.
+            match coding.then(|| progress.repeats_finding(&text)) {
+                Some(progress::Circling::First) if progress.can_resume() => {
+                    progress.resume();
+                    out.event(
+                        "loop.detected",
+                        json!({"resumed": true, "reason": "repeated_findings"}),
+                    )?;
+                    let _ = out.status("Same finding again, steering model");
+                    let nudge = progress::next_step(current, self.test_command().as_deref());
+                    current.push(json!({"role": "user", "content": nudge}));
+                }
+                Some(progress::Circling::Again) => {
+                    out.event(
+                        "loop.detected",
+                        json!({"resumed": false, "reason": "repeated_findings"}),
+                    )?;
+                    return Err(Failure::new(
+                        "loop_detected",
+                        format!(
+                            "The model kept reaching the same finding after one resume, without changing a file or getting fewer failing tests. {}",
+                            progress::changed_files(current)
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
+    }
+
+    /// The project's own test command, for the next step after a stall.
+    fn test_command(&self) -> Option<String> {
+        self.checks.test_command(&self.workspace_dir().ok()?)
     }
 
     /// Make the next request fit the context. Old tool results of the running

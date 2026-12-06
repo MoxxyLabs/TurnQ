@@ -32,6 +32,9 @@ const SENTENCE: Unit = Unit {
     steps: 4,
 };
 const MAX_FINDINGS: usize = 1_024;
+/// Steps the same finding may come back in after its resume before the turn ends:
+/// one to act on the next step, and the one that shows it did not.
+const STEPS_AFTER_RESUME: usize = 2;
 
 pub(super) struct Progress {
     /// Calls made since the last call that could change files.
@@ -41,8 +44,8 @@ pub(super) struct Progress {
     resume_used: bool,
     /// Findings since the last edit, by how many steps wrote them.
     findings: BTreeMap<String, usize>,
-    /// Whether the turn already heard about a finding coming back since the last edit.
-    circled: bool,
+    /// Steps since the last edit or drop in failures in which a finding came back.
+    circles: usize,
     /// Failed and passed tests the last check that reported them showed.
     tests: Option<(u64, u64)>,
 }
@@ -54,7 +57,7 @@ impl Default for Progress {
             stall_left: STALL_BYTES,
             resume_used: false,
             findings: BTreeMap::new(),
-            circled: false,
+            circles: 0,
             tests: None,
         }
     }
@@ -85,7 +88,7 @@ impl Progress {
         }
         if matches!(name, "edit_file" | "write_file") {
             self.findings.clear();
-            self.circled = false;
+            self.circles = 0;
         }
         self.seen.insert(signature);
         if new {
@@ -130,15 +133,16 @@ impl Progress {
         if let Some((was_failed, was_passed)) = self.tests {
             if failed < was_failed && failed + passed == was_failed + was_passed {
                 self.findings.clear();
-                self.circled = false;
+                self.circles = 0;
             }
         }
         self.tests = Some((failed, passed));
     }
 
-    /// Record the visible text of a step that called tools. True the first time
-    /// since the last edit that a finding comes back in enough steps, numbers aside.
-    pub(super) fn repeats_finding(&mut self, text: &str) -> bool {
+    /// Record the visible text of a step that called tools, and say whether a
+    /// finding came back in enough steps, numbers aside, since the last edit or
+    /// drop in failing tests: the first time, or again after a resume had its chance.
+    pub(super) fn repeats_finding(&mut self, text: &str) -> Circling {
         let mut step = BTreeSet::new();
         for paragraph in paragraphs(text) {
             step.extend(PARAGRAPH.key(paragraph, 'p'));
@@ -155,10 +159,26 @@ impl Progress {
             *steps += 1;
             circling |= *steps >= needed;
         }
-        let first = circling && !self.circled;
-        self.circled |= circling;
-        first
+        if !circling {
+            return Circling::No;
+        }
+        self.circles += 1;
+        match self.circles {
+            1 => Circling::First,
+            circles if circles > STEPS_AFTER_RESUME => Circling::Again,
+            _ => Circling::No,
+        }
     }
+}
+
+/// Whether the model goes round in circles, from what it concluded in a step.
+#[derive(Debug, PartialEq)]
+pub(super) enum Circling {
+    No,
+    /// A finding came back for the first time since the last progress.
+    First,
+    /// It kept coming back in the steps that followed the resume.
+    Again,
 }
 
 struct Unit {
@@ -237,8 +257,21 @@ fn changes_files(tool: &str) -> bool {
 struct Done {
     read: Vec<String>,
     changed: Vec<String>,
-    /// Whether a command ran after the last change.
-    checked: bool,
+    /// What checked the behavior of the files after the last change.
+    check: Evidence,
+}
+
+/// What a test or an assertion run after the last change showed. Commands that
+/// only look around, such as `git status` or importing the code, show nothing.
+#[derive(Default, Debug, PartialEq)]
+enum Evidence {
+    #[default]
+    None,
+    Passed(String),
+    Failed {
+        command: String,
+        why: String,
+    },
 }
 
 impl Done {
@@ -258,13 +291,13 @@ impl Done {
             .filter_map(|message| message["tool_calls"].as_array())
             .flatten();
         for call in calls {
-            let failed = call["id"]
+            let Some(content) = call["id"]
                 .as_str()
                 .and_then(|id| results.get(id))
-                .is_none_or(|content| content.starts_with("{\"error\""));
-            if failed {
+                .filter(|content| !content.starts_with("{\"error\""))
+            else {
                 continue;
-            }
+            };
             let arguments: Value = call["function"]["arguments"]
                 .as_str()
                 .and_then(|raw| serde_json::from_str(raw).ok())
@@ -274,14 +307,80 @@ impl Done {
                 "read_file" => push_unique(&mut done.read, path),
                 "edit_file" | "write_file" => {
                     push_unique(&mut done.changed, path);
-                    done.checked = false;
+                    done.check = Evidence::None;
                 }
-                "run_command" => done.checked = !done.changed.is_empty(),
+                "run_command" if !done.changed.is_empty() => {
+                    let command = arguments["command"].as_str().unwrap_or_default();
+                    if let Some(evidence) = Evidence::of(command, content) {
+                        done.check = evidence;
+                    }
+                }
                 _ => {}
             }
         }
         done
     }
+}
+
+impl Evidence {
+    /// What a command showed about behavior, when it ran tests or an assertion.
+    fn of(command: &str, content: &str) -> Option<Self> {
+        let result: Value = serde_json::from_str(content).ok()?;
+        let output = format!(
+            "{}\n{}",
+            result["stdout"].as_str().unwrap_or_default(),
+            result["stderr"].as_str().unwrap_or_default()
+        );
+        let counts = test_counts(&output);
+        if !runs_tests(command) && counts.is_none_or(|(failed, passed)| failed + passed == 0) {
+            return None;
+        }
+        if output.contains("no tests ran") || output.contains("collected 0 items") {
+            return None;
+        }
+        let command = command.trim().to_owned();
+        let exit = result["exit_code"].as_i64();
+        let failed = counts.map_or(0, |(failed, _)| failed);
+        if result["timed_out"] == true {
+            let why = "it ran out of time".to_owned();
+            return Some(Self::Failed { command, why });
+        }
+        if exit == Some(0) && failed == 0 {
+            // A run that found no tests shows nothing.
+            return (counts.is_none_or(|(_, passed)| passed > 0)).then_some(Self::Passed(command));
+        }
+        let mut why = match counts {
+            Some((failed, passed)) => format!("{failed} failed, {passed} passed"),
+            None => format!(
+                "exit code {}",
+                exit.map_or("unknown".to_owned(), |code| code.to_string())
+            ),
+        };
+        if let Some(first) = output.lines().map(str::trim).find_map(|line| {
+            line.strip_prefix("FAILED ")
+                .or_else(|| line.strip_prefix("FAIL: "))
+        }) {
+            why.push_str(&format!("; the first failure is {}", first.trim()));
+        }
+        Some(Self::Failed { command, why })
+    }
+}
+
+/// Whether a command runs a test suite or the model's own assertion.
+fn runs_tests(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |names: &[&str]| words.iter().any(|word| names.contains(word));
+    has(&[
+        "pytest", "unittest", "jest", "vitest", "mocha", "tox", "nox", "rspec", "phpunit", "ctest",
+        "assert",
+    ]) || (has(&["test", "--test"])
+        && has(&[
+            "npm", "yarn", "pnpm", "bun", "cargo", "go", "node", "deno", "dotnet", "mvn", "gradle",
+            "make",
+        ]))
 }
 
 fn push_unique(list: &mut Vec<String>, path: Option<String>) {
@@ -305,7 +404,8 @@ fn listed(paths: &[String]) -> String {
 
 /// The message that resumes a coding turn after a stall: one concrete next step,
 /// built from what the turn has already done so the model does not redo it.
-pub(super) fn next_step(current: &[Value]) -> String {
+/// `ready_test` is the project's own test command, when it has one.
+pub(super) fn next_step(current: &[Value], ready_test: Option<&str>) -> String {
     let done = Done::of(current);
     let mut text = String::from(
         "Stop thinking out loud and do not repeat your analysis. Everything you read and ran is above.",
@@ -316,20 +416,36 @@ pub(super) fn next_step(current: &[Value]) -> String {
             listed(&done.read)
         ));
     }
+    let no_ready_test = " This project has no ready test for it. Next step: write one assertion of the behavior the task or its documentation describes, and run it with run_command";
     if done.changed.is_empty() {
-        text.push_str(
-            " Next step: make the smallest fix you are confident in with edit_file or write_file, then run the tests with run_command. If nothing needs to change, give a brief final answer instead.",
-        );
-    } else if !done.checked {
-        text.push_str(&format!(
-            " You changed {}. Next step: run the tests or a quick check with run_command to verify the change.",
-            listed(&done.changed)
-        ));
-    } else {
-        text.push_str(&format!(
-            " You changed {} and ran a check after it. Next step: give a brief final answer with what you changed and what the check showed. Edit again only if the check failed.",
-            listed(&done.changed)
-        ));
+        match ready_test {
+            Some(test) => text.push_str(&format!(
+                " Next step: make the smallest fix you are confident in with edit_file or write_file, then run `{test}` with run_command.",
+            )),
+            None => text.push_str(&format!(
+                "{no_ready_test} first to see it fail. Then make the smallest fix with edit_file or write_file and run the same assertion again.",
+            )),
+        }
+        text.push_str(" If nothing needs to change, give a brief final answer instead, and say what you checked and what you did not confirm.");
+        return text;
+    }
+    let changed = listed(&done.changed);
+    match done.check {
+        Evidence::None => {
+            text.push_str(&format!(
+                " You changed {changed}, but nothing has checked its behavior since: looking at git status, reading files or importing the code does not."
+            ));
+            match ready_test {
+                Some(test) => text.push_str(&format!(" Next step: run `{test}` with run_command.")),
+                None => text.push_str(&format!("{no_ready_test}.")),
+            }
+        }
+        Evidence::Failed { command, why } => text.push_str(&format!(
+            " You changed {changed}, and `{command}` failed after it ({why}). Next step: make one fix for the first failure, then run `{command}` again.",
+        )),
+        Evidence::Passed(command) => text.push_str(&format!(
+            " You changed {changed}, and `{command}` passed after it. Next step: give a brief final answer: what you changed, what `{command}` checked, and what it did not confirm.",
+        )),
     }
     text
 }
@@ -415,18 +531,20 @@ mod tests {
     #[test]
     fn a_finding_that_comes_back_in_three_steps_with_other_numbers_is_circling() {
         let mut progress = Progress::default();
-        assert!(!progress.repeats_finding(&finding(113)));
+        assert_eq!(progress.repeats_finding(&finding(113)), Circling::No);
         // Within one step a finding counts once; commands do not reset the count.
         progress.called(&call("1", "run_command", json!({"command": "echo 1"})));
         let twice = format!("{}\n\n{}", finding(108), finding(107));
-        assert!(!progress.repeats_finding(&twice));
-        assert!(progress.repeats_finding(&finding(111)));
-        // It is reported once until a file changes.
-        assert!(!progress.repeats_finding(&finding(109)));
+        assert_eq!(progress.repeats_finding(&twice), Circling::No);
+        assert_eq!(progress.repeats_finding(&finding(111)), Circling::First);
+        // The resume comes once; the step after it may still circle.
+        assert_eq!(progress.repeats_finding(&finding(109)), Circling::No);
+        // A step to act on the resume; the next one that comes back ends it.
+        assert_eq!(progress.repeats_finding(&finding(115)), Circling::Again);
         progress.called(&call("2", "edit_file", json!({"path": "a.py"})));
-        assert!(!progress.repeats_finding(&finding(110)));
-        assert!(!progress.repeats_finding(&finding(112)));
-        assert!(progress.repeats_finding(&finding(114)));
+        assert_eq!(progress.repeats_finding(&finding(110)), Circling::No);
+        assert_eq!(progress.repeats_finding(&finding(112)), Circling::No);
+        assert_eq!(progress.repeats_finding(&finding(114)), Circling::First);
     }
 
     fn ran(id: &str, command: &str, stdout: &str) -> (Value, Value) {
@@ -450,7 +568,7 @@ mod tests {
             progress.called(&call);
             progress.checked(&call, &result);
             assert!(
-                !progress.repeats_finding(&finding(110 + index as u32)),
+                progress.repeats_finding(&finding(110 + index as u32)) == Circling::No,
                 "{index}"
             );
         }
@@ -471,7 +589,8 @@ mod tests {
             let (call, result) = ran(&index.to_string(), &format!("check {index}"), stdout);
             progress.called(&call);
             progress.checked(&call, &result);
-            circling.push(progress.repeats_finding(&finding(110 + index as u32)));
+            circling
+                .push(progress.repeats_finding(&finding(110 + index as u32)) == Circling::First);
         }
         assert_eq!(circling, [false, false, true, false]);
     }
@@ -488,8 +607,96 @@ mod tests {
         ];
         for finding in findings {
             let step = format!("{finding}\n\nLet me check that from another angle.");
-            assert!(!progress.repeats_finding(&step), "{step}");
+            assert_eq!(progress.repeats_finding(&step), Circling::No, "{step}");
         }
+    }
+
+    /// A turn that read and edited a.py, then ran `command` with this result.
+    fn edited_then_ran(command: &str, exit: i64, stdout: &str) -> Vec<Value> {
+        let mut current = vec![json!({"role": "user", "content": "Fix it."})];
+        current.extend(step(
+            "1",
+            "read_file",
+            json!({"path": "a.py"}),
+            "{\"content\":\"x\"}",
+        ));
+        current.extend(step(
+            "2",
+            "edit_file",
+            json!({"path": "a.py"}),
+            "{\"replaced\":1}",
+        ));
+        let result = json!({"exit_code": exit, "timed_out": false, "truncated": false,
+            "stdout": stdout, "stderr": ""});
+        current.extend(step(
+            "3",
+            "run_command",
+            json!({"command": command}),
+            &result.to_string(),
+        ));
+        current
+    }
+
+    #[test]
+    fn looking_around_after_an_edit_is_not_a_check() {
+        for (command, stdout) in [
+            ("git status --short", " M a.py\n"),
+            ("python -c \"import app\"", ""),
+        ] {
+            let next = next_step(
+                &edited_then_ran(command, 0, stdout),
+                Some("python -m pytest -q"),
+            );
+            assert!(!next.contains("final answer"), "{command}: {next}");
+            assert!(next.contains("nothing has checked its behavior"), "{next}");
+            assert!(next.contains("run `python -m pytest -q`"), "{next}");
+        }
+    }
+
+    #[test]
+    fn a_failing_test_after_an_edit_asks_for_one_fix_and_the_same_test_again() {
+        let output = "..F\nFAILED tests/test_app.py::test_far_apart - AssertionError\n1 failed, 2 passed in 0.04s\n";
+        let next = next_step(
+            &edited_then_ran("pytest -q", 1, output),
+            Some("python -m pytest -q"),
+        );
+        assert!(!next.contains("final answer"), "{next}");
+        assert!(
+            next.contains("`pytest -q` failed after it (1 failed, 2 passed; the first failure is tests/test_app.py::test_far_apart"),
+            "{next}"
+        );
+        assert!(
+            next.contains("make one fix for the first failure, then run `pytest -q` again"),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn a_passing_test_after_an_edit_leads_to_an_answer_that_says_what_it_covered() {
+        let next = next_step(
+            &edited_then_ran("pytest -q", 0, "3 passed in 0.03s\n"),
+            None,
+        );
+        assert!(next.contains("`pytest -q` passed after it"), "{next}");
+        assert!(next.contains("what it did not confirm"), "{next}");
+        // A run that found no tests is not a pass, and an assertion of one's own is a check.
+        let empty = next_step(
+            &edited_then_ran("pytest -q", 5, "no tests ran in 0.01s\n"),
+            None,
+        );
+        assert!(
+            empty.contains("nothing has checked its behavior"),
+            "{empty}"
+        );
+        let own = next_step(
+            &edited_then_ran(
+                "python -c \"import app; assert app.window([1, 100], 5) == [[1], [100]]\"",
+                0,
+                "",
+            ),
+            None,
+        );
+        assert!(own.contains("passed after it"), "{own}");
     }
 
     #[test]
@@ -507,7 +714,7 @@ mod tests {
             json!({"path": "b.py"}),
             "{\"error\":\"missing\"}",
         ));
-        let first = next_step(&current);
+        let first = next_step(&current, Some("pytest"));
         assert!(
             first.contains("You already read a.py, so do not read"),
             "{first}"
@@ -522,11 +729,12 @@ mod tests {
             json!({"path": "a.py"}),
             "{\"replaced\":1}",
         ));
-        let second = next_step(&current);
+        let second = next_step(&current, Some("pytest"));
         assert!(
-            second.contains("You changed a.py. Next step: run the tests"),
+            second.contains("You changed a.py, but nothing has checked its behavior since"),
             "{second}"
         );
+        assert!(second.contains("Next step: run `pytest`"), "{second}");
 
         current.extend(step(
             "4",
@@ -534,7 +742,7 @@ mod tests {
             json!({"command": "pytest"}),
             "{\"exit_code\":0}",
         ));
-        let third = next_step(&current);
+        let third = next_step(&current, Some("pytest"));
         assert!(third.contains("give a brief final answer"), "{third}");
         assert!(changed_files(&current).contains("changed a.py"));
     }

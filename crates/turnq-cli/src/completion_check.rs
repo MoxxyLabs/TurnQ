@@ -597,6 +597,24 @@ impl Tracker {
         }
     }
 
+    /// The command that runs the tests of the project in `workspace`, when it has
+    /// any: the test check this turn already planned for a changed project, else
+    /// what the workspace root holds. Nothing runs here.
+    pub(crate) fn test_command(&self, workspace: &Path) -> Option<String> {
+        let planned = self
+            .turn
+            .iter()
+            .flat_map(|turn| &turn.projects)
+            .find_map(|project| {
+                project
+                    .checks
+                    .iter()
+                    .find(|check| check.kind == Kind::Test)
+                    .map(|check| check.command.clone())
+            });
+        planned.or_else(|| ready_test(workspace))
+    }
+
     /// At a final answer. `Some` is a message that sends the model back to
     /// repair what the turn broke. `None` ends the turn, with the report written.
     pub(crate) fn at_final_answer(
@@ -992,6 +1010,41 @@ fn typecheck_script(scripts: &BTreeMap<String, String>) -> Option<&'static str> 
         .iter()
         .copied()
         .find(|name| scripts.contains_key(*name))
+}
+
+/// The command that runs the tests found at `root`: its package.json test script,
+/// cargo or go tests, or Python test files a few directories down.
+fn ready_test(root: &Path) -> Option<String> {
+    if let Some(check) = plan(root, root, &[Kind::Test]).0.pop() {
+        return Some(check.command);
+    }
+    if root.join("Cargo.toml").is_file() {
+        return Some("cargo test".to_owned());
+    }
+    if root.join("go.mod").is_file() {
+        return Some("go test ./...".to_owned());
+    }
+    python_tests(root, 3).then(|| "python -m pytest -q".to_owned())
+}
+
+fn python_tests(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if path.is_dir() {
+            let skipped = name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "venv" | "__pycache__" | "site-packages"
+                );
+            return depth > 0 && !skipped && python_tests(&path, depth - 1);
+        }
+        matches!(name.as_str(), "conftest.py" | "pytest.ini")
+            || (name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")))
+    })
 }
 
 /// The checks of a project and, for each check that cannot run, the reason.

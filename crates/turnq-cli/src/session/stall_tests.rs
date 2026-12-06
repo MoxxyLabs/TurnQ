@@ -399,10 +399,12 @@ fn a_resume_that_led_to_progress_leaves_room_for_another_after_a_later_stall() {
     let requests = received.lock().unwrap();
     assert_eq!(requests.len(), 6);
     let nudge = user_messages(&requests[4]).pop().unwrap();
+    // The change is not checked yet, and the project has no test of its own.
     assert!(
-        nudge.contains("You changed app.txt. Next step: run the tests"),
+        nudge.contains("You changed app.txt, but nothing has checked its behavior since"),
         "{nudge}"
     );
+    assert!(nudge.contains("Next step: write one assertion"), "{nudge}");
     assert_eq!(workspace.read("ran.log").lines().count(), 1);
 }
 
@@ -858,4 +860,281 @@ fn a_correct_summary_longer_than_the_allowance_reaches_the_user_whole() {
         &shown[shown.len().saturating_sub(120)..]
     );
     assert_eq!(shown, whole);
+}
+
+// What a resume asks for after an edit depends on what checked the edit since.
+// The turns below edit app.py, run one command, then stall; the next step TurnQ
+// resumes with is what the model gets to go on.
+
+const BUGGY: &str = "def window(events, gap):\n    return [events]\n";
+const FIXED: &str = "def window(events, gap):\n    return [[e] for e in events]\n";
+
+/// A Python project with a ready unittest suite: one test fails on BUGGY.
+fn python_project(extra: &[(&str, &str)]) -> Workspace {
+    let mut files = vec![
+        ("app.py", BUGGY),
+        (
+            "test_app.py",
+            "import unittest\nimport app\n\n\
+             class Window(unittest.TestCase):\n\
+             \x20   def test_one_event(self):\n        self.assertEqual(len(app.window([1], 5)), 1)\n\n\
+             \x20   def test_no_events(self):\n        self.assertEqual(app.window([], 5) in ([], [[]]), True)\n\n\
+             \x20   def test_far_apart(self):\n        self.assertEqual(len(app.window([1, 100], 5)), 2)\n",
+        ),
+    ];
+    files.extend_from_slice(extra);
+    Workspace::new(&files)
+}
+
+/// Edits app.py to `content`, runs `check`, stalls, and answers after the resume.
+/// Returns the next step the resume gave, the check's result and the turn's events.
+fn resume_after_check(
+    workspace: &Workspace,
+    content: &str,
+    check: &str,
+) -> (String, Value, Vec<Value>) {
+    let (url, received) = model_server(vec![
+        calls("", "r1", "read_file", json!({"path": "app.py"})),
+        calls(
+            "",
+            "w1",
+            "write_file",
+            json!({"path": "app.py", "content": content}),
+        ),
+        calls("", "c1", "run_command", json!({ "command": check })),
+        says(&rumination_then_repeats(260)),
+        says(&["Done.".into()]),
+    ]);
+    let profile = profile(&url, "");
+    let mut session = Session::new();
+    session.workspace_root = Some(workspace.0.clone());
+    let cancel = AtomicBool::new(false);
+    let mut log = Vec::new();
+    let report = session.generate(
+        &selection(&profile, &url),
+        "Fix window(): events further apart than the gap belong to separate windows.",
+        &cancel,
+        &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+    );
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    let requests = received.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let result = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "c1")
+        .and_then(|message| message["content"].as_str())
+        .and_then(|content| serde_json::from_str(content).ok())
+        .unwrap();
+    (last_user_message(&requests[4]), result, events(&log))
+}
+
+fn invites_the_answer(nudge: &str) -> bool {
+    nudge.contains("final answer")
+}
+
+#[test]
+fn a_git_status_after_an_edit_does_not_count_as_checking_it() {
+    let workspace = python_project(&[]);
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace.0)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let (nudge, result, _) = resume_after_check(&workspace, FIXED, "git status --short");
+
+    assert_eq!(result["exit_code"], 0);
+    assert!(!invites_the_answer(&nudge), "{nudge}");
+    assert!(nudge.contains("python -m pytest -q"), "{nudge}");
+}
+
+#[cfg(unix)]
+#[test]
+fn importing_the_code_after_an_edit_does_not_count_as_checking_it() {
+    let workspace = python_project(&[]);
+    let (nudge, result, _) = resume_after_check(&workspace, FIXED, "python3 -c \"import app\"");
+
+    assert_eq!(result["exit_code"], 0);
+    assert!(!invites_the_answer(&nudge), "{nudge}");
+    assert!(nudge.contains("python -m pytest -q"), "{nudge}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_that_fails_after_an_edit_asks_for_one_fix_and_the_same_test_again() {
+    let workspace = python_project(&[]);
+    let (nudge, result, _) = resume_after_check(&workspace, BUGGY, "python3 -m unittest -q");
+
+    assert_eq!(result["exit_code"], 1, "{result}");
+    assert!(!invites_the_answer(&nudge), "{nudge}");
+    assert!(nudge.contains("failed"), "{nudge}");
+    assert!(nudge.contains("one fix"), "{nudge}");
+    assert!(nudge.contains("`python3 -m unittest -q` again"), "{nudge}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_that_passes_after_an_edit_leads_to_an_answer_that_says_what_it_covered() {
+    let workspace = python_project(&[]);
+    let (nudge, result, _) = resume_after_check(&workspace, FIXED, "python3 -m unittest -q");
+
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(invites_the_answer(&nudge), "{nudge}");
+    assert!(nudge.contains("python3 -m unittest -q"), "{nudge}");
+    assert!(nudge.contains("did not confirm"), "{nudge}");
+    // The test already ran after the edit; nothing asks to run it again.
+    assert!(!nudge.contains("unittest -q` again"), "{nudge}");
+}
+
+#[test]
+fn a_project_without_ready_tests_is_asked_for_one_assertion_before_and_after_the_fix() {
+    let workspace = Workspace::new(&[
+        ("app.py", BUGGY),
+        (
+            "README.md",
+            "window(events, gap) puts events further apart than gap in separate windows.\n",
+        ),
+    ]);
+    let (url, received) = model_server(vec![
+        calls("", "r1", "read_file", json!({"path": "app.py"})),
+        says(&rumination_then_repeats(260)),
+        says(&["Done.".into()]),
+    ]);
+    let profile = profile(&url, "");
+    let mut session = Session::new();
+    session.workspace_root = Some(workspace.0.clone());
+    let cancel = AtomicBool::new(false);
+    let mut log = Vec::new();
+    let report = session.generate(
+        &selection(&profile, &url),
+        "Fix window(): events further apart than the gap belong to separate windows.",
+        &cancel,
+        &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+    );
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    let requests = received.lock().unwrap();
+    let nudge = last_user_message(&requests[2]);
+    assert!(nudge.contains("no ready test"), "{nudge}");
+    assert!(nudge.contains("one assertion"), "{nudge}");
+    assert!(nudge.contains("task or its documentation"), "{nudge}");
+    assert!(nudge.contains("see it fail"), "{nudge}");
+    assert!(nudge.contains("same assertion again"), "{nudge}");
+    assert!(nudge.contains("did not confirm"), "{nudge}");
+}
+
+/// What KERN wrote before each of its last eleven checks in live-ded346f-t2: one
+/// conclusion, word for word, while every command was a new `python3 -c`.
+const SAME_CONCLUSION: &str = "The eager merge in `_extend` isn't working. The issue is that \
+    `_extend` is called from `process_event` which already found the matching session. But \
+    `_extend` doesn't return the merged session — it just modifies in place.\n\nLet me check \
+    the sessions list after the event.";
+
+fn probe(id: &str, n: usize) -> String {
+    check(
+        SAME_CONCLUSION,
+        id,
+        &format!("echo sessions after event {n}: 2"),
+    )
+}
+
+#[test]
+fn a_finding_that_keeps_coming_back_after_its_resume_ends_the_turn() {
+    let (report, events, requests, workspace) = turn(vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        probe("c1", 1),
+        probe("c2", 2),
+        probe("c3", 3),
+        probe("c4", 4),
+        probe("c5", 5),
+        probe("c6", 6),
+        probe("c7", 7),
+        says(&["Fixed.".into()]),
+    ]);
+
+    let Err(error) = report else {
+        panic!("the turn ends")
+    };
+    assert_eq!(error.code, "loop_detected");
+    assert!(error.message.contains("same finding"), "{}", error.message);
+    assert!(
+        error.message.contains("after one resume"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("No files changed"),
+        "{}",
+        error.message
+    );
+    let detected: Vec<_> = loops(&events)
+        .iter()
+        .map(|event| (event["resumed"].clone(), event["reason"].clone()))
+        .collect();
+    assert_eq!(
+        detected,
+        [
+            (json!(true), json!("repeated_findings")),
+            (json!(false), json!("repeated_findings"))
+        ]
+    );
+    // One resume after the third copy, one more step to act on it, then the end:
+    // the checks of c4 and c5 ran and were answered; nothing past them was asked.
+    assert_eq!(requests.len(), 6);
+    assert!(last_user_message(&requests[4]).contains("Next step"));
+    assert_eq!(workspace.read("app.txt"), "watermark = min(sources)\n");
+}
+
+#[test]
+fn after_a_resume_checks_worded_alike_with_fewer_failures_go_on() {
+    let mut replies = vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        probe("c1", 1),
+        probe("c2", 2),
+        probe("c3", 3),
+    ];
+    for (index, failed) in [7u32, 5, 3, 1, 0].into_iter().enumerate() {
+        replies.push(check(
+            SAME_CONCLUSION,
+            &format!("t{index}"),
+            &format!("echo {failed} failed, {} passed", 9 - failed),
+        ));
+    }
+    replies.push(says(&["All 9 tests pass.".into()]));
+    let (report, events, requests, _workspace) = turn(replies);
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    assert_eq!(loops(&events).len(), 1, "{:?}", loops(&events));
+    assert_eq!(requests.len(), 10);
+}
+
+#[test]
+fn after_a_resume_checks_that_rule_out_hypotheses_go_on() {
+    let ruled_out = [
+        "So `_extend` does update the list: session [0,40] is there after the event.",
+        "The neighbor [100,100] is outside gap 50 of [0,40], so no merge is expected here.",
+        "With gap 70 the neighbor is inside, and the merge happens, so `_extend` works.",
+        "The real gap in the failing case is 10, so the first test expected the wrong thing.",
+    ];
+    let mut replies = vec![
+        calls("", "r1", "read_file", json!({"path": "app.txt"})),
+        probe("c1", 1),
+        probe("c2", 2),
+        probe("c3", 3),
+    ];
+    for (index, finding) in ruled_out.into_iter().enumerate() {
+        replies.push(check(
+            finding,
+            &format!("h{index}"),
+            &format!("echo hypothesis {index} ruled out"),
+        ));
+    }
+    replies.push(says(&["The merge works; the test case was wrong.".into()]));
+    let (report, events, requests, _workspace) = turn(replies);
+
+    assert!(report.is_ok(), "{:?}", report.err().map(|e| e.message));
+    assert_eq!(loops(&events).len(), 1, "{:?}", loops(&events));
+    assert_eq!(requests.len(), 9);
 }
