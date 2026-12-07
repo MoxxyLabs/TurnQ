@@ -384,8 +384,13 @@ impl ComputerState {
 
     pub(crate) fn status_summary(&self, enabled: bool) -> String {
         let rep = platform::status(None);
+        let toggle_hint = if enabled {
+            "use /computer off to disable"
+        } else {
+            "use /computer on to enable"
+        };
         let mut lines = vec![format!(
-            "Computer control: {} (platform: {})",
+            "Computer control: {} ({toggle_hint} · platform: {})",
             if enabled { "on" } else { "off" },
             rep.platform
         )];

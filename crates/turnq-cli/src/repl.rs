@@ -136,6 +136,11 @@ pub(crate) fn run(
     if let Some(notice) = crate::update::startup_update_notice() {
         console.notice(&notice)?;
     }
+    if current.computer_control_enabled() {
+        console.notice(
+            "Computer control is enabled for this profile (use /computer off to disable or /computer status to check permissions).",
+        )?;
+    }
     if open_picker_on_start {
         resume_picker(&mut meta, &current, &mut session, &mut console)?;
     }
@@ -447,9 +452,18 @@ fn handle_command<'a>(
             console.notice(&session.computer.status_summary(current.computer_control_enabled()))?;
         }
         ("computer", ["on" | "enable"]) => {
+            let already_on = current.computer_control_enabled();
             current.computer_control_override = Some(true);
             let (prompted_ax, prompted_sr) = session.computer.request_permissions();
-            let mut summary = session.computer.status_summary(true);
+            console.update(current, session);
+            let mut summary = if already_on {
+                format!(
+                    "Computer control is already on.\n{}",
+                    session.computer.status_summary(true)
+                )
+            } else {
+                session.computer.status_summary(true)
+            };
             match (prompted_ax, prompted_sr) {
                 (true, true) => summary.push_str(
                     "\nRequested macOS Accessibility and Screen Recording permissions. Approve them in System Settings if prompted.",
@@ -466,9 +480,17 @@ fn handle_command<'a>(
             console.notice(&summary)?;
         }
         ("computer", ["off" | "disable"]) => {
+            let was_on = current.computer_control_enabled();
             current.computer_control_override = Some(false);
             session.computer.reset();
-            console.notice("Computer control disabled for this chat and active app grants cleared.")?;
+            console.update(current, session);
+            if was_on {
+                console.notice(
+                    "Computer control disabled for this chat and active app grants cleared.",
+                )?;
+            } else {
+                console.notice("Computer control is already off. Use /computer on to enable.")?;
+            }
         }
         ("computer", _) => {
             console.notice("Use /computer on, /computer off, or /computer status.")?;
@@ -1531,12 +1553,12 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         Backend::Demo => "on",
     };
     let computer = if current.computer_control_enabled() {
-        "\n  Computer on"
+        "on (/computer off to disable)"
     } else {
-        ""
+        "off (/computer on to enable)"
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}{computer}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -1582,6 +1604,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
         context: session.context_usage_input(current, draft),
         thinking: current.thinking,
         vision: current.supports_vision(),
+        computer_control: current.computer_control_enabled(),
         speed: session.last_usage.tokens_per_second,
         timings: session.last_usage.timings,
         instructions: session.cached_project_instructions_summary(),

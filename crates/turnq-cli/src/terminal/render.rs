@@ -790,6 +790,10 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         text.push_str(" · LoRA ");
         value(&mut text, &header.adapter, Tone::Soft);
     }
+    if header.computer_control {
+        text.push_str(" · Computer ");
+        value(&mut text, "on", Tone::Good);
+    }
     (text, marks)
 }
 
@@ -992,6 +996,12 @@ fn welcome(frame: &mut Frame, chat: &Chat, start: usize, height: usize) -> io::R
         (false, false) => &["Runs on this machine.", "/help lists the commands"],
     };
     let mut hint_lines: Vec<String> = hints.iter().map(|s| (*s).to_owned()).collect();
+    let computer_hint = if chat.header.computer_control {
+        "Computer control: on (/computer off to disable)"
+    } else {
+        "Computer control: off (/computer on to enable)"
+    };
+    hint_lines.push(clip(computer_hint, room, glyphs));
     if let Some(instructions) = &chat.header.instructions {
         hint_lines.push(clip(&format!("Instructions: {instructions}"), room, glyphs));
     }
@@ -1018,6 +1028,13 @@ fn welcome(frame: &mut Frame, chat: &Chat, start: usize, height: usize) -> io::R
         if let Some(rest) = hint.strip_prefix("Instructions: ") {
             let start = "Instructions: ".len();
             marks.push((start..start + rest.len(), Mark::Tint(Tone::Soft)));
+        } else if let Some(rest) = hint.strip_prefix("Computer control: ") {
+            let start = "Computer control: ".len();
+            if rest.starts_with("on") {
+                marks.push((start..start + 2, Mark::Tint(Tone::Good)));
+            } else if rest.starts_with("off") {
+                marks.push((start..start + 3, Mark::Tint(Tone::Soft)));
+            }
         } else {
             let mut offset = 0;
             for word in hint.split(' ') {
@@ -1493,6 +1510,7 @@ mod tests {
             },
             thinking: Thinking::Off,
             vision: true,
+            computer_control: false,
             speed: None,
             timings: None,
             instructions: None,
@@ -1564,6 +1582,12 @@ mod tests {
             status_fields(&header).0,
             "Thinking low · 42 tok/s · TTFT 1.2s (96% cache) · LoRA auto · nextjs16 @ 1"
         );
+        header.computer_control = true;
+        assert_eq!(
+            status_fields(&header).0,
+            "Thinking low · 42 tok/s · TTFT 1.2s (96% cache) · LoRA auto · nextjs16 @ 1 · Computer on"
+        );
+        header.computer_control = false;
         header.timings = None;
         let values: Vec<_> = marks
             .iter()
