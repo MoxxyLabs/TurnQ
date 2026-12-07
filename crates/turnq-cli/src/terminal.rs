@@ -1887,6 +1887,12 @@ impl Chat {
             }
             if is_active_turn {
                 if let Some(status_line) = self.loading_indicator_line(width) {
+                    if rendered
+                        .last()
+                        .is_some_and(|line| !line.left.trim().is_empty())
+                    {
+                        rendered.push(Line::blank());
+                    }
                     rendered.push(status_line);
                 } else if let Some(last) = rendered
                     .last_mut()
