@@ -169,7 +169,7 @@ impl Default for GoalConfig {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_minutes: DEFAULT_MAX_MINUTES,
             max_stalled: DEFAULT_MAX_STALLED,
-            self_review: true,
+            self_review: false,
             max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
             auto_detect_checks: true,
             handoff_percent: DEFAULT_HANDOFF_PERCENT,
@@ -300,6 +300,18 @@ impl GoalState {
             .collect()
     }
 
+    pub fn current_step(&self) -> Option<String> {
+        self.criteria
+            .iter()
+            .find(|c| c.status == CriterionStatus::InProgress)
+            .or_else(|| {
+                self.criteria
+                    .iter()
+                    .find(|c| c.status == CriterionStatus::Pending)
+            })
+            .map(|c| c.title.clone())
+    }
+
     pub fn badge(&self) -> String {
         let (done, total) = self.counts();
         let mins = self.elapsed_ms / 60_000;
@@ -312,21 +324,21 @@ impl GoalState {
             GoalStatus::BudgetExceeded => " budget",
             GoalStatus::Cancelled => " cancelled",
         };
-        let progress = if total > 0 {
-            format!("{done}/{total} · ")
-        } else {
-            String::new()
-        };
+        let mut parts = Vec::new();
+        if total > 0 {
+            parts.push(format!("{done}/{total}"));
+        }
         if mins > 0 {
-            format!(
-                "{progress}iter {}/{} · {}m{state_tag}",
-                self.iteration, self.config.max_iterations, mins
-            )
+            parts.push(format!("{mins}m"));
+        }
+        if parts.is_empty() {
+            if state_tag.is_empty() {
+                "active".to_owned()
+            } else {
+                state_tag.trim().to_owned()
+            }
         } else {
-            format!(
-                "{progress}iter {}/{}{state_tag}",
-                self.iteration, self.config.max_iterations
-            )
+            format!("{}{state_tag}", parts.join(" · "))
         }
     }
 
@@ -672,6 +684,9 @@ pub fn apply_update_tool(
             "total": total,
             "summary": summary,
             "badge": active.state.badge(),
+            "objective": active.state.objective,
+            "status": active.state.status.label(),
+            "current_step": active.state.current_step(),
         }),
     );
 
@@ -1336,6 +1351,11 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                     i += 1;
                     continue;
                 }
+                "--review" => {
+                    config.self_review = true;
+                    i += 1;
+                    continue;
+                }
                 "--no-review" => {
                     config.self_review = false;
                     i += 1;
@@ -1353,7 +1373,7 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                 }
                 other => {
                     return Err(format!(
-                        "Unknown /goal option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --no-review."
+                        "Unknown /goal option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --review, --no-review."
                     ));
                 }
             }
@@ -1384,7 +1404,7 @@ pub fn help_text() -> &'static str {
        /goal --verify \"CMD\" <objective>   Require CMD (repeatable) to exit 0 before finishing\n\
        /goal --plan <objective>           Draft and confirm checklist before autonomous execution\n\
        /goal --max-iters N --max-mins M   Override budgets (defaults: 100 iters, 240 mins; 0 = unlimited)\n\
-       /goal --no-review <objective>      Skip the independent fresh-context diff review pass\n\
+       /goal --review <objective>         Enable optional fresh-context diff review before finishing\n\
        /goal status                       Show checklist, progress, elapsed time, and last checks\n\
        /goal resume                       Continue a paused, stalled, or saved goal\n\
        /goal stop                         Cancel and clear the current goal\n\
@@ -1980,7 +2000,7 @@ mod tests {
         assert_eq!(parse_slash_command("stop").unwrap(), GoalCommand::Stop);
 
         let cmd = parse_slash_command(
-            "--verify \"cargo test --bins\" --max-iters 50 --max-mins 180 --no-review Implement /goal mode cleanly",
+            "--verify \"cargo test --bins\" --max-iters 50 --max-mins 180 --review Implement /goal mode cleanly",
         )
         .unwrap();
         match cmd {
@@ -1993,7 +2013,7 @@ mod tests {
                 assert_eq!(config.verify_commands, vec!["cargo test --bins"]);
                 assert_eq!(config.max_iterations, 50);
                 assert_eq!(config.max_minutes, 180);
-                assert!(!config.self_review);
+                assert!(config.self_review);
                 assert!(!plan_first);
             }
             other => panic!("unexpected {other:?}"),
@@ -2009,7 +2029,7 @@ mod tests {
                 assert_eq!(objective, "Refactor parser and add tests");
                 assert_eq!(config.max_iterations, DEFAULT_MAX_ITERATIONS);
                 assert_eq!(config.max_minutes, DEFAULT_MAX_MINUTES);
-                assert!(config.self_review);
+                assert!(!config.self_review);
                 assert!(!plan_first);
             }
             other => panic!("unexpected {other:?}"),

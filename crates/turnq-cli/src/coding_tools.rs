@@ -69,7 +69,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Read a workspace UTF-8 file (1-based line numbers) or image (PNG/JPEG/WebP/GIF). Use offset/limit for large files.",
+                    "description": "Read a workspace UTF-8 file (1-based lines) or image. Use offset/limit for large files.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -86,7 +86,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Find workspace files matching a glob pattern (*, **, ?), respecting .gitignore.",
+                    "description": "Find workspace files by glob (*, **, ?), respecting .gitignore.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -102,7 +102,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Search workspace files for a regex or literal pattern (respects .gitignore).",
+                    "description": "Search workspace files for a regex or literal pattern.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -121,7 +121,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Replace an exact string in a workspace file (must be unique unless replace_all is true).",
+                    "description": "Replace an exact string in a workspace file (unique unless replace_all=true).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -155,7 +155,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Run a shell command in the workspace root. Set background=true for dev servers or long-running processes (managed via task_manage).",
+                    "description": "Run a shell command in workspace root. background=true starts a task (task_manage).",
                     "parameters": {
                         "type": "object",
                         "properties": {

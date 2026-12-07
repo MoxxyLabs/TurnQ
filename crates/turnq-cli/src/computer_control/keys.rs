@@ -51,11 +51,18 @@ impl KeyPlatform {
     }
 }
 
-/// One parsed key chord: canonical modifiers and at most one key (`None` when only modifiers are held).
+/// One parsed key chord: canonical modifiers and 0..=4 simultaneous keys
+/// (e.g. `"Return"`, `"super+c"`, `"w+d"`, `"shift+w+space"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeyCombo {
     pub(crate) modifiers: Vec<Modifier>,
-    pub(crate) key: Option<String>,
+    pub(crate) keys: Vec<String>,
+}
+
+impl KeyCombo {
+    pub(crate) fn primary_key(&self) -> Option<&str> {
+        self.keys.first().map(String::as_str)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -215,31 +222,36 @@ pub(crate) fn parse_key_combo(text: &str) -> Result<KeyCombo, String> {
         };
         keys.push(key);
     }
-    if keys.len() > 1 {
+    if keys.len() > 4 {
         return Err(format!(
-            "Key combo \"{text}\" presses more than one key; send one key per call."
+            "Key combo \"{text}\" presses too many simultaneous keys (max 4)."
         ));
     }
     let ordered: Vec<Modifier> = MODIFIER_ORDER
         .into_iter()
         .filter(|m| modifiers.contains(m))
         .collect();
-    let key = keys.pop().map(|k| {
-        if !ordered.is_empty() && k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase() {
-            k.to_ascii_lowercase()
-        } else {
-            k
-        }
-    });
+    // Single ASCII letters like "W", "A", "S", "D" in press_key mean the physical key
+    // without an implicit Shift (pass "shift+w" explicitly when Shift is desired).
+    let normalized_keys: Vec<String> = keys
+        .into_iter()
+        .map(|k| {
+            if k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase() {
+                k.to_ascii_lowercase()
+            } else {
+                k
+            }
+        })
+        .collect();
     Ok(KeyCombo {
         modifiers: ordered,
-        key,
+        keys: normalized_keys,
     })
 }
 
 pub(crate) fn format_chord(combo: &KeyCombo) -> String {
     let mut parts: Vec<&str> = combo.modifiers.iter().map(|m| m.as_str()).collect();
-    if let Some(key) = &combo.key {
+    for key in &combo.keys {
         parts.push(key.as_str());
     }
     parts.join("+")
@@ -318,7 +330,7 @@ pub(crate) fn is_system_key_combo(combo: &KeyCombo, platform: KeyPlatform) -> bo
 /// Clipboard permissions required by a chord (paste reads, copy/cut write).
 pub(crate) fn clipboard_flags_for(combo: &KeyCombo) -> Vec<ClipboardFlag> {
     let has = |m: Modifier| combo.modifiers.contains(&m);
-    let key = combo.key.as_deref().map(str::to_ascii_lowercase);
+    let key = combo.primary_key().map(str::to_ascii_lowercase);
     let mut flags = BTreeSet::new();
     if has(Modifier::Meta) || has(Modifier::Ctrl) {
         if key.as_deref() == Some("v") {
@@ -348,19 +360,29 @@ mod tests {
     fn parses_xdotool_chords_and_normalizes_modifiers() {
         let combo = parse_key_combo("cmd+Shift+C").unwrap();
         assert_eq!(combo.modifiers, vec![Modifier::Shift, Modifier::Meta]);
-        assert_eq!(combo.key.as_deref(), Some("c"));
+        assert_eq!(combo.primary_key(), Some("c"));
         assert_eq!(format_chord(&combo), "shift+meta+c");
 
         let plus = parse_key_combo("ctrl++").unwrap();
         assert_eq!(plus.modifiers, vec![Modifier::Ctrl]);
-        assert_eq!(plus.key.as_deref(), Some("+"));
+        assert_eq!(plus.primary_key(), Some("+"));
 
         let kp = parse_key_combo("KP_7").unwrap();
-        assert_eq!(kp.key.as_deref(), Some("numpad_7"));
+        assert_eq!(kp.primary_key(), Some("numpad_7"));
 
         let polish = parse_key_combo("ż").unwrap();
         assert!(polish.modifiers.is_empty());
-        assert_eq!(polish.key.as_deref(), Some("ż"));
+        assert_eq!(polish.primary_key(), Some("ż"));
+
+        // WASD uppercase normalizes to plain physical key without implicit Shift,
+        // and simultaneous multi-key chords like "W+D" or "shift+w+space" are supported.
+        let wasd = parse_key_combo("W").unwrap();
+        assert!(wasd.modifiers.is_empty());
+        assert_eq!(wasd.keys, vec!["w"]);
+
+        let diag = parse_key_combo("W+D").unwrap();
+        assert!(diag.modifiers.is_empty());
+        assert_eq!(diag.keys, vec!["w", "d"]);
     }
 
     #[test]

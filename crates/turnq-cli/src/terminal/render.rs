@@ -1,6 +1,10 @@
 use super::transcript::Link;
-use super::{Chat, Glyphs, Header, Overlay, Phase, Role, OPENING_MARK, OPENING_MARK_COMPACT};
+use super::{
+    Chat, Glyphs, GoalBanner, Header, Modal, Overlay, Phase, Role, OPENING_MARK,
+    OPENING_MARK_COMPACT,
+};
 use crate::config::Thinking;
+use crate::events::terminal_text;
 use crossterm::cursor::{Hide, MoveTo, MoveToColumn, Show};
 use crossterm::queue;
 use crossterm::style::{
@@ -409,11 +413,94 @@ impl Frame {
         }
         self.write(x, row, &detail.percent, Tone::Soft, false, glyphs)
     }
+
+    fn write_goal_bar(
+        &mut self,
+        row: usize,
+        banner: &GoalBanner,
+        glyphs: &Glyphs,
+    ) -> io::Result<()> {
+        self.on(Ground::Surface);
+        self.fill(0, row, self.width)?;
+
+        let mut right_parts: Vec<(&str, Tone)> = Vec::new();
+        let count_str = if banner.total > 0 {
+            Some(format!("{}/{}", banner.done, banner.total))
+        } else {
+            None
+        };
+        if let Some(ref count) = count_str {
+            let tone = if banner.done >= banner.total {
+                Tone::Good
+            } else {
+                Tone::Gold
+            };
+            right_parts.push((count.as_str(), tone));
+        }
+        let show_hint = self.width >= 60;
+        let hint_sep = if count_str.is_some() {
+            " · /goal status"
+        } else {
+            "/goal status"
+        };
+        if show_hint {
+            right_parts.push((hint_sep, Tone::Muted));
+        }
+        let right_width: usize = right_parts.iter().map(|(s, _)| width(s)).sum();
+        let right_x = self.width.saturating_sub(right_width + 1);
+
+        let mut x = 1;
+        let label = format!("{} Goal", glyphs.mark);
+        self.write(x, row, &label, Tone::Accent, true, glyphs)?;
+        x += width(&label);
+
+        if banner.status != "running" && !banner.status.is_empty() {
+            let tag = format!(" ({})", banner.status);
+            let tone = match banner.status.as_str() {
+                "done" => Tone::Good,
+                "paused" => Tone::Gold,
+                _ => Tone::Bad,
+            };
+            if x + width(&tag) + 2 < right_x {
+                self.write(x, row, &tag, tone, false, glyphs)?;
+                x += width(&tag);
+            }
+        }
+
+        let summary_room = right_x.saturating_sub(x + 4);
+        if summary_room >= 6 {
+            let summary = match (&banner.current_step, banner.status.as_str()) {
+                (Some(step), "running") if !step.is_empty() => {
+                    format!("{} {} {}", banner.objective, glyphs.chevron, step)
+                }
+                _ => banner.objective.clone(),
+            };
+            self.write(x, row, " · ", Tone::Rule, false, glyphs)?;
+            x += width(" · ");
+            self.write(
+                x,
+                row,
+                &clip(&summary, summary_room, glyphs),
+                Tone::Body,
+                false,
+                glyphs,
+            )?;
+        }
+
+        let mut rx = right_x;
+        for (part, tone) in right_parts {
+            self.write(rx, row, part, tone, false, glyphs)?;
+            rx += width(part);
+        }
+        self.on(Ground::Ink);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Layout {
     header: usize,
+    goal_bar: Option<usize>,
     body: usize,
     overlay: usize,
     /// The rule above the input, or the top of its box.
@@ -423,15 +510,22 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(rows: usize, draft: usize, overlay: usize, boxed: bool) -> Self {
+    fn new(rows: usize, draft: usize, overlay: usize, boxed: bool, has_goal: bool) -> Self {
         let roomy = rows >= 12;
         let header = usize::from(roomy);
-        let body = header + if roomy { 3 } else { 1 };
+        let goal_bar = (has_goal && rows >= 5).then_some(header + 1);
+        let body = match (roomy, goal_bar) {
+            (true, Some(bar)) => bar + 3,
+            (true, None) => header + 3,
+            (false, Some(bar)) => bar + 1,
+            (false, None) => header + 1,
+        };
         let footer = rows.saturating_sub(1);
         let input = footer.saturating_sub(draft.max(1) + usize::from(boxed));
         let top = input.saturating_sub(1);
         Self {
             header,
+            goal_bar,
             body,
             overlay: top.saturating_sub(overlay),
             top,
@@ -525,7 +619,8 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
         .saturating_sub(visible_draft - 1)
         .min(draft.len() - visible_draft);
     let palette = chat.current_overlay();
-    let preliminary = Layout::new(rows, visible_draft, 0, boxed);
+    let has_goal = chat.header.goal.is_some();
+    let preliminary = Layout::new(rows, visible_draft, 0, boxed, has_goal);
     let overlay_room = preliminary.top.saturating_sub(preliminary.body);
     let picker_controls = usize::from(overlay_room >= 3);
     let max_choices = if rows < 6 {
@@ -554,7 +649,7 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
         palette,
         choices_shown,
         picker_controls,
-        layout: Layout::new(rows, visible_draft, overlay_height, boxed),
+        layout: Layout::new(rows, visible_draft, overlay_height, boxed, has_goal),
     }
 }
 
@@ -657,13 +752,20 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     } = arrangement;
 
     frame.write_header(layout.header, chat)?;
+    if let (Some(bar_row), Some(banner)) = (layout.goal_bar, chat.header.goal.as_ref()) {
+        frame.write_goal_bar(bar_row, banner, glyphs)?;
+    }
     let rule = glyphs.line.repeat(frame.width);
-    if rows >= 12 && layout.header + 1 < layout.top {
-        frame.write(0, layout.header + 1, &rule, Tone::Rule, false, glyphs)?;
+    let rule_row = layout.goal_bar.map_or(layout.header + 1, |bar| bar + 1);
+    if rows >= 12 && rule_row < layout.top {
+        frame.write(0, rule_row, &rule, Tone::Rule, false, glyphs)?;
     }
 
     if !body.is_empty() {
         draw_body(&mut frame, chat, body.start, body.end)?;
+        if let Some(modal) = &chat.modal {
+            draw_modal(&mut frame, chat, modal, body.clone())?;
+        }
     }
 
     if let Some(palette) = palette.filter(|_| choices_shown > 0) {
@@ -814,7 +916,7 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         let x = frame.width.saturating_sub(width(keys) + inset);
         write_keys(&mut frame, x, layout.footer, keys, glyphs)?;
     }
-    let caret = if chat.overlay.is_some() {
+    let caret = if chat.overlay.is_some() || chat.modal.is_some() {
         None
     } else {
         Some((
@@ -864,14 +966,22 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         let label = format!("{} bg", header.bg_tasks);
         value(&mut text, &label, Tone::Good);
     }
-    if let Some(goal) = &header.goal {
-        text.push_str(" · Goal ");
-        value(&mut text, goal, Tone::Accent);
-    }
     (text, marks)
 }
 
 fn keybindings(chat: &Chat, width: usize) -> &'static str {
+    if let Some(modal) = &chat.modal {
+        if modal.refresh_command.is_some() {
+            if width >= 38 {
+                return "↑/↓ scroll · r refresh · Esc close";
+            }
+            return "r refresh · Esc close";
+        }
+        if width >= 26 {
+            return "↑/↓ scroll · Esc close";
+        }
+        return "Esc close";
+    }
     if chat.input_copied || (chat.selection.is_some() && chat.drag.is_none()) {
         "Copied to clipboard"
     } else if chat.editor.selection().is_some() && chat.input_drag.is_none() {
@@ -881,7 +991,9 @@ fn keybindings(chat: &Chat, width: usize) -> &'static str {
             "Ctrl+C copy · Del"
         }
     } else if chat.phase != Phase::Ready {
-        if width < 16 {
+        if width >= 44 {
+            "Ctrl+C cancel · / live commands"
+        } else if width < 16 {
             "^C cancel"
         } else {
             "Ctrl+C cancel"
@@ -931,6 +1043,122 @@ pub(super) fn frame_width(cols: usize) -> usize {
         _ => 3,
     };
     cols.saturating_sub(2 * margin).clamp(1, MAX_FRAME_WIDTH)
+}
+
+fn modal_inner_width(frame_w: usize) -> usize {
+    frame_w.saturating_sub(4).max(1)
+}
+
+fn modal_wrapped_lines(body: &str, inner_width: usize) -> Vec<String> {
+    let clean = terminal_text(body);
+    let lines = wrap(&clean, inner_width);
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
+}
+
+pub(super) fn modal_bounds(chat: &Chat) -> Option<(usize, usize)> {
+    let modal = chat.modal.as_ref()?;
+    let (cols, rows) = chat.dimensions;
+    if rows < 3 || cols < 8 {
+        return None;
+    }
+    let frame = Frame::new(chat.dimensions, false);
+    let body = arrange(chat, frame.width).body();
+    if body.len() < 3 {
+        return Some((1, 1));
+    }
+    let viewport = body.len().saturating_sub(2).max(1);
+    let total = modal_wrapped_lines(&modal.body, modal_inner_width(frame.width)).len();
+    Some((total, viewport))
+}
+
+fn draw_modal(frame: &mut Frame, chat: &Chat, modal: &Modal, body: Range<usize>) -> io::Result<()> {
+    let glyphs = &chat.glyphs;
+    let height = body.len();
+    if height == 0 || frame.width < 6 {
+        return Ok(());
+    }
+    let top = body.start;
+    let bottom = body.end - 1;
+    let inner_width = modal_inner_width(frame.width);
+    let lines = modal_wrapped_lines(&modal.body, inner_width);
+    let viewport = height.saturating_sub(2).max(1);
+    let max_scroll = lines.len().saturating_sub(viewport);
+    let scroll = modal.scroll.min(max_scroll);
+
+    frame.on(Ground::Surface);
+    for y in body.clone() {
+        frame.fill(0, y, frame.width)?;
+    }
+
+    if height < 3 {
+        let header = format!(" {} ", modal.title);
+        frame.write(0, top, &header, Tone::Accent, true, glyphs)?;
+        if height == 2 {
+            let line = lines.get(scroll).map(String::as_str).unwrap_or("");
+            frame.write(1, top + 1, line, Tone::Body, false, glyphs)?;
+        }
+        frame.on(Ground::Ink);
+        return Ok(());
+    }
+
+    let [top_left, top_right, bottom_left, bottom_right] = glyphs.corners;
+    let span = glyphs.line.repeat(frame.width.saturating_sub(2));
+    let top_bar = format!("{top_left}{span}{top_right}");
+    frame.write(0, top, &top_bar, Tone::Rule, false, glyphs)?;
+    let title = format!(" {} ", modal.title);
+    frame.write(2, top, &title, Tone::Accent, true, glyphs)?;
+    if lines.len() > viewport {
+        let first = scroll + 1;
+        let last = (scroll + viewport).min(lines.len());
+        let counter = format!(" {first}-{last}/{} ", lines.len());
+        let cw = width(&counter);
+        if cw + width(&title) + 5 <= frame.width {
+            let cx = frame.width.saturating_sub(cw + 2);
+            frame.write(cx, top, &counter, Tone::Muted, false, glyphs)?;
+        }
+    }
+
+    for row_idx in 0..viewport {
+        let y = top + 1 + row_idx;
+        frame.write(0, y, glyphs.aside, Tone::Rule, false, glyphs)?;
+        frame.write(frame.width - 1, y, glyphs.aside, Tone::Rule, false, glyphs)?;
+        if let Some(text) = lines.get(scroll + row_idx) {
+            let trimmed = text.trim_start();
+            let tone = if trimmed.starts_with("[x]") || trimmed.starts_with('✓') {
+                Tone::Good
+            } else if trimmed.starts_with("[!]") || trimmed.starts_with('✗') {
+                Tone::Bad
+            } else if trimmed.starts_with("[ ]") || trimmed.starts_with("○") {
+                Tone::Soft
+            } else {
+                Tone::Body
+            };
+            frame.write(2, y, text, tone, false, glyphs)?;
+        }
+    }
+
+    let bottom_bar = format!("{bottom_left}{span}{bottom_right}");
+    frame.write(0, bottom, &bottom_bar, Tone::Rule, false, glyphs)?;
+    let hint = if modal.refresh_command.is_some() {
+        if frame.width >= 42 {
+            " ↑/↓ scroll · r refresh · Esc close "
+        } else {
+            " r refresh · Esc close "
+        }
+    } else if frame.width >= 30 {
+        " ↑/↓ scroll · Esc close "
+    } else {
+        " Esc close "
+    };
+    if width(hint) + 4 <= frame.width {
+        write_keys(frame, 2, bottom, hint, glyphs)?;
+    }
+    frame.on(Ground::Ink);
+    Ok(())
 }
 
 fn draw_body(frame: &mut Frame, chat: &Chat, start: usize, end: usize) -> io::Result<()> {
@@ -1585,10 +1813,14 @@ mod tests {
 
     #[test]
     fn compact_layout_reserves_composer_and_scrolls_choices() {
-        let layout = Layout::new(8, 1, 3, false);
+        let layout = Layout::new(8, 1, 3, false, false);
         assert!(layout.overlay < layout.input && layout.input < layout.footer);
-        let boxed = Layout::new(30, 2, 0, true);
+        assert!(layout.goal_bar.is_none());
+        let boxed = Layout::new(30, 2, 0, true, false);
         assert_eq!((boxed.top, boxed.input, boxed.footer), (25, 26, 29));
+        let with_goal = Layout::new(30, 2, 0, true, true);
+        assert_eq!(with_goal.goal_bar, Some(boxed.header + 1));
+        assert_eq!(with_goal.body, boxed.body + 1);
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
     }
@@ -1672,10 +1904,17 @@ mod tests {
             status_fields(&header).0,
             "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
         );
-        header.goal = Some("3/5 · iter 2/100".into());
+        // Active goal is pinned in the top bar below the header, not repeated in the footer.
+        header.goal = Some(GoalBanner {
+            objective: "Ship release".into(),
+            status: "running".into(),
+            done: 3,
+            total: 5,
+            current_step: Some("Run tests".into()),
+        });
         assert_eq!(
             status_fields(&header).0,
-            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on · Goal 3/5 · iter 2/100"
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
         );
         header.computer_control = false;
         header.goal = None;

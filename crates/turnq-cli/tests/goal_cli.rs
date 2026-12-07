@@ -227,6 +227,7 @@ fn goal_mode_auto_continues_verifies_reviews_and_completes() {
             "goal",
             "--verify",
             "test -f done.txt",
+            "--review",
             "--no-auto-check",
             "--jsonl",
             "Create done.txt with verified content",

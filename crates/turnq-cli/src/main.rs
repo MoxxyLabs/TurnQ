@@ -24,6 +24,7 @@ mod provider;
 mod repl;
 mod reply_links;
 mod routing;
+mod scratch;
 mod session;
 mod session_store;
 mod setup;
@@ -85,6 +86,7 @@ struct Args {
     verify: Vec<String>,
     max_iters: Option<usize>,
     max_mins: Option<u64>,
+    review: bool,
     no_review: bool,
     no_auto_check: bool,
     positionals: Vec<String>,
@@ -279,11 +281,12 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || !args.verify.is_empty()
             || args.max_iters.is_some()
             || args.max_mins.is_some()
+            || args.review
             || args.no_review
             || args.no_auto_check)
     {
         return Err(CliError::usage(
-            "--goal, --verify, --max-iters, --max-mins, --no-review and --no-auto-check require turnq run or turnq goal.",
+            "--goal, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
         ));
     }
     if args.context.is_some()
@@ -718,6 +721,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.max_mins = Some(parsed);
                     continue;
                 }
+                Some("--review") if !args.review => {
+                    args.review = true;
+                    continue;
+                }
                 Some("--no-review") if !args.no_review => {
                     args.no_review = true;
                     continue;
@@ -764,6 +771,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
         || !args.verify.is_empty()
         || args.max_iters.is_some()
         || args.max_mins.is_some()
+        || args.review
         || args.no_review
         || args.no_auto_check;
     let prompt = match args.positionals.as_slice() {
@@ -842,6 +850,9 @@ fn run_once(args: Args) -> Result<(), CliError> {
         }
         if let Some(mins) = args.max_mins {
             goal_cfg.max_minutes = mins;
+        }
+        if args.review {
+            goal_cfg.self_review = true;
         }
         if args.no_review {
             goal_cfg.self_review = false;

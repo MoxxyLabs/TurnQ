@@ -1,0 +1,621 @@
+//! Per-chat temporary scratchpad scripts (`scratch_script` tool + `/scratch`).
+//!
+//! Lets the model write and run reusable helper scripts (`bash`, `python3`, `node`)
+//! in a private per-chat directory (`~/.turnq/sessions/<id>.scratch/`) outside the
+//! git workspace. Ideal for multi-step data transforms, screenshot/pixel analysis,
+//! automation helpers, or repeated verification probes without cluttering the repo.
+//!
+//! Lifecycle:
+//! - Strictly scoped to one chat session (`~/.turnq/sessions/<id>.scratch/`).
+//! - Cleaned automatically on `/new`, `/scratch clear`, and session deletion.
+//! - Ephemeral fallback directory (used when no session ID is bound) is removed on `Drop`.
+
+use crate::coding_tools::{kill_with_children, truncate_output};
+use crate::session_store;
+use serde_json::{json, Value};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const TOOL_NAME: &str = "scratch_script";
+
+const MAX_SCRIPTS_PER_CHAT: usize = 32;
+const MAX_NAME_CHARS: usize = 64;
+const MAX_CODE_BYTES: usize = 128 * 1024;
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MAX_TIMEOUT_SECS: u64 = 300;
+const LEFT_RUNNING_WAIT: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Scratchpad {
+    session_id: Option<String>,
+    ephemeral_dir: Option<PathBuf>,
+}
+
+impl Drop for Scratchpad {
+    fn drop(&mut self) {
+        if let Some(dir) = self.ephemeral_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Scratchpad {
+    pub fn bind_session(&mut self, session_id: String) {
+        if let Some(dir) = self.ephemeral_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        self.session_id = Some(session_id);
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(dir) = self.ephemeral_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if let Some(id) = &self.session_id {
+            delete_for_session(id);
+        }
+    }
+
+    fn resolve_dir(&mut self, create: bool) -> Result<PathBuf, String> {
+        let dir = if let Some(id) = &self.session_id {
+            scratch_dir_for_session(id)
+                .ok_or_else(|| "Could not resolve ~/.turnq/sessions.".to_owned())?
+        } else {
+            if self.ephemeral_dir.is_none() {
+                if !create {
+                    return Err("No scratchpad scripts yet.".to_owned());
+                }
+                let mut rand = [0u8; 4];
+                let _ = getrandom::fill(&mut rand);
+                let dir = std::env::temp_dir().join(format!(
+                    "turnq-scratch-{}-{:08x}",
+                    std::process::id(),
+                    u32::from_ne_bytes(rand)
+                ));
+                self.ephemeral_dir = Some(dir);
+            }
+            self.ephemeral_dir.clone().expect("ephemeral dir set")
+        };
+        if create {
+            ensure_private_dir(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    pub fn list(&self) -> Vec<ScratchEntry> {
+        let dir = match (&self.session_id, &self.ephemeral_dir) {
+            (Some(id), _) => match scratch_dir_for_session(id) {
+                Some(d) => d,
+                None => return Vec::new(),
+            },
+            (None, Some(d)) => d.clone(),
+            (None, None) => return Vec::new(),
+        };
+        list_in(&dir)
+    }
+
+    pub fn count(&self) -> usize {
+        self.list().len()
+    }
+
+    pub fn format_summary(&self) -> String {
+        format_entries(&self.list())
+    }
+
+    pub fn read_script(&self, raw_name: &str) -> Result<(ScratchEntry, String), String> {
+        let name = validate_name(raw_name)?;
+        let dir = match (&self.session_id, &self.ephemeral_dir) {
+            (Some(id), _) => scratch_dir_for_session(id)
+                .ok_or_else(|| "Could not resolve ~/.turnq/sessions.".to_owned())?,
+            (None, Some(d)) => d.clone(),
+            (None, None) => return Err(format!("No scratch script named {name:?}.")),
+        };
+        read_script_in(&dir, &name)
+    }
+
+    pub fn execute(
+        &mut self,
+        workspace: &Path,
+        args: &Value,
+        max_output_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
+        let raw_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("scratch_script requires a string `name` (e.g. \"probe.py\").")?;
+        let name = validate_name(raw_name)?;
+        let raw_runtime = args
+            .get("runtime")
+            .and_then(Value::as_str)
+            .ok_or("scratch_script requires `runtime`: \"bash\", \"python3\", or \"node\".")?;
+        let runtime = parse_runtime(raw_runtime)?;
+        let code = match args.get("code") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err("scratch_script `code` must be a string.".to_owned()),
+        };
+        let script_args: Vec<String> = match args.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .ok_or("scratch_script `args` must be an array of strings.")?;
+                    out.push(s.to_owned());
+                }
+                out
+            }
+            Some(_) => return Err("scratch_script `args` must be an array of strings.".to_owned()),
+        };
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, MAX_TIMEOUT_SECS);
+
+        let dir = if code.is_some() {
+            self.resolve_dir(true)?
+        } else {
+            match self.resolve_dir(false) {
+                Ok(dir) => dir,
+                Err(_) => {
+                    return Err(format!(
+                        "Scratch script {name:?} does not exist yet. Provide `code` to create it."
+                    ));
+                }
+            }
+        };
+        let script_path = dir.join(&name);
+
+        let wrote = if let Some(code) = code {
+            if code.len() > MAX_CODE_BYTES {
+                return Err(format!(
+                    "Script {name:?} is too large ({} bytes; max {MAX_CODE_BYTES} bytes).",
+                    code.len()
+                ));
+            }
+            if !script_path.exists() && list_in(&dir).len() >= MAX_SCRIPTS_PER_CHAT {
+                return Err(format!(
+                    "Scratchpad limit reached ({MAX_SCRIPTS_PER_CHAT} scripts). Overwrite an existing script name or clear with /scratch clear."
+                ));
+            }
+            write_private_script(&script_path, code)?;
+            true
+        } else {
+            if !script_path.is_file() {
+                return Err(format!(
+                    "Scratch script {name:?} does not exist yet. Provide `code` to create it."
+                ));
+            }
+            false
+        };
+
+        let root = workspace
+            .canonicalize()
+            .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
+
+        let (program, prefix_args) = runtime.command_spec();
+        let mut cmd = Command::new(program);
+        cmd.args(prefix_args)
+            .arg(&script_path)
+            .args(&script_args)
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|error| {
+            format!(
+                "Cannot launch runtime {:?} for scratch script {name:?}: {error}.",
+                runtime.label()
+            )
+        })?;
+
+        let cap = max_output_bytes.saturating_mul(4).max(65_536);
+        let (reading, read) = mpsc::channel::<()>();
+        let stdout_kept = keep_output(child.stdout.take(), cap, reading.clone());
+        let stderr_kept = keep_output(child.stderr.take(), cap, reading);
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut timed_out = false;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                kill_with_children(&mut child);
+                return Err("cancelled: scratch script interrupted.".into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        kill_with_children(&mut child);
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(format!("Failed waiting for scratch script: {error}.")),
+            }
+        };
+
+        let _ = read.recv_timeout(LEFT_RUNNING_WAIT);
+        let taken = |kept: &Mutex<Vec<u8>>| {
+            let bytes =
+                std::mem::take(&mut *kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let stdout_raw = taken(&stdout_kept);
+        let stderr_raw = taken(&stderr_kept);
+        let half = (max_output_bytes / 2).max(256);
+        let (stdout, out_trunc) = truncate_output(&stdout_raw, half);
+        let (stderr, err_trunc) = truncate_output(&stderr_raw, half);
+        let exit_code = status.and_then(|s| s.code());
+        let ok = !timed_out && exit_code == Some(0);
+
+        Ok(json!({
+            "ok": ok,
+            "name": name,
+            "path": script_path.to_string_lossy(),
+            "runtime": runtime.label(),
+            "wrote": wrote,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "truncated": out_trunc || err_trunc,
+            "stdout": stdout,
+            "stderr": stderr,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runtime {
+    Bash,
+    Sh,
+    Python3,
+    Node,
+}
+
+impl Runtime {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+            Self::Python3 => "python3",
+            Self::Node => "node",
+        }
+    }
+
+    fn command_spec(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Bash => ("bash", &[]),
+            Self::Sh => ("sh", &[]),
+            Self::Python3 => {
+                if cfg!(windows) {
+                    ("python", &[])
+                } else {
+                    ("python3", &[])
+                }
+            }
+            Self::Node => ("node", &[]),
+        }
+    }
+}
+
+fn parse_runtime(raw: &str) -> Result<Runtime, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bash" => Ok(Runtime::Bash),
+        "sh" => Ok(Runtime::Sh),
+        "python3" | "python" | "py" => Ok(Runtime::Python3),
+        "node" | "js" => Ok(Runtime::Node),
+        other => Err(format!(
+            "Unsupported runtime {other:?}. Use \"bash\", \"python3\", or \"node\"."
+        )),
+    }
+}
+
+pub fn validate_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Scratch script name cannot be empty.".to_owned());
+    }
+    if trimmed.len() > MAX_NAME_CHARS {
+        return Err(format!(
+            "Scratch script name {trimmed:?} is too long (max {MAX_NAME_CHARS} chars)."
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        return Err(format!(
+            "Invalid scratch script name {trimmed:?}: cannot start with '.' or contain '..'."
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "Invalid scratch script name {trimmed:?}: use only letters, digits, '_', '-', and '.' (no path separators)."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn scratch_dir_for_session(session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    session_store::sessions_dir().map(|dir| dir.join(format!("{session_id}.scratch")))
+}
+
+pub fn delete_for_session(session_id: &str) {
+    if let Some(dir) = scratch_dir_for_session(session_id) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+pub fn list_for_session(session_id: &str) -> Vec<ScratchEntry> {
+    let Some(dir) = scratch_dir_for_session(session_id) else {
+        return Vec::new();
+    };
+    list_in(&dir)
+}
+
+pub fn format_summary_for_session(session_id: &str) -> String {
+    format_entries(&list_for_session(session_id))
+}
+
+pub fn read_script_for_session(
+    session_id: &str,
+    raw_name: &str,
+) -> Result<(ScratchEntry, String), String> {
+    let name = validate_name(raw_name)?;
+    let dir = scratch_dir_for_session(session_id)
+        .ok_or_else(|| "Could not resolve ~/.turnq/sessions.".to_owned())?;
+    read_script_in(&dir, &name)
+}
+
+fn list_in(dir: &Path) -> Vec<ScratchEntry> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        entries.push(ScratchEntry {
+            name: name.to_owned(),
+            path,
+            bytes: meta.len(),
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+fn read_script_in(dir: &Path, name: &str) -> Result<(ScratchEntry, String), String> {
+    let path = dir.join(name);
+    let meta = fs::metadata(&path)
+        .map_err(|_| format!("No scratch script named {name:?}. Use /scratch to list scripts."))?;
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read scratch script {name:?}: {e}."))?;
+    Ok((
+        ScratchEntry {
+            name: name.to_owned(),
+            path,
+            bytes: meta.len(),
+        },
+        content,
+    ))
+}
+
+fn format_entries(entries: &[ScratchEntry]) -> String {
+    if entries.is_empty() {
+        return "No scratchpad scripts in this chat yet.\nThe model can create and run private temporary scripts with `scratch_script` without cluttering your git workspace.".to_owned();
+    }
+    let noun = if entries.len() == 1 {
+        "script"
+    } else {
+        "scripts"
+    };
+    let mut lines = vec![format!("Scratchpad ({} {noun})", entries.len())];
+    for entry in entries {
+        lines.push(format!("  {}  ({} B)", entry.name, entry.bytes));
+    }
+    lines.push("Use /scratch view NAME to inspect or /scratch clear to remove.".to_owned());
+    lines.join("\n")
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Cannot create scratch directory {}: {e}.", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_script(path: &Path, code: &str) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Cannot write scratch script {}: {e}.", path.display()))?;
+    file.write_all(code.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Cannot flush scratch script {}: {e}.", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn keep_output(
+    pipe: Option<impl Read + Send + 'static>,
+    cap: usize,
+    reading: mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&kept);
+    std::thread::spawn(move || {
+        let _reading = reading;
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut chunk = [0_u8; 16 * 1024];
+        while let Ok(read) = pipe.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            let mut kept = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let room = cap.saturating_sub(kept.len()).min(read);
+            kept.extend_from_slice(&chunk[..room]);
+        }
+    });
+    kept
+}
+
+pub fn tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": TOOL_NAME,
+            "description": "Write and run a private per-chat scratch script (outside git). Omit code to re-run.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "runtime": {"type": "string", "enum": ["bash", "python3", "node"]},
+                    "code": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300}
+                },
+                "required": ["name", "runtime"]
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_safe_script_names_only() {
+        assert_eq!(validate_name("probe.py").unwrap(), "probe.py");
+        assert_eq!(validate_name("check_ui-1.sh").unwrap(), "check_ui-1.sh");
+        assert!(validate_name("").is_err());
+        assert!(validate_name("../evil.sh").is_err());
+        assert!(validate_name("sub/script.py").is_err());
+        assert!(validate_name(".hidden.sh").is_err());
+        assert!(validate_name("...").is_err());
+        assert!(validate_name("bad name.sh").is_err());
+    }
+
+    #[test]
+    fn write_run_rerun_and_clear_scratch_script() {
+        let workspace = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let mut pad = Scratchpad::default();
+
+        let created = pad
+            .execute(
+                &workspace,
+                &json!({
+                    "name": "greet.sh",
+                    "runtime": "bash",
+                    "code": "echo \"hello:$1\"",
+                    "args": ["turnq"]
+                }),
+                4096,
+                &cancel,
+            )
+            .expect("create and run");
+        assert_eq!(created["ok"], json!(true));
+        assert_eq!(created["wrote"], json!(true));
+        assert_eq!(created["exit_code"], json!(0));
+        assert_eq!(created["stdout"].as_str().unwrap().trim(), "hello:turnq");
+        assert_eq!(pad.count(), 1);
+
+        // Re-run without `code` and with different args.
+        let rerun = pad
+            .execute(
+                &workspace,
+                &json!({
+                    "name": "greet.sh",
+                    "runtime": "bash",
+                    "args": ["again"]
+                }),
+                4096,
+                &cancel,
+            )
+            .expect("rerun existing");
+        assert_eq!(rerun["ok"], json!(true));
+        assert_eq!(rerun["wrote"], json!(false));
+        assert_eq!(rerun["stdout"].as_str().unwrap().trim(), "hello:again");
+
+        let (entry, content) = pad.read_script("greet.sh").expect("read saved script");
+        assert_eq!(entry.name, "greet.sh");
+        assert!(content.contains("hello:$1"));
+
+        pad.clear();
+        assert_eq!(pad.count(), 0);
+        assert!(pad.read_script("greet.sh").is_err());
+    }
+
+    #[test]
+    fn rejects_missing_script_without_code() {
+        let workspace = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let mut pad = Scratchpad::default();
+        let err = pad
+            .execute(
+                &workspace,
+                &json!({"name": "missing.sh", "runtime": "bash"}),
+                4096,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(err.contains("does not exist"));
+    }
+}

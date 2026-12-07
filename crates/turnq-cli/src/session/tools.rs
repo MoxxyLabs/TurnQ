@@ -23,6 +23,7 @@ enum Host {
     MemorySave,
     MemoryRecall,
     TaskManage,
+    ScratchScript,
     GoalUpdate,
     GoalFinish,
     Adapter,
@@ -172,6 +173,13 @@ pub(crate) fn discover_with_adapters(
             RegisteredTool {
                 definition: crate::bg_tasks::manage_tool_definition(),
                 host: Host::TaskManage,
+            },
+        );
+        tools.insert(
+            crate::scratch::TOOL_NAME.to_owned(),
+            RegisteredTool {
+                definition: crate::scratch::tool_definition(),
+                host: Host::ScratchScript,
             },
         );
     }
@@ -609,6 +617,25 @@ impl Session {
                     .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
                 (self.tasks.execute_manage(&arguments, max_bytes), Vec::new())
             }
+            Host::ScratchScript => {
+                let workspace = self.workspace_dir().map_err(|error| {
+                    Failure::new("configuration", format!("Workspace unavailable: {error}."))
+                })?;
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                match self
+                    .scratch
+                    .execute(&workspace, &arguments, max_bytes, cancel)
+                {
+                    Ok(payload) => (payload, Vec::new()),
+                    Err(message) if message.starts_with("cancelled:") => {
+                        return Err(Failure::cancelled());
+                    }
+                    Err(message) => (json!({"error": message}), Vec::new()),
+                }
+            }
             Host::GoalUpdate => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))
@@ -834,6 +861,11 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
             (None, Some(query)) => format!("search: {query}"),
             (None, None) => "list".to_owned(),
         },
+        crate::scratch::TOOL_NAME => match (pick("name"), pick("runtime")) {
+            (Some(n), Some(rt)) => format!("{n} ({rt})"),
+            (Some(n), None) => n.to_owned(),
+            _ => return None,
+        },
         crate::goal::TOOL_UPDATE => pick("summary")?.to_owned(),
         crate::goal::TOOL_FINISH => {
             let status = pick("status").unwrap_or("done");
@@ -1005,6 +1037,14 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
                 return (true, Some(status.to_owned()));
             }
             return (true, Some(format!("{id} {status}")));
+        }
+    }
+    if name == crate::scratch::TOOL_NAME {
+        if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            return (false, Some("timed out".to_owned()));
+        }
+        if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
+            return (code == 0, Some(format!("exit {code}")));
         }
     }
     if name == "run_command" {
@@ -1226,7 +1266,7 @@ fn format_tool_output(name: &str, result: &Value) -> Option<String> {
         let trimmed = err.trim();
         return (!trimmed.is_empty()).then(|| truncate_detail_text(trimmed));
     }
-    if name == "run_command" {
+    if name == "run_command" || name == crate::scratch::TOOL_NAME {
         let mut sections = Vec::new();
         if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
             sections.push(format!("exit_code: {code}"));

@@ -230,6 +230,7 @@ fn prune_excess(dir: &Path, max_kept: usize) {
     for old in entries.drain(max_kept..) {
         let _ = fs::remove_file(meta_path(dir, &old.id));
         let _ = fs::remove_file(turns_path(dir, &old.id));
+        crate::scratch::delete_for_session(&old.id);
     }
 }
 
@@ -546,6 +547,7 @@ pub(crate) fn delete(query: &str) -> Result<String, String> {
     let found = resolve_by_query_in(&dir, query)?;
     let _ = fs::remove_file(turns_path(&dir, &found.id));
     crate::memory::delete(&found.id);
+    crate::scratch::delete_for_session(&found.id);
     fs::remove_file(meta_path(&dir, &found.id))
         .map_err(|e| format!("Cannot remove session {}: {e}.", found.id))?;
     Ok(found.id)
@@ -569,6 +571,8 @@ pub(crate) fn clear_all() -> Result<usize, String> {
             }
         } else if name.ends_with(".jsonl") || name.ends_with(".memory.json") {
             let _ = fs::remove_file(&path);
+        } else if name.ends_with(".scratch") && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
         }
     }
     Ok(removed)

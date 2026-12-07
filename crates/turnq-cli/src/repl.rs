@@ -53,6 +53,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/tasks",
         "Inspect logs or stop background tasks (/tasks, logs ID, stop ID|all)",
     ),
+    (
+        "/scratch",
+        "Inspect or clear this chat's temporary scratchpad scripts (/scratch, view NAME, clear)",
+    ),
     ("/context", "View or change the context window size"),
     ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
@@ -116,9 +120,11 @@ pub(crate) fn run(
     match startup_resume {
         StartupResume::None => {
             session.memory.bind_session(meta.id.clone());
+            session.scratch.bind_session(meta.id.clone());
         }
         StartupResume::Pick => {
             session.memory.bind_session(meta.id.clone());
+            session.scratch.bind_session(meta.id.clone());
             open_picker_on_start = true;
         }
         StartupResume::Loaded(summary) => {
@@ -187,7 +193,7 @@ pub(crate) fn run(
             .flatten();
         let Some(command) = command else {
             let before_turns = session.history().len();
-            console.generate(&mut session, &current, &input, &cancel)?;
+            console.generate(&mut session, &current, &meta.id, &input, &cancel)?;
             persist_after_turn(&mut meta, &current, &session, before_turns);
             for failure in session.mcp.take_failures() {
                 crate::logging::warn("mcp", &failure);
@@ -299,12 +305,7 @@ fn handle_command<'a>(
     match (name, words.as_slice()) {
         ("exit" | "quit", []) => return Ok(CommandResult::Exit),
         ("help", []) => {
-            let commands = COMMANDS
-                .iter()
-                .map(|(command, description)| format!("{command:<11} {description}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."))?;
+            console.notice(&help_text())?;
         }
         ("status", []) => console.notice(&status(current, session))?,
         ("goal", _) => {
@@ -348,6 +349,7 @@ fn handle_command<'a>(
             session.clear_applied_adapter();
             *meta = SessionMeta::fresh();
             session.memory.bind_session(meta.id.clone());
+            session.scratch.bind_session(meta.id.clone());
             console.clear()?;
             console.update(current, session);
             if stopped_tasks > 0 {
@@ -388,6 +390,7 @@ fn handle_command<'a>(
             )?;
         }
         ("compact", []) => {
+            console.sync_live_commands(current, session, &meta.id);
             let result = console.task(cancel, || session.compact(current, cancel))?;
             console.update(current, session);
             match result {
@@ -469,6 +472,36 @@ fn handle_command<'a>(
         ("tasks" | "bg", _) => {
             console.notice(
                 "Use /tasks to manage tasks, /tasks list, /tasks logs ID, /tasks stop ID|all, or /tasks clear.",
+            )?;
+        }
+        ("scratch", [] | ["list"]) => {
+            console.notice(&session.scratch.format_summary())?;
+        }
+        ("scratch", ["view" | "cat" | "show", name]) => match session.scratch.read_script(name) {
+            Ok((entry, content)) => {
+                console.notice(&format!(
+                    "{} ({} B · {})\n\n{}",
+                    entry.name,
+                    entry.bytes,
+                    entry.path.display(),
+                    content.trim_end()
+                ))?;
+            }
+            Err(err) => console.notice(&err)?,
+        },
+        ("scratch", ["clear"]) => {
+            let count = session.scratch.count();
+            session.scratch.clear();
+            if count == 0 {
+                console.notice("No scratchpad scripts to clear.")?;
+            } else {
+                let noun = if count == 1 { "script" } else { "scripts" };
+                console.notice(&format!("Cleared {count} scratchpad {noun}."))?;
+            }
+        }
+        ("scratch", _) => {
+            console.notice(
+                "Use /scratch to list scripts, /scratch view NAME to inspect one, or /scratch clear to remove them.",
             )?;
         }
         ("context" | "ctx", []) => return select_context(config, current, session, console),
@@ -1100,6 +1133,7 @@ fn handle_goal(
                 let res = console.generate_inner(
                     session,
                     current,
+                    &meta.id,
                     &PromptInput::text_only(plan_prompt),
                     cancel,
                     true,
@@ -1218,6 +1252,7 @@ fn run_goal_loop_repl(
                 let turn_res = console.generate_inner(
                     session,
                     current,
+                    &meta.id,
                     &PromptInput::text_only(prompt),
                     cancel,
                     true,
@@ -1260,9 +1295,10 @@ fn run_goal_loop_repl(
                         round,
                     } => {
                         console.notice(&format!(
-                            "Verification passed. Running independent fresh-context diff review (round {round})…"
+                            "Verification passed. Running optional independent diff review (round {round}) — press Ctrl+C to skip…"
                         ))?;
                         let review_turn = session.next_turn();
+                        console.sync_live_commands(current, session, &meta.id);
                         let review_res = console.task(cancel, || {
                             let mut sink = Vec::new();
                             let mut out =
@@ -1352,8 +1388,8 @@ fn show_logs(console: &mut Console, engine: bool) -> io::Result<()> {
     }
 }
 
-fn show_task_logs(session: &Session, console: &mut Console, id: &str) -> io::Result<()> {
-    match session.tasks.tail_logs(id, 40) {
+fn format_task_logs(tasks: &crate::bg_tasks::TaskManager, id: &str) -> String {
+    match tasks.tail_logs(id, 40) {
         Ok((snap, output, truncated)) => {
             let urls = if snap.urls.is_empty() {
                 String::new()
@@ -1370,17 +1406,21 @@ fn show_task_logs(session: &Session, console: &mut Console, id: &str) -> io::Res
             } else {
                 output
             };
-            console.notice(&format!(
+            format!(
                 "{} · {} · pid {} · {}{urls}{trunc}\n$ {}\n\n{body}",
                 snap.id,
                 snap.status_label(),
                 snap.pid,
                 crate::bg_tasks::format_uptime(snap.uptime_secs),
                 snap.command
-            ))
+            )
         }
-        Err(err) => console.notice(&err),
+        Err(err) => err,
     }
+}
+
+fn show_task_logs(session: &Session, console: &mut Console, id: &str) -> io::Result<()> {
+    console.notice(&format_task_logs(&session.tasks, id))
 }
 
 fn handle_tasks_interactive(
@@ -1496,6 +1536,7 @@ fn install_resumed(
 
     session.restore_history(resumed.model_turns);
     let mem_count = session.memory.load_for_session(meta.id.clone());
+    session.scratch.bind_session(meta.id.clone());
     session.attach_resumed_memory_index();
     let mem_hint = if mem_count > 0 {
         let noun = if mem_count == 1 { "note" } else { "notes" };
@@ -2285,6 +2326,321 @@ fn switch_profile<'a>(
     Ok(true)
 }
 
+fn help_text() -> String {
+    let commands = COMMANDS
+        .iter()
+        .map(|(command, description)| format!("{command:<11} {description}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: /status, /goal status, /tasks, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
+    )
+}
+
+struct LiveContext {
+    session_id: String,
+    profile_name: String,
+    provider_label: String,
+    model: String,
+    destination: String,
+    engine_suffix: String,
+    thinking_label: String,
+    vision_label: String,
+    computer_label: String,
+    foundry_label: String,
+    adapter_label: String,
+    context_used: usize,
+    context_limit: usize,
+    context_estimate: bool,
+    history_messages: usize,
+    project_instructions: Option<String>,
+    speed: Option<f64>,
+    tools: Vec<String>,
+    tasks: Arc<crate::bg_tasks::TaskManager>,
+}
+
+impl LiveContext {
+    fn capture(current: &Selection<'_>, session: &mut Session, session_id: &str) -> Self {
+        let profile = current.profile;
+        let engine_suffix = match &current.backend {
+            Backend::Llama { .. } if session.provider.is_ready() => " · running".to_owned(),
+            Backend::Llama { .. } => " · starting / running".to_owned(),
+            _ => String::new(),
+        };
+        let context = session.context_usage(current, None);
+        let vision_label = match &current.backend {
+            Backend::Llama { .. } if current.supports_vision() => "on",
+            Backend::Llama { .. } => "off (add --mmproj to extra_args to enable)",
+            Backend::LocalEndpoint { .. } => "server-managed",
+            Backend::Demo => "on",
+        }
+        .to_owned();
+        let computer_label = if current.computer_control_enabled() {
+            "on (/computer off to disable)"
+        } else {
+            "off (/computer on to enable)"
+        }
+        .to_owned();
+        let workspace = session.workspace_dir().ok();
+        let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
+        let foundry_label =
+            crate::foundry::session_status_line(current.foundry_enabled(), &foundry_indexes);
+        Self {
+            session_id: session_id.to_owned(),
+            profile_name: current.name.to_owned(),
+            provider_label: profile.provider.label().to_owned(),
+            model: profile.model.clone(),
+            destination: profile.destination().to_owned(),
+            engine_suffix,
+            thinking_label: current.thinking.label().to_owned(),
+            vision_label,
+            computer_label,
+            foundry_label,
+            adapter_label: adapter(current, session),
+            context_used: context.used,
+            context_limit: context.limit,
+            context_estimate: context.is_estimate,
+            history_messages: session.history_count(),
+            project_instructions: session.cached_project_instructions_summary(),
+            speed: session.last_usage.tokens_per_second,
+            tools: session.tool_names(current),
+            tasks: Arc::clone(&session.tasks),
+        }
+    }
+
+    fn format_live_status(&self) -> String {
+        let estimate = if self.context_estimate {
+            " (estimated)"
+        } else {
+            ""
+        };
+        let goal_line = crate::goal::load(&self.session_id)
+            .filter(|g| g.status != crate::goal::GoalStatus::Cancelled)
+            .map_or_else(String::new, |g| format!("\n  Goal     {}", g.badge()));
+        let memory_count = crate::memory::count_for_session(&self.session_id);
+        let memory_line = if memory_count == 0 {
+            String::new()
+        } else {
+            let noun = if memory_count == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            format!("\n  Memory   {memory_count} {noun} (/memory to view)")
+        };
+        let tasks_line = self
+            .tasks
+            .status_line()
+            .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+        let scratch_count = crate::scratch::list_for_session(&self.session_id).len();
+        let scratch_line = if scratch_count == 0 {
+            String::new()
+        } else {
+            let noun = if scratch_count == 1 {
+                "script"
+            } else {
+                "scripts"
+            };
+            format!("\n  Scratch  {scratch_count} {noun} (/scratch to view)")
+        };
+        let project = self
+            .project_instructions
+            .as_deref()
+            .map_or_else(String::new, |files| format!("\n  Project  {files}"));
+        let speed = self.speed.map_or_else(String::new, |speed| {
+            format!("\n  Speed    {speed:.1} tokens/s")
+        });
+        format!(
+            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{scratch_line}{project}{speed}",
+            self.profile_name,
+            self.provider_label,
+            self.model,
+            self.destination,
+            self.engine_suffix,
+            self.thinking_label,
+            self.vision_label,
+            self.computer_label,
+            self.foundry_label,
+            self.adapter_label,
+            self.context_used,
+            self.context_limit,
+            self.history_messages,
+        )
+    }
+
+    fn handle(&self, raw_command: &str) -> Option<terminal::LiveModal> {
+        let stripped = raw_command.trim().strip_prefix('/')?;
+        let (name, arguments) = split_argument(stripped);
+        let words: Vec<_> = arguments.split_whitespace().collect();
+        let modal = match (name, words.as_slice()) {
+            ("status", []) => terminal::LiveModal {
+                title: "Status (live)".to_owned(),
+                body: self.format_live_status(),
+                refresh_command: Some("/status".to_owned()),
+                refresh_bg_tasks: Some(self.tasks.running_count()),
+            },
+            ("goal", [] | ["status"]) => {
+                let body = match crate::goal::load(&self.session_id) {
+                    Some(state) => state.format_status(),
+                    None => {
+                        "No active goal in this session. Start one with /goal <objective>."
+                            .to_owned()
+                    }
+                };
+                terminal::LiveModal {
+                    title: "Goal Status (live)".to_owned(),
+                    body,
+                    refresh_command: Some("/goal status".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("tasks" | "bg", [] | ["list"]) => terminal::LiveModal {
+                title: "Background Tasks (live)".to_owned(),
+                body: self.tasks.format_summary(),
+                refresh_command: Some("/tasks".to_owned()),
+                refresh_bg_tasks: Some(self.tasks.running_count()),
+            },
+            ("tasks" | "bg", ["logs" | "status", id]) => terminal::LiveModal {
+                title: format!("Task Logs: {id} (live)"),
+                body: format_task_logs(&self.tasks, id),
+                refresh_command: Some(format!("/tasks logs {id}")),
+                refresh_bg_tasks: Some(self.tasks.running_count()),
+            },
+            ("tasks" | "bg", ["stop" | "kill", "all"]) => {
+                let stopped = self.tasks.stop_all();
+                let msg = if stopped == 0 {
+                    "No running background tasks to stop.".to_owned()
+                } else {
+                    let noun = if stopped == 1 { "task" } else { "tasks" };
+                    format!("Stopped {stopped} background {noun}.")
+                };
+                terminal::LiveModal {
+                    title: "Background Tasks".to_owned(),
+                    body: format!("{msg}\n\n{}", self.tasks.format_summary()),
+                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_bg_tasks: Some(self.tasks.running_count()),
+                }
+            }
+            ("tasks" | "bg", ["stop" | "kill", id]) => {
+                let msg = match self.tasks.stop_one(id) {
+                    Ok((snap, true)) => {
+                        format!("Stopped background task {} ({}).", snap.id, snap.command)
+                    }
+                    Ok((snap, false)) => format!(
+                        "Background task {} was already {}.",
+                        snap.id,
+                        snap.status_label()
+                    ),
+                    Err(err) => err,
+                };
+                terminal::LiveModal {
+                    title: "Background Tasks".to_owned(),
+                    body: format!("{msg}\n\n{}", self.tasks.format_summary()),
+                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_bg_tasks: Some(self.tasks.running_count()),
+                }
+            }
+            ("memory", [] | ["list"]) => terminal::LiveModal {
+                title: "Chat Memory (live)".to_owned(),
+                body: crate::memory::format_summary_for_session(&self.session_id),
+                refresh_command: Some("/memory".to_owned()),
+                refresh_bg_tasks: None,
+            },
+            ("scratch", [] | ["list"]) => terminal::LiveModal {
+                title: "Scratchpad (live)".to_owned(),
+                body: crate::scratch::format_summary_for_session(&self.session_id),
+                refresh_command: Some("/scratch".to_owned()),
+                refresh_bg_tasks: None,
+            },
+            ("scratch", ["view" | "cat" | "show", script_name]) => {
+                let body =
+                    match crate::scratch::read_script_for_session(&self.session_id, script_name) {
+                        Ok((entry, content)) => format!(
+                            "{} ({} B · {})\n\n{}",
+                            entry.name,
+                            entry.bytes,
+                            entry.path.display(),
+                            content.trim_end()
+                        ),
+                        Err(err) => err,
+                    };
+                terminal::LiveModal {
+                    title: format!("Scratch: {script_name} (live)"),
+                    body,
+                    refresh_command: Some(format!("/scratch view {script_name}")),
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("logs", []) | ("logs", ["engine"]) => {
+                let engine = words.first().copied() == Some("engine");
+                let path = if engine {
+                    crate::provider::daemon::engine_log_path()
+                } else {
+                    crate::logging::log_path()
+                };
+                let body = match path {
+                    None => "Could not resolve the log file path.".to_owned(),
+                    Some(path) => match crate::logging::read_tail(&path, 40) {
+                        Ok(Some(tail)) => format!("{}\n\n{tail}", path.display()),
+                        Ok(None) => format!("No log entries yet at {}", path.display()),
+                        Err(err) => err,
+                    },
+                };
+                terminal::LiveModal {
+                    title: if engine {
+                        "Engine Logs (live)".to_owned()
+                    } else {
+                        "TurnQ Logs (live)".to_owned()
+                    },
+                    body,
+                    refresh_command: Some(if engine {
+                        "/logs engine".to_owned()
+                    } else {
+                        "/logs".to_owned()
+                    }),
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("tools", []) => {
+                let body = if self.tools.is_empty() {
+                    "This profile gives the model no tools.".to_owned()
+                } else {
+                    format!(
+                        "Tools available to the model ({}):\n{}",
+                        self.tools.len(),
+                        self.tools.join("\n")
+                    )
+                };
+                terminal::LiveModal {
+                    title: "Tools".to_owned(),
+                    body,
+                    refresh_command: None,
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("help", []) => terminal::LiveModal {
+                title: "Commands & Keys".to_owned(),
+                body: help_text(),
+                refresh_command: None,
+                refresh_bg_tasks: None,
+            },
+            _ => terminal::LiveModal {
+                title: "Turn in progress".to_owned(),
+                body: format!(
+                    "Cannot run /{name} while a turn is running.\nWait for the reply to finish or press Ctrl+C to cancel first.\n\nCommands available live right now:\n  /status          Model, engine, context, goal, memory, tasks & scratchpad\n  /goal status     Live Goal Mode checklist and verification progress\n  /tasks           Background tasks (/tasks logs ID, /tasks stop ID|all)\n  /memory          Saved per-chat working memory notes\n  /scratch         Temporary scratchpad scripts (/scratch view NAME)\n  /logs            TurnQ or /logs engine tail\n  /tools           Available model tools\n  /activity        Toggle live tool calls (or Ctrl+O)\n  /reasoning       Toggle live reasoning (or Ctrl+R)\n  /help            Full command and key reference"
+                ),
+                refresh_command: None,
+                refresh_bg_tasks: None,
+            },
+        };
+        Some(modal)
+    }
+
+    fn into_handler(self) -> terminal::LiveCommandHandler {
+        Box::new(move |cmd| self.handle(cmd))
+    }
+}
+
 fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let profile = current.profile;
     let engine = match &current.backend {
@@ -2348,8 +2704,17 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         .tasks
         .status_line()
         .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+    let scratch_line = {
+        let n = session.scratch.count();
+        if n == 0 {
+            String::new()
+        } else {
+            let noun = if n == 1 { "script" } else { "scripts" };
+            format!("\n  Scratch  {n} {noun} (/scratch to view)")
+        }
+    };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -2397,7 +2762,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
         vision: current.supports_vision(),
         computer_control: current.computer_control_enabled(),
         bg_tasks: session.tasks.running_count(),
-        goal: session.goal_badge(),
+        goal: session.goal_banner(),
         speed: session.last_usage.tokens_per_second,
         instructions: session.cached_project_instructions_summary(),
     }
@@ -2689,6 +3054,10 @@ impl Console {
             "Stop all running background tasks in this chat",
         ));
         choices.push(Choice::new(
+            "/scratch clear",
+            "Remove all temporary scratchpad scripts in this chat",
+        ));
+        choices.push(Choice::new(
             "/resume last",
             "Resume the most recent saved session",
         ));
@@ -2717,14 +3086,27 @@ impl Console {
         }
     }
 
+    fn sync_live_commands(
+        &mut self,
+        current: &Selection<'_>,
+        session: &mut Session,
+        session_id: &str,
+    ) {
+        if let Self::Screen(chat) = self {
+            let live = LiveContext::capture(current, session, session_id);
+            chat.set_live_commands(Some(live.into_handler()));
+        }
+    }
+
     fn generate(
         &mut self,
         session: &mut Session,
         current: &Selection<'_>,
+        session_id: &str,
         prompt: &PromptInput,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
-        let _ = self.generate_inner(session, current, prompt, cancel, false)?;
+        let _ = self.generate_inner(session, current, session_id, prompt, cancel, false)?;
         Ok(())
     }
 
@@ -2732,6 +3114,7 @@ impl Console {
         &mut self,
         session: &mut Session,
         current: &Selection<'_>,
+        session_id: &str,
         prompt: &PromptInput,
         cancel: &AtomicBool,
         in_goal_mode: bool,
@@ -2742,6 +3125,8 @@ impl Console {
                 if !in_goal_mode {
                     chat.user(&prompt.text);
                 }
+                let live = LiveContext::capture(current, session, session_id);
+                chat.set_live_commands(Some(live.into_handler()));
                 chat.header(header(current, session, Some(prompt)));
                 let (elapsed, (result, started)) = chat.stream(number, cancel, |out| {
                     let result = session.generate_input(current, prompt, cancel, out);

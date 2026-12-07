@@ -373,29 +373,36 @@ impl ChatMemory {
 
     /// Human-readable output for `/memory`.
     pub fn format_summary(&self) -> String {
-        if self.entries.is_empty() {
-            return "Chat memory is empty. The model can save notes with memory_save (cleared on /new)."
-                .to_owned();
-        }
-        let noun = if self.entries.len() == 1 {
-            "entry"
-        } else {
-            "entries"
-        };
-        let mut out = format!(
-            "Chat memory ({} {noun}, cleared on /new or /memory clear):",
-            self.entries.len()
-        );
-        for entry in self.entries.values() {
-            out.push_str(&format!(
-                "\n  {} ({} B)\n    {}",
-                entry.key,
-                entry.content.len(),
-                preview_long(&entry.content, 160)
-            ));
-        }
-        out
+        format_entries_summary(self.entries.values())
     }
+}
+
+pub fn count_for_session(session_id: &str) -> usize {
+    load(session_id).map_or(0, |entries| entries.len())
+}
+
+pub fn format_summary_for_session(session_id: &str) -> String {
+    let entries = load(session_id).unwrap_or_default();
+    format_entries_summary(entries.iter())
+}
+
+fn format_entries_summary<'a>(entries: impl ExactSizeIterator<Item = &'a MemoryEntry>) -> String {
+    let count = entries.len();
+    if count == 0 {
+        return "Chat memory is empty. The model can save notes with memory_save (cleared on /new)."
+            .to_owned();
+    }
+    let noun = if count == 1 { "entry" } else { "entries" };
+    let mut out = format!("Chat memory ({count} {noun}, cleared on /new or /memory clear):");
+    for entry in entries {
+        out.push_str(&format!(
+            "\n  {} ({} B)\n    {}",
+            entry.key,
+            entry.content.len(),
+            preview_long(&entry.content, 160)
+        ));
+    }
+    out
 }
 
 pub fn save_tool_definition() -> Value {
@@ -422,7 +429,7 @@ pub fn recall_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_RECALL,
-            "description": "Read a chat memory note by key, search by query, or omit both to list keys.",
+            "description": "Read a memory note by key, search by query, or omit both to list.",
             "parameters": {
                 "type": "object",
                 "properties": {

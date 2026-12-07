@@ -202,7 +202,8 @@ pub struct Session {
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
     pub(crate) memory: crate::memory::ChatMemory,
     memory_nudged: bool,
-    pub(crate) tasks: crate::bg_tasks::TaskManager,
+    pub(crate) tasks: std::sync::Arc<crate::bg_tasks::TaskManager>,
+    pub(crate) scratch: crate::scratch::Scratchpad,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -612,6 +613,7 @@ impl Session {
         self.memory.clear();
         self.memory_nudged = false;
         self.tasks.clear_all();
+        self.scratch.clear();
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -626,6 +628,21 @@ impl Session {
             return None;
         }
         Some(active.state.badge())
+    }
+
+    pub(crate) fn goal_banner(&self) -> Option<crate::terminal::GoalBanner> {
+        let active = self.goal.as_ref()?;
+        if active.state.status == crate::goal::GoalStatus::Cancelled {
+            return None;
+        }
+        let (done, total) = active.state.counts();
+        Some(crate::terminal::GoalBanner {
+            objective: active.state.objective.clone(),
+            status: active.state.status.label().to_owned(),
+            done,
+            total,
+            current_step: active.state.current_step(),
+        })
     }
 
     /// Replace active in-memory context with a clean episodic Goal Mode handoff turn.
@@ -702,7 +719,7 @@ impl Session {
             .as_ref()
             .and_then(|d| d.adapter.as_ref())
             .or(selection.adapter.as_ref());
-        let max_tokens = selection.effective_max_output_tokens().clamp(256, 2048);
+        let max_tokens = selection.effective_max_output_tokens().clamp(256, 768);
         let mut text = String::new();
         let result = self.provider.generate_with_status(
             &selection.backend,

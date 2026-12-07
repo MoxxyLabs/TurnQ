@@ -227,6 +227,7 @@ pub(crate) enum ComputerAction {
     PressKey {
         combo: KeyCombo,
         repeat: u32,
+        hold_ms: Option<u64>,
     },
     Scroll {
         target: Target,
@@ -385,14 +386,15 @@ pub(crate) fn perform_action(
     app_name: &str,
     action: &ComputerAction,
     previous: Option<&Observation>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ActionOutcome, ComputerError> {
     #[cfg(target_os = "macos")]
     {
-        super::macos::perform_action(app_id, app_name, action, previous)
+        super::macos::perform_action(app_id, app_name, action, previous, cancel)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app_id, app_name, action, previous);
+        let _ = (app_id, app_name, action, previous, cancel);
         Err(ComputerError::new(
             "platform_unsupported",
             "Native computer control is currently implemented for macOS only.",

@@ -237,6 +237,27 @@ fn display_line(text: &str) -> String {
     terminal_text(text).replace(['\n', '\t'], " ")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GoalBanner {
+    pub(crate) objective: String,
+    pub(crate) status: String,
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) current_step: Option<String>,
+}
+
+impl GoalBanner {
+    fn cleaned(self) -> Self {
+        Self {
+            objective: display_line(&self.objective),
+            status: display_line(&self.status),
+            done: self.done,
+            total: self.total,
+            current_step: self.current_step.map(|s| display_line(&s)),
+        }
+    }
+}
+
 pub(crate) struct Header {
     pub(crate) model: String,
     pub(crate) provider: String,
@@ -246,7 +267,7 @@ pub(crate) struct Header {
     pub(crate) vision: bool,
     pub(crate) computer_control: bool,
     pub(crate) bg_tasks: usize,
-    pub(crate) goal: Option<String>,
+    pub(crate) goal: Option<GoalBanner>,
     pub(crate) speed: Option<f64>,
     pub(crate) instructions: Option<String>,
 }
@@ -262,7 +283,7 @@ impl Header {
             vision: self.vision,
             computer_control: self.computer_control,
             bg_tasks: self.bg_tasks,
-            goal: self.goal.map(|s| display_line(&s)),
+            goal: self.goal.map(GoalBanner::cleaned),
             speed: self.speed,
             instructions: self.instructions.map(|s| display_line(&s)),
         }
@@ -300,6 +321,22 @@ struct Menu {
     selected: usize,
 }
 
+pub(crate) struct LiveModal {
+    pub title: String,
+    pub body: String,
+    pub refresh_command: Option<String>,
+    pub refresh_bg_tasks: Option<usize>,
+}
+
+pub(crate) type LiveCommandHandler = Box<dyn FnMut(&str) -> Option<LiveModal>>;
+
+pub(super) struct Modal {
+    pub title: String,
+    pub body: String,
+    pub refresh_command: Option<String>,
+    pub scroll: usize,
+}
+
 struct Overlay<'a> {
     title: &'a str,
     choices: Vec<&'a Choice>,
@@ -324,6 +361,8 @@ pub(crate) struct Chat {
     history_pager: Option<HistoryPager>,
     editor: Editor,
     overlay: Option<Menu>,
+    modal: Option<Modal>,
+    live_commands: Option<LiveCommandHandler>,
     palette: Vec<Choice>,
     palette_index: usize,
     dismissed: bool,
@@ -362,6 +401,8 @@ impl Chat {
             history_pager: None,
             editor: Editor::default(),
             overlay: None,
+            modal: None,
+            live_commands: None,
             palette: Vec::new(),
             palette_index: 0,
             dismissed: false,
@@ -407,6 +448,9 @@ impl Chat {
     pub(crate) fn set_palette(&mut self, entries: Vec<Choice>) {
         self.palette = entries;
     }
+    pub(crate) fn set_live_commands(&mut self, handler: Option<LiveCommandHandler>) {
+        self.live_commands = handler;
+    }
     pub(crate) fn notice(&mut self, text: impl AsRef<str>) {
         self.push(Role::Notice, text.as_ref());
     }
@@ -417,6 +461,7 @@ impl Chat {
     pub(crate) fn clear(&mut self) {
         self.clear_view();
         self.editor = Editor::default();
+        self.modal = None;
         self.failed_input = None;
         self.saved_draft = None;
         self.pending_input = None;
@@ -506,8 +551,10 @@ impl Chat {
     pub(crate) fn read(&mut self) -> io::Result<Option<PromptInput>> {
         render::draw(self)?;
         loop {
-            if let Some(line) = self.pending_input.take() {
-                return Ok(Some(line));
+            if self.modal.is_none() {
+                if let Some(line) = self.pending_input.take() {
+                    return Ok(Some(line));
+                }
             }
             if let Some(slot) = &self.prewarm {
                 let current = slot.lock().ok().and_then(|g| g.clone());
@@ -630,6 +677,7 @@ impl Chat {
         request: &ApprovalRequest,
         cancel: &AtomicBool,
     ) -> io::Result<Decision> {
+        self.modal = None;
         if request.is_computer_access() {
             let choices = [
                 Choice::new(
@@ -827,6 +875,19 @@ impl Chat {
 
     /// Handles the wheel and the left button. Returns whether the screen changed.
     fn mouse(&mut self, mouse: MouseEvent) -> io::Result<bool> {
+        if self.modal.is_some() {
+            return Ok(match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.scroll_modal(true, WHEEL_ROWS);
+                    true
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll_modal(false, WHEEL_ROWS);
+                    true
+                }
+                _ => false,
+            });
+        }
         let row = usize::from(mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_rows(true, WHEEL_ROWS),
@@ -1050,8 +1111,25 @@ impl Chat {
     fn delta(&mut self, chunk: TurnChunk) {
         let message = self.messages.back_mut();
         let (phase, force_phase) = match (chunk, message) {
-            (TurnChunk::GoalBadge(badge), _) => {
-                self.header.goal = Some(display_line(&badge));
+            (TurnChunk::GoalUpdated(update), _) => {
+                let objective = update
+                    .objective
+                    .or_else(|| self.header.goal.as_ref().map(|g| g.objective.clone()))
+                    .unwrap_or_default();
+                let status = update
+                    .status
+                    .or_else(|| self.header.goal.as_ref().map(|g| g.status.clone()))
+                    .unwrap_or_else(|| "running".to_owned());
+                self.header.goal = Some(
+                    GoalBanner {
+                        objective,
+                        status,
+                        done: update.done,
+                        total: update.total,
+                        current_step: update.current_step,
+                    }
+                    .cleaned(),
+                );
                 return;
             }
             (TurnChunk::Status(text), _) => {
@@ -1255,6 +1333,131 @@ impl Chat {
         }
     }
 
+    fn toggle_live_reasoning(&mut self) {
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.has_reasoning())
+        {
+            message.expanded = !message.expanded;
+            self.clamp_scroll();
+        }
+    }
+
+    fn scroll_modal(&mut self, up: bool, rows: usize) {
+        let Some((total, viewport)) = render::modal_bounds(self) else {
+            return;
+        };
+        let max_scroll = total.saturating_sub(viewport);
+        if let Some(modal) = self.modal.as_mut() {
+            if up {
+                modal.scroll = modal.scroll.saturating_sub(rows);
+            } else {
+                modal.scroll = modal.scroll.saturating_add(rows).min(max_scroll);
+            }
+        }
+    }
+
+    fn run_live_command(&mut self, raw_command: &str, preserve_scroll: bool) -> bool {
+        let trimmed = raw_command.trim();
+        let Some(stripped) = trimmed.strip_prefix('/') else {
+            return false;
+        };
+        let cmd_word = stripped.split_whitespace().next().unwrap_or("");
+        if cmd_word.eq_ignore_ascii_case("activity") && stripped.trim() == cmd_word {
+            self.toggle_live_activity();
+            return true;
+        }
+        if cmd_word.eq_ignore_ascii_case("reasoning") && stripped.trim() == cmd_word {
+            self.toggle_live_reasoning();
+            return true;
+        }
+        let outcome = self
+            .live_commands
+            .as_mut()
+            .and_then(|handler| handler(trimmed));
+        let Some(live) = outcome else {
+            return false;
+        };
+        if let Some(bg) = live.refresh_bg_tasks {
+            self.header.bg_tasks = bg;
+        }
+        let prev_scroll = if preserve_scroll {
+            self.modal.as_ref().map_or(0, |m| m.scroll)
+        } else {
+            0
+        };
+        self.modal = Some(Modal {
+            title: display_line(&live.title),
+            body: live.body,
+            refresh_command: live.refresh_command,
+            scroll: prev_scroll,
+        });
+        if let Some((total, viewport)) = render::modal_bounds(self) {
+            if let Some(modal) = self.modal.as_mut() {
+                modal.scroll = modal.scroll.min(total.saturating_sub(viewport));
+            }
+        }
+        true
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> KeyResult {
+        if control(key) && key.code == KeyCode::Char('l') {
+            render::invalidate();
+            return KeyResult::Redraw;
+        }
+        let page = render::modal_bounds(self)
+            .map(|(_, vp)| vp.saturating_sub(2).max(1))
+            .unwrap_or(6);
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q') => {
+                self.modal = None;
+                KeyResult::Redraw
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll_modal(true, 1);
+                KeyResult::Redraw
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll_modal(false, 1);
+                KeyResult::Redraw
+            }
+            KeyCode::PageUp => {
+                self.scroll_modal(true, page);
+                KeyResult::Redraw
+            }
+            KeyCode::PageDown => {
+                self.scroll_modal(false, page);
+                KeyResult::Redraw
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(modal) = self.modal.as_mut() {
+                    modal.scroll = 0;
+                }
+                KeyResult::Redraw
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some((total, viewport)) = render::modal_bounds(self) {
+                    if let Some(modal) = self.modal.as_mut() {
+                        modal.scroll = total.saturating_sub(viewport);
+                    }
+                }
+                KeyResult::Redraw
+            }
+            KeyCode::Char('r' | 'R') => {
+                let cmd = self.modal.as_ref().and_then(|m| m.refresh_command.clone());
+                if let Some(cmd) = cmd {
+                    self.run_live_command(&cmd, true);
+                    KeyResult::Redraw
+                } else {
+                    KeyResult::Ignore
+                }
+            }
+            _ => KeyResult::Ignore,
+        }
+    }
+
     fn scroll_to_activity(&mut self, index: usize, target: ActivityTarget) {
         let width = render::frame_width(self.dimensions.0);
         let after_lines: usize = self
@@ -1309,6 +1512,9 @@ impl Chat {
     }
 
     fn current_overlay(&self) -> Option<Overlay<'_>> {
+        if self.modal.is_some() {
+            return None;
+        }
         if let Some(menu) = &self.overlay {
             return Some(Overlay {
                 title: &menu.title,
@@ -1421,6 +1627,9 @@ impl Chat {
 
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
         self.input_copied = false;
+        if self.modal.is_some() {
+            return self.handle_modal_key(key);
+        }
         if !busy
             && key.code == KeyCode::Up
             && key.modifiers.is_empty()
@@ -1459,6 +1668,7 @@ impl Chat {
                 }
             }
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
+            KeyCode::Char('r') if control && busy => self.toggle_live_reasoning(),
             KeyCode::Char('o') if control && !busy => return KeyResult::Activity,
             KeyCode::Char('o') if control && busy => self.toggle_live_activity(),
             KeyCode::Char('t') if control && !busy => {
@@ -1507,6 +1717,19 @@ impl Chat {
             }
             KeyCode::End if self.scroll > 0 && self.editor.text().is_empty() => self.scroll = 0,
             KeyCode::Enter if !shifted && busy => {
+                let is_slash = self
+                    .selected_choice()
+                    .is_some_and(|c| c.value.trim_start().starts_with('/'))
+                    || (self.editor.chip_ranges().is_empty()
+                        && self.editor.text().trim_start().starts_with('/'));
+                if is_slash {
+                    if let KeyResult::Submit(line) = self.submit_input() {
+                        if self.run_live_command(&line.text, false) {
+                            return KeyResult::Redraw;
+                        }
+                    }
+                    return KeyResult::Redraw;
+                }
                 if self.phase != Phase::Working || self.pending_input.is_some() {
                     return KeyResult::Ignore;
                 }
@@ -1696,10 +1919,18 @@ impl Chat {
     }
 }
 
+struct GoalUpdateChunk {
+    objective: Option<String>,
+    status: Option<String>,
+    done: usize,
+    total: usize,
+    current_step: Option<String>,
+}
+
 enum TurnChunk {
     /// The worker waits for the decision on the sender.
     Approval(ApprovalRequest, mpsc::Sender<Decision>),
-    GoalBadge(String),
+    GoalUpdated(GoalUpdateChunk),
     Status(String),
     Text(String),
     Reasoning(String),
@@ -1736,11 +1967,39 @@ fn read_tool_payload(value: Option<&serde_json::Value>) -> Option<String> {
 impl TurnChunk {
     fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
         if kind == "goal.updated" {
-            let badge = fields.get("badge")?.as_str()?.trim();
-            if !badge.is_empty() {
-                return Some(Self::GoalBadge(badge.to_owned()));
-            }
-            return None;
+            let done = fields
+                .get("done")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize;
+            let total = fields
+                .get("total")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize;
+            let objective = fields
+                .get("objective")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let status = fields
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let current_step = fields
+                .get("current_step")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            return Some(Self::GoalUpdated(GoalUpdateChunk {
+                objective,
+                status,
+                done,
+                total,
+                current_step,
+            }));
         }
         if kind == "tool.started" {
             let name = fields.get("name")?.as_str()?.trim();
@@ -1954,6 +2213,8 @@ mod tests {
             messages: VecDeque::new(),
             editor: Editor::default(),
             overlay: None,
+            modal: None,
+            live_commands: None,
             palette: Vec::new(),
             palette_index: 0,
             dismissed: false,
@@ -2562,5 +2823,130 @@ mod tests {
         chat.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false);
         assert_eq!(chat.editor.selection(), None);
         assert_eq!(chat.editor.text(), " world");
+    }
+
+    #[test]
+    fn live_slash_command_opens_scrollable_refreshable_modal_while_busy() {
+        let mut chat = test_chat();
+        chat.user("Build feature");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Thinking;
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+        chat.set_live_commands(Some(Box::new(move |cmd| {
+            let n = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut body = format!("Snapshot #{n} for {cmd}\n");
+            for i in 1..=30 {
+                body.push_str(&format!("  [x] step {i}\n"));
+            }
+            Some(LiveModal {
+                title: "Goal Status (live)".to_owned(),
+                body,
+                refresh_command: Some("/goal status".to_owned()),
+                refresh_bg_tasks: Some(2),
+            })
+        })));
+
+        // Type /goal status while model is thinking and press Enter.
+        chat.paste("/goal status");
+        assert!(matches!(
+            chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true),
+            KeyResult::Redraw
+        ));
+        assert!(chat.pending_input.is_none());
+        assert_eq!(chat.header.bg_tasks, 2);
+        assert_eq!(chat.editor.text(), "");
+        let modal = chat.modal.as_ref().expect("modal opened");
+        assert_eq!(modal.title, "Goal Status (live)");
+        assert!(modal.body.contains("Snapshot #1"));
+        assert_eq!(modal.scroll, 0);
+
+        // Scroll down with Down / PageDown and wheel.
+        chat.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), true);
+        assert_eq!(chat.modal.as_ref().unwrap().scroll, 1);
+        chat.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), true);
+        let after_pgdn = chat.modal.as_ref().unwrap().scroll;
+        assert!(after_pgdn > 1);
+        chat.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+        assert!(chat.modal.as_ref().unwrap().scroll < after_pgdn);
+
+        // Press 'r' to refresh live content while preserving scroll.
+        let scroll_before_refresh = chat.modal.as_ref().unwrap().scroll;
+        chat.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), true);
+        let refreshed = chat.modal.as_ref().expect("modal stays open on refresh");
+        assert!(refreshed.body.contains("Snapshot #2"));
+        assert_eq!(refreshed.scroll, scroll_before_refresh);
+
+        // Typing letters while modal is open does not leak into composer.
+        chat.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), true);
+        assert_eq!(chat.editor.text(), "");
+
+        // Press Esc to close modal; turn stays active in Thinking phase.
+        chat.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), true);
+        assert!(chat.modal.is_none());
+        assert_eq!(chat.phase, Phase::Thinking);
+    }
+
+    #[test]
+    fn ctrl_r_and_slash_reasoning_toggle_live_reasoning_while_busy() {
+        let mut chat = test_chat();
+        chat.user("Explain");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Reasoning;
+        chat.delta(TurnChunk::Reasoning("step 1\nstep 2".into()));
+
+        assert!(!chat.messages.back().unwrap().expanded);
+        chat.key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            true,
+        );
+        assert!(chat.messages.back().unwrap().expanded);
+
+        chat.paste("/reasoning");
+        chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true);
+        assert!(!chat.messages.back().unwrap().expanded);
+        assert!(chat.modal.is_none());
+        assert_eq!(chat.editor.text(), "");
+    }
+
+    #[test]
+    fn active_goal_pins_top_bar_below_header_and_updates_live() {
+        let mut chat = test_chat();
+        chat.user("Run goal");
+        let body_without_goal = render::body(&chat).expect("body without goal");
+
+        chat.header.goal = Some(GoalBanner {
+            objective: "Ship release".into(),
+            status: "running".into(),
+            done: 0,
+            total: 3,
+            current_step: Some("Fix keys".into()),
+        });
+        let body_with_goal = render::body(&chat).expect("body with goal");
+        assert_eq!(body_with_goal.rows.start, body_without_goal.rows.start + 1);
+
+        chat.delta(
+            TurnChunk::read(
+                "goal.updated",
+                &serde_json::json!({
+                    "done": 2,
+                    "total": 3,
+                    "status": "running",
+                    "current_step": "Run tests"
+                }),
+            )
+            .unwrap(),
+        );
+        let banner = chat.header.goal.as_ref().expect("goal banner kept");
+        assert_eq!(banner.objective, "Ship release");
+        assert_eq!(banner.done, 2);
+        assert_eq!(banner.total, 3);
+        assert_eq!(banner.current_step.as_deref(), Some("Run tests"));
     }
 }

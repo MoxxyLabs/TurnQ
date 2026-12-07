@@ -229,6 +229,7 @@ extern "C" {
     fn CGRequestScreenCaptureAccess() -> u8;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
 
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -811,11 +812,12 @@ fn ensure_running_pid(bundle_id: &str) -> Result<i32, ComputerError> {
 }
 
 fn activate_app(bundle_id: &str, pid: i32) {
-    unsafe {
-        if let Some(app_el) = CfRef::from_owned(AXUIElementCreateApplication(pid)) {
-            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 1.0);
+    let app_el = unsafe { CfRef::from_owned(AXUIElementCreateApplication(pid)) };
+    if let Some(ref el) = app_el {
+        unsafe {
+            AXUIElementSetMessagingTimeout(el.as_ptr(), 1.0);
             let key = cf_string("AXFrontmost");
-            let _ = AXUIElementSetAttributeValue(app_el.as_ptr(), key.as_ptr(), kCFBooleanTrue);
+            let _ = AXUIElementSetAttributeValue(el.as_ptr(), key.as_ptr(), kCFBooleanTrue);
         }
     }
     let _ = Command::new("/usr/bin/open")
@@ -824,7 +826,19 @@ fn activate_app(bundle_id: &str, pid: i32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    thread::sleep(Duration::from_millis(120));
+    // Wait until macOS actually gives the target app frontmost keyboard focus
+    // (up to 600ms) so keys/clicks never land in TurnQ's terminal instead.
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if let Some(ref el) = app_el {
+            if unsafe { is_app_frontmost(el.as_ptr()) } {
+                thread::sleep(Duration::from_millis(40));
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(40));
 }
 
 // ============================================================================
@@ -2117,8 +2131,15 @@ fn post_click(x: f64, y: f64, button: MouseButton, click_count: u32, modifiers: 
     }
 }
 
-unsafe fn post_key_event(code: CGKeyCode, down: bool, flags: CGEventFlags) {
-    let ev = CGEventCreateKeyboardEvent(ptr::null(), code, down);
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+
+unsafe fn post_key_event(
+    source: CGEventSourceRef,
+    code: CGKeyCode,
+    down: bool,
+    flags: CGEventFlags,
+) {
+    let ev = CGEventCreateKeyboardEvent(source, code, down);
     if !ev.is_null() {
         CGEventSetFlags(ev, flags);
         CGEventPost(K_CG_HID_EVENT_TAP, ev);
@@ -2130,14 +2151,18 @@ unsafe fn post_unicode_chunk(utf16: &[u16]) {
     if utf16.is_empty() {
         return;
     }
-    let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+    let source = CfRef::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE).cast());
+    let src_ptr = source.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+    let down = CGEventCreateKeyboardEvent(src_ptr, 0, true);
     if !down.is_null() {
+        CGEventSetFlags(down, 0);
         CGEventKeyboardSetUnicodeString(down, utf16.len(), utf16.as_ptr());
         CGEventPost(K_CG_HID_EVENT_TAP, down);
         CFRelease(down.cast());
     }
-    let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+    let up = CGEventCreateKeyboardEvent(src_ptr, 0, false);
     if !up.is_null() {
+        CGEventSetFlags(up, 0);
         CGEventKeyboardSetUnicodeString(up, utf16.len(), utf16.as_ptr());
         CGEventPost(K_CG_HID_EVENT_TAP, up);
         CFRelease(up.cast());
@@ -2159,8 +2184,12 @@ fn post_type_text(text: &str) {
         if ch == '\n' {
             flush(&mut chunk);
             unsafe {
-                post_key_event(0x24, true, 0);
-                post_key_event(0x24, false, 0);
+                let source =
+                    CfRef::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE).cast());
+                let src = source.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+                post_key_event(src, 0x24, true, 0);
+                thread::sleep(Duration::from_millis(12));
+                post_key_event(src, 0x24, false, 0);
             }
             thread::sleep(Duration::from_millis(12));
             continue;
@@ -2168,8 +2197,12 @@ fn post_type_text(text: &str) {
         if ch == '\t' {
             flush(&mut chunk);
             unsafe {
-                post_key_event(0x30, true, 0);
-                post_key_event(0x30, false, 0);
+                let source =
+                    CfRef::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE).cast());
+                let src = source.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+                post_key_event(src, 0x30, true, 0);
+                thread::sleep(Duration::from_millis(12));
+                post_key_event(src, 0x30, false, 0);
             }
             thread::sleep(Duration::from_millis(12));
             continue;
@@ -2184,68 +2217,104 @@ fn post_type_text(text: &str) {
     flush(&mut chunk);
 }
 
-fn post_key_combo(combo: &KeyCombo, repeat: u32) -> Result<(), ComputerError> {
-    let mut base_flags = modifier_flags(&combo.modifiers);
-    let key_stroke = match combo.key.as_deref() {
-        None => None,
-        Some(name) => {
-            if let Some(code) = named_keycode(name) {
-                Some((Some(code), false, None))
-            } else {
-                let mut chars = name.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) => match ansi_stroke(ch) {
-                        Some((code, needs_shift)) => Some((Some(code), needs_shift, None)),
-                        None => Some((None, false, Some(ch))),
-                    },
-                    _ => {
-                        return Err(ComputerError::new(
-                            "invalid_key",
-                            format!("There is no \"{name}\" key on a macOS keyboard."),
-                        ));
+fn post_key_combo(
+    combo: &KeyCombo,
+    repeat: u32,
+    hold_ms: Option<u64>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), ComputerError> {
+    use std::sync::atomic::Ordering;
+
+    enum ResolvedKey {
+        Code(CGKeyCode),
+        Unicode(char),
+    }
+
+    let mut resolved_keys: Vec<ResolvedKey> = Vec::with_capacity(combo.keys.len());
+    let mut needs_any_shift = false;
+    for name in &combo.keys {
+        if let Some(code) = named_keycode(name) {
+            resolved_keys.push(ResolvedKey::Code(code));
+        } else {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => match ansi_stroke(ch) {
+                    Some((code, needs_shift)) => {
+                        needs_any_shift |= needs_shift;
+                        resolved_keys.push(ResolvedKey::Code(code));
                     }
+                    None => resolved_keys.push(ResolvedKey::Unicode(ch)),
+                },
+                _ => {
+                    return Err(ComputerError::new(
+                        "invalid_key",
+                        format!("There is no \"{name}\" key on a macOS keyboard."),
+                    ));
                 }
             }
         }
-    };
-    if let Some((_, true, _)) = key_stroke {
+    }
+
+    let mut base_flags = modifier_flags(&combo.modifiers);
+    if needs_any_shift {
         base_flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
     }
 
     let mut ordered_mods = combo.modifiers.clone();
-    if matches!(key_stroke, Some((_, true, _))) && !ordered_mods.contains(&Modifier::Shift) {
+    if needs_any_shift && !ordered_mods.contains(&Modifier::Shift) {
         ordered_mods.push(Modifier::Shift);
     }
 
+    // Default tap is 45ms (~3 frames at 60fps) so games/canvas apps using
+    // requestAnimationFrame reliably observe the keydown before keyup.
+    let hold_dur = Duration::from_millis(hold_ms.unwrap_or(45).clamp(40, 5_000));
+    let source =
+        unsafe { CfRef::from_owned(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE).cast()) };
+    let src_ptr = source.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
     for i in 0..repeat.clamp(1, 100) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         unsafe {
             let mut active_flags: CGEventFlags = 0;
             for &m in &ordered_mods {
                 active_flags |= modifier_flags(&[m]);
-                post_key_event(modifier_keycode(m), true, active_flags);
+                post_key_event(src_ptr, modifier_keycode(m), true, active_flags);
             }
-            match key_stroke {
-                Some((Some(code), _, _)) => {
-                    post_key_event(code, true, base_flags);
-                    thread::sleep(Duration::from_millis(15));
-                    post_key_event(code, false, base_flags);
+            for rk in &resolved_keys {
+                match rk {
+                    ResolvedKey::Code(code) => {
+                        post_key_event(src_ptr, *code, true, base_flags);
+                    }
+                    ResolvedKey::Unicode(ch) => {
+                        let mut buf = [0u16; 2];
+                        let units = ch.encode_utf16(&mut buf);
+                        post_unicode_chunk(units);
+                    }
                 }
-                Some((None, _, Some(ch))) => {
-                    let mut buf = [0u16; 2];
-                    let units = ch.encode_utf16(&mut buf);
-                    post_unicode_chunk(units);
+            }
+            // Hold down while polling cancel so Ctrl+C releases keys immediately.
+            let deadline = Instant::now() + hold_dur;
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                _ => {
-                    thread::sleep(Duration::from_millis(15));
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(40)));
+            }
+            for rk in resolved_keys.iter().rev() {
+                if let ResolvedKey::Code(code) = rk {
+                    post_key_event(src_ptr, *code, false, base_flags);
                 }
             }
             for &m in ordered_mods.iter().rev() {
                 active_flags &= !modifier_flags(&[m]);
-                post_key_event(modifier_keycode(m), false, active_flags);
+                post_key_event(src_ptr, modifier_keycode(m), false, active_flags);
             }
         }
-        if i + 1 < repeat {
-            thread::sleep(Duration::from_millis(25));
+        if i + 1 < repeat && !cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(35));
         }
     }
     Ok(())
@@ -2383,6 +2452,7 @@ pub(crate) fn perform_action(
     _app_name: &str,
     action: &ComputerAction,
     previous: Option<&Observation>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ActionOutcome, ComputerError> {
     if unsafe { AXIsProcessTrusted() == 0 } {
         return Err(ComputerError::new(
@@ -2487,14 +2557,18 @@ pub(crate) fn perform_action(
                 detail: None,
             })
         }
-        ComputerAction::PressKey { combo, repeat } => {
+        ComputerAction::PressKey {
+            combo,
+            repeat,
+            hold_ms,
+        } => {
             activate_app(app_id, pid);
-            post_key_combo(combo, *repeat)?;
-            thread::sleep(Duration::from_millis(120));
+            post_key_combo(combo, *repeat, *hold_ms, cancel)?;
+            thread::sleep(Duration::from_millis(80));
             Ok(ActionOutcome {
                 status: "delivered",
                 method: "key_event".to_owned(),
-                detail: None,
+                detail: hold_ms.map(|ms| format!("held {ms}ms")),
             })
         }
         ComputerAction::Scroll {
