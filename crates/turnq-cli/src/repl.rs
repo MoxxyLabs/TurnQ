@@ -33,6 +33,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Enable, disable, or inspect desktop computer control: on, off, status",
     ),
     (
+        "/foundry",
+        "Enable, disable, index, or inspect TurnQ Foundry RAG: on, off, index, use, list, status",
+    ),
+    (
         "/mcp",
         "Show MCP servers, /mcp load|unload NAME, /mcp login NAME, or /mcp reload",
     ),
@@ -140,6 +144,14 @@ pub(crate) fn run(
         console.notice(
             "Computer control is enabled for this profile (use /computer off to disable or /computer status to check permissions).",
         )?;
+    }
+    if current.foundry_enabled() {
+        let workspace = session.workspace_dir().ok();
+        let active = current.active_foundry_indexes(workspace.as_deref());
+        console.notice(&format!(
+            "TurnQ Foundry RAG: {}",
+            crate::foundry::session_status_line(true, &active)
+        ))?;
     }
     if open_picker_on_start {
         resume_picker(&mut meta, &current, &mut session, &mut console)?;
@@ -494,6 +506,129 @@ fn handle_command<'a>(
         }
         ("computer", _) => {
             console.notice("Use /computer on, /computer off, or /computer status.")?;
+        }
+        ("foundry", [] | ["status"]) => {
+            let st = crate::foundry::status();
+            let workspace = session.workspace_dir().ok();
+            let active = current.active_foundry_indexes(workspace.as_deref());
+            let session_line =
+                crate::foundry::session_status_line(current.foundry_enabled(), &active);
+            console.notice(&format!(
+                "{}\nSession:    {session_line}",
+                crate::foundry::render_status(&st).trim_end()
+            ))?;
+        }
+        ("foundry", ["on" | "enable"]) => match crate::foundry::session_entitlement_check() {
+            Ok(()) => {
+                current.foundry_override = Some(true);
+                let workspace = session.workspace_dir().ok();
+                let active = current.active_foundry_indexes(workspace.as_deref());
+                console.update(current, session);
+                let msg = if active.is_empty() {
+                    "TurnQ Foundry RAG enabled for this chat, but no index matches this workspace yet.\nRun /foundry index (or /foundry use NAME) to attach one.".to_owned()
+                } else {
+                    format!(
+                        "TurnQ Foundry RAG enabled for this chat (indexes: {}).\nRelevant context will be prefetched automatically and `foundry_search` is available to the model.",
+                        active.join(", ")
+                    )
+                };
+                console.notice(&msg)?;
+            }
+            Err(reason) => {
+                console.notice(&format!("Cannot enable TurnQ Foundry: {reason}"))?;
+            }
+        },
+        ("foundry", ["off" | "disable"]) => {
+            let was_on = current.foundry_enabled();
+            current.foundry_override = Some(false);
+            console.update(current, session);
+            if was_on {
+                console.notice("TurnQ Foundry RAG disabled for this chat.")?;
+            } else {
+                console.notice("TurnQ Foundry RAG is already off. Use /foundry on to enable.")?;
+            }
+        }
+        ("foundry", ["list"]) => match crate::foundry::list_indexes() {
+            Ok(list) if list.is_empty() => {
+                console.notice(
+                    "No local Foundry indexes yet. Run /foundry index to index this workspace.",
+                )?;
+            }
+            Ok(list) => {
+                let lines: Vec<String> = list
+                    .iter()
+                    .map(|idx| {
+                        format!(
+                            "  {}  ({} files, {} chunks, source: {})",
+                            idx.name, idx.files_count, idx.chunks_count, idx.source_path
+                        )
+                    })
+                    .collect();
+                console.notice(&format!("Local Foundry indexes:\n{}", lines.join("\n")))?;
+            }
+            Err(err) => console.notice(&format!("Cannot list Foundry indexes: {err}"))?,
+        },
+        ("foundry", ["index", rest @ ..]) => {
+            if let Err(reason) = crate::foundry::session_entitlement_check() {
+                console.notice(&format!("Cannot index with TurnQ Foundry: {reason}"))?;
+                return Ok(CommandResult::Continue);
+            }
+            let target = match rest {
+                [] => session
+                    .workspace_dir()
+                    .unwrap_or_else(|_| PathBuf::from(".")),
+                [path] => PathBuf::from(path),
+                _ => {
+                    console.notice("Use /foundry index [PATH].")?;
+                    return Ok(CommandResult::Continue);
+                }
+            };
+            match crate::foundry::build_index(&target, None, true) {
+                Ok(summary) => {
+                    current.foundry_override = Some(true);
+                    current.foundry_indexes_override = Some(vec![summary.name.clone()]);
+                    console.update(current, session);
+                    console.notice(&format!(
+                        "Indexed {} -> Foundry index {:?} ({} files, {} chunks, {} commits, {:.1} KB).\nFoundry RAG is now active for this chat.",
+                        summary.source_path,
+                        summary.name,
+                        summary.files_count,
+                        summary.chunks_count,
+                        summary.commits_count,
+                        summary.size_bytes as f64 / 1024.0
+                    ))?;
+                }
+                Err(err) => {
+                    console.notice(&format!("Foundry indexing failed: {err}"))?;
+                }
+            }
+        }
+        ("foundry", ["use", name]) => {
+            if let Err(reason) = crate::foundry::session_entitlement_check() {
+                console.notice(&format!("Cannot enable TurnQ Foundry: {reason}"))?;
+                return Ok(CommandResult::Continue);
+            }
+            match crate::foundry::load_index(name) {
+                Ok(idx) => {
+                    current.foundry_override = Some(true);
+                    current.foundry_indexes_override = Some(vec![idx.name.clone()]);
+                    console.update(current, session);
+                    console.notice(&format!(
+                        "Attached Foundry index {:?} ({} files, {} chunks). Foundry RAG is now active for this chat.",
+                        idx.name,
+                        idx.files_count,
+                        idx.chunks.len()
+                    ))?;
+                }
+                Err(err) => {
+                    console.notice(&format!("Cannot load Foundry index {name:?}: {err}"))?;
+                }
+            }
+        }
+        ("foundry", _) => {
+            console.notice(
+                "Use /foundry on, /foundry off, /foundry index [PATH], /foundry use NAME, /foundry list, or /foundry status.",
+            )?;
         }
         ("mcp", []) => {
             session.mcp.take_failures();
@@ -1557,8 +1692,11 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     } else {
         "off (/computer on to enable)"
     };
+    let workspace = session.workspace_dir().ok();
+    let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
+    let foundry = crate::foundry::session_status_line(current.foundry_enabled(), &foundry_indexes);
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,

@@ -18,6 +18,7 @@ pub(crate) struct RegisteredTool {
 enum Host {
     Builtin(BuiltinTool),
     Computer(ComputerTool),
+    Foundry,
     Adapter,
     Mcp(mcp::Tool),
     McpLoad,
@@ -110,16 +111,25 @@ pub(super) fn arguments(call: &Value) -> Option<Value> {
 pub(crate) fn discover(
     profile: &Profile,
     computer_control: bool,
+    foundry_indexes: &[String],
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
-    discover_with_adapters(profile, &profile.adapters, computer_control, servers, wait)
+    discover_with_adapters(
+        profile,
+        &profile.adapters,
+        computer_control,
+        foundry_indexes,
+        servers,
+        wait,
+    )
 }
 
 pub(crate) fn discover_with_adapters(
     profile: &Profile,
     enabled_adapters: &[String],
     computer_control: bool,
+    foundry_indexes: &[String],
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
@@ -145,6 +155,15 @@ pub(crate) fn discover_with_adapters(
                 },
             );
         }
+    }
+    if !foundry_indexes.is_empty() && (profile.tools || profile.coding_tools) {
+        tools.insert(
+            crate::foundry::TOOL_NAME.to_owned(),
+            RegisteredTool {
+                definition: crate::foundry::tool_definition(foundry_indexes),
+                host: Host::Foundry,
+            },
+        );
     }
     if let Some(routing) = profile.lora_routing.as_ref().filter(|routing| {
         (profile.tools || profile.coding_tools)
@@ -191,9 +210,12 @@ pub(crate) fn discover_with_adapters(
 impl Session {
     /// Names of the tools this profile offers to the model now.
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
+        let workspace = self.workspace_dir().ok();
+        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
         discover(
             selection.profile,
             selection.computer_control_enabled(),
+            &foundry_indexes,
             &self.mcp,
             None,
         )
@@ -484,6 +506,14 @@ impl Session {
                 self.computer
                     .execute(*computer_tool, &arguments, selection.supports_vision())
             }
+            Host::Foundry => {
+                let workspace = self.workspace_dir().ok();
+                let active = selection.active_foundry_indexes(workspace.as_deref());
+                match crate::foundry::execute_tool(&arguments, &active) {
+                    Ok(payload) => (payload, Vec::new()),
+                    Err(message) => (json!({"error": message}), Vec::new()),
+                }
+            }
             Host::Adapter => (
                 routing
                     .expect("routing availability checked")
@@ -643,6 +673,13 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
         }
         "run_command" => pick("command")?.to_owned(),
         "select_adapter" => pick("adapter")?.to_owned(),
+        crate::foundry::TOOL_NAME => {
+            let query = pick("query")?;
+            match pick("index") {
+                Some(idx) => format!("{query} in {idx}"),
+                None => query.to_owned(),
+            }
+        }
         mcp::LOAD_TOOL_NAME => {
             let server = pick("server")?;
             match pick("query") {
@@ -748,6 +785,12 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
     if matches!(name, "glob" | "glob_files") {
         if let Some(arr) = result.get("files").and_then(Value::as_array) {
             return (true, Some(format!("{} files", arr.len())));
+        }
+    }
+    if name == crate::foundry::TOOL_NAME {
+        if let Some(n) = result.get("count").and_then(Value::as_u64) {
+            let noun = if n == 1 { "chunk" } else { "chunks" };
+            return (true, Some(format!("{n} {noun}")));
         }
     }
     if name == mcp::LOAD_TOOL_NAME {
@@ -902,6 +945,14 @@ fn format_tool_output(name: &str, result: &Value) -> Option<String> {
             } else {
                 truncate_detail_text(&lines.join("\n"))
             });
+        }
+    }
+    if name == crate::foundry::TOOL_NAME {
+        if let Some(ctx) = result.get("context").and_then(Value::as_str) {
+            let trimmed = ctx.trim_end();
+            if !trimmed.is_empty() {
+                return Some(truncate_detail_text(trimmed));
+            }
         }
     }
     let pretty = serde_json::to_string_pretty(result).ok()?;

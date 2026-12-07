@@ -225,6 +225,10 @@ pub struct Profile {
     pub coding_tools: bool,
     #[serde(default)]
     pub computer_control: bool,
+    #[serde(default)]
+    pub foundry: bool,
+    #[serde(default)]
+    pub foundry_indexes: Vec<String>,
     pub max_tool_output_bytes: Option<usize>,
     /// Ignored. Kept so older config.toml files written by `turnq install` still load.
     #[allow(dead_code)]

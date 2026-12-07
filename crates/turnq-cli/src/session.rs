@@ -59,6 +59,8 @@ pub struct Selection<'a> {
     pub thinking: Thinking,
     pub context_tokens_override: Option<u32>,
     pub computer_control_override: Option<bool>,
+    pub foundry_override: Option<bool>,
+    pub foundry_indexes_override: Option<Vec<String>>,
 }
 
 impl<'a> Selection<'a> {
@@ -77,12 +79,35 @@ impl<'a> Selection<'a> {
             thinking: profile.thinking(),
             context_tokens_override: None,
             computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
         })
     }
 
     pub(crate) fn computer_control_enabled(&self) -> bool {
         self.computer_control_override
             .unwrap_or(self.profile.computer_control)
+    }
+
+    pub(crate) fn foundry_enabled(&self) -> bool {
+        self.foundry_override.unwrap_or(self.profile.foundry)
+            && crate::foundry::session_entitlement_check().is_ok()
+    }
+
+    pub(crate) fn active_foundry_indexes(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Vec<String> {
+        if !self.foundry_enabled() {
+            return Vec::new();
+        }
+        let configured = self
+            .foundry_indexes_override
+            .as_deref()
+            .unwrap_or(&self.profile.foundry_indexes);
+        let fallback = PathBuf::from(".");
+        let dir = workspace.unwrap_or(fallback.as_path());
+        crate::foundry::resolve_active_indexes(dir, configured)
     }
 
     pub fn set_context_tokens(&mut self, tokens: u32) -> Result<(), String> {
@@ -312,6 +337,8 @@ impl Session {
         let adapter = selection.adapter.clone();
         let thinking = selection.thinking;
         let computer_control = selection.computer_control_enabled();
+        let workspace = self.workspace_dir().ok();
+        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
         self.provider.prewarm_async(
@@ -324,6 +351,7 @@ impl Session {
                     adapter.as_ref(),
                     thinking,
                     computer_control,
+                    &foundry_indexes,
                     &mcp,
                     cancel,
                 )
@@ -470,10 +498,13 @@ impl Session {
                 .project_instructions
                 .as_ref()
                 .and_then(|(_, loaded)| loaded.as_ref());
+            let workspace = self.workspace_dir().ok();
+            let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
             if let Some(system) = system_message(
                 selection.profile,
                 project,
                 selection.computer_control_enabled(),
+                &foundry_indexes,
             ) {
                 bytes = bytes.saturating_add(context_cost(&system));
             }
@@ -499,12 +530,24 @@ impl Session {
         }
         let project = self.project_instructions().cloned();
         let computer_control = selection.computer_control_enabled();
-        let system = system_message(selection.profile, project.as_ref(), computer_control);
-        let definitions: Vec<_> =
-            tools::discover(selection.profile, computer_control, &self.mcp, Some(cancel))?
-                .values()
-                .map(|tool| tool.definition.clone())
-                .collect();
+        let workspace = self.workspace_dir().ok();
+        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let system = system_message(
+            selection.profile,
+            project.as_ref(),
+            computer_control,
+            &foundry_indexes,
+        );
+        let definitions: Vec<_> = tools::discover(
+            selection.profile,
+            computer_control,
+            &foundry_indexes,
+            &self.mcp,
+            Some(cancel),
+        )?
+        .values()
+        .map(|tool| tool.definition.clone())
+        .collect();
         let adapter = self
             .applied_adapter
             .as_ref()
@@ -680,10 +723,12 @@ impl Session {
             )
         });
         let computer_control = selection.computer_control_enabled();
+        let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
         let registry = tools::discover_with_adapters(
             profile,
             &enabled_adapters,
             computer_control,
+            &foundry_indexes,
             &self.mcp,
             Some(cancel),
         )?;
@@ -692,8 +737,23 @@ impl Session {
             .map(|tool| tool.definition.clone())
             .collect();
         let project = self.project_instructions().cloned();
-        let system = system_message(profile, project.as_ref(), computer_control);
-        let mut current = vec![input.user_message()];
+        let system = system_message(
+            profile,
+            project.as_ref(),
+            computer_control,
+            &foundry_indexes,
+        );
+        let clean_user_msg = input.user_message();
+        let mut injected_foundry_pack = false;
+        let first_user_msg = if let Some(pack) =
+            crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes)
+        {
+            injected_foundry_pack = true;
+            attach_foundry_pack(&clean_user_msg, &pack)
+        } else {
+            clean_user_msg.clone()
+        };
+        let mut current = vec![first_user_msg];
         let outcome = self.steps(
             selection,
             &mut routing,
@@ -704,6 +764,10 @@ impl Session {
             cancel,
             out,
         );
+        if injected_foundry_pack && !current.is_empty() {
+            current[0] = clean_user_msg;
+            self.anchor = None;
+        }
         if let Some(routing) = &routing {
             let cost = |messages: &[Value]| messages.iter().map(context_cost).sum::<usize>();
             let before = cost(&current);
@@ -1577,24 +1641,32 @@ struct Turn {
 
 /// The system message and tools a turn starts with, when they are known before
 /// the prompt. LoRA routing picks the adapter and its tool from the prompt.
+#[allow(clippy::too_many_arguments)]
 fn opening(
     profile: &Profile,
     project: Option<&instructions::ProjectInstructions>,
     adapter: Option<&AdapterSelection>,
     thinking: Thinking,
     computer_control: bool,
+    foundry_indexes: &[String],
     mcp: &crate::mcp::Mcp,
     cancel: &AtomicBool,
 ) -> Option<provider::Opening> {
     if profile.lora_routing.is_some() {
         return None;
     }
-    let tools: Vec<_> = tools::discover(profile, computer_control, mcp, Some(cancel))
-        .ok()?
-        .values()
-        .map(|tool| tool.definition.clone())
-        .collect();
-    let system = system_message(profile, project, computer_control);
+    let tools: Vec<_> = tools::discover(
+        profile,
+        computer_control,
+        foundry_indexes,
+        mcp,
+        Some(cancel),
+    )
+    .ok()?
+    .values()
+    .map(|tool| tool.definition.clone())
+    .collect();
+    let system = system_message(profile, project, computer_control, foundry_indexes);
     if system.is_none() && tools.is_empty() {
         return None;
     }
@@ -1769,10 +1841,28 @@ fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
     message
 }
 
+fn attach_foundry_pack(user_msg: &Value, pack: &str) -> Value {
+    let mut msg = user_msg.clone();
+    match msg.get("content") {
+        Some(Value::String(text)) => {
+            msg["content"] = json!(format!("{pack}\n\n{text}"));
+        }
+        Some(Value::Array(parts)) => {
+            let mut next = Vec::with_capacity(parts.len() + 1);
+            next.push(json!({"type": "text", "text": format!("{pack}\n\n")}));
+            next.extend(parts.iter().cloned());
+            msg["content"] = Value::Array(next);
+        }
+        _ => {}
+    }
+    msg
+}
+
 fn system_message(
     profile: &Profile,
     project: Option<&instructions::ProjectInstructions>,
     computer_control: bool,
+    foundry_indexes: &[String],
 ) -> Option<Value> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(base) = profile
@@ -1788,6 +1878,9 @@ fn system_message(
     }
     if computer_control {
         parts.push(crate::computer_control::guidance());
+    }
+    if !foundry_indexes.is_empty() {
+        parts.push(crate::foundry::guidance(foundry_indexes));
     }
     if parts.is_empty() {
         return None;
@@ -1843,6 +1936,8 @@ mod tests {
             thinking: Thinking::Auto,
             context_tokens_override: None,
             computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
         }
     }
 
@@ -2393,6 +2488,8 @@ system_prompt = "Instructions"
             thinking: Thinking::Auto,
             context_tokens_override: None,
             computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
         };
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
@@ -2440,16 +2537,16 @@ system_prompt = "Instructions"
             "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=131072",
         )
         .unwrap();
-        assert!(system_message(&profile, None, false).is_none());
+        assert!(system_message(&profile, None, false, &[]).is_none());
 
         let defs_a: Vec<Value> =
-            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None)
+            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None)
                 .unwrap()
                 .into_values()
                 .map(|t| t.definition)
                 .collect();
         let defs_b: Vec<Value> =
-            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None)
+            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None)
                 .unwrap()
                 .into_values()
                 .map(|t| t.definition)
@@ -2468,14 +2565,14 @@ system_prompt = "Instructions"
 
         profile.system_prompt = Some("Concise repository assistant.".into());
         assert_eq!(
-            system_message(&profile, None, false),
+            system_message(&profile, None, false, &[]),
             Some(json!({"role":"system","content":"Concise repository assistant."}))
         );
         let project = instructions::ProjectInstructions {
             sources: vec!["AGENTS.md".into()],
             prompt_block: "# Project Instructions\n\n## AGENTS.md\nRun tests.".into(),
         };
-        let combined = system_message(&profile, Some(&project), false).unwrap();
+        let combined = system_message(&profile, Some(&project), false, &[]).unwrap();
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
@@ -2653,6 +2750,8 @@ system_prompt = "Instructions"
             thinking: Thinking::Auto,
             context_tokens_override: None,
             computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
@@ -2760,21 +2859,72 @@ coding_tools = true
         .unwrap();
         assert!(!profile.computer_control);
         let off_tools =
-            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None).unwrap();
+            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None).unwrap();
         assert!(!off_tools.contains_key("computer_status"));
-        assert!(system_message(&profile, None, false).is_none());
+        assert!(system_message(&profile, None, false, &[]).is_none());
 
         profile.computer_control = true;
-        let on_tools = tools::discover(&profile, true, &crate::mcp::Mcp::default(), None).unwrap();
+        let on_tools =
+            tools::discover(&profile, true, &[], &crate::mcp::Mcp::default(), None).unwrap();
         assert!(on_tools.contains_key("computer_status"));
         assert!(on_tools.contains_key("computer_request_access"));
         assert!(on_tools.contains_key("computer_click"));
         assert!(on_tools.contains_key("computer_zoom"));
-        let sys = system_message(&profile, None, true).unwrap();
+        let sys = system_message(&profile, None, true, &[]).unwrap();
         assert!(sys["content"]
             .as_str()
             .unwrap()
             .contains("[TurnQ Computer Control]"));
+    }
+
+    #[test]
+    fn foundry_rag_injects_tool_guidance_and_context_pack_only_when_active() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+"#,
+        )
+        .unwrap();
+        assert!(!profile.foundry);
+        assert!(profile.foundry_indexes.is_empty());
+
+        let off_tools =
+            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None).unwrap();
+        assert!(!off_tools.contains_key("foundry_search"));
+        assert!(system_message(&profile, None, false, &[]).is_none());
+
+        let active = vec!["my-repo".to_owned()];
+        let on_tools =
+            tools::discover(&profile, false, &active, &crate::mcp::Mcp::default(), None).unwrap();
+        assert!(on_tools.contains_key("foundry_search"));
+        let sys = system_message(&profile, None, false, &active).unwrap();
+        let sys_text = sys["content"].as_str().unwrap();
+        assert!(sys_text.contains("TurnQ Foundry Index (RAG)"));
+        assert!(sys_text.contains("my-repo"));
+        assert!(sys_text.contains("foundry_search"));
+
+        let plain = json!({"role": "user", "content": "How does quota work?"});
+        let packed_plain = attach_foundry_pack(&plain, "[Foundry Context Pack]\nsrc/quota.rs");
+        assert_eq!(
+            packed_plain["content"].as_str().unwrap(),
+            "[Foundry Context Pack]\nsrc/quota.rs\n\nHow does quota work?"
+        );
+
+        let multimodal = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        });
+        let packed_mm = attach_foundry_pack(&multimodal, "[Foundry Context Pack]\ndocs/ui.md");
+        let parts = packed_mm["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Foundry Context Pack]"));
     }
 
     #[test]
@@ -2790,7 +2940,8 @@ computer_control = true
         )
         .unwrap();
         let sel = selection(&profile);
-        let registry = tools::discover(&profile, true, &crate::mcp::Mcp::default(), None).unwrap();
+        let registry =
+            tools::discover(&profile, true, &[], &crate::mcp::Mcp::default(), None).unwrap();
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
 

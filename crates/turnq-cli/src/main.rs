@@ -8,6 +8,7 @@ mod config_store;
 mod doctor;
 mod eval;
 mod events;
+mod foundry;
 mod hardware;
 mod hex;
 mod images;
@@ -179,6 +180,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             return Ok(());
         }
         ["mcp", rest @ ..] => return mcp::run_cli(rest),
+        ["foundry", rest @ ..] => return foundry::run_cli(rest),
         ["logs", rest @ ..] => return logging::run_cli(rest),
         ["sessions", rest @ ..] => return session_store::run_cli(rest),
         _ => {}
@@ -462,8 +464,8 @@ fn setup_and_chat(
 /// Commands that existed before 0.1.0-alpha.16, with what to use now.
 fn removed_command(command: &str) -> Option<String> {
     let instead = match command {
-        "verify" | "foundry" => {
-            "This command was removed. TurnQ now covers chat, eval, models and login."
+        "verify" => {
+            "This command was removed. TurnQ now covers chat, eval, models, foundry and login."
         }
         "skills" | "plugin" | "tool" => {
             "Plugins and skills were removed. The built-in coding tools need no setup."

@@ -61,6 +61,8 @@ pub struct Credentials {
     pub org_slug: Option<String>,
     #[serde(default)]
     pub has_dev_seat: bool,
+    #[serde(default)]
+    pub has_foundry_access: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -89,6 +91,21 @@ pub struct JwtClaims {
     pub role: Option<String>,
     #[serde(default, alias = "hasDevSeat")]
     pub has_dev_seat: Option<bool>,
+    #[serde(
+        default,
+        alias = "foundryAccess",
+        alias = "hasFoundryAccess",
+        alias = "has_foundry_access",
+        alias = "foundry"
+    )]
+    pub foundry_access: Option<bool>,
+    #[serde(
+        default,
+        alias = "features",
+        alias = "scopes",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub entitlements: Vec<String>,
     #[serde(default)]
     pub exp: Option<u64>,
     #[serde(default)]
@@ -106,6 +123,22 @@ impl JwtClaims {
         } else {
             Vec::new()
         }
+    }
+
+    pub fn has_foundry_access(&self) -> bool {
+        if let Some(flag) = self.foundry_access {
+            return flag;
+        }
+        if self
+            .entitlements
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case("foundry"))
+        {
+            return true;
+        }
+        self.plan_tier.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case("foundry") || p.eq_ignore_ascii_case("enterprise")
+        })
     }
 }
 
@@ -135,6 +168,7 @@ pub struct LoginResult {
     pub plan_tier: Option<String>,
     pub roles: Vec<String>,
     pub has_dev_seat: bool,
+    pub has_foundry_access: bool,
     pub expires_at_unix: Option<u64>,
     pub expires_at: Option<String>,
     pub kid: Option<String>,
@@ -159,6 +193,7 @@ pub struct WhoamiResult {
     pub plan_tier: Option<String>,
     pub roles: Vec<String>,
     pub has_dev_seat: bool,
+    pub has_foundry_access: bool,
     pub expires_at_unix: Option<u64>,
     pub expires_at: Option<String>,
     pub kid: Option<String>,
@@ -305,6 +340,14 @@ struct DevicePollResponse {
     org_slug: Option<String>,
     #[serde(default, alias = "hasDevSeat")]
     has_dev_seat: Option<bool>,
+    #[serde(
+        default,
+        alias = "foundryAccess",
+        alias = "hasFoundryAccess",
+        alias = "has_foundry_access",
+        alias = "foundry"
+    )]
+    has_foundry_access: Option<bool>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -881,6 +924,9 @@ pub fn login(opts: &LoginOptions, cancel: &AtomicBool) -> Result<LoginResult, St
                     .has_dev_seat
                     .or_else(|| claims.as_ref().and_then(|c| c.has_dev_seat))
                     .unwrap_or(false);
+                let has_foundry_access = approved
+                    .has_foundry_access
+                    .unwrap_or_else(|| claims.as_ref().is_some_and(JwtClaims::has_foundry_access));
 
                 let creds = Credentials {
                     schema_version: 1,
@@ -895,6 +941,7 @@ pub fn login(opts: &LoginOptions, cancel: &AtomicBool) -> Result<LoginResult, St
                     public_key_pem: approved.public_key_pem,
                     org_slug: org_slug.clone(),
                     has_dev_seat,
+                    has_foundry_access,
                 };
                 save_credentials(&creds_path, &creds)?;
 
@@ -910,6 +957,7 @@ pub fn login(opts: &LoginOptions, cancel: &AtomicBool) -> Result<LoginResult, St
                         .map(JwtClaims::effective_roles)
                         .unwrap_or_default(),
                     has_dev_seat,
+                    has_foundry_access,
                     expires_at_unix,
                     expires_at: expires_at_unix.map(format_unix_utc),
                     kid: approved.kid,
@@ -954,6 +1002,7 @@ pub fn whoami() -> Result<WhoamiResult, String> {
     let expired = expires_at_unix.is_some_and(|exp| now_unix() >= exp);
     let org_slug = claims.org_slug.clone().or(creds.org_slug.clone());
     let has_dev_seat = claims.has_dev_seat.unwrap_or(creds.has_dev_seat);
+    let has_foundry_access = claims.has_foundry_access() || creds.has_foundry_access;
 
     Ok(WhoamiResult {
         authenticated: !expired,
@@ -966,6 +1015,46 @@ pub fn whoami() -> Result<WhoamiResult, String> {
         plan_tier: claims.plan_tier.clone(),
         roles: claims.effective_roles(),
         has_dev_seat,
+        has_foundry_access,
+        expires_at_unix,
+        expires_at: expires_at_unix.map(format_unix_utc),
+        kid: creds.kid,
+    })
+}
+
+/// Verifies that the signed-in MoxxyLabs account holds a valid, non-expired session
+/// with Foundry access enabled. Used to gate `turnq foundry install` and Foundry usage.
+pub fn require_foundry_access() -> Result<WhoamiResult, String> {
+    let (_path, creds, claims) = load_valid_credentials()?;
+    let claims = claims.ok_or_else(|| {
+        "Stored credentials do not contain a readable entitlement token. Run `turnq login`."
+            .to_owned()
+    })?;
+    let has_foundry_access = claims.has_foundry_access() || creds.has_foundry_access;
+    if !has_foundry_access {
+        let who = claims
+            .email
+            .as_deref()
+            .or(creds.org_slug.as_deref())
+            .unwrap_or("current account");
+        return Err(format!(
+            "TurnQ Foundry is not enabled for {who}. Enable Foundry access on your MoxxyLabs account at {} and re-run `turnq login`.",
+            creds.portal_url
+        ));
+    }
+    let expires_at_unix = claims.exp.or(creds.expires_at_unix);
+    Ok(WhoamiResult {
+        authenticated: true,
+        expired: false,
+        portal_url: creds.portal_url,
+        credentials_path: credentials_path()?.display().to_string(),
+        email: claims.email.clone(),
+        sub: claims.sub.clone(),
+        org_slug: claims.org_slug.clone().or(creds.org_slug),
+        plan_tier: claims.plan_tier.clone(),
+        roles: claims.effective_roles(),
+        has_dev_seat: claims.has_dev_seat.unwrap_or(creds.has_dev_seat),
+        has_foundry_access: true,
         expires_at_unix,
         expires_at: expires_at_unix.map(format_unix_utc),
         kid: creds.kid,
@@ -1746,6 +1835,7 @@ pub fn render_login_summary(res: &LoginResult) -> String {
         out.push_str(&format!("  plan:         {plan}\n"));
     }
     out.push_str(&format!("  dev_seat:     {}\n", res.has_dev_seat));
+    out.push_str(&format!("  foundry:      {}\n", res.has_foundry_access));
     if let Some(exp) = &res.expires_at {
         out.push_str(&format!("  expires_at:   {exp}\n"));
     }
@@ -1793,6 +1883,7 @@ pub fn render_whoami(res: &WhoamiResult) -> String {
         }
     ));
     out.push_str(&format!("Dev seat:     {}\n", res.has_dev_seat));
+    out.push_str(&format!("Foundry:      {}\n", res.has_foundry_access));
     out.push_str(&format!("Portal:       {}\n", res.portal_url));
     out.push_str(&format!(
         "Expires at:   {}\n",
@@ -2078,6 +2169,7 @@ mod tests {
             public_key_pem: None,
             org_slug: Some("acme".into()),
             has_dev_seat: true,
+            has_foundry_access: false,
         };
         save_credentials(&path, &creds).unwrap();
 

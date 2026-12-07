@@ -620,6 +620,8 @@ fn run_task(
             thinking: selection.thinking,
             context_tokens_override: selection.context_tokens_override,
             computer_control_override: Some(false),
+            foundry_override: Some(false),
+            foundry_indexes_override: None,
         };
 
         session.clear_history();

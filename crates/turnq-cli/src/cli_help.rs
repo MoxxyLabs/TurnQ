@@ -21,6 +21,8 @@ Models:
 Tools:
   turnq mcp add NAME -- COMMAND      Connect an MCP server (--url URL for a remote one)
   turnq mcp [list | get | login]     Check MCP servers or sign in to one
+  turnq foundry [status | install | index | search]
+                                     Account-gated local RAG indexer (0 GPU)
 
 Account:
   turnq login | logout | whoami      Sign in to the MoxxyLabs registry
@@ -68,6 +70,10 @@ Tools:
   turnq mcp get NAME [--config FILE] [--json]
   turnq mcp login | logout NAME [--config FILE]
   turnq mcp remove NAME [--config FILE]
+  turnq foundry status | install | uninstall [--purge] [--json]
+  turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
+  turnq foundry search <QUERY> [--index NAME] [--top-k N] [--json]
+  turnq foundry list | remove NAME [--json]
 
 Account:
   turnq login [--portal URL] [--no-open] [--json]
@@ -136,6 +142,7 @@ Options:
   --config FILE                    Configuration file path (or TURNQ_CONFIG)
   --json                           Machine-readable output for list and get",
         ),
+        "foundry" => Some(crate::foundry::help_text()),
         "setup" => Some(
             "\
 Usage: turnq setup [--config FILE] [--profile NAME]
