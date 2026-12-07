@@ -45,6 +45,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Show MCP servers, /mcp load|unload NAME, /mcp login NAME, or /mcp reload",
     ),
     ("/compact", "Summarize earlier turns to free context"),
+    (
+        "/memory",
+        "View or clear this chat's working memory (/memory, clear, rm KEY)",
+    ),
     ("/context", "View or change the context window size"),
     ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
@@ -106,8 +110,13 @@ pub(crate) fn run(
     let mut resumed_notice: Option<String> = None;
     let mut open_picker_on_start = false;
     match startup_resume {
-        StartupResume::None => {}
-        StartupResume::Pick => open_picker_on_start = true,
+        StartupResume::None => {
+            session.memory.bind_session(meta.id.clone());
+        }
+        StartupResume::Pick => {
+            session.memory.bind_session(meta.id.clone());
+            open_picker_on_start = true;
+        }
         StartupResume::Loaded(summary) => {
             let budget = resume_byte_budget(&current);
             let resumed =
@@ -333,6 +342,7 @@ fn handle_command<'a>(
             session.project_instructions();
             session.clear_applied_adapter();
             *meta = SessionMeta::fresh();
+            session.memory.bind_session(meta.id.clone());
             console.clear()?;
             console.update(current, session);
             console.notice("New conversation started.")?;
@@ -375,6 +385,25 @@ fn handle_command<'a>(
                 }
                 Err(error) => console.notice(&failure_text(&error, !console.is_screen()))?,
             }
+        }
+        ("memory", [] | ["list"]) => {
+            console.notice(&session.memory.format_summary())?;
+        }
+        ("memory", ["clear"]) => {
+            session.memory.clear();
+            console.notice("Chat memory cleared.")?;
+        }
+        ("memory", ["rm" | "delete", key]) => {
+            if session.memory.remove(key) {
+                console.notice(&format!("Removed memory key {key:?}."))?;
+            } else {
+                console.notice(&format!(
+                    "No memory key matching {key:?}. Use /memory to list saved keys."
+                ))?;
+            }
+        }
+        ("memory", _) => {
+            console.notice("Use /memory to inspect notes, /memory clear to wipe, or /memory rm KEY.")?;
         }
         ("context" | "ctx", []) => return select_context(config, current, session, console),
         ("context" | "ctx", [size]) => {
@@ -1279,6 +1308,14 @@ fn install_resumed(
     meta.total_messages = summary.messages;
 
     session.restore_history(resumed.model_turns);
+    let mem_count = session.memory.load_for_session(meta.id.clone());
+    session.attach_resumed_memory_index();
+    let mem_hint = if mem_count > 0 {
+        let noun = if mem_count == 1 { "note" } else { "notes" };
+        format!(" · {mem_count} memory {noun}")
+    } else {
+        String::new()
+    };
     let goal_hint = if let Some(mut goal_state) = crate::goal::load(&meta.id) {
         if goal_state.status == crate::goal::GoalStatus::Running {
             goal_state.status = crate::goal::GoalStatus::Paused;
@@ -1306,7 +1343,8 @@ fn install_resumed(
         banner_present: false,
     });
     let turn_word = if turns == 1 { "turn" } else { "turns" };
-    let notice = format!("Resumed session {id} ({turns} {turn_word}) · {title}{goal_hint}");
+    let notice =
+        format!("Resumed session {id} ({turns} {turn_word}{mem_hint}) · {title}{goal_hint}");
     (notice, resumed.ui_turns, pager)
 }
 
@@ -2112,8 +2150,15 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let goal_line = session
         .goal_badge()
         .map_or_else(String::new, |badge| format!("\n  Goal     {badge}"));
+    let memory_line = if session.memory.is_empty() {
+        String::new()
+    } else {
+        let n = session.memory.len();
+        let noun = if n == 1 { "entry" } else { "entries" };
+        format!("\n  Memory   {n} {noun} (/memory to view)")
+    };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -2443,6 +2488,10 @@ impl Console {
             "Install KERN or use a local GGUF",
         ));
         choices.push(Choice::new("/engine stop", "Unload the model from memory"));
+        choices.push(Choice::new(
+            "/memory clear",
+            "Clear all saved notes in this chat's working memory",
+        ));
         choices.push(Choice::new(
             "/resume last",
             "Resume the most recent saved session",

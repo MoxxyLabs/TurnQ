@@ -16,6 +16,7 @@ mod images;
 mod install;
 mod logging;
 mod mcp;
+mod memory;
 mod models;
 mod portal;
 mod provider;

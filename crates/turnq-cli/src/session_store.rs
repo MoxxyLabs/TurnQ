@@ -545,6 +545,7 @@ pub(crate) fn delete(query: &str) -> Result<String, String> {
     let dir = sessions_dir().ok_or("Could not resolve ~/.turnq/sessions.")?;
     let found = resolve_by_query_in(&dir, query)?;
     let _ = fs::remove_file(turns_path(&dir, &found.id));
+    crate::memory::delete(&found.id);
     fs::remove_file(meta_path(&dir, &found.id))
         .map_err(|e| format!("Cannot remove session {}: {e}.", found.id))?;
     Ok(found.id)
@@ -566,7 +567,7 @@ pub(crate) fn clear_all() -> Result<usize, String> {
             if fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
-        } else if name.ends_with(".jsonl") {
+        } else if name.ends_with(".jsonl") || name.ends_with(".memory.json") {
             let _ = fs::remove_file(&path);
         }
     }

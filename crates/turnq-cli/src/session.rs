@@ -200,6 +200,7 @@ pub struct Session {
     pub(crate) mcp: crate::mcp::Mcp,
     pub(crate) computer: crate::computer_control::ComputerState,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
+    pub(crate) memory: crate::memory::ChatMemory,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -606,6 +607,7 @@ impl Session {
         self.project_instructions = None;
         self.computer.reset();
         self.goal = None;
+        self.memory.clear();
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -624,9 +626,50 @@ impl Session {
 
     /// Replace active in-memory context with a clean episodic Goal Mode handoff turn.
     pub(crate) fn handoff_for_goal(&mut self, summary: &str) {
-        self.history = vec![compaction::summary_turn(summary)];
+        let with_memory = self.append_memory_index(summary.to_owned());
+        self.history = vec![compaction::summary_turn(&with_memory)];
         self.anchor = None;
         self.last_usage = ReportedUsage::default();
+    }
+
+    fn append_memory_index(&self, summary: String) -> String {
+        let base = strip_memory_index(&summary);
+        match self.memory.compaction_index() {
+            Some(index) => {
+                if base.is_empty() {
+                    index
+                } else {
+                    format!("{base}\n\n{index}")
+                }
+            }
+            None => base.to_owned(),
+        }
+    }
+
+    /// Expose loaded per-chat memory keys immediately when entering a resumed chat
+    /// (e.g. `turnq -c` or `/resume`), so the model can call `memory_recall` right away
+    /// even if earlier turns were truncated or happened in a previous session run.
+    pub(crate) fn attach_resumed_memory_index(&mut self) {
+        let Some(index) = self.memory.compaction_index() else {
+            return;
+        };
+        if let Some(first_turn) = self.history.first_mut() {
+            if let Some(first_msg) = first_turn.first_mut() {
+                if let Some(content) = first_msg["content"].as_str() {
+                    if let Some(rest) = content.strip_prefix("Earlier conversation:\n") {
+                        let base = strip_memory_index(rest);
+                        let updated = if base.is_empty() {
+                            format!("Earlier conversation:\n{index}")
+                        } else {
+                            format!("Earlier conversation:\n{base}\n\n{index}")
+                        };
+                        first_msg["content"] = json!(updated);
+                        return;
+                    }
+                }
+            }
+        }
+        self.history.insert(0, compaction::summary_turn(&index));
     }
 
     /// Run a clean, independent fresh-context review pass for Goal Mode without touching
@@ -1553,6 +1596,7 @@ impl Session {
             Some(summary) => summary,
             None => compaction::digest(&covered, plan.summary)?,
         };
+        let summary = self.append_memory_index(summary);
         Ok(compaction::replace(&self.history, plan.split, &summary))
     }
 
@@ -1652,6 +1696,7 @@ impl Session {
                 compaction::digest(&combined, summary_budget)?
             }
         };
+        let summary = self.append_memory_index(summary);
         Ok(Some((split_idx, summary)))
     }
 
@@ -1785,6 +1830,14 @@ impl Session {
         strip_reasoning(&mut current);
         self.history.push(current);
         self.last_usage.total = None;
+    }
+}
+
+fn strip_memory_index(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    match trimmed.find(crate::memory::COMPACTION_HEADER) {
+        Some(pos) => trimmed[..pos].trim_end(),
+        None => trimmed,
     }
 }
 
@@ -3259,5 +3312,121 @@ computer_control = true
         normalize_tool_call_ids(&mut calls, &used);
         let ids: Vec<&str> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["call_0_2", "call_3", "call_0_3"]);
+    }
+
+    #[test]
+    fn memory_tools_survive_compaction_handoff_and_clear_on_new_chat() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+"#,
+        )
+        .unwrap();
+        let sel = selection(&profile);
+        let registry = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
+        assert!(registry.contains_key(crate::memory::TOOL_SAVE));
+        assert!(registry.contains_key(crate::memory::TOOL_RECALL));
+
+        let mut session = Session::new();
+        let cancel = AtomicBool::new(false);
+        let mut sink = Vec::new();
+        let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, 1);
+        let mut ids = BTreeSet::new();
+
+        let save_call = json!({
+            "id": "call_mem_1",
+            "type": "function",
+            "function": {
+                "name": crate::memory::TOOL_SAVE,
+                "arguments": json!({
+                    "key": "auth-flow",
+                    "content": "Tokens are signed with HS256 in src/auth.rs:42."
+                }).to_string(),
+            }
+        });
+        let saved = session
+            .run_tool(
+                &sel, &save_call, &registry, &mut ids, None, None, &cancel, &mut out,
+            )
+            .unwrap();
+        assert!(saved.ok);
+
+        // Compaction / episodic handoff injects the saved key index into the summary turn.
+        session.handoff_for_goal("Earlier work summarized.");
+        let summary_text = session.history()[0][0]["content"].as_str().unwrap();
+        assert!(summary_text.contains("Earlier work summarized."));
+        assert!(summary_text.contains("Saved chat memory"));
+        assert!(summary_text.contains("auth-flow"));
+
+        // Model recalls full lossless content after compaction.
+        let recall_call = json!({
+            "id": "call_mem_2",
+            "type": "function",
+            "function": {
+                "name": crate::memory::TOOL_RECALL,
+                "arguments": json!({"key": "auth-flow"}).to_string(),
+            }
+        });
+        let recalled = session
+            .run_tool(
+                &sel,
+                &recall_call,
+                &registry,
+                &mut ids,
+                None,
+                None,
+                &cancel,
+                &mut out,
+            )
+            .unwrap();
+        assert!(recalled.ok);
+        let body: Value =
+            serde_json::from_str(recalled.message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(body["found"], true);
+        assert!(body["content"].as_str().unwrap().contains("src/auth.rs:42"));
+
+        // `/new` (`clear_history`) wipes per-chat memory.
+        session.clear_history();
+        assert!(session.memory.is_empty());
+        assert!(session.memory.compaction_index().is_none());
+    }
+
+    #[test]
+    fn resumed_session_auto_exposes_saved_memory_index_on_entry() {
+        let mut session = Session::new();
+        session.restore_history(vec![vec![
+            json!({"role": "user", "content": "Continue fixing the parser"}),
+            json!({"role": "assistant", "content": "Sure."}),
+        ]]);
+        session.memory.execute_save(&json!({
+            "key": "parser-bug",
+            "content": "Off-by-one in src/parser.rs:88"
+        }));
+        session.attach_resumed_memory_index();
+        assert_eq!(session.history().len(), 2);
+        let first = session.history()[0][0]["content"].as_str().unwrap();
+        assert!(first.contains("Saved chat memory"));
+        assert!(first.contains("parser-bug"));
+
+        // Calling again updates in place instead of duplicating the synthetic turn.
+        session.memory.execute_save(&json!({
+            "key": "test-cmd",
+            "content": "cargo test parser"
+        }));
+        session.attach_resumed_memory_index();
+        assert_eq!(session.history().len(), 2);
+        let updated = session.history()[0][0]["content"].as_str().unwrap();
+        assert!(updated.contains("parser-bug"));
+        assert!(updated.contains("test-cmd"));
+        assert_eq!(updated.matches(crate::memory::COMPACTION_HEADER).count(), 1);
     }
 }

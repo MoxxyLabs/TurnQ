@@ -19,6 +19,8 @@ enum Host {
     Builtin(BuiltinTool),
     Computer(ComputerTool),
     Foundry,
+    MemorySave,
+    MemoryRecall,
     GoalUpdate,
     GoalFinish,
     Adapter,
@@ -149,6 +151,20 @@ pub(crate) fn discover_with_adapters(
                 },
             );
         }
+        tools.insert(
+            crate::memory::TOOL_SAVE.to_owned(),
+            RegisteredTool {
+                definition: crate::memory::save_tool_definition(),
+                host: Host::MemorySave,
+            },
+        );
+        tools.insert(
+            crate::memory::TOOL_RECALL.to_owned(),
+            RegisteredTool {
+                definition: crate::memory::recall_tool_definition(),
+                host: Host::MemoryRecall,
+            },
+        );
     }
     if computer_control {
         for tool in ComputerTool::ALL {
@@ -536,6 +552,8 @@ impl Session {
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
+            Host::MemorySave => (self.memory.execute_save(&arguments), Vec::new()),
+            Host::MemoryRecall => (self.memory.execute_recall(&arguments), Vec::new()),
             Host::GoalUpdate => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))
@@ -741,6 +759,12 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 None => query.to_owned(),
             }
         }
+        crate::memory::TOOL_SAVE => pick("key")?.to_owned(),
+        crate::memory::TOOL_RECALL => match (pick("key"), pick("query")) {
+            (Some(key), _) => key.to_owned(),
+            (None, Some(query)) => format!("search: {query}"),
+            (None, None) => "list".to_owned(),
+        },
         crate::goal::TOOL_UPDATE => pick("summary")?.to_owned(),
         crate::goal::TOOL_FINISH => {
             let status = pick("status").unwrap_or("done");
@@ -817,6 +841,34 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
 fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
     if let Some(err) = result.get("error").and_then(Value::as_str) {
         return (false, Some(clip_one_line(err, 56)));
+    }
+    if name == crate::memory::TOOL_SAVE {
+        let action = result
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("saved");
+        if let Some(total) = result.get("total_entries").and_then(Value::as_u64) {
+            return (true, Some(format!("{action} ({total} total)")));
+        }
+        return (true, Some(action.to_owned()));
+    }
+    if name == crate::memory::TOOL_RECALL {
+        if let Some(found) = result.get("found").and_then(Value::as_bool) {
+            return (
+                true,
+                Some(if found { "found" } else { "not found" }.to_owned()),
+            );
+        }
+        if let Some(matches) = result.get("matches").and_then(Value::as_array) {
+            let n = matches.len();
+            let noun = if n == 1 { "match" } else { "matches" };
+            return (true, Some(format!("{n} {noun}")));
+        }
+        if let Some(entries) = result.get("entries").and_then(Value::as_array) {
+            let n = entries.len();
+            let noun = if n == 1 { "entry" } else { "entries" };
+            return (true, Some(format!("{n} {noun}")));
+        }
     }
     if name == crate::goal::TOOL_UPDATE {
         if let (Some(done), Some(total)) = (
