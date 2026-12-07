@@ -388,15 +388,38 @@ fn urls_are_normalized_and_must_stay_on_this_machine() {
 
 #[test]
 fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_reply() {
-    for (thinking, include_reasoning, kwargs) in [
+    for (thinking, include_reasoning, kwargs, budget) in [
+        (
+            Thinking::Low,
+            true,
+            json!({"enable_thinking": true, "reasoning_effort": "low"}),
+            json!(384),
+        ),
+        (
+            Thinking::Medium,
+            true,
+            json!({"enable_thinking": true, "reasoning_effort": "medium"}),
+            json!(1024),
+        ),
         (
             Thinking::High,
             true,
             json!({"enable_thinking": true, "reasoning_effort": "xhigh"}),
+            json!(4096),
         ),
-        (Thinking::On, true, json!({"enable_thinking": true})),
-        (Thinking::Off, false, json!({"enable_thinking": false})),
-        (Thinking::Auto, true, Value::Null),
+        (
+            Thinking::On,
+            true,
+            json!({"enable_thinking": true}),
+            json!(-1),
+        ),
+        (
+            Thinking::Off,
+            false,
+            json!({"enable_thinking": false}),
+            json!(0),
+        ),
+        (Thinking::Auto, true, Value::Null, Value::Null),
     ] {
         let (url, recorded, server) = server(|mut stream| {
             let body = concat!(
@@ -439,6 +462,7 @@ fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_r
         server.join().unwrap();
         let sent = recorded.recv().unwrap();
         assert_eq!(sent.body["chat_template_kwargs"], kwargs);
+        assert_eq!(sent.body["reasoning_budget_tokens"], budget);
         assert_eq!(text, "42");
         assert_eq!(
             reasoning,

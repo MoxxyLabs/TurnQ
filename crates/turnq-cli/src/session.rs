@@ -832,9 +832,11 @@ impl Session {
                     fields["truncated"] = json!(true);
                 }
                 out.event("turn.completed", fields)?;
+                self.computer.hide_overlay();
                 Ok(turn.report)
             }
             Err(error) => {
+                self.computer.hide_overlay();
                 if error.code == "cancelled" {
                     out.event("turn.cancelled", Value::Null)?;
                 } else if error.code != "output" {

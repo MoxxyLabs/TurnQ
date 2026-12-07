@@ -890,15 +890,18 @@ fn mcp_login(
 }
 
 const THINKING_MODES: &[(Thinking, &str)] = &[
-    (Thinking::Off, "Answer directly without reasoning"),
-    (Thinking::Low, "Brief reasoning before answering"),
+    (Thinking::Off, "Answer directly without reasoning (0 tok)"),
     (
-        Thinking::Medium,
-        "Balanced reasoning (keeps KV cache on KERN)",
+        Thinking::Low,
+        "Brief reasoning before answering (up to 384 tok)",
     ),
-    (Thinking::High, "Deep reasoning for hard tasks"),
-    (Thinking::On, "Enable reasoning with model default depth"),
-    (Thinking::Auto, "Let the model chat template decide"),
+    (Thinking::Medium, "Balanced reasoning (up to 1024 tok)"),
+    (
+        Thinking::High,
+        "Deep reasoning for hard tasks (up to 4096 tok)",
+    ),
+    (Thinking::On, "Unrestricted reasoning (no token cap)"),
+    (Thinking::Auto, "Let the server and model template decide"),
 ];
 
 fn select_or_toggle_thinking(

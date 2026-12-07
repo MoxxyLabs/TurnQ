@@ -11,6 +11,7 @@ mod access;
 mod keys;
 #[cfg(target_os = "macos")]
 mod macos;
+mod overlay;
 mod platform;
 mod tree;
 
@@ -513,6 +514,7 @@ pub(crate) struct ComputerState {
     access: AccessState,
     registries: BTreeMap<String, IndexRegistry>,
     observations: BTreeMap<String, Observation>,
+    overlay: overlay::ControlOverlay,
     /// Tracks whether we already showed the file-panel helper note in this conversation.
     file_panel_noted: bool,
 }
@@ -522,7 +524,12 @@ impl ComputerState {
         self.access = AccessState::default();
         self.registries.clear();
         self.observations.clear();
+        self.overlay.hide();
         self.file_panel_noted = false;
+    }
+
+    pub(crate) fn hide_overlay(&mut self) {
+        self.overlay.hide();
     }
 
     pub(crate) fn request_permissions(&self) -> (bool, bool) {
@@ -939,6 +946,18 @@ impl ComputerState {
         }
 
         let key = grant.id.to_ascii_lowercase();
+        let prev_bounds = self
+            .observations
+            .get(&key)
+            .and_then(|o| o.frame)
+            .map(|f| f.window);
+        if let Some(bounds) = prev_bounds {
+            self.overlay.show(
+                bounds,
+                &format!("◆ TurnQ · {} {}", action_verb(tool), grant.name),
+                true,
+            );
+        }
         let outcome = {
             let prev = self.observations.get(&key);
             match platform::perform_action(&grant.id, &grant.name, &action, prev) {
@@ -1018,7 +1037,7 @@ impl ComputerState {
             "window": obs.tree.window,
             "state": wrap_untrusted(&view_text),
         });
-        if let Some(out) = outcome {
+        if let Some(ref out) = outcome {
             payload["outcome"] = json!({
                 "status": out.status,
                 "method": out.method,
@@ -1032,8 +1051,33 @@ impl ComputerState {
             payload["notes"] = json!(notes);
         }
 
+        if let Some(frame) = obs.frame {
+            let verb = if outcome.is_some() {
+                "controlling"
+            } else {
+                "observing"
+            };
+            self.overlay.show(
+                frame.window,
+                &format!("◆ TurnQ · {verb} {}", obs.tree.app),
+                false,
+            );
+        }
         self.observations.insert(app_key, obs);
         (payload, images)
+    }
+}
+
+fn action_verb(tool: ComputerTool) -> &'static str {
+    match tool {
+        ComputerTool::Click => "clicking",
+        ComputerTool::TypeText => "typing in",
+        ComputerTool::PressKey => "pressing key in",
+        ComputerTool::Scroll => "scrolling",
+        ComputerTool::Drag => "dragging in",
+        ComputerTool::SetValue => "editing",
+        ComputerTool::PerformSecondaryAction => "acting on",
+        _ => "controlling",
     }
 }
 

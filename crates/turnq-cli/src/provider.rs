@@ -924,6 +924,9 @@ fn chat_body(model: &str, request: &Request<'_>) -> Value {
     if let Some(kwargs) = request.thinking.template_kwargs() {
         body["chat_template_kwargs"] = kwargs;
     }
+    if let Some(budget) = request.thinking.reasoning_budget_tokens(request.max_tokens) {
+        body["reasoning_budget_tokens"] = json!(budget);
+    }
     body
 }
 

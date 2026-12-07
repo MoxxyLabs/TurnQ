@@ -161,6 +161,30 @@ impl Thinking {
         }
         Some(kwargs)
     }
+
+    /// Per-request token budget for `llama-server`'s `reasoning_budget_tokens`
+    /// sampler. Overrides any server-level `--reasoning-budget` (such as Qwen4's
+    /// default 1024) so `low`, `medium`, `high`, and `on` actually change depth
+    /// even when a model's chat template only checks `enable_thinking`.
+    pub fn reasoning_budget_tokens(self, max_output_tokens: Option<u32>) -> Option<i64> {
+        let budget = match self {
+            Self::Auto => return None,
+            Self::Off => return Some(0),
+            Self::On => return Some(-1),
+            Self::Low => 384_i64,
+            Self::Medium => 1_024_i64,
+            Self::High => 4_096_i64,
+        };
+        let capped = match max_output_tokens {
+            Some(max_out) if max_out > 0 => {
+                // Keep at least 25% of step output tokens for the reply / tool call.
+                let safe_cap = ((i64::from(max_out) * 3) / 4).max(128);
+                budget.min(safe_cap)
+            }
+            _ => budget,
+        };
+        Some(capped)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
