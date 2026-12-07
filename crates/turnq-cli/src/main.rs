@@ -32,6 +32,7 @@ mod setup;
 mod terminal;
 mod todo;
 mod update;
+mod workspace_index;
 
 use config::{AdapterSelection, Config};
 use events::{terminal_text, OutputMode, TurnOutput};

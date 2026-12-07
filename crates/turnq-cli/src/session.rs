@@ -216,6 +216,7 @@ pub struct Session {
     pub(crate) scratch: crate::scratch::Scratchpad,
     pub(crate) todo: std::sync::Arc<crate::todo::TodoStore>,
     pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
+    pub(crate) workspace_index: std::sync::Arc<crate::workspace_index::WorkspaceIndexHandle>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -535,11 +536,14 @@ impl Session {
                 .and_then(|(_, loaded)| loaded.as_ref());
             let workspace = self.workspace_dir().ok();
             let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+            let workspace_indexed =
+                selection.profile.coding_tools && self.workspace_index.is_active();
             if let Some(system) = system_message(
                 selection.profile,
                 project,
                 selection.computer_control_enabled(),
                 &foundry_indexes,
+                workspace_indexed,
                 self.is_goal_running(),
             ) {
                 bytes = bytes.saturating_add(context_cost(&system));
@@ -568,24 +572,30 @@ impl Session {
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
         let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let workspace_indexed = selection.profile.coding_tools && self.workspace_index.is_active();
         let system = system_message(
             selection.profile,
             project.as_ref(),
             computer_control,
             &foundry_indexes,
+            workspace_indexed,
             self.is_goal_running(),
         );
-        let definitions: Vec<_> = tools::discover(
+        let mut reg = tools::discover(
             selection.profile,
             computer_control,
             &foundry_indexes,
             self.is_goal_running(),
             &self.mcp,
             Some(cancel),
-        )?
-        .values()
-        .map(|tool| tool.definition.clone())
-        .collect();
+        )?;
+        if self.has_active_goal() {
+            reg.remove(crate::todo::TOOL_NAME);
+        }
+        if workspace_indexed {
+            tools::register_workspace_search(&mut reg);
+        }
+        let definitions: Vec<_> = reg.values().map(|tool| tool.definition.clone()).collect();
         let adapter = self
             .applied_adapter
             .as_ref()
@@ -628,6 +638,22 @@ impl Session {
         self.scratch.clear();
         self.todo.clear();
         self.queue.clear();
+    }
+
+    /// Undo the last `count` completed conversation turns without resetting memory,
+    /// workspace index, or running background processes. Useful when a single bad
+    /// turn or hallucination polluted the context window.
+    pub fn rewind_turns(&mut self, count: usize) -> usize {
+        if count == 0 || self.history.is_empty() {
+            return 0;
+        }
+        let drop_n = count.min(self.history.len());
+        let new_len = self.history.len() - drop_n;
+        self.history.truncate(new_len);
+        self.anchor = None;
+        self.last_usage = ReportedUsage::default();
+        self.compacted = None;
+        drop_n
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -944,6 +970,7 @@ impl Session {
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
         let goal_active = self.is_goal_running();
+        let workspace_indexed = profile.coding_tools && self.workspace_index.is_active();
         let mut registry = tools::discover_with_adapters(
             profile,
             &enabled_adapters,
@@ -956,6 +983,9 @@ impl Session {
         if self.has_active_goal() {
             registry.remove(crate::todo::TOOL_NAME);
         }
+        if workspace_indexed {
+            tools::register_workspace_search(&mut registry);
+        }
         let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
@@ -966,6 +996,7 @@ impl Session {
             project.as_ref(),
             computer_control,
             &foundry_indexes,
+            workspace_indexed,
             goal_active,
         );
         let clean_user_msg = input.user_message();
@@ -2076,7 +2107,14 @@ fn opening(
     .values()
     .map(|tool| tool.definition.clone())
     .collect();
-    let system = system_message(profile, project, computer_control, foundry_indexes, false);
+    let system = system_message(
+        profile,
+        project,
+        computer_control,
+        foundry_indexes,
+        false,
+        false,
+    );
     if system.is_none() && tools.is_empty() {
         return None;
     }
@@ -2311,6 +2349,7 @@ fn system_message(
     project: Option<&instructions::ProjectInstructions>,
     computer_control: bool,
     foundry_indexes: &[String],
+    workspace_indexed: bool,
     goal_active: bool,
 ) -> Option<Value> {
     let mut parts: Vec<String> = Vec::new();
@@ -2330,6 +2369,9 @@ fn system_message(
     }
     if !foundry_indexes.is_empty() {
         parts.push(crate::foundry::guidance(foundry_indexes));
+    }
+    if workspace_indexed {
+        parts.push(crate::workspace_index::guidance());
     }
     if goal_active {
         parts.push(crate::goal::system_guidance());
@@ -2989,7 +3031,7 @@ system_prompt = "Instructions"
             "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=131072",
         )
         .unwrap();
-        assert!(system_message(&profile, None, false, &[], false).is_none());
+        assert!(system_message(&profile, None, false, &[], false, false).is_none());
 
         let defs_a: Vec<Value> = tools::discover(
             &profile,
@@ -3029,14 +3071,14 @@ system_prompt = "Instructions"
 
         profile.system_prompt = Some("Concise repository assistant.".into());
         assert_eq!(
-            system_message(&profile, None, false, &[], false),
+            system_message(&profile, None, false, &[], false, false),
             Some(json!({"role":"system","content":"Concise repository assistant."}))
         );
         let project = instructions::ProjectInstructions {
             sources: vec!["AGENTS.md".into()],
             prompt_block: "# Project Instructions\n\n## AGENTS.md\nRun tests.".into(),
         };
-        let combined = system_message(&profile, Some(&project), false, &[], false).unwrap();
+        let combined = system_message(&profile, Some(&project), false, &[], false, false).unwrap();
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
@@ -3332,7 +3374,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(!off_tools.contains_key("computer_status"));
-        assert!(system_message(&profile, None, false, &[], false).is_none());
+        assert!(system_message(&profile, None, false, &[], false, false).is_none());
 
         profile.computer_control = true;
         let on_tools = tools::discover(
@@ -3348,7 +3390,7 @@ coding_tools = true
         assert!(on_tools.contains_key("computer_request_access"));
         assert!(on_tools.contains_key("computer_click"));
         assert!(on_tools.contains_key("computer_zoom"));
-        let sys = system_message(&profile, None, true, &[], false).unwrap();
+        let sys = system_message(&profile, None, true, &[], false, false).unwrap();
         assert!(sys["content"]
             .as_str()
             .unwrap()
@@ -3377,7 +3419,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(!off_tools.contains_key("foundry_search"));
-        assert!(system_message(&profile, None, false, &[], false).is_none());
+        assert!(system_message(&profile, None, false, &[], false, false).is_none());
 
         let active = vec!["my-repo".to_owned()];
         let on_tools = tools::discover(
@@ -3390,7 +3432,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(on_tools.contains_key("foundry_search"));
-        let sys = system_message(&profile, None, false, &active, false).unwrap();
+        let sys = system_message(&profile, None, false, &active, false, false).unwrap();
         let sys_text = sys["content"].as_str().unwrap();
         assert!(sys_text.contains("TurnQ Foundry Index (RAG)"));
         assert!(sys_text.contains("my-repo"));
@@ -4031,5 +4073,36 @@ max_output_tokens = 1024
         let parsed3: Value =
             serde_json::from_str(current2[1]["content"].as_str().unwrap()).unwrap();
         assert!(parsed3.get("_turnq_hint").is_some());
+    }
+
+    #[test]
+    fn rewind_turns_drops_tail_turns_without_clearing_memory() {
+        let mut session = Session::new();
+        session.memory.execute_save(&json!({
+            "key": "arch",
+            "kind": "decision",
+            "content": "Keep graph memory across rewinds."
+        }));
+        session.history = vec![
+            vec![
+                json!({"role": "user", "content": "turn 1"}),
+                json!({"role": "assistant", "content": "ok 1"}),
+            ],
+            vec![
+                json!({"role": "user", "content": "turn 2"}),
+                json!({"role": "assistant", "content": "hallucinated"}),
+            ],
+            vec![
+                json!({"role": "user", "content": "turn 3"}),
+                json!({"role": "assistant", "content": "bad follow-up"}),
+            ],
+        ];
+        assert_eq!(session.rewind_turns(2), 2);
+        assert_eq!(session.history().len(), 1);
+        assert_eq!(session.history()[0][0]["content"], "turn 1");
+        assert_eq!(session.memory.active_len(), 1);
+        assert_eq!(session.rewind_turns(5), 1);
+        assert!(session.history().is_empty());
+        assert_eq!(session.rewind_turns(1), 0);
     }
 }

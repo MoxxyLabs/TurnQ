@@ -20,6 +20,7 @@ enum Host {
     Computer(ComputerTool),
     Screenshot,
     Foundry,
+    WorkspaceSearch,
     MemorySave,
     MemoryRecall,
     TaskManage,
@@ -280,12 +281,22 @@ pub(crate) fn discover_with_adapters(
     Ok(tools)
 }
 
+pub(crate) fn register_workspace_search(tools: &mut BTreeMap<String, RegisteredTool>) {
+    tools.insert(
+        crate::workspace_index::TOOL_NAME.to_owned(),
+        RegisteredTool {
+            definition: crate::workspace_index::tool_definition(),
+            host: Host::WorkspaceSearch,
+        },
+    );
+}
+
 impl Session {
     /// Names of the tools this profile offers to the model now.
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
         let workspace = self.workspace_dir().ok();
         let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
-        discover(
+        let mut reg = discover(
             selection.profile,
             selection.computer_control_enabled(),
             &foundry_indexes,
@@ -293,8 +304,14 @@ impl Session {
             &self.mcp,
             None,
         )
-        .map(|tools| tools.into_keys().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+        if self.has_active_goal() {
+            reg.remove(crate::todo::TOOL_NAME);
+        }
+        if selection.profile.coding_tools && self.workspace_index.is_active() {
+            register_workspace_search(&mut reg);
+        }
+        reg.into_keys().collect()
     }
 }
 
@@ -592,7 +609,34 @@ impl Session {
                     match coding_tools::execute_with_images(
                         *builtin, &workspace, &arguments, max_bytes, cancel,
                     ) {
-                        Ok(output) => (output.payload, output.images),
+                        Ok(output) => {
+                            let ok = output.payload.get("error").is_none()
+                                && output
+                                    .payload
+                                    .get("exit_code")
+                                    .and_then(Value::as_i64)
+                                    .is_none_or(|c| c == 0);
+                            match builtin {
+                                BuiltinTool::EditFile | BuiltinTool::WriteFile if ok => {
+                                    if let Some(path) =
+                                        arguments.get("path").and_then(Value::as_str)
+                                    {
+                                        self.memory.record_verified_edit(path);
+                                    }
+                                }
+                                BuiltinTool::RunCommand => {
+                                    if let Some(cmd) =
+                                        arguments.get("command").and_then(Value::as_str)
+                                    {
+                                        if looks_like_verification_command(cmd) {
+                                            self.memory.record_verified_check(cmd, ok);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            (output.payload, output.images)
+                        }
                         Err(message) if message.starts_with("cancelled:") => {
                             return Err(Failure::cancelled());
                         }
@@ -626,6 +670,7 @@ impl Session {
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
+            Host::WorkspaceSearch => (self.workspace_index.execute_search(&arguments), Vec::new()),
             Host::MemorySave => (self.memory.execute_save(&arguments), Vec::new()),
             Host::MemoryRecall => (self.memory.execute_recall(&arguments), Vec::new()),
             Host::TaskManage => {
@@ -887,6 +932,13 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
             let query = pick("query")?;
             match pick("index") {
                 Some(idx) => format!("{query} in {idx}"),
+                None => query.to_owned(),
+            }
+        }
+        crate::workspace_index::TOOL_NAME => {
+            let query = pick("query")?;
+            match pick("path_prefix") {
+                Some(prefix) => format!("{query} in {prefix}"),
                 None => query.to_owned(),
             }
         }
@@ -1167,6 +1219,13 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             return (true, Some(format!("{n} {noun}")));
         }
     }
+    if name == crate::workspace_index::TOOL_NAME {
+        if let Some(hits) = result.get("hits").and_then(Value::as_array) {
+            let n = hits.len();
+            let noun = if n == 1 { "hit" } else { "hits" };
+            return (true, Some(format!("{n} {noun}")));
+        }
+    }
     if name == mcp::LOAD_TOOL_NAME {
         if let Some(arr) = result.get("tools").and_then(Value::as_array) {
             let shown = arr.len();
@@ -1384,4 +1443,30 @@ fn format_tool_output(name: &str, result: &Value) -> Option<String> {
     let pretty = serde_json::to_string_pretty(result).ok()?;
     let trimmed = pretty.trim();
     (!trimmed.is_empty()).then(|| truncate_detail_text(trimmed))
+}
+
+fn looks_like_verification_command(command: &str) -> bool {
+    let lower = command.trim().to_ascii_lowercase();
+    [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "npm test",
+        "npm run test",
+        "npm run build",
+        "npm run lint",
+        "pnpm test",
+        "pnpm build",
+        "vitest",
+        "jest",
+        "pytest",
+        "go test",
+        "tsc",
+        "eslint",
+        "biome",
+        "ruff",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }

@@ -32,7 +32,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/think",
-        "Choose reasoning mode: off, low, medium, high, on, auto",
+        "Choose reasoning mode: off, low, medium, high, xhigh, on, auto",
     ),
     ("/reasoning", "View or hide the reasoning behind a reply"),
     ("/activity", "Expand or inspect tool calls in a reply"),
@@ -53,6 +53,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Toggle YOLO mode (auto-approve all tool & app prompts): on, off, status",
     ),
     (
+        "/index",
+        "Local workspace RAG index in background (/index, on, off, refresh, clear)",
+    ),
+    (
         "/foundry",
         "Enable, disable, index, or inspect TurnQ Foundry RAG: on, off, index, use, list, status",
     ),
@@ -62,8 +66,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/compact", "Summarize earlier turns to free context"),
     (
+        "/rewind",
+        "Undo the last N turns to remove bad context without resetting (/rewind, /rewind N)",
+    ),
+    (
         "/memory",
-        "View or clear this chat's working memory (/memory, clear, rm KEY)",
+        "View, traverse, invalidate, or clear chat memory graph (/memory, clear, rm KEY, invalidate KEY)",
     ),
     (
         "/scratch",
@@ -195,6 +203,7 @@ pub(crate) fn run(
     if open_picker_on_start {
         resume_picker(&mut meta, &current, &mut session, &mut console)?;
     }
+    maybe_init_workspace_index(&current, &mut session, &mut console)?;
     loop {
         cancel.store(false, Ordering::Relaxed);
         let Some(input) = console.read()? else {
@@ -421,11 +430,47 @@ fn handle_command<'a>(
                 Err(error) => console.notice(&failure_text(&error, !console.is_screen()))?,
             }
         }
+        ("rewind" | "undo", _) => {
+            handle_rewind(arguments, current, session, meta, console)?;
+        }
+        ("index", _) => {
+            handle_index(arguments, current, session, &meta.id, console)?;
+        }
         ("memory", []) if console.is_screen() => {
-            select_memory(session, console)?;
+            select_memory(current, session, &meta.id, console)?;
         }
         ("memory", [] | ["list"]) => {
-            console.notice(&session.memory.format_summary())?;
+            if console.is_screen() {
+                console.sync_live_commands(current, session, &meta.id);
+                console.modal(
+                    "Chat Memory Graph",
+                    session.memory.format_summary(),
+                    Some("/memory".to_owned()),
+                )?;
+            } else {
+                console.notice(&session.memory.format_summary())?;
+            }
+        }
+        ("memory", ["view" | "show", key]) => match session.memory.format_node_detail(key) {
+            Some(detail) => {
+                if console.is_screen() {
+                    console.modal(&format!("Memory: {key}"), detail, None)?;
+                } else {
+                    console.notice(&detail)?;
+                }
+            }
+            None => console.notice(&format!(
+                "No memory node matching {key:?}. Use /memory to list saved nodes."
+            ))?,
+        },
+        ("memory", ["invalidate", key]) => {
+            if session.memory.invalidate(key) {
+                console.notice(&format!("Invalidated memory node {key:?}."))?;
+            } else {
+                console.notice(&format!(
+                    "No active memory node matching {key:?}. Use /memory to list saved nodes."
+                ))?;
+            }
         }
         ("memory", ["clear"]) => {
             session.memory.clear();
@@ -441,7 +486,9 @@ fn handle_command<'a>(
             }
         }
         ("memory", _) => {
-            console.notice("Use /memory to inspect notes, /memory clear to wipe, or /memory rm KEY.")?;
+            console.notice(
+                "Use /memory to inspect the memory graph, /memory view KEY, /memory invalidate KEY, /memory rm KEY, or /memory clear.",
+            )?;
         }
         ("processes" | "bg", []) => {
             handle_tasks_interactive(current, session, &meta.id, console)?;
@@ -822,32 +869,262 @@ fn clear_logs_cmd(console: &mut Console) -> io::Result<()> {
     }
 }
 
-fn select_memory(session: &mut Session, console: &mut Console) -> io::Result<()> {
+fn maybe_init_workspace_index(
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    if !current.profile.coding_tools {
+        return Ok(());
+    }
+    let Ok(workspace) = session.workspace_dir() else {
+        return Ok(());
+    };
+    match crate::workspace_index::get_preference(&workspace) {
+        Some(crate::workspace_index::WorkspacePref::Enabled) => {
+            session.workspace_index.start_background(workspace);
+            return Ok(());
+        }
+        Some(crate::workspace_index::WorkspacePref::Never) => return Ok(()),
+        None => {}
+    }
+    if !console.is_screen() || !crate::workspace_index::should_prompt_for_workspace(&workspace) {
+        return Ok(());
+    }
+    let folder = workspace
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let choices = vec![
+        Choice::new(
+            "Yes — index in background",
+            "Build local BM25 code/doc/git RAG index (0 GPU) for workspace_search",
+        ),
+        Choice::new("Not now", "Skip workspace indexing for this session"),
+        Choice::new(
+            "Never for this folder",
+            "Do not ask again when starting TurnQ here",
+        ),
+    ];
+    match console.select(&format!("Index {folder} for fast search?"), &choices, 0)? {
+        Some(0) => {
+            let _ = crate::workspace_index::set_preference(
+                &workspace,
+                Some(crate::workspace_index::WorkspacePref::Enabled),
+            );
+            session.workspace_index.start_background(workspace);
+            console.notice(
+                "Workspace indexing started in the background (0 GPU · /index to check status).",
+            )?;
+        }
+        Some(2) => {
+            let _ = crate::workspace_index::set_preference(
+                &workspace,
+                Some(crate::workspace_index::WorkspacePref::Never),
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn handle_index(
+    arguments: &str,
+    current: &Selection<'_>,
+    session: &mut Session,
+    session_id: &str,
+    console: &mut Console,
+) -> io::Result<()> {
+    let words: Vec<_> = arguments.split_whitespace().collect();
+    let workspace = match session.workspace_dir() {
+        Ok(dir) => dir,
+        Err(err) => return console.notice(&format!("Workspace unavailable: {err}.")),
+    };
+    match words.as_slice() {
+        [] if console.is_screen() => {
+            let snap = session.workspace_index.snapshot();
+            let mut choices = vec![Choice::new(
+                "status",
+                "View indexed files, chunks, and commit counts",
+            )];
+            if snap.enabled || snap.chunks_count > 0 {
+                choices.push(Choice::new(
+                    "refresh",
+                    "Incrementally refresh index in the background",
+                ));
+                choices.push(Choice::new(
+                    "off",
+                    "Disable workspace index for this folder",
+                ));
+                choices.push(Choice::new(
+                    "clear",
+                    "Disable and delete cached index from disk",
+                ));
+            } else {
+                choices.push(Choice::new(
+                    "on",
+                    "Enable and index this workspace in the background",
+                ));
+            }
+            let Some(idx) = console.select("Workspace index", &choices, 0)? else {
+                return Ok(());
+            };
+            let selected = choices[idx].label().to_owned();
+            handle_index(&selected, current, session, session_id, console)
+        }
+        [] | ["status"] => {
+            if console.is_screen() {
+                console.sync_live_commands(current, session, session_id);
+                console.modal(
+                    "Workspace Index",
+                    session.workspace_index.format_summary(),
+                    Some("/index".to_owned()),
+                )
+            } else {
+                console.notice(&session.workspace_index.format_summary())
+            }
+        }
+        ["on" | "enable" | "refresh" | "rebuild"] => {
+            let _ = crate::workspace_index::set_preference(
+                &workspace,
+                Some(crate::workspace_index::WorkspacePref::Enabled),
+            );
+            session.workspace_index.start_background(workspace);
+            console.notice("Workspace index refresh running in the background (/index to inspect).")
+        }
+        ["off" | "disable"] => {
+            let _ = crate::workspace_index::set_preference(
+                &workspace,
+                Some(crate::workspace_index::WorkspacePref::Never),
+            );
+            session.workspace_index.disable(false);
+            console.notice("Workspace indexing disabled for this folder.")
+        }
+        ["clear" | "purge"] => {
+            let _ = crate::workspace_index::set_preference(&workspace, None);
+            session.workspace_index.disable(true);
+            console.notice("Cleared cached workspace index and reset folder preference.")
+        }
+        _ => console.notice("Use /index, /index on, /index off, /index refresh, or /index clear."),
+    }
+}
+
+fn turn_preview_line(turn: &[serde_json::Value]) -> String {
+    let raw = turn
+        .first()
+        .and_then(|msg| crate::images::message_text(&msg["content"]))
+        .unwrap_or_default();
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        "(empty message)".to_owned()
+    } else if single.chars().count() > 64 {
+        let head: String = single.chars().take(63).collect();
+        format!("{head}…")
+    } else {
+        single
+    }
+}
+
+fn handle_rewind(
+    arguments: &str,
+    current: &Selection<'_>,
+    session: &mut Session,
+    meta: &mut SessionMeta,
+    console: &mut Console,
+) -> io::Result<()> {
+    let total = session.history().len();
+    if total == 0 {
+        return console.notice("Nothing to rewind — this conversation has no completed turns yet.");
+    }
+    let words: Vec<_> = arguments.split_whitespace().collect();
+    let count = match words.as_slice() {
+        [] if console.is_screen() => {
+            let mut choices = Vec::new();
+            let shown = total.min(10);
+            for drop_n in 1..=shown {
+                let turn_idx = total - drop_n;
+                let preview = turn_preview_line(&session.history()[turn_idx]);
+                let label = if drop_n == 1 {
+                    "Rewind 1 turn".to_owned()
+                } else {
+                    format!("Rewind {drop_n} turns")
+                };
+                choices.push(Choice::new(label, format!("Drop from: {preview}")));
+            }
+            let Some(idx) = console.select("Rewind conversation context", &choices, 0)? else {
+                return Ok(());
+            };
+            idx + 1
+        }
+        [] => 1,
+        [raw] => match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            _ => {
+                return console.notice(
+                    "Use /rewind to undo the last turn, or /rewind N (for example /rewind 2).",
+                );
+            }
+        },
+        _ => {
+            return console.notice(
+                "Use /rewind to undo the last turn, or /rewind N (for example /rewind 2).",
+            );
+        }
+    };
+
+    let dropped = session.rewind_turns(count);
+    persist_rewrite(meta, current, session);
+    console.restore_history(session.history(), None);
+    console.update(current, session);
+    let noun = if dropped == 1 { "turn" } else { "turns" };
+    console.notice(&format!(
+        "Rewound {dropped} {noun} ({} remaining). Memory graph and background processes kept intact.",
+        session.history().len()
+    ))
+}
+
+fn select_memory(
+    current: &Selection<'_>,
+    session: &mut Session,
+    session_id: &str,
+    console: &mut Console,
+) -> io::Result<()> {
     let entries = session.memory.entries();
     if entries.is_empty() {
         return console.notice(&session.memory.format_summary());
     }
     let count = entries.len();
-    let noun = if count == 1 { "note" } else { "notes" };
+    let active = session.memory.active_len();
+    let noun = if count == 1 { "node" } else { "nodes" };
     let mut choices = vec![Choice::new(
-        "View all notes",
-        format!("Show summary of all {count} saved {noun}"),
+        "View graph overview",
+        format!("Show all {count} memory {noun} ({active} active) and links"),
     )];
     for entry in &entries {
+        let icon = if entry.active {
+            entry.source.icon()
+        } else {
+            "✗"
+        };
         let one_line: String = entry
             .content
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let preview = if one_line.chars().count() > 54 {
-            let head: String = one_line.chars().take(53).collect();
+        let preview = if one_line.chars().count() > 46 {
+            let head: String = one_line.chars().take(45).collect();
             format!("{head}…")
         } else {
             one_line
         };
+        let link_tag = if entry.edges.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} link(s)", entry.edges.len())
+        };
         choices.push(Choice::new(
-            entry.key.clone(),
-            format!("{} B · {preview}", entry.content.len()),
+            format!("{icon} {}", entry.key),
+            format!("[{}{link_tag}] {preview}", entry.kind.label()),
         ));
     }
     let clear_index = choices.len();
@@ -855,38 +1132,57 @@ fn select_memory(session: &mut Session, console: &mut Console) -> io::Result<()>
         "Clear all memory",
         format!("Delete all {count} saved {noun} in this chat"),
     ));
-    let Some(selected) = console.select("Chat memory", &choices, 0)? else {
+    let Some(selected) = console.select("Chat memory graph", &choices, 0)? else {
         return Ok(());
     };
     if selected == 0 {
-        return console.notice(&session.memory.format_summary());
+        console.sync_live_commands(current, session, session_id);
+        return console.modal(
+            "Chat Memory Graph",
+            session.memory.format_summary(),
+            Some("/memory".to_owned()),
+        );
     }
     if selected == clear_index {
         session.memory.clear();
         return console.notice("Chat memory cleared.");
     }
     let entry = &entries[selected - 1];
-    let actions = vec![
-        Choice::new(
-            "View full note",
-            format!("Show complete text of {:?}", entry.key),
-        ),
-        Choice::new(
-            "Delete note",
-            format!("Remove {:?} from chat memory", entry.key),
-        ),
-    ];
+    let mut actions = vec![Choice::new(
+        "View node & links",
+        format!("Show full content, links, and backlinks of {:?}", entry.key),
+    )];
+    let invalidate_idx = if entry.active {
+        actions.push(Choice::new(
+            "Invalidate node",
+            format!("Mark {:?} inactive so recalls ignore it", entry.key),
+        ));
+        Some(1)
+    } else {
+        None
+    };
+    let delete_idx = actions.len();
+    actions.push(Choice::new(
+        "Delete node",
+        format!("Permanently remove {:?} from the memory graph", entry.key),
+    ));
     match console.select(&format!("Memory: {}", entry.key), &actions, 0)? {
-        Some(0) => console.notice(&format!(
-            "{} ({} B)\n\n{}",
-            entry.key,
-            entry.content.len(),
-            entry.content
-        )),
-        Some(1) => {
+        Some(0) => {
+            let detail = session
+                .memory
+                .format_node_detail(&entry.key)
+                .unwrap_or_else(|| entry.content.clone());
+            console.modal(&format!("Memory: {}", entry.key), detail, None)
+        }
+        choice if choice == invalidate_idx => {
+            let key = entry.key.clone();
+            session.memory.invalidate(&key);
+            console.notice(&format!("Invalidated memory node {key:?}."))
+        }
+        choice if choice == Some(delete_idx) => {
             let key = entry.key.clone();
             session.memory.remove(&key);
-            console.notice(&format!("Removed memory key {key:?}."))
+            console.notice(&format!("Removed memory node {key:?}."))
         }
         _ => Ok(()),
     }
@@ -3194,6 +3490,8 @@ struct LiveContext {
     tasks: Arc<crate::bg_tasks::TaskManager>,
     todo: Arc<crate::todo::TodoStore>,
     queue: Arc<crate::queue::MessageQueue>,
+    workspace_index: Arc<crate::workspace_index::WorkspaceIndexHandle>,
+    workspace_dir: Option<PathBuf>,
 }
 
 impl LiveContext {
@@ -3246,6 +3544,8 @@ impl LiveContext {
             tasks: Arc::clone(&session.tasks),
             todo: Arc::clone(&session.todo),
             queue: Arc::clone(&session.queue),
+            workspace_index: Arc::clone(&session.workspace_index),
+            workspace_dir: workspace,
         }
     }
 
@@ -3280,6 +3580,10 @@ impl LiveContext {
         } else {
             String::new()
         };
+        let index_line = self
+            .workspace_index
+            .status_line()
+            .map_or_else(String::new, |line| format!("\n  Index    {line}"));
         let queue_line = self
             .queue
             .status_line()
@@ -3303,7 +3607,7 @@ impl LiveContext {
             format!("\n  Speed    {speed:.1} tokens/s")
         });
         format!(
-            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  YOLO     {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
+            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  YOLO     {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{index_line}{processes_line}{scratch_line}{project}{speed}",
             self.profile_name,
             self.provider_label,
             self.model,
@@ -3470,6 +3774,23 @@ impl LiveContext {
                     body: format!("{msg}\n\n{}", self.tasks.format_summary()),
                     refresh_command: Some("/processes".to_owned()),
                     refresh_bg_tasks: Some(self.tasks.running_count()),
+                }
+            }
+            ("index", [] | ["status"]) => terminal::LiveModal {
+                title: "Workspace Index (live)".to_owned(),
+                body: self.workspace_index.format_summary(),
+                refresh_command: Some("/index".to_owned()),
+                refresh_bg_tasks: None,
+            },
+            ("index", ["refresh" | "on"]) => {
+                if let Some(dir) = self.workspace_dir.clone() {
+                    self.workspace_index.start_background(dir);
+                }
+                terminal::LiveModal {
+                    title: "Workspace Index (live)".to_owned(),
+                    body: self.workspace_index.format_summary(),
+                    refresh_command: Some("/index".to_owned()),
+                    refresh_bg_tasks: None,
                 }
             }
             ("memory", [] | ["list"]) => terminal::LiveModal {
@@ -3674,6 +3995,10 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     } else {
         String::new()
     };
+    let index_line = session
+        .workspace_index
+        .status_line()
+        .map_or_else(String::new, |line| format!("\n  Index    {line}"));
     let queue_line = session
         .queue
         .status_line()
@@ -3688,7 +4013,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         }
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{index_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -4108,8 +4433,28 @@ impl Console {
             "Show Foundry RAG status and active indexes",
         ));
         choices.push(Choice::new(
+            "/index on",
+            "Index this workspace in the background for workspace_search",
+        ));
+        choices.push(Choice::new(
+            "/index refresh",
+            "Incrementally refresh the local workspace RAG index",
+        ));
+        choices.push(Choice::new(
+            "/index off",
+            "Disable workspace indexing for this folder",
+        ));
+        choices.push(Choice::new(
+            "/index status",
+            "Show local workspace index status and chunk counts",
+        ));
+        choices.push(Choice::new(
+            "/rewind 1",
+            "Undo the last turn to drop bad context without resetting",
+        ));
+        choices.push(Choice::new(
             "/memory clear",
-            "Clear all saved notes in this chat's working memory",
+            "Clear all saved nodes in this chat's memory graph",
         ));
         choices.push(Choice::new(
             "/tasks clear",
