@@ -10,20 +10,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-const MAX_RECENT_STEPS: usize = 24;
+const MAX_RECENT_STEPS: usize = 32;
 const EXACT_CYCLE_MAX_PERIOD: usize = 4;
-const EXACT_CYCLE_REPEATS: usize = 3;
+const EXACT_CYCLE_REPEATS: usize = 4;
+const POLLING_EXACT_CYCLE_REPEATS: usize = 8;
 const CALL_ONLY_CYCLE_MAX_PERIOD: usize = 3;
-const CALL_ONLY_CYCLE_REPEATS: usize = 5;
+const CALL_ONLY_CYCLE_REPEATS: usize = 8;
 const INTENT_CYCLE_MAX_PERIOD: usize = 3;
-const INTENT_CYCLE_REPEATS: usize = 3;
-const SAME_SEARCH_OUTPUT_REPEATS: usize = 4;
-const EMPTY_SEARCH_STREAK_LIMIT: usize = 6;
-const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 12;
-const SAME_READ_CONTENT_REPEATS: usize = 4;
-const MAX_STEERS: usize = 2;
-const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 8;
-const MAX_CONSECUTIVE_FAILED_STEPS: usize = 12;
+const INTENT_CYCLE_REPEATS: usize = 5;
+const SAME_SEARCH_OUTPUT_REPEATS: usize = 6;
+const EMPTY_SEARCH_STREAK_LIMIT: usize = 10;
+const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 24;
+const SAME_READ_CONTENT_REPEATS: usize = 6;
+const MAX_STEERS: usize = 4;
+const PRODUCTIVE_STEPS_TO_RESET_STEERS: usize = 3;
+const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 10;
+const MAX_CONSECUTIVE_FAILED_STEPS: usize = 16;
 
 type Fingerprint = [u8; 32];
 
@@ -56,6 +58,7 @@ pub(super) struct ToolLoopGuard {
     steered_search_spin: bool,
     steered_read_path: Option<Fingerprint>,
     steers: usize,
+    productive_steps_since_steer: usize,
     hard_error_streak: usize,
     failed_streak: usize,
     search_streak: usize,
@@ -107,21 +110,31 @@ impl ToolLoopGuard {
             self.steered_read_path = None;
         }
 
+        let is_polling = is_polling_step(calls);
+        let exact_repeats = if is_polling {
+            POLLING_EXACT_CYCLE_REPEATS
+        } else {
+            EXACT_CYCLE_REPEATS
+        };
         if let Some(period) = detect_cycle(
             &self.recent,
             next,
             EXACT_CYCLE_MAX_PERIOD,
-            EXACT_CYCLE_REPEATS,
+            exact_repeats,
             true,
         )
         .or_else(|| {
-            detect_cycle(
-                &self.recent,
-                next,
-                CALL_ONLY_CYCLE_MAX_PERIOD,
-                CALL_ONLY_CYCLE_REPEATS,
-                false,
-            )
+            (!is_polling)
+                .then(|| {
+                    detect_cycle(
+                        &self.recent,
+                        next,
+                        CALL_ONLY_CYCLE_MAX_PERIOD,
+                        CALL_ONLY_CYCLE_REPEATS,
+                        false,
+                    )
+                })
+                .flatten()
         }) {
             return self.steer_cycle(period, false);
         }
@@ -162,6 +175,7 @@ impl ToolLoopGuard {
                     );
                 }
                 self.steers += 1;
+                self.productive_steps_since_steer = 0;
                 self.steered_read_path = Some(proposed);
                 self.same_read_payload_streak = 0;
                 return Action::Steer(
@@ -182,6 +196,7 @@ impl ToolLoopGuard {
             });
         }
         self.steers += 1;
+        self.productive_steps_since_steer = 0;
         let start = self.recent.len() - period;
         self.steered_hashes = self.recent.range(start..).map(|step| step.calls).collect();
         self.steered_intents = self
@@ -212,6 +227,7 @@ impl ToolLoopGuard {
             );
         }
         self.steers += 1;
+        self.productive_steps_since_steer = 0;
         self.steered_search_spin = true;
         self.search_streak = 0;
         self.empty_search_streak = 0;
@@ -225,12 +241,17 @@ impl ToolLoopGuard {
         calls: &[Value],
         outcomes: &[ToolOutcome<'_>],
     ) -> Result<(), &'static str> {
+        let calls_fp = hash_calls(calls);
+        let repeated_prev = self
+            .recent
+            .back()
+            .is_some_and(|prev| prev.calls == calls_fp);
         let (intent, has_normalized_intent) = hash_call_intent(calls);
         if self.recent.len() >= MAX_RECENT_STEPS {
             self.recent.pop_front();
         }
         self.recent.push_back(StepRecord {
-            calls: hash_calls(calls),
+            calls: calls_fp,
             intent,
             has_normalized_intent,
             results: hash_results(outcomes),
@@ -276,6 +297,20 @@ impl ToolLoopGuard {
         if any_ok {
             self.hard_error_streak = 0;
             self.failed_streak = 0;
+            // Decay/reset steer budget after real progress so long-running tasks
+            // do not accumulate stale strikes from 20+ steps earlier.
+            if self.steers > 0 && !repeated_prev {
+                if is_mutating_step(calls) {
+                    self.steers = 0;
+                    self.productive_steps_since_steer = 0;
+                } else {
+                    self.productive_steps_since_steer += 1;
+                    if self.productive_steps_since_steer >= PRODUCTIVE_STEPS_TO_RESET_STEERS {
+                        self.steers = 0;
+                        self.productive_steps_since_steer = 0;
+                    }
+                }
+            }
         } else {
             self.failed_streak += 1;
             if all_hard_error {
@@ -463,6 +498,30 @@ fn normalized_search_intent(name: &str, call: &Value) -> Option<String> {
 
 fn is_search_step(calls: &[Value]) -> bool {
     !calls.is_empty() && calls.iter().all(is_search_call)
+}
+
+fn is_polling_step(calls: &[Value]) -> bool {
+    !calls.is_empty()
+        && calls.iter().all(|call| {
+            if call["function"]["name"].as_str() != Some("task_manage") {
+                return false;
+            }
+            parse_args(call)
+                .and_then(|v| v.get("action").and_then(Value::as_str).map(str::to_owned))
+                .is_some_and(|a| matches!(a.as_str(), "status" | "logs" | "list"))
+        })
+}
+
+fn is_mutating_step(calls: &[Value]) -> bool {
+    calls.iter().any(|call| {
+        let name = call["function"]["name"].as_str().unwrap_or("");
+        match name {
+            "edit_file" | "write_file" | "apply_patch" | "scratch_script" | "goal_update"
+            | "todo_write" | "memory_save" => true,
+            "run_command" => !is_search_call(call),
+            _ => false,
+        }
+    })
 }
 
 fn is_search_call(call: &Value) -> bool {
@@ -942,7 +1001,7 @@ mod tests {
         let a1 = [call("read_file", r#"{"path":"a.rs","offset":1}"#)];
         let a2 = [call("read_file", r#"{"offset": 1, "path": "a.rs"}"#)];
 
-        for _ in 0..3 {
+        for _ in 0..EXACT_CYCLE_REPEATS {
             assert_eq!(guard.before_step(&a1), Action::Run);
             guard.after_step(&a1, &[ok_outcome("same")]).unwrap();
         }
@@ -959,7 +1018,7 @@ mod tests {
             r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#,
         )];
 
-        for _ in 0..3 {
+        for _ in 0..EXACT_CYCLE_REPEATS {
             assert_eq!(guard.before_step(&read_a), Action::Run);
             guard.after_step(&read_a, &[ok_outcome("same")]).unwrap();
         }
@@ -976,7 +1035,7 @@ mod tests {
         let a = [call("read_file", r#"{"path":"a.rs"}"#)];
         let b = [call("read_file", r#"{"path":"b.rs"}"#)];
 
-        for _ in 0..3 {
+        for _ in 0..EXACT_CYCLE_REPEATS {
             assert_eq!(guard.before_step(&a), Action::Run);
             guard.after_step(&a, &[ok_outcome("A")]).unwrap();
             assert_eq!(guard.before_step(&b), Action::Run);
@@ -992,7 +1051,7 @@ mod tests {
         let mut guard = ToolLoopGuard::default();
         let cmd = [call("run_command", r#"{"command":"pytest"}"#)];
 
-        for i in 0..5 {
+        for i in 0..CALL_ONLY_CYCLE_REPEATS {
             assert_eq!(guard.before_step(&cmd), Action::Run);
             let output = format!("failed in 0.{i}s");
             guard
@@ -1006,7 +1065,7 @@ mod tests {
     #[test]
     fn stops_on_consecutive_hard_tool_errors_and_resets_on_success() {
         let mut guard = ToolLoopGuard::default();
-        for i in 0..7 {
+        for i in 0..(MAX_CONSECUTIVE_HARD_ERROR_STEPS - 1) {
             let c = [call(
                 "edit_file",
                 &format!(r#"{{"path":"a.rs","old":"{i}"}}"#),
@@ -1018,16 +1077,16 @@ mod tests {
         let read = [call("read_file", r#"{"path":"a.rs"}"#)];
         guard.after_step(&read, &[ok_outcome("content")]).unwrap();
 
-        for i in 0..7 {
+        for i in 0..(MAX_CONSECUTIVE_HARD_ERROR_STEPS - 1) {
             let c = [call(
                 "edit_file",
                 &format!(r#"{{"path":"b.rs","old":"{i}"}}"#),
             )];
             guard.after_step(&c, &[error_outcome("not found")]).unwrap();
         }
-        let eighth = [call("edit_file", r#"{"path":"b.rs","old":"7"}"#)];
+        let final_err = [call("edit_file", r#"{"path":"b.rs","old":"last"}"#)];
         assert!(guard
-            .after_step(&eighth, &[error_outcome("not found")])
+            .after_step(&final_err, &[error_outcome("not found")])
             .is_err());
     }
 
@@ -1058,9 +1117,11 @@ mod tests {
             r#"{"command":"grep -rn -C 5 '.card' styles.css"}"#,
             r#"{"command":"grep -rn -A 5 -B 5 '.card' styles.css | head -n 40"}"#,
             r#"{"command":"grep -rn --context=10 '.card' styles.css"}"#,
+            r#"{"command":"grep -rn -C15 '.card' styles.css"}"#,
             r#"{"command":"grep -rn -C20 '.card' styles.css"}"#,
+            r#"{"command":"grep -rn -C30 '.card' styles.css"}"#,
         ];
-        for (i, args) in cmds[..3].iter().enumerate() {
+        for (i, args) in cmds[..INTENT_CYCLE_REPEATS].iter().enumerate() {
             let c = [call("run_command", args)];
             assert_eq!(guard.before_step(&c), Action::Run);
             let out = json!({"exit_code": 0, "stdout": format!("context {i}"), "stderr": ""});
@@ -1068,12 +1129,10 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        // 4th variation with only different context flags -> steers.
-        let fourth = [call("run_command", cmds[3])];
-        assert!(matches!(guard.before_step(&fourth), Action::Steer(_)));
-        // Ignoring steer with yet another context size -> stops.
-        let fifth = [call("run_command", cmds[4])];
-        assert!(matches!(guard.before_step(&fifth), Action::Stop(_)));
+        let steer_call = [call("run_command", cmds[INTENT_CYCLE_REPEATS])];
+        assert!(matches!(guard.before_step(&steer_call), Action::Steer(_)));
+        let stop_call = [call("run_command", cmds[INTENT_CYCLE_REPEATS + 1])];
+        assert!(matches!(guard.before_step(&stop_call), Action::Stop(_)));
     }
 
     #[test]
@@ -1083,9 +1142,11 @@ mod tests {
             r#"{"pattern":".hero","glob":"*.css","max_results":20}"#,
             r#"{"pattern":".hero","glob":"*.css","max_results":50}"#,
             r#"{"pattern":".hero","glob":"*.css","case_insensitive":true,"max_results":100}"#,
+            r#"{"pattern":".hero","glob":"*.css","max_results":150}"#,
             r#"{"pattern":".hero","glob":"*.css","max_results":200}"#,
+            r#"{"pattern":".hero","glob":"*.css","max_results":250}"#,
         ];
-        for (i, args) in variants[..3].iter().enumerate() {
+        for (i, args) in variants[..INTENT_CYCLE_REPEATS].iter().enumerate() {
             let c = [call("grep_files", args)];
             assert_eq!(guard.before_step(&c), Action::Run);
             let out = json!({"pattern": ".hero", "matches": i + 1, "output": format!("a.css:{i}: .hero")});
@@ -1093,8 +1154,8 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        let fourth = [call("grep_files", variants[3])];
-        assert!(matches!(guard.before_step(&fourth), Action::Steer(_)));
+        let next = [call("grep_files", variants[INTENT_CYCLE_REPEATS])];
+        assert!(matches!(guard.before_step(&next), Action::Steer(_)));
 
         // Switching to read_file recovers cleanly.
         let read = [call(
@@ -1106,9 +1167,8 @@ mod tests {
 
     #[test]
     fn catches_empty_search_spin_and_identical_search_outputs() {
-        // 6 consecutive empty searches with distinct patterns -> 7th steers, 8th stops.
         let mut guard = ToolLoopGuard::default();
-        for i in 0..6 {
+        for i in 0..EMPTY_SEARCH_STREAK_LIMIT {
             let c = [call(
                 "grep_files",
                 &format!(r#"{{"pattern":"missing_{i}","glob":"*.css"}}"#),
@@ -1119,20 +1179,19 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        let seventh = [call(
+        let steer_next = [call(
             "grep_files",
-            r#"{"pattern":"missing_6","glob":"*.css"}"#,
+            r#"{"pattern":"missing_next","glob":"*.css"}"#,
         )];
-        assert!(matches!(guard.before_step(&seventh), Action::Steer(_)));
-        let eighth = [call(
+        assert!(matches!(guard.before_step(&steer_next), Action::Steer(_)));
+        let stop_next = [call(
             "grep_files",
-            r#"{"pattern":"missing_7","glob":"*.css"}"#,
+            r#"{"pattern":"missing_stop","glob":"*.css"}"#,
         )];
-        assert!(matches!(guard.before_step(&eighth), Action::Stop(_)));
+        assert!(matches!(guard.before_step(&stop_next), Action::Stop(_)));
 
-        // 4 distinct searches returning the exact same non-empty output -> 5th steers.
         let mut guard = ToolLoopGuard::default();
-        for i in 0..4 {
+        for i in 0..SAME_SEARCH_OUTPUT_REPEATS {
             let c = [call(
                 "grep_files",
                 &format!(r#"{{"pattern":"query_{i}","glob":"*.css"}}"#),
@@ -1143,17 +1202,17 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        let fifth = [call(
+        let next = [call(
             "grep_files",
-            r#"{"pattern":"query_4","glob":"*.css"}"#,
+            r#"{"pattern":"query_next","glob":"*.css"}"#,
         )];
-        assert!(matches!(guard.before_step(&fifth), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&next), Action::Steer(_)));
     }
 
     #[test]
     fn catches_prolonged_search_only_spin_even_with_varying_results() {
         let mut guard = ToolLoopGuard::default();
-        for i in 0..12 {
+        for i in 0..MAX_CONSECUTIVE_SEARCH_STEPS {
             let c = [call(
                 "grep_files",
                 &format!(r#"{{"pattern":"prop_{i}","glob":"*.css"}}"#),
@@ -1164,19 +1223,20 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        let thirteenth = [call(
+        let steer_next = [call(
             "grep_files",
-            r#"{"pattern":"prop_12","glob":"*.css"}"#,
+            r#"{"pattern":"prop_next","glob":"*.css"}"#,
         )];
-        assert!(matches!(guard.before_step(&thirteenth), Action::Steer(_)));
-        let fourteenth = [call("run_command", r#"{"command":"rg prop_13 src/"}"#)];
-        assert!(matches!(guard.before_step(&fourteenth), Action::Stop(_)));
+        assert!(matches!(guard.before_step(&steer_next), Action::Steer(_)));
+        let stop_next = [call("run_command", r#"{"command":"rg prop_stop src/"}"#)];
+        assert!(matches!(guard.before_step(&stop_next), Action::Stop(_)));
     }
 
     #[test]
     fn catches_repeated_same_file_read_with_identical_nonempty_content() {
         let mut guard = ToolLoopGuard::default();
-        for limit in [40, 60, 80, 120] {
+        for i in 0..SAME_READ_CONTENT_REPEATS {
+            let limit = 40 + i * 20;
             let c = [call(
                 "read_file",
                 &format!(r#"{{"path":"styles.css","offset":1,"limit":{limit}}}"#),
@@ -1187,16 +1247,51 @@ mod tests {
                 .after_step(&c, &[ok_outcome(&out.to_string())])
                 .unwrap();
         }
-        let fifth = [call(
+        let steer_next = [call(
             "read_file",
-            r#"{"path":"styles.css","offset":1,"limit":200}"#,
+            r#"{"path":"styles.css","offset":1,"limit":400}"#,
         )];
-        assert!(matches!(guard.before_step(&fifth), Action::Steer(_)));
-        let sixth = [call(
+        assert!(matches!(guard.before_step(&steer_next), Action::Steer(_)));
+        let stop_next = [call(
             "read_file",
-            r#"{"path":"styles.css","offset":1,"limit":300}"#,
+            r#"{"path":"styles.css","offset":1,"limit":500}"#,
         )];
-        assert!(matches!(guard.before_step(&sixth), Action::Stop(_)));
+        assert!(matches!(guard.before_step(&stop_next), Action::Stop(_)));
+    }
+
+    #[test]
+    fn resets_steer_budget_after_productive_progress_and_allows_task_manage_polling() {
+        let mut guard = ToolLoopGuard::default();
+        // Polling task_manage(status) with changing build output never false-positives.
+        let poll = [call(
+            "task_manage",
+            r#"{"action":"status","task_id":"bg-1"}"#,
+        )];
+        for i in 0..15 {
+            assert_eq!(guard.before_step(&poll), Action::Run);
+            guard
+                .after_step(&poll, &[ok_outcome(&format!("compiling step {i}/15"))])
+                .unwrap();
+        }
+
+        // Even after multiple steers separated by real edits, steer count resets instead of aborting.
+        for round in 0..6 {
+            let read = [call("read_file", &format!(r#"{{"path":"f{round}.rs"}}"#))];
+            for _ in 0..EXACT_CYCLE_REPEATS {
+                assert_eq!(guard.before_step(&read), Action::Run);
+                guard.after_step(&read, &[ok_outcome("same")]).unwrap();
+            }
+            assert!(
+                matches!(guard.before_step(&read), Action::Steer(_)),
+                "round {round} should still steer cleanly instead of hard-stopping"
+            );
+            let edit = [call(
+                "edit_file",
+                &format!(r#"{{"path":"f{round}.rs","old":"a","new":"b"}}"#),
+            )];
+            assert_eq!(guard.before_step(&edit), Action::Run);
+            guard.after_step(&edit, &[ok_outcome("edited")]).unwrap();
+        }
     }
 
     #[test]

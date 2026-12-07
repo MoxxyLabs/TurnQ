@@ -926,6 +926,7 @@ fn run_goal_headless(
     let state = goal::GoalState::new(session_id, objective.to_owned(), &workspace, goal_cfg);
     let active = goal::ActiveGoal::new(state, true);
     active.save_if_enabled();
+    session.todo.clear();
     session.goal = Some(active);
 
     let stdout = io::stdout();

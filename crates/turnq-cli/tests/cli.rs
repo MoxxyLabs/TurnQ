@@ -333,12 +333,13 @@ fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_legacy_max_steps() {
 
 #[test]
 fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
-    // Model recovers after the skipped-call steer.
+    // Model recovers after the skipped-call steer (4 identical runs, 5th steers).
     let replies = vec![
         same_read(0),
         same_read(1),
         same_read(2),
         same_read(3),
+        same_read(4),
         STREAM,
     ];
     let (url, server) = mocked_endpoint("200 OK", replies);
@@ -346,8 +347,8 @@ fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
     let result = run(&config.path(), &["run", "Read notes."], None);
     assert!(result.status.success(), "{result:?}");
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 5);
-    let last_tool = requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+    assert_eq!(requests.len(), 6);
+    let last_tool = requests[5]["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
     assert!(
@@ -356,14 +357,14 @@ fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
     );
 
     // Model ignores the steer and keeps repeating -> stops with tool_loop.
-    let replies: Vec<_> = (0..5).map(same_read).collect();
+    let replies: Vec<_> = (0..6).map(same_read).collect();
     let (url, server) = mocked_endpoint("200 OK", replies);
     let config = coding_config(&url);
     let result = run(&config.path(), &["run", "--jsonl", "Read notes."], None);
     assert!(!result.status.success());
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
-    assert_eq!(server.join().unwrap().len(), 5);
+    assert_eq!(server.join().unwrap().len(), 6);
 }
 
 #[test]
@@ -382,6 +383,8 @@ fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
         grep_call(2, 10),
         grep_call(3, 15),
         grep_call(4, 20),
+        grep_call(5, 25),
+        grep_call(6, 30),
     ];
     let (url, server) = mocked_endpoint("200 OK", replies);
     let config = coding_config(&url);
@@ -399,8 +402,8 @@ fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 5);
-    let steered = requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+    assert_eq!(requests.len(), 7);
+    let steered = requests[6]["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
     assert!(

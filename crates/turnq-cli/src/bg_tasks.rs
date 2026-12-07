@@ -1,12 +1,13 @@
-//! Per-chat background process manager (`run_command(background=true)` + `task_manage`).
+//! Per-window background process manager (`run_command(background=true)` + `task_manage`).
 //!
 //! Lets the agent start long-running processes (dev servers, watchers, databases,
 //! test runners), inspect bounded rolling logs, detect listening URLs, send stdin
 //! input, and cleanly stop entire process groups.
 //!
 //! Lifecycle:
-//! - Strictly scoped to one chat (`Session`).
-//! - Stopped automatically on `/new`, session switch/resume, or when TurnQ exits (`Drop`).
+//! - Scoped to the TurnQ chat window (survives `/new` and `/resume` session switches).
+//! - Stopped explicitly via `/processes stop ID|all` / `task_manage(action="stop")`
+//!   or automatically when TurnQ exits (`Drop`).
 //! - Active task index is injected only on compaction/handoff summaries so normal turns
 //!   keep their `llama.cpp` KV prefix cache 100% intact.
 
@@ -662,6 +663,31 @@ impl TaskManager {
         Ok((task.snapshot(), was_running))
     }
 
+    /// Stop (if still running) and remove a single process from the tracked list.
+    pub fn remove_one(&self, id: &str) -> Result<(TaskSnapshot, bool), String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.refresh_all();
+        let idx = state.find_index(Some(id))?;
+        let mut task = state.tasks.remove(idx);
+        let was_running = task.stop();
+        Ok((task.snapshot(), was_running))
+    }
+
+    /// Remove all exited/stopped processes from the list while keeping running ones alive.
+    pub fn remove_finished(&self) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.refresh_all();
+        let before = state.tasks.len();
+        state.tasks.retain(BgTask::is_running);
+        before.saturating_sub(state.tasks.len())
+    }
+
     /// Stop all running tasks (keeping exited snapshots for inspection until cleared).
     pub fn stop_all(&self) -> usize {
         let mut state = self
@@ -677,7 +703,7 @@ impl TaskManager {
         stopped
     }
 
-    /// Stop all running tasks and wipe all tracked task history (used on `/new` and session switch).
+    /// Stop all running tasks and wipe all tracked task history (used on `/processes clear`).
     pub fn clear_all(&self) -> usize {
         let mut state = self
             .state
@@ -718,16 +744,16 @@ impl TaskManager {
         Some(out.trim_end().to_owned())
     }
 
-    /// Human-readable summary for `/tasks` in plain mode or notices.
+    /// Human-readable summary for `/processes` in plain mode, live modals, or notices.
     pub fn format_summary(&self) -> String {
         let snaps = self.snapshots();
         if snaps.is_empty() {
-            return "No background tasks in this chat. The model can start one with run_command(background=true)."
+            return "No background processes in this window. The model can start one with run_command(background=true)."
                 .to_owned();
         }
         let running = snaps.iter().filter(|s| s.running).count();
         let mut out = format!(
-            "Background tasks ({} total, {} running; stopped automatically on /new or /exit):",
+            "Background processes ({} total, {} running; stay alive across /new, stopped on /exit):",
             snaps.len(),
             running
         );

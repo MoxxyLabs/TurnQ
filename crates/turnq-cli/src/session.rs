@@ -47,7 +47,7 @@ const DROPPED_EDIT_TEXT: &str =
 const KEEP_RECENT_STEPS: usize = 3;
 const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
-const MAX_LOOP_STEERS: usize = 2;
+const MAX_LOOP_STEERS: usize = 3;
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -130,8 +130,17 @@ impl<'a> Selection<'a> {
     }
 
     pub(crate) fn effective_max_output_tokens(&self) -> u32 {
-        let base = self.profile.effective_max_output_tokens();
         let limit = effective_context_tokens(self);
+        if self.thinking == Thinking::XHigh {
+            // Give xhigh enough step headroom for its 8192 reasoning budget plus the reply/tool call.
+            return self
+                .profile
+                .effective_max_output_tokens()
+                .max(crate::config::HARD_MAX_STEP_OUTPUT_TOKENS_XHIGH)
+                .min(limit / 2)
+                .max(1);
+        }
+        let base = self.profile.effective_max_output_tokens();
         if base >= limit {
             (limit / 2).max(1)
         } else {
@@ -615,7 +624,7 @@ impl Session {
         self.goal = None;
         self.memory.clear();
         self.memory_nudged = false;
-        self.tasks.clear_all();
+        // Background processes are scoped to the chat window and intentionally survive /new.
         self.scratch.clear();
         self.todo.clear();
         self.queue.clear();
@@ -625,6 +634,18 @@ impl Session {
         self.goal
             .as_ref()
             .is_some_and(|g| g.state.status == crate::goal::GoalStatus::Running)
+    }
+
+    /// True while a goal exists in a non-terminal state (running, paused, blocked,
+    /// stalled, or budget-exceeded). Tasks (`todo_write` / `/tasks`) are disabled
+    /// while a goal is active so Tasks and Goal never run at the same time.
+    pub(crate) fn has_active_goal(&self) -> bool {
+        self.goal.as_ref().is_some_and(|g| {
+            !matches!(
+                g.state.status,
+                crate::goal::GoalStatus::Done | crate::goal::GoalStatus::Cancelled
+            )
+        })
     }
 
     /// True when tool/app approval prompts should be automatically accepted
@@ -676,8 +697,10 @@ impl Session {
         if let Some(tasks_index) = self.tasks.compaction_index() {
             parts.push(tasks_index);
         }
-        if let Some(todo_index) = self.todo.compaction_index() {
-            parts.push(todo_index);
+        if self.goal_banner().is_none() {
+            if let Some(todo_index) = self.todo.compaction_index() {
+                parts.push(todo_index);
+            }
         }
         parts.join("\n\n")
     }
@@ -781,7 +804,7 @@ impl Session {
     }
 
     pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
-        self.tasks.clear_all();
+        // Background processes are scoped to the chat window and intentionally survive /resume.
         self.todo.clear();
         self.memory_nudged = false;
         self.history = history;
@@ -921,7 +944,7 @@ impl Session {
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
         let goal_active = self.is_goal_running();
-        let registry = tools::discover_with_adapters(
+        let mut registry = tools::discover_with_adapters(
             profile,
             &enabled_adapters,
             computer_control,
@@ -930,6 +953,9 @@ impl Session {
             &self.mcp,
             Some(cancel),
         )?;
+        if self.has_active_goal() {
+            registry.remove(crate::todo::TOOL_NAME);
+        }
         let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
@@ -1306,6 +1332,9 @@ impl Session {
                 .collect();
             if let Err(reason) = tool_loop.after_step(&tool_calls, &outcomes) {
                 return Err(Failure::new("tool_loop", reason));
+            }
+            if outcomes.iter().any(|o| o.ok) {
+                loop_steers = 0;
             }
             if !tool_images.is_empty() {
                 current.push(crate::images::tool_images_message(&tool_images));
@@ -3924,10 +3953,39 @@ coding_tools = true
             serde_json::from_str(listed.message["content"].as_str().unwrap()).unwrap();
         assert_eq!(body["running_count"], 1);
 
-        // `/new` (`clear_history`) kills all running background tasks.
+        // `/new` (`clear_history`) and `/resume` (`restore_history`) keep background processes alive
+        // because they are scoped to the TurnQ chat window, not an individual conversation.
         session.clear_history();
+        assert_eq!(session.tasks.running_count(), 1);
+        session.restore_history(Vec::new());
+        assert_eq!(session.tasks.running_count(), 1);
+
+        // Explicit stop cleans them up.
+        assert_eq!(session.tasks.stop_all(), 1);
         assert_eq!(session.tasks.running_count(), 0);
+        assert_eq!(session.tasks.remove_finished(), 1);
         assert!(session.tasks.snapshots().is_empty());
+    }
+
+    #[test]
+    fn tasks_and_goal_mode_are_mutually_exclusive_in_tool_discovery() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+"#,
+        )
+        .unwrap();
+        let mcp = crate::mcp::Mcp::default();
+
+        let normal = tools::discover(&profile, false, &[], false, &mcp, None).unwrap();
+        assert!(normal.contains_key(crate::todo::TOOL_NAME));
+        assert!(!normal.contains_key(crate::goal::TOOL_UPDATE));
+
+        let goal = tools::discover(&profile, false, &[], true, &mcp, None).unwrap();
+        assert!(!goal.contains_key(crate::todo::TOOL_NAME));
+        assert!(goal.contains_key(crate::goal::TOOL_UPDATE));
+        assert!(goal.contains_key(crate::goal::TOOL_FINISH));
     }
 
     #[test]

@@ -358,7 +358,6 @@ fn handle_command<'a>(
         ("logs", ["clear"]) => clear_logs_cmd(console)?,
         ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
-            let stopped_tasks = session.tasks.running_count();
             session.clear_history();
             session.project_instructions();
             session.clear_applied_adapter();
@@ -368,10 +367,15 @@ fn handle_command<'a>(
             session.todo.bind_session(meta.id.clone());
             console.clear()?;
             console.update(current, session);
-            if stopped_tasks > 0 {
-                let noun = if stopped_tasks == 1 { "task" } else { "tasks" };
+            let running_procs = session.tasks.running_count();
+            if running_procs > 0 {
+                let noun = if running_procs == 1 {
+                    "process"
+                } else {
+                    "processes"
+                };
                 console.notice(&format!(
-                    "New conversation started (stopped {stopped_tasks} background {noun})."
+                    "New conversation started ({running_procs} background {noun} still running · /processes to manage)."
                 ))?;
             } else {
                 console.notice("New conversation started.")?;
@@ -440,13 +444,22 @@ fn handle_command<'a>(
             console.notice("Use /memory to inspect notes, /memory clear to wipe, or /memory rm KEY.")?;
         }
         ("processes" | "bg", []) => {
-            handle_tasks_interactive(current, session, console)?;
+            handle_tasks_interactive(current, session, &meta.id, console)?;
         }
         ("processes" | "bg", ["list"]) => {
-            console.notice(&session.tasks.format_summary())?;
+            if console.is_screen() {
+                console.sync_live_commands(current, session, &meta.id);
+                console.modal(
+                    "Background Processes",
+                    session.tasks.format_summary(),
+                    Some("/processes".to_owned()),
+                )?;
+            } else {
+                console.notice(&session.tasks.format_summary())?;
+            }
         }
         ("processes" | "bg", ["logs" | "status", id]) => {
-            show_task_logs(session, console, id)?;
+            show_task_logs(current, session, &meta.id, console, id)?;
         }
         ("processes" | "bg", ["stop" | "kill", "all"]) => {
             let stopped = session.tasks.stop_all();
@@ -491,6 +504,11 @@ fn handle_command<'a>(
         ("processes" | "bg", _) => {
             console.notice(
                 "Use /processes to manage processes, /processes list, /processes logs ID, /processes stop ID|all, or /processes clear.",
+            )?;
+        }
+        ("tasks" | "plan" | "todo", _) if session.has_active_goal() => {
+            console.notice(
+                "Goal Mode is active — /tasks cannot run alongside a goal. Use /goal status to view progress or /goal stop to switch back to tasks.",
             )?;
         }
         ("tasks" | "plan" | "todo", []) if console.is_screen() => {
@@ -1624,6 +1642,10 @@ const THINKING_MODES: &[(Thinking, &str)] = &[
         Thinking::High,
         "Deep reasoning for hard tasks (up to 4096 tok)",
     ),
+    (
+        Thinking::XHigh,
+        "Extra-deep reasoning for very hard tasks (up to 8192 tok)",
+    ),
     (Thinking::On, "Unrestricted reasoning (no token cap)"),
     (Thinking::Auto, "Let the server and model template decide"),
 ];
@@ -1688,7 +1710,7 @@ fn set_thinking(
         Thinking::Auto => "The model's chat template decides.",
         Thinking::Low => "The model reasons briefly before it answers.",
         Thinking::Medium => "The model reasons before it answers.",
-        Thinking::On | Thinking::High => {
+        Thinking::On | Thinking::High | Thinking::XHigh => {
             "The model reasons before it answers. Slower, better on hard tasks."
         }
     };
@@ -1819,6 +1841,7 @@ fn handle_goal(
                 active.save_if_enabled();
                 active.state.badge()
             };
+            session.todo.clear();
             console.update(current, session);
             console.notice(&format!(
                 "Resuming goal ({badge} · YOLO auto-approve) — press Ctrl+C anytime to pause."
@@ -1836,6 +1859,7 @@ fn handle_goal(
             let state = crate::goal::GoalState::new(meta.id.clone(), objective, &workspace, config);
             let active = crate::goal::ActiveGoal::new(state, true);
             active.save_if_enabled();
+            session.todo.clear();
             session.goal = Some(active);
             console.update(current, session);
 
@@ -2155,13 +2179,30 @@ fn format_task_logs(tasks: &crate::bg_tasks::TaskManager, id: &str) -> String {
     }
 }
 
-fn show_task_logs(session: &Session, console: &mut Console, id: &str) -> io::Result<()> {
-    console.notice(&format_task_logs(&session.tasks, id))
+fn show_task_logs(
+    current: &Selection<'_>,
+    session: &mut Session,
+    session_id: &str,
+    console: &mut Console,
+    id: &str,
+) -> io::Result<()> {
+    let body = format_task_logs(&session.tasks, id);
+    if console.is_screen() {
+        console.sync_live_commands(current, session, session_id);
+        console.modal(
+            &format!("Process Logs: {id}"),
+            body,
+            Some(format!("/processes logs {id}")),
+        )
+    } else {
+        console.notice(&body)
+    }
 }
 
 fn handle_tasks_interactive(
     current: &Selection<'_>,
-    session: &Session,
+    session: &mut Session,
+    session_id: &str,
     console: &mut Console,
 ) -> io::Result<()> {
     let snaps = session.tasks.snapshots();
@@ -2169,6 +2210,7 @@ fn handle_tasks_interactive(
         return console.notice(&session.tasks.format_summary());
     }
     let running = snaps.iter().filter(|s| s.running).count();
+    let finished = snaps.len().saturating_sub(running);
     let mut choices: Vec<Choice> = snaps
         .iter()
         .map(|s| {
@@ -2181,8 +2223,9 @@ fn handle_tasks_interactive(
             Choice::new(
                 format!("{dot} {}", s.id),
                 format!(
-                    "{} · {}{url} · {}",
+                    "{} · pid {} · {}{url} · {}",
                     s.status_label(),
+                    s.pid,
                     crate::bg_tasks::format_uptime(s.uptime_secs),
                     s.command
                 ),
@@ -2192,57 +2235,108 @@ fn handle_tasks_interactive(
     let stop_all_index = if running > 0 {
         let idx = choices.len();
         choices.push(Choice::new(
-            "Stop all running tasks",
-            format!("Terminate {running} active process group(s)"),
+            "Stop all running processes",
+            format!("Kill {running} active process group(s)"),
         ));
         Some(idx)
     } else {
         None
     };
-    let Some(index) = console.select("Background tasks", &choices, 0)? else {
+    let clear_finished_index = if finished > 0 {
+        let idx = choices.len();
+        choices.push(Choice::new(
+            "Clear finished processes",
+            format!("Remove {finished} exited/stopped entry(ies) from the list"),
+        ));
+        Some(idx)
+    } else {
+        None
+    };
+    let Some(index) = console.select("Background processes", &choices, 0)? else {
         return Ok(());
     };
     if stop_all_index == Some(index) {
         let stopped = session.tasks.stop_all();
         console.update(current, session);
-        let noun = if stopped == 1 { "task" } else { "tasks" };
+        let noun = if stopped == 1 { "process" } else { "processes" };
         return console.notice(&format!("Stopped {stopped} background {noun}."));
+    }
+    if clear_finished_index == Some(index) {
+        let removed = session.tasks.remove_finished();
+        console.update(current, session);
+        let noun = if removed == 1 { "process" } else { "processes" };
+        return console.notice(&format!("Removed {removed} finished background {noun}."));
     }
     let chosen = &snaps[index];
     if !chosen.running {
-        return show_task_logs(session, console, &chosen.id);
+        let actions = vec![
+            Choice::new("View logs", "Open latest logs in a scrollable modal"),
+            Choice::new(
+                "Remove from list",
+                format!("Delete {} from background process history", chosen.id),
+            ),
+        ];
+        let Some(action) = console.select(&format!("Process {}", chosen.id), &actions, 0)? else {
+            return Ok(());
+        };
+        if action == 0 {
+            return show_task_logs(current, session, session_id, console, &chosen.id);
+        }
+        return match session.tasks.remove_one(&chosen.id) {
+            Ok((snap, _)) => {
+                console.update(current, session);
+                console.notice(&format!("Removed background process {}.", snap.id))
+            }
+            Err(err) => console.notice(&err),
+        };
     }
     let actions = vec![
-        Choice::new("View logs", "Show latest 40 lines of stdout/stderr"),
+        Choice::new("View logs", "Open live stdout/stderr tail (r refreshes)"),
         Choice::new(
-            "Stop task",
-            format!("Terminate {} and child processes", chosen.id),
+            "Kill process",
+            format!(
+                "Terminate {} (pid {}) and child processes",
+                chosen.id, chosen.pid
+            ),
+        ),
+        Choice::new(
+            "Kill & remove",
+            format!("Terminate {} and remove it from the list", chosen.id),
         ),
     ];
-    let Some(action) = console.select(&format!("Task {}", chosen.id), &actions, 0)? else {
+    let Some(action) = console.select(&format!("Process {}", chosen.id), &actions, 0)? else {
         return Ok(());
     };
-    if action == 0 {
-        show_task_logs(session, console, &chosen.id)
-    } else {
-        match session.tasks.stop_one(&chosen.id) {
+    match action {
+        0 => show_task_logs(current, session, session_id, console, &chosen.id),
+        1 => match session.tasks.stop_one(&chosen.id) {
             Ok((snap, was_running)) => {
                 console.update(current, session);
                 if was_running {
                     console.notice(&format!(
-                        "Stopped background task {} ({}).",
+                        "Stopped background process {} ({}).",
                         snap.id, snap.command
                     ))
                 } else {
                     console.notice(&format!(
-                        "Background task {} was already {}.",
+                        "Background process {} was already {}.",
                         snap.id,
                         snap.status_label()
                     ))
                 }
             }
             Err(err) => console.notice(&err),
-        }
+        },
+        _ => match session.tasks.remove_one(&chosen.id) {
+            Ok((snap, _)) => {
+                console.update(current, session);
+                console.notice(&format!(
+                    "Stopped and removed background process {} ({}).",
+                    snap.id, snap.command
+                ))
+            }
+            Err(err) => console.notice(&err),
+        },
     }
 }
 
@@ -2294,6 +2388,9 @@ fn install_resumed(
         } else {
             format!("\nSaved goal ({}).", goal_state.badge())
         };
+        if goal_state.status != crate::goal::GoalStatus::Cancelled {
+            session.todo.clear();
+        }
         session.goal = Some(crate::goal::ActiveGoal::new(goal_state, true));
         hint
     } else {
@@ -3176,10 +3273,13 @@ impl LiveContext {
             .tasks
             .status_line()
             .map_or_else(String::new, |line| format!("\n  Procs    {line}"));
-        let tasks_line = self
-            .todo
-            .status_line()
-            .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+        let tasks_line = if goal_line.is_empty() {
+            self.todo
+                .status_line()
+                .map_or_else(String::new, |line| format!("\n  Tasks    {line}"))
+        } else {
+            String::new()
+        };
         let queue_line = self
             .queue
             .status_line()
@@ -3357,18 +3457,47 @@ impl LiveContext {
                     refresh_bg_tasks: Some(self.tasks.running_count()),
                 }
             }
+            ("processes" | "bg", ["clear"]) => {
+                let stopped = self.tasks.clear_all();
+                let msg = if stopped > 0 {
+                    let noun = if stopped == 1 { "process" } else { "processes" };
+                    format!("Cleared background processes (stopped {stopped} running {noun}).")
+                } else {
+                    "Cleared background process history.".to_owned()
+                };
+                terminal::LiveModal {
+                    title: "Background Processes".to_owned(),
+                    body: format!("{msg}\n\n{}", self.tasks.format_summary()),
+                    refresh_command: Some("/processes".to_owned()),
+                    refresh_bg_tasks: Some(self.tasks.running_count()),
+                }
+            }
             ("memory", [] | ["list"]) => terminal::LiveModal {
                 title: "Chat Memory (live)".to_owned(),
                 body: crate::memory::format_summary_for_session(&self.session_id),
                 refresh_command: Some("/memory".to_owned()),
                 refresh_bg_tasks: None,
             },
-            ("tasks" | "plan" | "todo", [] | ["list" | "status"]) => terminal::LiveModal {
-                title: "Tasks (live)".to_owned(),
-                body: self.todo.format_summary(),
-                refresh_command: Some("/tasks".to_owned()),
-                refresh_bg_tasks: None,
-            },
+            ("tasks" | "plan" | "todo", [] | ["list" | "status"]) => {
+                let active_goal = crate::goal::load(&self.session_id).is_some_and(|g| {
+                    !matches!(
+                        g.status,
+                        crate::goal::GoalStatus::Done | crate::goal::GoalStatus::Cancelled
+                    )
+                });
+                let body = if active_goal {
+                    "Goal Mode is active — /tasks is disabled while a goal is open.\nUse /goal status to view progress or /goal stop to switch back to tasks."
+                        .to_owned()
+                } else {
+                    self.todo.format_summary()
+                };
+                terminal::LiveModal {
+                    title: "Tasks (live)".to_owned(),
+                    body,
+                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
             ("tasks" | "plan" | "todo", ["clear"]) => {
                 self.todo.clear();
                 terminal::LiveModal {
@@ -3537,10 +3666,14 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         .tasks
         .status_line()
         .map_or_else(String::new, |line| format!("\n  Procs    {line}"));
-    let tasks_line = session
-        .todo
-        .status_line()
-        .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+    let tasks_line = if goal_line.is_empty() {
+        session
+            .todo
+            .status_line()
+            .map_or_else(String::new, |line| format!("\n  Tasks    {line}"))
+    } else {
+        String::new()
+    };
     let queue_line = session
         .queue
         .status_line()
@@ -3789,6 +3922,21 @@ impl Console {
                 self.notice(&error.message)?;
                 Ok(None)
             }
+        }
+    }
+
+    fn modal(
+        &mut self,
+        title: &str,
+        body: String,
+        refresh_command: Option<String>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => {
+                chat.open_modal(title, body, refresh_command);
+                Ok(())
+            }
+            Self::Plain { .. } => self.notice(&body),
         }
     }
 

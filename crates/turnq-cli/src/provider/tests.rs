@@ -408,6 +408,12 @@ fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_r
             json!(4096),
         ),
         (
+            Thinking::XHigh,
+            true,
+            json!({"enable_thinking": true, "reasoning_effort": "xhigh"}),
+            json!(8192),
+        ),
+        (
             Thinking::On,
             true,
             json!({"enable_thinking": true}),

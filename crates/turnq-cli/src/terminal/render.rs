@@ -953,7 +953,8 @@ impl Layout {
         };
 
         // 2. Plan dock sits above the queue (or directly above composer when queue is empty).
-        let plan_bar = if plan_rows > 0 && cursor > min_dock {
+        // Goal Mode and Tasks are mutually exclusive: never render both docks together.
+        let plan_bar = if !has_goal && plan_rows > 0 && cursor > min_dock {
             let room = cursor - min_dock;
             let sep_gap = usize::from(boxed && queue_bar.is_some() && room >= 2);
             let used = plan_rows.min(room - sep_gap);
@@ -1094,7 +1095,11 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
     let palette = chat.current_overlay();
     let has_goal = chat.header.goal.is_some();
     let todo_items = chat.todo_items();
-    let plan_rows = desired_plan_rows(&todo_items, rows, palette.is_some());
+    let plan_rows = if has_goal {
+        0
+    } else {
+        desired_plan_rows(&todo_items, rows, palette.is_some())
+    };
     let queue_items = chat.queue_items();
     let queue_rows = desired_queue_rows(&queue_items, rows, palette.is_some());
     let preliminary = Layout::new(
@@ -1609,18 +1614,87 @@ pub(super) fn frame_width(cols: usize) -> usize {
     cols.saturating_sub(2 * margin).clamp(1, MAX_FRAME_WIDTH)
 }
 
-fn modal_inner_width(frame_w: usize) -> usize {
-    frame_w.saturating_sub(4).max(1)
+const MODAL_MAX_WIDTH: usize = 92;
+
+struct ModalLayout {
+    box_x: usize,
+    box_w: usize,
+    box_top: usize,
+    box_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    viewport: usize,
+    lines: Vec<String>,
 }
 
-fn modal_wrapped_lines(body: &str, inner_width: usize) -> Vec<String> {
-    let clean = terminal_text(body);
-    let lines = wrap(&clean, inner_width);
+fn modal_wrapped_lines(clean_trimmed: &str, inner_width: usize) -> Vec<String> {
+    if clean_trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let lines = wrap(clean_trimmed, inner_width);
     if lines.is_empty() {
         vec![String::new()]
     } else {
         lines
     }
+}
+
+fn modal_layout(modal: &Modal, frame_w: usize, body: Range<usize>) -> Option<ModalLayout> {
+    let body_h = body.len();
+    if body_h == 0 || frame_w < 6 {
+        return None;
+    }
+
+    let max_box_w = if frame_w >= 36 {
+        frame_w.saturating_sub(4).min(MODAL_MAX_WIDTH)
+    } else {
+        frame_w
+    };
+    let pad_x = if max_box_w >= 18 { 2 } else { 1 };
+    let clean = terminal_text(&modal.body);
+    let trimmed = clean.trim_end_matches(['\n', '\r']);
+    let raw_max_w = trimmed.lines().map(width).max().unwrap_or(0);
+
+    let title_need = width(&modal.title) + 6;
+    let hint_need = if modal.refresh_command.is_some() {
+        width(" r refresh · Esc close ") + 4
+    } else {
+        width(" Esc close ") + 4
+    };
+    let min_box_w = title_need.max(hint_need).clamp(24, max_box_w);
+    let natural_box_w = raw_max_w.saturating_add(2 + 2 * pad_x);
+    let box_w = natural_box_w.clamp(min_box_w, max_box_w);
+    let inner_w = box_w.saturating_sub(2 + 2 * pad_x).max(1);
+    let lines = modal_wrapped_lines(trimmed, inner_w);
+
+    let (box_top, box_h, pad_y, viewport) = if body_h < 3 {
+        (body.start, body_h, 0, body_h.saturating_sub(1).max(1))
+    } else {
+        let max_box_h = if body_h >= 12 {
+            body_h.saturating_sub(2)
+        } else {
+            body_h
+        };
+        let desired_pad_y = usize::from(max_box_h >= 5);
+        let desired_h = 2 + 2 * desired_pad_y + lines.len().max(1);
+        let box_h = desired_h.min(max_box_h).max(3);
+        let pad_y = usize::from(box_h >= 5);
+        let viewport = box_h.saturating_sub(2 + 2 * pad_y).max(1);
+        let box_top = body.start + body_h.saturating_sub(box_h) / 2;
+        (box_top, box_h, pad_y, viewport)
+    };
+
+    let box_x = frame_w.saturating_sub(box_w) / 2;
+    Some(ModalLayout {
+        box_x,
+        box_w,
+        box_top,
+        box_h,
+        pad_x,
+        pad_y,
+        viewport,
+        lines,
+    })
 }
 
 pub(super) fn modal_bounds(chat: &Chat) -> Option<(usize, usize)> {
@@ -1631,95 +1705,210 @@ pub(super) fn modal_bounds(chat: &Chat) -> Option<(usize, usize)> {
     }
     let frame = Frame::new(chat.dimensions, false);
     let body = arrange(chat, frame.width).body();
-    if body.len() < 3 {
-        return Some((1, 1));
+    let layout = modal_layout(modal, frame.width, body)?;
+    Some((layout.lines.len(), layout.viewport))
+}
+
+fn write_modal_line(
+    frame: &mut Frame,
+    x: usize,
+    y: usize,
+    text: &str,
+    max_w: usize,
+    glyphs: &Glyphs,
+) -> io::Result<()> {
+    let clipped = clip(text, max_w, glyphs);
+    if clipped.is_empty() {
+        return Ok(());
     }
-    let viewport = body.len().saturating_sub(2).max(1);
-    let total = modal_wrapped_lines(&modal.body, modal_inner_width(frame.width)).len();
-    Some((total, viewport))
+    let trimmed = clipped.trim_start();
+    let lead = clipped.len() - trimmed.len();
+
+    // Subtle key-value table rows like `  Model    kern-35b` or `  Context  ...`.
+    if lead == 2 && !trimmed.starts_with(['$', '[', '✓', '✗', '●', '○', '▸', '-', '•'])
+    {
+        if let Some(gap) = trimmed.find("  ") {
+            let label = &trimmed[..gap];
+            if !label.is_empty() && label.len() <= 16 && trimmed[gap..].trim_start() != "" {
+                let marks = [(lead..lead + gap, Mark::Tint(Tone::Muted))];
+                return frame.write_parts(
+                    (x, y),
+                    &clipped,
+                    Tone::Body,
+                    false,
+                    glyphs,
+                    Spans::marked(&marks),
+                );
+            }
+        }
+    }
+
+    // Status bullets / checkmarks: tint the indicator without washing out the text.
+    for (prefix, icon_tone, text_tone) in [
+        ("[x]", Tone::Good, Tone::Soft),
+        ("✓", Tone::Good, Tone::Body),
+        ("●", Tone::Good, Tone::Body),
+        ("[!]", Tone::Bad, Tone::Body),
+        ("✗", Tone::Bad, Tone::Body),
+        ("[~]", Tone::Accent, Tone::Body),
+        ("▸", Tone::Accent, Tone::Body),
+        ("[ ]", Tone::Muted, Tone::Soft),
+        ("○", Tone::Muted, Tone::Soft),
+    ] {
+        if trimmed.starts_with(prefix) {
+            let marks = [(lead..lead + prefix.len(), Mark::Tint(icon_tone))];
+            return frame.write_parts(
+                (x, y),
+                &clipped,
+                text_tone,
+                false,
+                glyphs,
+                Spans::marked(&marks),
+            );
+        }
+    }
+
+    // Shell command lines (`$ ...`)
+    if trimmed.starts_with("$ ") {
+        let marks = [(lead..lead + 1, Mark::Tint(Tone::Muted))];
+        return frame.write_parts(
+            (x, y),
+            &clipped,
+            Tone::Gold,
+            false,
+            glyphs,
+            Spans::marked(&marks),
+        );
+    }
+
+    // Footer tip lines (`Use /...`)
+    if trimmed.starts_with("Use /") {
+        let mut marks = Vec::new();
+        let mut offset = 0;
+        for part in clipped.split(' ') {
+            if part.starts_with('/') {
+                let end = part.trim_end_matches([',', '.', ';', ')']).len();
+                if end > 1 {
+                    marks.push((offset..offset + end, Mark::Tint(Tone::Accent)));
+                }
+            }
+            offset += part.len() + 1;
+        }
+        return frame.write_parts(
+            (x, y),
+            &clipped,
+            Tone::Muted,
+            false,
+            glyphs,
+            Spans::marked(&marks),
+        );
+    }
+
+    frame.write(x, y, &clipped, Tone::Body, false, glyphs)
 }
 
 fn draw_modal(frame: &mut Frame, chat: &Chat, modal: &Modal, body: Range<usize>) -> io::Result<()> {
     let glyphs = &chat.glyphs;
-    let height = body.len();
-    if height == 0 || frame.width < 6 {
+    let Some(layout) = modal_layout(modal, frame.width, body) else {
         return Ok(());
-    }
-    let top = body.start;
-    let bottom = body.end - 1;
-    let inner_width = modal_inner_width(frame.width);
-    let lines = modal_wrapped_lines(&modal.body, inner_width);
-    let viewport = height.saturating_sub(2).max(1);
+    };
+    let ModalLayout {
+        box_x,
+        box_w,
+        box_top,
+        box_h,
+        pad_x,
+        pad_y,
+        viewport,
+        lines,
+    } = layout;
+    let bottom = box_top + box_h - 1;
+    let scrollable = lines.len() > viewport;
     let max_scroll = lines.len().saturating_sub(viewport);
     let scroll = modal.scroll.min(max_scroll);
 
     frame.on(Ground::Surface);
-    for y in body.clone() {
-        frame.fill(0, y, frame.width)?;
+    for y in box_top..box_top + box_h {
+        frame.fill(box_x, y, box_w)?;
     }
 
-    if height < 3 {
-        let header = format!(" {} ", modal.title);
-        frame.write(0, top, &header, Tone::Accent, true, glyphs)?;
-        if height == 2 {
+    if box_h < 3 {
+        let header = format!(" {} ", clip(&modal.title, box_w.saturating_sub(2), glyphs));
+        frame.write(box_x, box_top, &header, Tone::Accent, true, glyphs)?;
+        if box_h == 2 {
             let line = lines.get(scroll).map(String::as_str).unwrap_or("");
-            frame.write(1, top + 1, line, Tone::Body, false, glyphs)?;
+            frame.write(
+                box_x + 1,
+                box_top + 1,
+                &clip(line, box_w.saturating_sub(2), glyphs),
+                Tone::Body,
+                false,
+                glyphs,
+            )?;
         }
         frame.on(Ground::Ink);
         return Ok(());
     }
 
     let [top_left, top_right, bottom_left, bottom_right] = glyphs.corners;
-    let span = glyphs.line.repeat(frame.width.saturating_sub(2));
+    let span = glyphs.line.repeat(box_w.saturating_sub(2));
     let top_bar = format!("{top_left}{span}{top_right}");
-    frame.write(0, top, &top_bar, Tone::Rule, false, glyphs)?;
-    let title = format!(" {} ", modal.title);
-    frame.write(2, top, &title, Tone::Accent, true, glyphs)?;
-    if lines.len() > viewport {
+    frame.write(box_x, box_top, &top_bar, Tone::Muted, false, glyphs)?;
+
+    let counter = if scrollable {
         let first = scroll + 1;
         let last = (scroll + viewport).min(lines.len());
-        let counter = format!(" {first}-{last}/{} ", lines.len());
-        let cw = width(&counter);
-        if cw + width(&title) + 5 <= frame.width {
-            let cx = frame.width.saturating_sub(cw + 2);
-            frame.write(cx, top, &counter, Tone::Muted, false, glyphs)?;
+        Some(format!(" {first}-{last}/{} ", lines.len()))
+    } else {
+        None
+    };
+    let counter_w = counter.as_deref().map_or(0, width);
+    let title_room = box_w.saturating_sub(6 + counter_w).max(1);
+    let title = format!(" {} ", clip(&modal.title, title_room, glyphs));
+    frame.write(box_x + 2, box_top, &title, Tone::Accent, true, glyphs)?;
+    if let Some(counter) = counter {
+        if counter_w + width(&title) + 5 <= box_w {
+            let cx = box_x + box_w.saturating_sub(counter_w + 2);
+            frame.write(cx, box_top, &counter, Tone::Soft, false, glyphs)?;
         }
     }
 
+    // Draw side borders for every interior row (including top & bottom padding rows).
+    for y in (box_top + 1)..bottom {
+        frame.write(box_x, y, glyphs.aside, Tone::Muted, false, glyphs)?;
+        frame.write(
+            box_x + box_w - 1,
+            y,
+            glyphs.aside,
+            Tone::Muted,
+            false,
+            glyphs,
+        )?;
+    }
+
+    let text_x = box_x + 1 + pad_x;
+    let inner_w = box_w.saturating_sub(2 + 2 * pad_x).max(1);
     for row_idx in 0..viewport {
-        let y = top + 1 + row_idx;
-        frame.write(0, y, glyphs.aside, Tone::Rule, false, glyphs)?;
-        frame.write(frame.width - 1, y, glyphs.aside, Tone::Rule, false, glyphs)?;
+        let y = box_top + 1 + pad_y + row_idx;
         if let Some(text) = lines.get(scroll + row_idx) {
-            let trimmed = text.trim_start();
-            let tone = if trimmed.starts_with("[x]") || trimmed.starts_with('✓') {
-                Tone::Good
-            } else if trimmed.starts_with("[!]") || trimmed.starts_with('✗') {
-                Tone::Bad
-            } else if trimmed.starts_with("[ ]") || trimmed.starts_with("○") {
-                Tone::Soft
-            } else {
-                Tone::Body
-            };
-            frame.write(2, y, text, tone, false, glyphs)?;
+            write_modal_line(frame, text_x, y, text, inner_w, glyphs)?;
         }
     }
 
     let bottom_bar = format!("{bottom_left}{span}{bottom_right}");
-    frame.write(0, bottom, &bottom_bar, Tone::Rule, false, glyphs)?;
-    let hint = if modal.refresh_command.is_some() {
-        if frame.width >= 42 {
-            " ↑/↓ scroll · r refresh · Esc close "
-        } else {
-            " r refresh · Esc close "
-        }
-    } else if frame.width >= 30 {
-        " ↑/↓ scroll · Esc close "
-    } else {
-        " Esc close "
+    frame.write(box_x, bottom, &bottom_bar, Tone::Muted, false, glyphs)?;
+    let hint = match (scrollable, modal.refresh_command.is_some()) {
+        (true, true) if box_w >= 42 => "↑/↓ scroll · r refresh · Esc close",
+        (true, true) if box_w >= 28 => "r refresh · Esc close",
+        (false, true) if box_w >= 28 => "r refresh · Esc close",
+        (true, false) if box_w >= 30 => "↑/↓ scroll · Esc close",
+        _ => "Esc close",
     };
-    if width(hint) + 4 <= frame.width {
-        write_keys(frame, 2, bottom, hint, glyphs)?;
+    let hint_w = width(hint);
+    if hint_w + 6 <= box_w {
+        frame.write(box_x + 2, bottom, " ", Tone::Muted, false, glyphs)?;
+        write_keys(frame, box_x + 3, bottom, hint, glyphs)?;
+        frame.write(box_x + 3 + hint_w, bottom, " ", Tone::Muted, false, glyphs)?;
     }
     frame.on(Ground::Ink);
     Ok(())
@@ -2388,12 +2577,10 @@ mod tests {
         // Goal docks above the composer with a 1-row breathing gap and never pushes the header/body top.
         assert_eq!(with_goal.body, boxed.body);
         assert_eq!(with_goal.goal_bar, Some(boxed.top - 2));
+        // Goal and Tasks are mutually exclusive: when Goal is active, plan_bar stays hidden.
         let with_goal_and_plan = Layout::new(30, 2, 0, true, true, 3, 0);
-        assert_eq!(
-            with_goal_and_plan.plan_bar,
-            Some((boxed.top - 3, boxed.top))
-        );
-        assert_eq!(with_goal_and_plan.goal_bar, Some(boxed.top - 5));
+        assert!(with_goal_and_plan.plan_bar.is_none());
+        assert_eq!(with_goal_and_plan.goal_bar, Some(boxed.top - 2));
         let with_goal_and_overlay = Layout::new(30, 2, 5, true, true, 0, 0);
         assert_eq!(
             with_goal_and_overlay.overlay_end,
@@ -2408,11 +2595,8 @@ mod tests {
             with_all_three.queue_bar,
             Some((boxed.top - 2, boxed.top - 1))
         );
-        assert_eq!(
-            with_all_three.plan_bar,
-            Some((boxed.top - 5, boxed.top - 3))
-        );
-        assert_eq!(with_all_three.goal_bar, Some(boxed.top - 7));
+        assert!(with_all_three.plan_bar.is_none());
+        assert_eq!(with_all_three.goal_bar, Some(boxed.top - 4));
         let compact_goal = Layout::new(10, 1, 0, false, true, 0, 0);
         assert_eq!(compact_goal.goal_bar, Some(compact_goal.top - 1));
         assert_eq!(selection_offset(7, 9, 4), 5);
@@ -2684,6 +2868,43 @@ mod tests {
         assert_eq!(row(10), "       70%");
         assert_eq!(row(17), "   ━━━━━━━┄┄┄ 70%");
         assert_eq!(row(23), "◆ TurnQ  ━━━━━━━┄┄┄ 70%");
+    }
+
+    #[test]
+    fn modal_sizes_to_content_with_padding_and_caps_tall_content() {
+        let short = Modal {
+            title: "Tasks".into(),
+            body: "Tasks (1/2 done):\n  [x] Inspect code\n  [~] Fix modal".into(),
+            refresh_command: Some("/tasks".into()),
+            scroll: 0,
+        };
+        let layout = modal_layout(&short, 100, 4..34).expect("modal fits");
+        // Short 3-line modal should take 3 content lines + 2 padding rows + 2 borders = 7 rows (not 30).
+        assert_eq!(layout.lines.len(), 3);
+        assert_eq!(layout.pad_y, 1);
+        assert_eq!(layout.box_h, 7);
+        assert_eq!(layout.viewport, 3);
+        // Should stay narrow to fit content + padding rather than stretching across all 100 cols.
+        assert!(layout.box_w < 50, "got box_w={}", layout.box_w);
+        assert!(layout.box_x > 0, "modal should be horizontally centered");
+        assert!(layout.box_top > 4, "modal should be vertically centered");
+
+        // Tall content caps cleanly below full body height with 1-row top/bottom margin and scrolls.
+        let long_body = (1..=60)
+            .map(|i| format!("Line {i}: sample log output line"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tall = Modal {
+            title: "Logs".into(),
+            body: long_body,
+            refresh_command: None,
+            scroll: 0,
+        };
+        let tall_layout = modal_layout(&tall, 100, 4..34).expect("tall modal fits");
+        assert_eq!(tall_layout.box_h, 28); // body_h(30) - 2 margin
+        assert_eq!(tall_layout.pad_y, 1);
+        assert_eq!(tall_layout.viewport, 24); // 28 - 2 borders - 2 pad_y
+        assert!(tall_layout.lines.len() > tall_layout.viewport);
     }
 
     #[test]

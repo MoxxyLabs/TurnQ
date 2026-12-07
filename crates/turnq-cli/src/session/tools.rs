@@ -183,13 +183,15 @@ pub(crate) fn discover_with_adapters(
                 host: Host::ScratchScript,
             },
         );
-        tools.insert(
-            crate::todo::TOOL_NAME.to_owned(),
-            RegisteredTool {
-                definition: crate::todo::tool_definition(),
-                host: Host::TodoWrite,
-            },
-        );
+        if !goal_active {
+            tools.insert(
+                crate::todo::TOOL_NAME.to_owned(),
+                RegisteredTool {
+                    definition: crate::todo::tool_definition(),
+                    host: Host::TodoWrite,
+                },
+            );
+        }
     }
     if profile.coding_tools || computer_control {
         tools.insert(
@@ -652,7 +654,23 @@ impl Session {
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
-            Host::TodoWrite => (self.todo.execute(&arguments), Vec::new()),
+            Host::TodoWrite => {
+                if self.has_active_goal() {
+                    (
+                        json!({"error": "Goal Mode is active. Use `goal_update` for the goal checklist instead of `todo_write` (or run /goal stop first)."}),
+                        Vec::new(),
+                    )
+                } else {
+                    if self
+                        .goal
+                        .as_ref()
+                        .is_some_and(|g| g.state.status == crate::goal::GoalStatus::Done)
+                    {
+                        self.goal = None;
+                    }
+                    (self.todo.execute(&arguments), Vec::new())
+                }
+            }
             Host::GoalUpdate => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))

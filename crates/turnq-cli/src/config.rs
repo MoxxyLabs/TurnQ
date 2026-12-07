@@ -9,6 +9,7 @@ pub(crate) const KERN_QWEN4_DEFAULT_DRY_BASE: f64 = 1.75;
 pub(crate) const KERN_QWEN4_DEFAULT_DRY_ALLOWED_LENGTH: u32 = 4;
 /// Hard per-request ceiling so a misconfigured profile cannot emit a 32K+ token runaway.
 pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 8_192;
+pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS_XHIGH: u32 = 12_288;
 pub(crate) const MIN_CONTEXT_TOKENS: u32 = 128;
 
 /// Parse a user-supplied context window size such as `32768` or `32k`.
@@ -105,10 +106,11 @@ pub enum Thinking {
     Low,
     Medium,
     High,
+    XHigh,
 }
 
 impl Thinking {
-    pub const CHOICES: &'static str = "off, low, medium, high, on or auto";
+    pub const CHOICES: &'static str = "off, low, medium, high, xhigh, on or auto";
 
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
@@ -118,6 +120,7 @@ impl Thinking {
             "low" => Self::Low,
             "medium" => Self::Medium,
             "high" => Self::High,
+            "xhigh" | "x-high" => Self::XHigh,
             _ => return None,
         })
     }
@@ -130,6 +133,7 @@ impl Thinking {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
@@ -153,7 +157,7 @@ impl Thinking {
             Self::On => None,
             Self::Low => Some("low"),
             Self::Medium => Some("medium"),
-            Self::High => Some("xhigh"),
+            Self::High | Self::XHigh => Some("xhigh"),
         };
         let mut kwargs = json!({"enable_thinking": true});
         if let Some(effort) = effort {
@@ -164,7 +168,7 @@ impl Thinking {
 
     /// Per-request token budget for `llama-server`'s `reasoning_budget_tokens`
     /// sampler. Overrides any server-level `--reasoning-budget` (such as Qwen4's
-    /// default 1024) so `low`, `medium`, `high`, and `on` actually change depth
+    /// default 1024) so `low`, `medium`, `high`, `xhigh`, and `on` actually change depth
     /// even when a model's chat template only checks `enable_thinking`.
     pub fn reasoning_budget_tokens(self, max_output_tokens: Option<u32>) -> Option<i64> {
         let budget = match self {
@@ -174,6 +178,7 @@ impl Thinking {
             Self::Low => 384_i64,
             Self::Medium => 1_024_i64,
             Self::High => 4_096_i64,
+            Self::XHigh => 8_192_i64,
         };
         let capped = match max_output_tokens {
             Some(max_out) if max_out > 0 => {

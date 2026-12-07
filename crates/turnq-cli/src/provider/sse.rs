@@ -9,8 +9,8 @@ const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
 const TOOL_PROGRESS_STEP_BYTES: usize = 256;
-const LOOP_MIN_BYTES: usize = 512;
-const REASONING_LOOP_MIN_BYTES: usize = 768;
+const LOOP_MIN_BYTES: usize = 1_024;
+const REASONING_LOOP_MIN_BYTES: usize = 2_048;
 const TAIL_KEEP_BYTES: usize = 16_384;
 const TAIL_TRIM_AT_BYTES: usize = 24_576;
 const TAIL_WINDOW_BYTES: usize = 6_144;
@@ -485,6 +485,9 @@ fn optional_string<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, 
 /// without calling a tool.
 struct LoopGuard {
     min_bytes: usize,
+    para_long_repeats: u8,
+    para_med_repeats: u8,
+    sent_repeats: u8,
     total_bytes: usize,
     bytes_since_tail_check: usize,
     tail: String,
@@ -502,16 +505,26 @@ impl Default for LoopGuard {
 
 impl LoopGuard {
     fn for_content() -> Self {
-        Self::with_min_bytes(LOOP_MIN_BYTES)
+        Self::with_limits(LOOP_MIN_BYTES, 3, 4, 5)
     }
 
     fn for_reasoning() -> Self {
-        Self::with_min_bytes(REASONING_LOOP_MIN_BYTES)
+        // Reasoning traces legitimately revisit constraints and restate checks across
+        // long multi-step tasks; require stronger repetition before aborting thought streams.
+        Self::with_limits(REASONING_LOOP_MIN_BYTES, 4, 5, 6)
     }
 
-    fn with_min_bytes(min_bytes: usize) -> Self {
+    fn with_limits(
+        min_bytes: usize,
+        para_long_repeats: u8,
+        para_med_repeats: u8,
+        sent_repeats: u8,
+    ) -> Self {
         Self {
             min_bytes,
+            para_long_repeats,
+            para_med_repeats,
+            sent_repeats,
             total_bytes: 0,
             bytes_since_tail_check: 0,
             tail: String::new(),
@@ -535,9 +548,10 @@ impl LoopGuard {
             let unit = self.pending_para[..end].to_owned();
             self.pending_para.drain(..end + sep_len);
             let (count, norm_len, word_count) =
-                Self::record_unit(&mut self.para_counts, &unit, 50, 7);
-            let repeated_long = count >= 2 && norm_len >= 80 && word_count >= 10;
-            let repeated_med = count >= 3;
+                Self::record_unit(&mut self.para_counts, &unit, 60, 8);
+            let repeated_long =
+                count >= self.para_long_repeats && norm_len >= 100 && word_count >= 12;
+            let repeated_med = count >= self.para_med_repeats;
             if (repeated_long || repeated_med) && self.total_bytes >= self.min_bytes {
                 return true;
             }
@@ -550,8 +564,8 @@ impl LoopGuard {
         while let Some((end, sep_len)) = find_sentence_break(&self.pending_sent) {
             let unit = self.pending_sent[..end].to_owned();
             self.pending_sent.drain(..end + sep_len);
-            let (count, _, _) = Self::record_unit(&mut self.sent_counts, &unit, 40, 6);
-            if count >= 3 && self.total_bytes >= self.min_bytes {
+            let (count, _, _) = Self::record_unit(&mut self.sent_counts, &unit, 50, 8);
+            if count >= self.sent_repeats && self.total_bytes >= self.min_bytes {
                 return true;
             }
         }
@@ -559,7 +573,7 @@ impl LoopGuard {
             drain_prefix_to_keep(&mut self.pending_sent, 512);
         }
 
-        if self.total_bytes >= self.min_bytes && self.bytes_since_tail_check >= 96 {
+        if self.total_bytes >= self.min_bytes && self.bytes_since_tail_check >= 128 {
             self.bytes_since_tail_check = 0;
             if has_tail_cycle(&self.tail) {
                 return true;
@@ -688,23 +702,23 @@ fn has_tail_cycle(tail: &str) -> bool {
             break;
         };
         let period = (len - ANCHOR) - pos;
-        if (120..=2048).contains(&period) && len >= 2 * period {
+        if (320..=2048).contains(&period) && len >= 2 * period {
             let a = &bytes[len - 2 * period..len - period];
             let b = &bytes[len - period..len];
-            if a == b && std::str::from_utf8(b).is_ok_and(|s| distinct_words(s) >= 12) {
+            if a == b && std::str::from_utf8(b).is_ok_and(|s| distinct_words(s) >= 30) {
                 return true;
             }
         }
-        if (40..=2048).contains(&period) && len >= 3 * period {
+        if (60..=2048).contains(&period) && len >= 3 * period {
             let a = &bytes[len - 3 * period..len - 2 * period];
             let b = &bytes[len - 2 * period..len - period];
             let c = &bytes[len - period..len];
-            if a == b && b == c && std::str::from_utf8(c).is_ok_and(|s| distinct_words(s) >= 6) {
+            if a == b && b == c && std::str::from_utf8(c).is_ok_and(|s| distinct_words(s) >= 8) {
                 return true;
             }
-        } else if (24..40).contains(&period) && len >= 4 * period {
+        } else if (24..60).contains(&period) && len >= 5 * period {
             let unit = &bytes[len - period..len];
-            if (1..4).all(|k| &bytes[len - (k + 1) * period..len - k * period] == unit)
+            if (1..5).all(|k| &bytes[len - (k + 1) * period..len - k * period] == unit)
                 && std::str::from_utf8(unit).is_ok_and(|s| distinct_words(s) >= 4)
             {
                 return true;
@@ -791,22 +805,23 @@ mod tests {
         let para_b = "Hmm, let me reconsider. Maybe the issue is that the spy wraps the instance after the singleton already captured it.";
         let para_c = "I'm stuck. Let me just simplify the test by removing the internal spy assertions and checking observable behavior.";
 
-        // First occurrence passes without tripping.
-        for p in [para_a, para_b, para_c] {
+        // First and second occurrences of para_a separated by other paragraphs pass without false-positiving.
+        for p in [para_a, para_b, para_a, para_c] {
             assert!(!guard.push(p));
             assert!(!guard.push("\n\n"));
         }
-        // Second occurrence of long paragraph para_a trips the tightened loop guard immediately.
+        // Third occurrence of long paragraph para_a trips the loop guard.
         assert!(!guard.push(para_a));
         assert!(guard.push("\n\n"));
 
-        // Tail cycle without paragraph breaks trips on second repeat of a long block once past LOOP_MIN_BYTES.
+        // Tail cycle without paragraph breaks trips on third consecutive repeat of a medium block once past LOOP_MIN_BYTES.
         let mut tail_guard = LoopGuard::default();
         let preamble_tail = (0..48)
             .map(|i| format!("Context note #{i} before loop "))
             .collect::<String>();
         let cycle_unit = "Wait let me double check why the mock spy fired twice in this test run when the singleton already captured the fetch instance now ";
         assert!(!tail_guard.push(&preamble_tail));
+        assert!(!tail_guard.push(cycle_unit));
         assert!(!tail_guard.push(cycle_unit));
         assert!(tail_guard.push(cycle_unit));
 
@@ -838,10 +853,10 @@ mod tests {
     }
 
     #[test]
-    fn loop_guard_aborts_repetitive_reasoning_stream() {
+    fn loop_guard_aborts_repetitive_reasoning_stream_without_tripping_on_single_restatement() {
         let mut stream = CompletionStream::with_loop_guard(true);
         let mut emit = |_: StreamDelta<'_>| Ok(());
-        let preamble = (0..12)
+        let preamble = (0..26)
             .map(|i| {
                 format!(
                     "Inspecting handler step #{i} to find where incoming headers and tokens are validated. "
@@ -849,9 +864,19 @@ mod tests {
             })
             .collect::<String>();
         let loop_para = "Wait, let me re-read the exact same header validation function again to be completely sure about the token format.\n\n";
-        let chunks = [preamble.as_str(), "\n\n", loop_para, loop_para, loop_para];
+        // Two occurrences in reasoning must NOT trip (models legitimately restate checks).
+        for chunk in [preamble.as_str(), "\n\n", loop_para, loop_para] {
+            let frame = serde_json::to_vec(
+                &json!({"choices":[{"index":0,"delta":{"reasoning_content":chunk}}]}),
+            )
+            .unwrap();
+            stream
+                .accept(&frame, true, &mut emit)
+                .expect("two occurrences in reasoning should not false-positive");
+        }
+        // Four occurrences in reasoning trip the loop guard.
         let mut tripped = false;
-        for chunk in chunks {
+        for chunk in [loop_para, loop_para] {
             let frame = serde_json::to_vec(
                 &json!({"choices":[{"index":0,"delta":{"reasoning_content":chunk}}]}),
             )

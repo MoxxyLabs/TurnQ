@@ -502,6 +502,20 @@ impl Chat {
     pub(crate) fn notice(&mut self, text: impl AsRef<str>) {
         self.push(Role::Notice, text.as_ref());
     }
+    pub(crate) fn open_modal(
+        &mut self,
+        title: &str,
+        body: String,
+        refresh_command: Option<String>,
+    ) {
+        self.overlay = None;
+        self.modal = Some(Modal {
+            title: display_line(title),
+            body,
+            refresh_command,
+            scroll: 0,
+        });
+    }
     pub(crate) fn user(&mut self, text: &str) {
         self.push(Role::User, text);
     }

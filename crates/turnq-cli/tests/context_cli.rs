@@ -285,8 +285,8 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("tool_loop"), "{stderr}");
-    assert_eq!(requests.len(), 6);
-    let roles: Vec<_> = messages(&requests[5])
+    assert_eq!(requests.len(), 7);
+    let roles: Vec<_> = messages(&requests[6])
         .iter()
         .map(|message| message["role"].as_str().unwrap())
         .collect();
@@ -303,23 +303,25 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
             "assistant",
             "tool",
             "assistant",
+            "tool",
+            "assistant",
             "user"
         ]
     );
-    let kept = messages(&requests[5]);
+    let kept = messages(&requests[6]);
     assert!(kept[2]["content"]
         .as_str()
         .unwrap()
         .contains("the only line"));
-    assert!(kept[8]["content"]
+    assert!(kept[10]["content"]
         .as_str()
         .unwrap()
         .contains("Skipped repeated tool call"));
     assert_eq!(
-        kept[9]["content"],
+        kept[11]["content"],
         "[Turn interrupted. The model kept repeating the same tool calls without making progress.]"
     );
-    assert_eq!(kept[10]["content"], "What did you read?");
+    assert_eq!(kept[12]["content"], "What did you read?");
 }
 
 /// What the engine counted before requests were sent, in order.
