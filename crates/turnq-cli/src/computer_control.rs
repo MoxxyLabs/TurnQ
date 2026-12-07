@@ -378,6 +378,10 @@ impl ComputerState {
         self.file_panel_noted = false;
     }
 
+    pub(crate) fn request_permissions(&self) -> (bool, bool) {
+        platform::request_missing_permissions()
+    }
+
     pub(crate) fn status_summary(&self, enabled: bool) -> String {
         let rep = platform::status(None);
         let mut lines = vec![format!(

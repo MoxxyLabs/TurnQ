@@ -448,7 +448,20 @@ fn handle_command<'a>(
         }
         ("computer", ["on" | "enable"]) => {
             current.computer_control_override = Some(true);
+            let (prompted_ax, prompted_sr) = session.computer.request_permissions();
             let mut summary = session.computer.status_summary(true);
+            match (prompted_ax, prompted_sr) {
+                (true, true) => summary.push_str(
+                    "\nRequested macOS Accessibility and Screen Recording permissions. Approve them in System Settings if prompted.",
+                ),
+                (true, false) => summary.push_str(
+                    "\nRequested macOS Accessibility permission. Approve it in System Settings if prompted.",
+                ),
+                (false, true) => summary.push_str(
+                    "\nRequested macOS Screen Recording permission. Approve it in System Settings if prompted.",
+                ),
+                (false, false) => {}
+            }
             summary.push_str("\nThe model now has computer_* tools for this chat (each app still requires your approval via computer_request_access).");
             console.notice(&summary)?;
         }

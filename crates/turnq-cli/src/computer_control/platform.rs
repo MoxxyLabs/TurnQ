@@ -307,6 +307,17 @@ pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
     }
 }
 
+pub(crate) fn request_missing_permissions() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::request_missing_permissions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (false, false)
+    }
+}
+
 pub(crate) fn list_apps(query: Option<&str>, limit: usize) -> (Vec<AppRecord>, bool) {
     #[cfg(target_os = "macos")]
     {

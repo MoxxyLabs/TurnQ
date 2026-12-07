@@ -190,6 +190,7 @@ extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
     fn AXUIElementCopyAttributeValue(
@@ -223,6 +224,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> u8;
+    fn CGRequestScreenCaptureAccess() -> u8;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
 
     fn CGEventCreateMouseEvent(
@@ -569,6 +571,36 @@ pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
         limitations,
         settings_opened,
     }
+}
+
+/// Trigger native macOS TCC permission dialogs only for permissions that are currently missing.
+/// Intended exclusively for explicit user opt-in (`/computer on`), never at startup.
+pub(crate) fn request_missing_permissions() -> (bool, bool) {
+    let mut prompted_ax = false;
+    let mut prompted_sr = false;
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            let key = cf_string("AXTrustedCheckOptionPrompt");
+            let keys = [key.as_ptr()];
+            let vals = [kCFBooleanTrue];
+            if let Some(opts) = CfRef::from_owned(CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )) {
+                let _ = AXIsProcessTrustedWithOptions(opts.as_ptr());
+                prompted_ax = true;
+            }
+        }
+        if CGPreflightScreenCaptureAccess() == 0 {
+            let _ = CGRequestScreenCaptureAccess();
+            prompted_sr = true;
+        }
+    }
+    (prompted_ax, prompted_sr)
 }
 
 fn open_privacy_pane(pane: &str) -> bool {
