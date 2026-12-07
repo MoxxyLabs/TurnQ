@@ -588,7 +588,7 @@ impl ComputerState {
             ComputerTool::ListApps => self.exec_list_apps(args),
             ComputerTool::RequestAccess => (
                 err_json(
-                    "internal",
+                    "approval_required",
                     "computer_request_access must be handled through the approval flow.",
                 ),
                 Vec::new(),
@@ -1246,7 +1246,7 @@ fn parse_action(
                 None,
             ))
         }
-        _ => Err(("internal", "Tool is not an action.".to_owned())),
+        _ => Err(("unsupported_action", "Tool is not an action.".to_owned())),
     }
 }
 

@@ -1000,7 +1000,9 @@ async fn status_error(mut response: reqwest::Response) -> Error {
             "Provider endpoint or model was not found.",
         ),
         StatusCode::TOO_MANY_REQUESTS => ("rate_limited", "Provider rate limit reached."),
-        status if status.is_server_error() => ("server_error", "Provider reported a server error."),
+        status if status.is_server_error() => {
+            ("server_error", "The local model engine failed to finish the request.")
+        }
         _ => (
             "provider_request",
             "Provider rejected the generation request. Check the model, endpoint and generation settings.",
@@ -1018,7 +1020,11 @@ async fn status_error(mut response: reqwest::Response) -> Error {
                 body.extend_from_slice(&chunk);
             }
             let value: Value = serde_json::from_slice(&body).ok()?;
-            diagnostics::classify(value.get("error").unwrap_or(&value))
+            let err_obj = value.get("error").unwrap_or(&value);
+            if let Some(classified) = diagnostics::classify(err_obj) {
+                return Some(classified);
+            }
+            diagnostics::safe_reason(err_obj).map(|reason| Error::new(code, reason))
         })
         .await;
         if let Ok(Some(classified)) = details {

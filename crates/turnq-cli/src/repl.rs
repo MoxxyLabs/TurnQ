@@ -373,7 +373,7 @@ fn handle_command<'a>(
                     persist_rewrite(meta, current, session);
                     console.notice(&notice)?;
                 }
-                Err(error) => console.notice(&failure_text(&error))?,
+                Err(error) => console.notice(&failure_text(&error, !console.is_screen()))?,
             }
         }
         ("context" | "ctx", []) => return select_context(config, current, session, console),
@@ -2166,16 +2166,21 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
     }
 }
 
-fn failure_text(error: &crate::session::Failure) -> String {
+fn failure_text(error: &crate::session::Failure, include_code: bool) -> String {
     let next_step = match error.code {
         "context_limit" => " Use /compact to shorten the history or /new to start over.",
         "engine_start" | "engine_exit" | "engine_timeout" => {
             " Run turnq doctor to check the engine and the model file."
         }
         "connection" | "transport" => " Check that the local server is running, then send again.",
+        "server_error" => " Run /logs engine to inspect the engine log, or try sending again.",
         _ => "",
     };
-    format!("{} ({}){next_step}", error.message, error.code)
+    if include_code {
+        format!("{} ({}){next_step}", error.message, error.code)
+    } else {
+        format!("{}{next_step}", error.message)
+    }
 }
 
 enum Console {
@@ -2594,13 +2599,13 @@ impl Console {
                             "turn",
                             &format!("code={} {}", error.code, error.message),
                         );
-                        self.notice(&failure_text(&error))?;
+                        self.notice(&failure_text(&error, !self.is_screen()))?;
                     }
                     if let Some(compaction) = session.take_compaction() {
                         self.notice(&compaction.notice(true))?;
                     }
                     if tools_started {
-                        self.notice("A tool already ran during this turn. The conversation keeps what it did, so the model can go on from there.")?;
+                        self.notice("Progress kept: A tool already ran during this turn, so its results are saved in the conversation and the model can continue from here.")?;
                     }
                     let hint = match self {
                         Self::Plain { tty, .. } if !*tty || !linear_key_input() => {

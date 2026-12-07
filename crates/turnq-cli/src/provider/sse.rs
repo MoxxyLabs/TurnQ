@@ -140,10 +140,9 @@ impl CompletionStream {
             if let Some(diagnostic) = super::diagnostics::classify(error) {
                 return Err(diagnostic);
             }
-            return Err(Error::new(
-                "server_error",
-                "Provider reported a stream error.",
-            ));
+            let message = super::diagnostics::safe_reason(error)
+                .unwrap_or_else(|| "The model stream stopped before finishing.".to_owned());
+            return Err(Error::new("server_error", message));
         }
         if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
             if !usage.is_object() {

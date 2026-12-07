@@ -908,6 +908,7 @@ impl Session {
         let mut timings = None;
         let mut overflows = 0;
         let mut loop_steers = 0;
+        let mut transient_retries = 0;
         let mut tool_loop = tool_loop::ToolLoopGuard::default();
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
@@ -1004,7 +1005,33 @@ impl Session {
                 )
             };
             let completion = match result {
-                Ok(completion) => completion,
+                Ok(completion) => {
+                    transient_retries = 0;
+                    completion
+                }
+                // Transient local engine hiccup mid-turn (after tools already ran):
+                // retry once automatically before interrupting the user's turn.
+                Err(error)
+                    if current.len() > 1
+                        && text.is_empty()
+                        && transient_retries < 1
+                        && matches!(
+                            error.code,
+                            "server_error"
+                                | "stream_interrupted"
+                                | "transport"
+                                | "engine_loading"
+                                | "engine_busy"
+                        ) =>
+                {
+                    transient_retries += 1;
+                    self.anchor = None;
+                    let _ = out.status("Engine hiccup, retrying step");
+                    if matches!(error.code, "engine_loading" | "engine_busy") {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    }
+                    continue;
+                }
                 // The estimate was too generous. The engine's count of the prompt
                 // it turned down settles it. Without one, or when that was not
                 // enough, count every byte as a token.
@@ -1106,7 +1133,9 @@ impl Session {
                 });
             }
 
-            let steer = match tool_loop.before_step(&completion.tool_calls) {
+            let mut tool_calls = completion.tool_calls;
+            normalize_tool_call_ids(&mut tool_calls, &ids);
+            let steer = match tool_loop.before_step(&tool_calls) {
                 tool_loop::Action::Run => None,
                 tool_loop::Action::Steer(message) => Some(message),
                 tool_loop::Action::Stop(reason) => return Err(Failure::new("tool_loop", reason)),
@@ -1114,11 +1143,11 @@ impl Session {
             if reply["content"] == "" {
                 reply["content"] = Value::Null;
             }
-            reply["tool_calls"] = completion.tool_calls.iter().map(replayable).collect();
+            reply["tool_calls"] = tool_calls.iter().map(replayable).collect();
             current.push(reply);
             if let Some(message) = steer {
                 let _ = out.status("Repeated tool call detected, steering model");
-                for call in &completion.tool_calls {
+                for call in &tool_calls {
                     check_cancel(cancel)?;
                     current.push(tools::skip_repeated_call(call, &mut ids, message, out)?);
                 }
@@ -1126,9 +1155,9 @@ impl Session {
             }
             let cut_off_at = completion.truncated.then_some(step_max_tokens);
             let results_start = current.len();
-            let mut flags = Vec::with_capacity(completion.tool_calls.len());
+            let mut flags = Vec::with_capacity(tool_calls.len());
             let mut tool_images = Vec::new();
-            for call in &completion.tool_calls {
+            for call in &tool_calls {
                 check_cancel(cancel)?;
                 let workspace = self.workspace_dir().ok();
                 if let Some(workspace) = &workspace {
@@ -1162,7 +1191,7 @@ impl Session {
                     hard_error,
                 })
                 .collect();
-            if let Err(reason) = tool_loop.after_step(&completion.tool_calls, &outcomes) {
+            if let Err(reason) = tool_loop.after_step(&tool_calls, &outcomes) {
                 return Err(Failure::new("tool_loop", reason));
             }
             if !tool_images.is_empty() {
@@ -1813,6 +1842,44 @@ fn build_messages(
                 .map(|message| outgoing(message, carries_reasoning)),
         )
         .collect()
+}
+
+/// Ensure every proposed tool call has a non-empty, turn-unique ID so local
+/// engines that reuse `call_0` across steps never abort an active turn.
+fn normalize_tool_call_ids(calls: &mut [Value], used: &BTreeSet<String>) {
+    let mut taken: BTreeSet<String> = used.clone();
+    for call in calls.iter_mut() {
+        let current = call["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let unique = match current {
+            Some(id) if !taken.contains(&id) => id,
+            Some(base) => {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}_{suffix}");
+                    if !taken.contains(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            }
+            None => {
+                let mut n = taken.len() + 1;
+                loop {
+                    let candidate = format!("call_{n}");
+                    if !taken.contains(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            }
+        };
+        taken.insert(unique.clone());
+        call["id"] = json!(unique);
+    }
 }
 
 /// The call as later requests carry it. A server that renders the chat
@@ -3152,5 +3219,19 @@ computer_control = true
             .computer
             .status_summary(true)
             .contains("Granted apps in this chat: none"));
+    }
+
+    #[test]
+    fn normalize_tool_call_ids_replaces_missing_and_colliding_ids() {
+        let mut used = BTreeSet::new();
+        used.insert("call_0".to_owned());
+        let mut calls = vec![
+            json!({"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}),
+            json!({"id": "", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}),
+            json!({"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}),
+        ];
+        normalize_tool_call_ids(&mut calls, &used);
+        let ids: Vec<&str> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["call_0_2", "call_3", "call_0_3"]);
     }
 }
