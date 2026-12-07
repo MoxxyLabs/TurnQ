@@ -325,6 +325,8 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(b"\x12")
                 terminal.expect("Reasoning", "Weighing the options.", absent=["Ctrl+R reasoning"])
                 terminal.send(b"\x14")
+                terminal.expect("Thinking", "off", "low", "medium", "high", "on", "auto")
+                terminal.send(b"\x1b[A\r")
                 terminal.expect("Thinking off. The model answers directly.")
                 terminal.send("And now?\r")
                 terminal.expect("Direct answer.", "Enter send")
@@ -348,9 +350,17 @@ class TerminalTests(unittest.TestCase):
             with Terminal(root) as terminal:
                 terminal.expect("offline-demo is ready", "Message TurnQ")
                 terminal.send("/")
-                terminal.expect("Commands", "/help", "Set how much the model thinks", "Tab complete")
+                terminal.expect(
+                    "Commands",
+                    "/help",
+                    "Choose reasoning mode:",
+                    "Tab complete",
+                )
                 terminal.send("sta")
-                terminal.expect("›  /status", absent=["Set how much the model thinks"])
+                terminal.expect(
+                    "›  /status",
+                    absent=["Choose reasoning mode:"],
+                )
                 terminal.send(b"\r")
                 terminal.expect("demo (demo)", "Model    offline-demo", "Context  0/4096 tokens")
                 terminal.send("/nonsense\r")
