@@ -1351,68 +1351,14 @@ unsafe fn encode_crisp(image: CGImageRef, jpeg_quality: f64) -> Option<(&'static
     encode_jpeg(image, jpeg_quality).map(|bytes| ("image/jpeg", bytes))
 }
 
-fn capture_window_image(
-    window_id: u32,
-    window_bounds: Rect,
-    frontmost: bool,
-) -> Result<(CapturedImage, RawCapture, CoordinateFrame), String> {
-    if unsafe { CGPreflightScreenCaptureAccess() == 0 } {
-        return Err(
-            "Screen Recording permission is missing; grant it in System Settings -> Privacy & Security -> Screen & System Audio Recording."
-                .to_owned(),
-        );
-    }
-    let mut rand = [0u8; 6];
-    let _ = getrandom::fill(&mut rand);
-    let tmp = std::env::temp_dir().join(format!(
-        "turnq-cu-{}-{}.png",
-        std::process::id(),
-        crate::hex::encode(&rand)
-    ));
-    // When the target app is frontmost, capturing its screen rectangle includes
-    // open menus, dropdowns, popovers, sheets, and Electron tooltips that `-l` hides.
-    let mut raw_bytes = None;
-    if frontmost && window_bounds.width >= 20.0 && window_bounds.height >= 20.0 {
-        let region = format!(
-            "{},{},{},{}",
-            window_bounds.x.round() as i64,
-            window_bounds.y.round() as i64,
-            window_bounds.width.round() as i64,
-            window_bounds.height.round() as i64
-        );
-        let status = Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-R", &region, "-t", "png"])
-            .arg(&tmp)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if matches!(status, Ok(s) if s.success()) {
-            raw_bytes = fs::read(&tmp).ok().filter(|b| !b.is_empty());
-        }
-    }
-    if raw_bytes.is_none() {
-        let status = Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-o", "-l", &window_id.to_string(), "-t", "png"])
-            .arg(&tmp)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if matches!(status, Ok(s) if s.success()) {
-            raw_bytes = fs::read(&tmp).ok().filter(|b| !b.is_empty());
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    let raw_bytes = raw_bytes.ok_or_else(|| "Window screenshot capture failed.".to_owned())?;
-
+fn encode_captured_png(raw_bytes: Vec<u8>) -> Result<(CapturedImage, RawCapture), String> {
     unsafe {
         let img = decode_cg_image(&raw_bytes)
-            .ok_or_else(|| "Could not decode captured window image.".to_owned())?;
+            .ok_or_else(|| "Could not decode captured screenshot image.".to_owned())?;
         let orig_w = CGImageGetWidth(img.as_ptr()) as u32;
         let orig_h = CGImageGetHeight(img.as_ptr()) as u32;
         if orig_w == 0 || orig_h == 0 {
-            return Err("Captured window image is empty.".to_owned());
+            return Err("Captured screenshot image is empty.".to_owned());
         }
         let (fit_w, fit_h) = ImageBudget::fit(orig_w, orig_h);
         let (media_type, bytes) =
@@ -1425,13 +1371,8 @@ fn capture_window_image(
                     img
                 };
                 encode_crisp(scaled.as_ptr(), 0.92)
-                    .ok_or_else(|| "Failed to encode window screenshot.".to_owned())?
+                    .ok_or_else(|| "Failed to encode screenshot.".to_owned())?
             };
-        let frame = CoordinateFrame {
-            window: window_bounds,
-            image_width: fit_w,
-            image_height: fit_h,
-        };
         let raw_capture = RawCapture {
             png_bytes: raw_bytes,
             width: orig_w,
@@ -1445,9 +1386,194 @@ fn capture_window_image(
                 height: fit_h,
             },
             raw_capture,
-            frame,
         ))
     }
+}
+
+fn run_screencapture(args: &[String]) -> Result<Vec<u8>, String> {
+    let mut rand = [0u8; 6];
+    let _ = getrandom::fill(&mut rand);
+    let tmp = std::env::temp_dir().join(format!(
+        "turnq-cu-{}-{}.png",
+        std::process::id(),
+        crate::hex::encode(&rand)
+    ));
+    let output = Command::new("/usr/sbin/screencapture")
+        .args(args)
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .output();
+    let bytes = fs::read(&tmp).ok().filter(|b| !b.is_empty());
+    let _ = fs::remove_file(&tmp);
+    match (output, bytes) {
+        (Ok(out), Some(raw)) if out.status.success() => Ok(raw),
+        (Ok(out), _) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if unsafe { CGPreflightScreenCaptureAccess() == 0 } {
+                let extra = if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({stderr})")
+                };
+                Err(format!(
+                    "Screen Recording permission is missing; grant it in System Settings -> Privacy & Security -> Screen & System Audio Recording, then restart your terminal{extra}."
+                ))
+            } else if !stderr.is_empty() {
+                Err(format!("Screenshot capture failed: {stderr}"))
+            } else {
+                Err("Screenshot capture failed (empty capture).".to_owned())
+            }
+        }
+        (Err(err), _) => Err(format!("Could not invoke /usr/sbin/screencapture: {err}.")),
+    }
+}
+
+fn capture_window_image(
+    window_id: u32,
+    window_bounds: Rect,
+    frontmost: bool,
+) -> Result<(CapturedImage, RawCapture, CoordinateFrame), String> {
+    // When the target app is frontmost, capturing its screen rectangle includes
+    // open menus, dropdowns, popovers, sheets, and Electron tooltips that `-l` hides.
+    let mut last_err = None;
+    let mut raw_bytes = None;
+    if frontmost && window_bounds.width >= 20.0 && window_bounds.height >= 20.0 {
+        let region = format!(
+            "{},{},{},{}",
+            window_bounds.x.round() as i64,
+            window_bounds.y.round() as i64,
+            window_bounds.width.round() as i64,
+            window_bounds.height.round() as i64
+        );
+        let args = vec![
+            "-x".to_owned(),
+            "-R".to_owned(),
+            region,
+            "-t".to_owned(),
+            "png".to_owned(),
+        ];
+        match run_screencapture(&args) {
+            Ok(bytes) => raw_bytes = Some(bytes),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if raw_bytes.is_none() {
+        let args = vec![
+            "-x".to_owned(),
+            "-o".to_owned(),
+            "-l".to_owned(),
+            window_id.to_string(),
+            "-t".to_owned(),
+            "png".to_owned(),
+        ];
+        match run_screencapture(&args) {
+            Ok(bytes) => raw_bytes = Some(bytes),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let raw_bytes = raw_bytes.ok_or_else(|| {
+        last_err.unwrap_or_else(|| "Window screenshot capture failed.".to_owned())
+    })?;
+    let (captured, raw_capture) = encode_captured_png(raw_bytes)?;
+    let frame = CoordinateFrame {
+        window: window_bounds,
+        image_width: captured.width,
+        image_height: captured.height,
+    };
+    Ok((captured, raw_capture, frame))
+}
+
+pub(crate) fn capture_screenshot(
+    app: Option<&str>,
+    display: Option<u32>,
+    region: Option<[i64; 4]>,
+) -> Result<(CapturedImage, RawCapture, String), ComputerError> {
+    if let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolutions = super::platform::resolve_apps(&[app_name.to_owned()]);
+        let rec = match resolutions.into_iter().next().map(|(_, r)| r) {
+            Some(super::platform::Resolution::Resolved(rec)) => rec,
+            Some(super::platform::Resolution::Ambiguous(cands)) => {
+                let names: Vec<String> = cands.into_iter().take(6).map(|c| c.name).collect();
+                return Err(ComputerError::new(
+                    "ambiguous_app",
+                    format!(
+                        "App name {app_name:?} is ambiguous ({}). Pass a more specific name or omit `app` for the full screen.",
+                        names.join(", ")
+                    ),
+                ));
+            }
+            _ => {
+                return Err(ComputerError::new(
+                    "app_not_found",
+                    format!(
+                        "No application matching {app_name:?}. Omit `app` to capture the full screen."
+                    ),
+                ));
+            }
+        };
+        let Some(pid) = find_running_pid(&rec.id) else {
+            return Err(ComputerError::new(
+                "app_not_running",
+                format!(
+                    "{} is not running. Omit `app` to capture the full screen.",
+                    rec.name
+                ),
+            ));
+        };
+        let Some((wid, bounds)) = match_window_id(pid, None, None) else {
+            return Err(ComputerError::new(
+                "no_window",
+                format!(
+                    "Could not find a visible window for {}. Omit `app` to capture the full screen.",
+                    rec.name
+                ),
+            ));
+        };
+        let frontmost = unsafe {
+            CfRef::from_owned(AXUIElementCreateApplication(pid))
+                .is_some_and(|el| is_app_frontmost(el.as_ptr()))
+        };
+        let (captured, raw, _) = capture_window_image(wid, bounds, frontmost)
+            .map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+        return Ok((captured, raw, format!("window: {}", rec.name)));
+    }
+
+    if let Some([x, y, w, h]) = region {
+        if w <= 0 || h <= 0 {
+            return Err(ComputerError::new(
+                "invalid_arguments",
+                "region must be [x, y, width, height] with positive width and height.",
+            ));
+        }
+        let args = vec![
+            "-x".to_owned(),
+            "-R".to_owned(),
+            format!("{x},{y},{w},{h}"),
+            "-t".to_owned(),
+            "png".to_owned(),
+        ];
+        let raw_bytes =
+            run_screencapture(&args).map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+        let (captured, raw) = encode_captured_png(raw_bytes)
+            .map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+        return Ok((captured, raw, format!("region [{x}, {y}, {w}, {h}]")));
+    }
+
+    let mut args = vec!["-x".to_owned()];
+    let target = if let Some(d) = display {
+        args.push("-D".to_owned());
+        args.push(d.to_string());
+        format!("display {d}")
+    } else {
+        "screen".to_owned()
+    };
+    args.push("-t".to_owned());
+    args.push("png".to_owned());
+    let raw_bytes =
+        run_screencapture(&args).map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+    let (captured, raw) = encode_captured_png(raw_bytes)
+        .map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+    Ok((captured, raw, target))
 }
 
 pub(crate) fn zoom_region(

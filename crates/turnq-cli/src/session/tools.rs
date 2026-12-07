@@ -18,9 +18,11 @@ pub(crate) struct RegisteredTool {
 enum Host {
     Builtin(BuiltinTool),
     Computer(ComputerTool),
+    Screenshot,
     Foundry,
     MemorySave,
     MemoryRecall,
+    TaskManage,
     GoalUpdate,
     GoalFinish,
     Adapter,
@@ -163,6 +165,22 @@ pub(crate) fn discover_with_adapters(
             RegisteredTool {
                 definition: crate::memory::recall_tool_definition(),
                 host: Host::MemoryRecall,
+            },
+        );
+        tools.insert(
+            crate::bg_tasks::TOOL_MANAGE.to_owned(),
+            RegisteredTool {
+                definition: crate::bg_tasks::manage_tool_definition(),
+                host: Host::TaskManage,
+            },
+        );
+    }
+    if profile.coding_tools || computer_control {
+        tools.insert(
+            computer_control::TOOL_SCREENSHOT.to_owned(),
+            RegisteredTool {
+                definition: computer_control::screenshot_tool_definition(),
+                host: Host::Screenshot,
             },
         );
     }
@@ -526,14 +544,34 @@ impl Session {
                     .profile
                     .max_tool_output_bytes
                     .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
-                match coding_tools::execute_with_images(
-                    *builtin, &workspace, &arguments, max_bytes, cancel,
-                ) {
-                    Ok(output) => (output.payload, output.images),
-                    Err(message) if message.starts_with("cancelled:") => {
-                        return Err(Failure::cancelled());
+                if matches!(builtin, BuiltinTool::RunCommand)
+                    && arguments.get("background").and_then(Value::as_bool) == Some(true)
+                {
+                    let command = arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let wait_secs = arguments.get("wait_secs").and_then(Value::as_u64);
+                    match self
+                        .tasks
+                        .start(&workspace, command, wait_secs, max_bytes, cancel)
+                    {
+                        Ok(payload) => (payload, Vec::new()),
+                        Err(message) if message.starts_with("cancelled:") => {
+                            return Err(Failure::cancelled());
+                        }
+                        Err(message) => (json!({"error": message}), Vec::new()),
                     }
-                    Err(message) => (json!({"error": message}), Vec::new()),
+                } else {
+                    match coding_tools::execute_with_images(
+                        *builtin, &workspace, &arguments, max_bytes, cancel,
+                    ) {
+                        Ok(output) => (output.payload, output.images),
+                        Err(message) if message.starts_with("cancelled:") => {
+                            return Err(Failure::cancelled());
+                        }
+                        Err(message) => (json!({"error": message}), Vec::new()),
+                    }
                 }
             }
             Host::Computer(ComputerTool::RequestAccess) => {
@@ -543,6 +581,14 @@ impl Session {
             Host::Computer(computer_tool) => {
                 self.computer
                     .execute(*computer_tool, &arguments, selection.supports_vision())
+            }
+            Host::Screenshot => {
+                let workspace = self.workspace_dir().ok();
+                computer_control::execute_screenshot(
+                    &arguments,
+                    workspace.as_deref(),
+                    selection.supports_vision(),
+                )
             }
             Host::Foundry => {
                 let workspace = self.workspace_dir().ok();
@@ -554,6 +600,13 @@ impl Session {
             }
             Host::MemorySave => (self.memory.execute_save(&arguments), Vec::new()),
             Host::MemoryRecall => (self.memory.execute_recall(&arguments), Vec::new()),
+            Host::TaskManage => {
+                let max_bytes = selection
+                    .profile
+                    .max_tool_output_bytes
+                    .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
+                (self.tasks.execute_manage(&arguments, max_bytes), Vec::new())
+            }
             Host::GoalUpdate => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))
@@ -750,7 +803,21 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 None => pat.to_owned(),
             }
         }
-        "run_command" => pick("command")?.to_owned(),
+        "run_command" => {
+            let cmd = pick("command")?;
+            if obj.get("background").and_then(Value::as_bool) == Some(true) {
+                format!("[bg] {cmd}")
+            } else {
+                cmd.to_owned()
+            }
+        }
+        crate::bg_tasks::TOOL_MANAGE => {
+            let action = pick("action")?;
+            match pick("task_id") {
+                Some(id) => format!("{action} {id}"),
+                None => action.to_owned(),
+            }
+        }
         "select_adapter" => pick("adapter")?.to_owned(),
         crate::foundry::TOOL_NAME => {
             let query = pick("query")?;
@@ -798,6 +865,17 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 })
                 .filter(|s| !s.is_empty())?;
             apps
+        }
+        computer_control::TOOL_SCREENSHOT => {
+            if let Some(app) = pick("app") {
+                app.to_owned()
+            } else if obj.get("region").is_some() {
+                "region".to_owned()
+            } else if let Some(d) = obj.get("display").and_then(Value::as_u64) {
+                format!("display {d}")
+            } else {
+                "screen".to_owned()
+            }
         }
         "computer_list_apps" => pick("query").map(ToOwned::to_owned).unwrap_or_default(),
         "computer_get_app_state" | "computer_zoom" => pick("app")?.to_owned(),
@@ -896,7 +974,54 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             .unwrap_or("rejected");
         return (false, Some(reason.replace('_', " ")));
     }
+    if name == crate::bg_tasks::TOOL_MANAGE {
+        if let Some(tasks) = result.get("tasks").and_then(Value::as_array) {
+            let running = result
+                .get("running_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            return (
+                true,
+                Some(format!("{running} running / {} total", tasks.len())),
+            );
+        }
+        if let Some(stopped) = result.get("stopped_count").and_then(Value::as_u64) {
+            return (true, Some(format!("stopped {stopped}")));
+        }
+        if let Some(status) = result.get("status").and_then(Value::as_str) {
+            let id = result.get("task_id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() {
+                return (true, Some(status.to_owned()));
+            }
+            return (true, Some(format!("{id} {status}")));
+        }
+    }
     if name == "run_command" {
+        if result.get("background").and_then(Value::as_bool) == Some(true) {
+            let id = result
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("bg");
+            let status = result
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let running = result
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exit_ok = running || result.get("exit_code").and_then(Value::as_i64) == Some(0);
+            let url = result
+                .get("urls")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str);
+            let summary = match url {
+                Some(u) => format!("{id} {status} · {u}"),
+                None => format!("{id} {status}"),
+            };
+            return (exit_ok, Some(summary));
+        }
         if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
             return (code == 0, Some(format!("exit {code}")));
         }
@@ -953,6 +1078,18 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             return (true, Some(format!("{shown} {noun}")));
         }
     }
+    if name == computer_control::TOOL_SCREENSHOT {
+        if let (Some(w), Some(h)) = (
+            result.get("width").and_then(Value::as_u64),
+            result.get("height").and_then(Value::as_u64),
+        ) {
+            if let Some(bytes) = result.get("bytes").and_then(Value::as_u64) {
+                let kb = bytes.div_ceil(1024);
+                return (true, Some(format!("{w}x{h} · {kb} KB")));
+            }
+            return (true, Some(format!("{w}x{h}")));
+        }
+    }
     if name.starts_with("computer_") {
         if let Some(status) = result
             .get("outcome")
@@ -960,6 +1097,23 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             .and_then(Value::as_str)
         {
             return (true, Some(status.to_owned()));
+        }
+        if let Some(shot) = result.get("screenshot").and_then(Value::as_object) {
+            if let (Some(w), Some(h)) = (
+                shot.get("width").and_then(Value::as_u64),
+                shot.get("height").and_then(Value::as_u64),
+            ) {
+                return (true, Some(format!("screenshot {w}x{h}")));
+            }
+        }
+        if let Some(notes) = result.get("notes").and_then(Value::as_array) {
+            if let Some(note) = notes
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|n| n.contains("Screenshot") || n.contains("Visual recognition"))
+            {
+                return (true, Some(clip_one_line(note, 56)));
+            }
         }
         if let Some(arr) = result.get("apps").and_then(Value::as_array) {
             return (true, Some(format!("{} apps", arr.len())));

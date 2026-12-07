@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tree::{diff_trees, format_tree, wrap_untrusted, IndexRegistry};
 
+pub(crate) const TOOL_SCREENSHOT: &str = "take_screenshot";
+
 pub(crate) const COMPUTER_REFUSAL: &str =
     "Computer Use permission was denied. Stop this turn without retrying or using another tool (such as shell commands) to work around it. Tell the user what happened; they can send a new request if they want to try again.";
 
@@ -39,7 +41,7 @@ pub(crate) fn guidance() -> String {
         "[TurnQ Computer Control]\n\
 The computer_* tools operate real desktop applications on the user's computer.\n\
 1. Ask once with computer_request_access for every app the task needs, by its name; use computer_list_apps only when a name is not found. Browsers and trading apps default to read-only and terminals to click-only unless the user approves full_access.\n\
-2. Look before you act: computer_get_app_state returns the app's window as indexed accessibility elements ([N]) plus a screenshot, and on later calls only what changed. Every action already returns the fresh state, so look again only when that result lacks what you need.\n\
+2. Look before you act: computer_get_app_state returns the app's window as indexed accessibility elements ([N]) plus a screenshot, and on later calls only what changed. You can also call take_screenshot anytime for a fresh full-screen, region, or window screenshot. Every action already returns the fresh state, so look again only when that result lacks what you need.\n\
 3. Prefer element_index whenever the element is listed. Use x and y of the latest screenshot only for content without elements (canvases, timelines, drawings, custom views); computer_drag covers gestures there and computer_zoom shows a region closer.\n\
 4. Every action returns a technical outcome and the fresh state. \"delivered\" means input was sent, not that the task succeeded: inspect the returned state to verify. If an action is ineffective or unsupported, try another route (another element, a secondary action, a shortcut, or coordinates) instead of repeating the same call.\n\
 5. An index or point from an older state is refused as stale: call computer_get_app_state again, never guess an index.\n\
@@ -349,6 +351,151 @@ impl ComputerTool {
             }),
         }
     }
+}
+
+pub(crate) fn screenshot_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": TOOL_SCREENSHOT,
+            "description": "Capture a screenshot of the screen, an app window, or a region [x,y,w,h] for visual inspection.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string" },
+                    "display": { "type": "integer", "minimum": 1 },
+                    "region": { "type": "array", "items": { "type": "integer" } },
+                    "save_path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub(crate) fn execute_screenshot(
+    args: &Value,
+    workspace: Option<&std::path::Path>,
+    supports_vision: bool,
+) -> (Value, Vec<ToolImage>) {
+    let app = args
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let display = args
+        .get("display")
+        .and_then(Value::as_u64)
+        .map(|d| d.clamp(1, 16) as u32);
+    let region = match args.get("region") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.len() == 4 => {
+            let nums: Option<Vec<i64>> = arr.iter().map(Value::as_i64).collect();
+            match nums {
+                Some(v) => Some([v[0], v[1], v[2], v[3]]),
+                None => {
+                    return (
+                        err_json(
+                            "invalid_arguments",
+                            "region must be 4 integers [x, y, width, height].",
+                        ),
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        Some(_) => {
+            return (
+                err_json(
+                    "invalid_arguments",
+                    "region must be 4 integers [x, y, width, height].",
+                ),
+                Vec::new(),
+            );
+        }
+    };
+    let save_path = args
+        .get("save_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !supports_vision && save_path.is_none() {
+        return (
+            err_json(
+                "vision_disabled",
+                "Visual recognition is turned off for this profile. Pass save_path to save the PNG to disk, or enable --mmproj.",
+            ),
+            Vec::new(),
+        );
+    }
+
+    let (shot, raw, target) = match platform::capture_screenshot(app, display, region) {
+        Ok(res) => res,
+        Err(e) => return (err_json(e.code, &e.message), Vec::new()),
+    };
+
+    let mut saved_rel = None;
+    if let Some(rel) = save_path {
+        let Some(ws) = workspace else {
+            return (
+                err_json(
+                    "workspace_unavailable",
+                    "No workspace directory available for save_path.",
+                ),
+                Vec::new(),
+            );
+        };
+        let dest = match crate::coding_tools::resolve_workspace_path(ws, rel, false) {
+            Ok(p) => p,
+            Err(msg) => return (err_json("invalid_path", &msg), Vec::new()),
+        };
+        if let Some(parent) = dest.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return (
+                    err_json(
+                        "io_error",
+                        &format!("Cannot create parent directory for {rel:?}: {err}."),
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        if let Err(err) = std::fs::write(&dest, &raw.png_bytes) {
+            return (
+                err_json(
+                    "io_error",
+                    &format!("Cannot write screenshot to {rel:?}: {err}."),
+                ),
+                Vec::new(),
+            );
+        }
+        saved_rel = Some(rel.to_owned());
+    }
+
+    let bytes_len = shot.bytes.len();
+    let mut images = Vec::new();
+    if supports_vision {
+        if let Ok(attachment) = ImageAttachment::new(shot.media_type, shot.bytes) {
+            images.push(ToolImage {
+                source: format!("screenshot ({target}, {}x{})", shot.width, shot.height),
+                data: attachment,
+            });
+        }
+    }
+
+    let mut payload = json!({
+        "kind": "screenshot",
+        "target": target,
+        "width": shot.width,
+        "height": shot.height,
+        "media_type": shot.media_type,
+        "bytes": bytes_len,
+    });
+    if let Some(rel) = saved_rel {
+        payload["saved_path"] = json!(rel);
+    }
+    (payload, images)
 }
 
 /// Prepared access request ready to present to the user for approval.

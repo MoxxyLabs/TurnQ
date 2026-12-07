@@ -69,13 +69,13 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Read a UTF-8 text file (with 1-based line numbers) or an image file (PNG, JPEG, WebP, GIF) inside the workspace for visual inspection. Use offset and limit for large text files.",
+                    "description": "Read a workspace UTF-8 file (1-based line numbers) or image (PNG/JPEG/WebP/GIF). Use offset/limit for large files.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number for text files (default 1)." },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return for text files (default 200)." }
+                            "path": { "type": "string" },
+                            "offset": { "type": "integer", "minimum": 1 },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
                         },
                         "required": ["path"],
                         "additionalProperties": false
@@ -86,12 +86,12 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Find workspace files matching a glob pattern (supports *, **, and ?). Respects .gitignore and skips .git, node_modules, target, and build caches.",
+                    "description": "Find workspace files matching a glob pattern (*, **, ?), respecting .gitignore.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "pattern": { "type": "string", "description": "Glob pattern such as '**/*.ts' or 'src/*.rs'." },
-                            "path": { "type": "string", "description": "Optional workspace-relative subdirectory to search." }
+                            "pattern": { "type": "string" },
+                            "path": { "type": "string" }
                         },
                         "required": ["pattern"],
                         "additionalProperties": false
@@ -102,15 +102,15 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Fast parallel search across workspace files for a regex or literal text pattern (respects .gitignore). Returns compact matches grouped by file.",
+                    "description": "Search workspace files for a regex or literal pattern (respects .gitignore).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "pattern": { "type": "string", "description": "Non-empty regex or literal text pattern to search for." },
-                            "path": { "type": "string", "description": "Optional workspace-relative file or subdirectory." },
-                            "glob": { "type": "string", "description": "Optional filename/path glob filter such as '*.ts'." },
-                            "case_insensitive": { "type": "boolean", "description": "Match case-insensitively." },
-                            "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum matching lines to return (default 50)." }
+                            "pattern": { "type": "string" },
+                            "path": { "type": "string" },
+                            "glob": { "type": "string" },
+                            "case_insensitive": { "type": "boolean" },
+                            "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
                         },
                         "required": ["pattern"],
                         "additionalProperties": false
@@ -121,14 +121,14 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Replace an exact string inside a workspace file. Fails if old_string is not found or matches more than once unless replace_all is true.",
+                    "description": "Replace an exact string in a workspace file (must be unique unless replace_all is true).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "old_string": { "type": "string", "description": "Exact text to replace." },
-                            "new_string": { "type": "string", "description": "Replacement text." },
-                            "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match." }
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" },
+                            "replace_all": { "type": "boolean" }
                         },
                         "required": ["path", "old_string", "new_string"],
                         "additionalProperties": false
@@ -139,12 +139,12 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Create or overwrite a UTF-8 file inside the workspace, creating parent directories as needed.",
+                    "description": "Create or overwrite a UTF-8 file in the workspace.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Workspace-relative file path." },
-                            "content": { "type": "string", "description": "Full file contents to write." }
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
                         },
                         "required": ["path", "content"],
                         "additionalProperties": false
@@ -155,12 +155,14 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Run a shell command in the workspace root with a timeout and bounded stdout/stderr output.",
+                    "description": "Run a shell command in the workspace root. Set background=true for dev servers or long-running processes (managed via task_manage).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "command": { "type": "string", "description": "Shell command to execute." },
-                            "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Execution timeout in seconds (default 30)." }
+                            "command": { "type": "string" },
+                            "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 },
+                            "background": { "type": "boolean" },
+                            "wait_secs": { "type": "integer", "minimum": 0, "maximum": 15 }
                         },
                         "required": ["command"],
                         "additionalProperties": false

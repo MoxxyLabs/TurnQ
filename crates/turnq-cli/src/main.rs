@@ -1,3 +1,4 @@
+mod bg_tasks;
 mod cli_help;
 mod coding_tools;
 mod compaction;

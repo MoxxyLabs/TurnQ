@@ -49,6 +49,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/memory",
         "View or clear this chat's working memory (/memory, clear, rm KEY)",
     ),
+    (
+        "/tasks",
+        "Inspect logs or stop background tasks (/tasks, logs ID, stop ID|all)",
+    ),
     ("/context", "View or change the context window size"),
     ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
@@ -338,6 +342,7 @@ fn handle_command<'a>(
         },
         ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
+            let stopped_tasks = session.tasks.running_count();
             session.clear_history();
             session.project_instructions();
             session.clear_applied_adapter();
@@ -345,7 +350,14 @@ fn handle_command<'a>(
             session.memory.bind_session(meta.id.clone());
             console.clear()?;
             console.update(current, session);
-            console.notice("New conversation started.")?;
+            if stopped_tasks > 0 {
+                let noun = if stopped_tasks == 1 { "task" } else { "tasks" };
+                console.notice(&format!(
+                    "New conversation started (stopped {stopped_tasks} background {noun})."
+                ))?;
+            } else {
+                console.notice("New conversation started.")?;
+            }
         }
         ("resume" | "sessions", []) => {
             resume_picker(meta, current, session, console)?;
@@ -404,6 +416,60 @@ fn handle_command<'a>(
         }
         ("memory", _) => {
             console.notice("Use /memory to inspect notes, /memory clear to wipe, or /memory rm KEY.")?;
+        }
+        ("tasks" | "bg", []) => {
+            handle_tasks_interactive(current, session, console)?;
+        }
+        ("tasks" | "bg", ["list"]) => {
+            console.notice(&session.tasks.format_summary())?;
+        }
+        ("tasks" | "bg", ["logs" | "status", id]) => {
+            show_task_logs(session, console, id)?;
+        }
+        ("tasks" | "bg", ["stop" | "kill", "all"]) => {
+            let stopped = session.tasks.stop_all();
+            console.update(current, session);
+            if stopped == 0 {
+                console.notice("No running background tasks to stop.")?;
+            } else {
+                let noun = if stopped == 1 { "task" } else { "tasks" };
+                console.notice(&format!("Stopped {stopped} background {noun}."))?;
+            }
+        }
+        ("tasks" | "bg", ["stop" | "kill", id]) => match session.tasks.stop_one(id) {
+            Ok((snap, was_running)) => {
+                console.update(current, session);
+                if was_running {
+                    console.notice(&format!(
+                        "Stopped background task {} ({}).",
+                        snap.id, snap.command
+                    ))?;
+                } else {
+                    console.notice(&format!(
+                        "Background task {} was already {}.",
+                        snap.id,
+                        snap.status_label()
+                    ))?;
+                }
+            }
+            Err(err) => console.notice(&err)?,
+        },
+        ("tasks" | "bg", ["clear"]) => {
+            let stopped = session.tasks.clear_all();
+            console.update(current, session);
+            if stopped > 0 {
+                let noun = if stopped == 1 { "task" } else { "tasks" };
+                console.notice(&format!(
+                    "Cleared background tasks (stopped {stopped} running {noun})."
+                ))?;
+            } else {
+                console.notice("Cleared background task history.")?;
+            }
+        }
+        ("tasks" | "bg", _) => {
+            console.notice(
+                "Use /tasks to manage tasks, /tasks list, /tasks logs ID, /tasks stop ID|all, or /tasks clear.",
+            )?;
         }
         ("context" | "ctx", []) => return select_context(config, current, session, console),
         ("context" | "ctx", [size]) => {
@@ -1283,6 +1349,124 @@ fn show_logs(console: &mut Console, engine: bool) -> io::Result<()> {
     }
 }
 
+fn show_task_logs(session: &Session, console: &mut Console, id: &str) -> io::Result<()> {
+    match session.tasks.tail_logs(id, 40) {
+        Ok((snap, output, truncated)) => {
+            let urls = if snap.urls.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", snap.urls.join(", "))
+            };
+            let trunc = if truncated {
+                " (showing latest lines)"
+            } else {
+                ""
+            };
+            let body = if output.trim().is_empty() {
+                "(no output yet)".to_owned()
+            } else {
+                output
+            };
+            console.notice(&format!(
+                "{} · {} · pid {} · {}{urls}{trunc}\n$ {}\n\n{body}",
+                snap.id,
+                snap.status_label(),
+                snap.pid,
+                crate::bg_tasks::format_uptime(snap.uptime_secs),
+                snap.command
+            ))
+        }
+        Err(err) => console.notice(&err),
+    }
+}
+
+fn handle_tasks_interactive(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let snaps = session.tasks.snapshots();
+    if snaps.is_empty() || !console.is_screen() {
+        return console.notice(&session.tasks.format_summary());
+    }
+    let running = snaps.iter().filter(|s| s.running).count();
+    let mut choices: Vec<Choice> = snaps
+        .iter()
+        .map(|s| {
+            let dot = if s.running { "●" } else { "○" };
+            let url = s
+                .urls
+                .first()
+                .map(|u| format!(" · {u}"))
+                .unwrap_or_default();
+            Choice::new(
+                format!("{dot} {}", s.id),
+                format!(
+                    "{} · {}{url} · {}",
+                    s.status_label(),
+                    crate::bg_tasks::format_uptime(s.uptime_secs),
+                    s.command
+                ),
+            )
+        })
+        .collect();
+    let stop_all_index = if running > 0 {
+        let idx = choices.len();
+        choices.push(Choice::new(
+            "Stop all running tasks",
+            format!("Terminate {running} active process group(s)"),
+        ));
+        Some(idx)
+    } else {
+        None
+    };
+    let Some(index) = console.select("Background tasks", &choices, 0)? else {
+        return Ok(());
+    };
+    if stop_all_index == Some(index) {
+        let stopped = session.tasks.stop_all();
+        console.update(current, session);
+        let noun = if stopped == 1 { "task" } else { "tasks" };
+        return console.notice(&format!("Stopped {stopped} background {noun}."));
+    }
+    let chosen = &snaps[index];
+    if !chosen.running {
+        return show_task_logs(session, console, &chosen.id);
+    }
+    let actions = vec![
+        Choice::new("View logs", "Show latest 40 lines of stdout/stderr"),
+        Choice::new(
+            "Stop task",
+            format!("Terminate {} and child processes", chosen.id),
+        ),
+    ];
+    let Some(action) = console.select(&format!("Task {}", chosen.id), &actions, 0)? else {
+        return Ok(());
+    };
+    if action == 0 {
+        show_task_logs(session, console, &chosen.id)
+    } else {
+        match session.tasks.stop_one(&chosen.id) {
+            Ok((snap, was_running)) => {
+                console.update(current, session);
+                if was_running {
+                    console.notice(&format!(
+                        "Stopped background task {} ({}).",
+                        snap.id, snap.command
+                    ))
+                } else {
+                    console.notice(&format!(
+                        "Background task {} was already {}.",
+                        snap.id,
+                        snap.status_label()
+                    ))
+                }
+            }
+            Err(err) => console.notice(&err),
+        }
+    }
+}
+
 fn resume_byte_budget(current: &Selection<'_>) -> usize {
     (crate::session::effective_context_tokens(current) as usize).saturating_mul(5)
 }
@@ -2157,8 +2341,12 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         let noun = if n == 1 { "entry" } else { "entries" };
         format!("\n  Memory   {n} {noun} (/memory to view)")
     };
+    let tasks_line = session
+        .tasks
+        .status_line()
+        .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -2205,6 +2393,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
         thinking: current.thinking,
         vision: current.supports_vision(),
         computer_control: current.computer_control_enabled(),
+        bg_tasks: session.tasks.running_count(),
         goal: session.goal_badge(),
         speed: session.last_usage.tokens_per_second,
         instructions: session.cached_project_instructions_summary(),
@@ -2491,6 +2680,10 @@ impl Console {
         choices.push(Choice::new(
             "/memory clear",
             "Clear all saved notes in this chat's working memory",
+        ));
+        choices.push(Choice::new(
+            "/tasks stop all",
+            "Stop all running background tasks in this chat",
         ));
         choices.push(Choice::new(
             "/resume last",

@@ -418,6 +418,25 @@ pub(crate) fn zoom_region(
     }
 }
 
+pub(crate) fn capture_screenshot(
+    app: Option<&str>,
+    display: Option<u32>,
+    region: Option<[i64; 4]>,
+) -> Result<(CapturedImage, RawCapture, String), ComputerError> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::capture_screenshot(app, display, region)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, display, region);
+        Err(ComputerError::new(
+            "platform_unsupported",
+            "Native screenshots are currently implemented for macOS only.",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

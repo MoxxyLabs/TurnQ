@@ -201,6 +201,7 @@ pub struct Session {
     pub(crate) computer: crate::computer_control::ComputerState,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
     pub(crate) memory: crate::memory::ChatMemory,
+    pub(crate) tasks: crate::bg_tasks::TaskManager,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -608,6 +609,7 @@ impl Session {
         self.computer.reset();
         self.goal = None;
         self.memory.clear();
+        self.tasks.clear_all();
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -633,17 +635,18 @@ impl Session {
     }
 
     fn append_memory_index(&self, summary: String) -> String {
-        let base = strip_memory_index(&summary);
-        match self.memory.compaction_index() {
-            Some(index) => {
-                if base.is_empty() {
-                    index
-                } else {
-                    format!("{base}\n\n{index}")
-                }
-            }
-            None => base.to_owned(),
+        let base = strip_session_indexes(&summary);
+        let mut parts: Vec<String> = Vec::new();
+        if !base.is_empty() {
+            parts.push(base.to_owned());
         }
+        if let Some(index) = self.memory.compaction_index() {
+            parts.push(index);
+        }
+        if let Some(tasks_index) = self.tasks.compaction_index() {
+            parts.push(tasks_index);
+        }
+        parts.join("\n\n")
     }
 
     /// Expose loaded per-chat memory keys immediately when entering a resumed chat
@@ -657,7 +660,7 @@ impl Session {
             if let Some(first_msg) = first_turn.first_mut() {
                 if let Some(content) = first_msg["content"].as_str() {
                     if let Some(rest) = content.strip_prefix("Earlier conversation:\n") {
-                        let base = strip_memory_index(rest);
+                        let base = strip_session_indexes(rest);
                         let updated = if base.is_empty() {
                             format!("Earlier conversation:\n{index}")
                         } else {
@@ -745,6 +748,7 @@ impl Session {
     }
 
     pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
+        self.tasks.clear_all();
         self.history = history;
         self.last_usage = ReportedUsage::default();
         self.ratio = None;
@@ -1833,12 +1837,17 @@ impl Session {
     }
 }
 
-fn strip_memory_index(text: &str) -> &str {
-    let trimmed = text.trim_end();
-    match trimmed.find(crate::memory::COMPACTION_HEADER) {
-        Some(pos) => trimmed[..pos].trim_end(),
-        None => trimmed,
+fn strip_session_indexes(text: &str) -> &str {
+    let mut trimmed = text.trim_end();
+    for marker in [
+        crate::bg_tasks::COMPACTION_HEADER,
+        crate::memory::COMPACTION_HEADER,
+    ] {
+        if let Some(pos) = trimmed.find(marker) {
+            trimmed = trimmed[..pos].trim_end();
+        }
     }
+    trimmed
 }
 
 struct Turn {
@@ -3428,5 +3437,90 @@ coding_tools = true
         assert!(updated.contains("parser-bug"));
         assert!(updated.contains("test-cmd"));
         assert_eq!(updated.matches(crate::memory::COMPACTION_HEADER).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_tasks_survive_compaction_and_stop_on_clear_history() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+"#,
+        )
+        .unwrap();
+        let sel = selection(&profile);
+        let registry = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
+        assert!(registry.contains_key(crate::bg_tasks::TOOL_MANAGE));
+
+        let mut session = Session::new();
+        let cancel = AtomicBool::new(false);
+        let mut sink = Vec::new();
+        let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, 1);
+        let mut ids = BTreeSet::new();
+
+        let start_call = json!({
+            "id": "call_bg_1",
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "arguments": json!({
+                    "command": "echo 'Server http://localhost:4567'; sleep 30",
+                    "background": true,
+                    "wait_secs": 1
+                }).to_string(),
+            }
+        });
+        let started = session
+            .run_tool(
+                &sel,
+                &start_call,
+                &registry,
+                &mut ids,
+                None,
+                None,
+                &cancel,
+                &mut out,
+            )
+            .unwrap();
+        assert!(started.ok);
+        assert_eq!(session.tasks.running_count(), 1);
+
+        session.handoff_for_goal("Earlier build done.");
+        let summary_text = session.history()[0][0]["content"].as_str().unwrap();
+        assert!(summary_text.contains("Active background tasks"));
+        assert!(summary_text.contains("bg-1"));
+        assert!(summary_text.contains("http://localhost:4567"));
+
+        let list_call = json!({
+            "id": "call_bg_2",
+            "type": "function",
+            "function": {
+                "name": crate::bg_tasks::TOOL_MANAGE,
+                "arguments": json!({"action": "list"}).to_string(),
+            }
+        });
+        let listed = session
+            .run_tool(
+                &sel, &list_call, &registry, &mut ids, None, None, &cancel, &mut out,
+            )
+            .unwrap();
+        assert!(listed.ok);
+        let body: Value =
+            serde_json::from_str(listed.message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(body["running_count"], 1);
+
+        // `/new` (`clear_history`) kills all running background tasks.
+        session.clear_history();
+        assert_eq!(session.tasks.running_count(), 0);
+        assert!(session.tasks.snapshots().is_empty());
     }
 }

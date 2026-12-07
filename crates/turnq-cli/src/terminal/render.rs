@@ -859,6 +859,11 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         text.push_str(" · Computer ");
         value(&mut text, "on", Tone::Good);
     }
+    if header.bg_tasks > 0 {
+        text.push_str(" · ");
+        let label = format!("{} bg", header.bg_tasks);
+        value(&mut text, &label, Tone::Good);
+    }
     if let Some(goal) = &header.goal {
         text.push_str(" · Goal ");
         value(&mut text, goal, Tone::Accent);
@@ -1601,6 +1606,7 @@ mod tests {
             thinking: Thinking::Off,
             vision: true,
             computer_control: false,
+            bg_tasks: 0,
             goal: None,
             speed: None,
             instructions: None,
