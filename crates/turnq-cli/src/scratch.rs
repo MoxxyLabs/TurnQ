@@ -209,10 +209,14 @@ impl Scratchpad {
             .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
         let (program, prefix_args) = runtime.command_spec();
-        let mut cmd = Command::new(program);
-        cmd.args(prefix_args)
-            .arg(&script_path)
-            .args(&script_args)
+        let mut cmd = Command::new(&program);
+        cmd.args(prefix_args);
+        if cfg!(windows) && matches!(runtime, Runtime::Bash | Runtime::Sh) {
+            cmd.arg(script_path.to_string_lossy().replace('\\', "/"));
+        } else {
+            cmd.arg(&script_path);
+        }
+        cmd.args(&script_args)
             .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -288,6 +292,8 @@ impl Scratchpad {
 enum Runtime {
     Bash,
     Sh,
+    Cmd,
+    PowerShell,
     Python3,
     Node,
 }
@@ -297,35 +303,76 @@ impl Runtime {
         match self {
             Self::Bash => "bash",
             Self::Sh => "sh",
+            Self::Cmd => "cmd",
+            Self::PowerShell => "powershell",
             Self::Python3 => "python3",
             Self::Node => "node",
         }
     }
 
-    fn command_spec(self) -> (&'static str, &'static [&'static str]) {
+    fn command_spec(self) -> (PathBuf, &'static [&'static str]) {
         match self {
-            Self::Bash => ("bash", &[]),
-            Self::Sh => ("sh", &[]),
-            Self::Python3 => {
-                if cfg!(windows) {
-                    ("python", &[])
-                } else {
-                    ("python3", &[])
+            Self::Bash => {
+                #[cfg(windows)]
+                {
+                    (resolve_windows_bash(), &[])
+                }
+                #[cfg(not(windows))]
+                {
+                    (PathBuf::from("bash"), &[])
                 }
             }
-            Self::Node => ("node", &[]),
+            Self::Sh => {
+                #[cfg(windows)]
+                {
+                    (resolve_windows_bash(), &[])
+                }
+                #[cfg(not(windows))]
+                {
+                    (PathBuf::from("sh"), &[])
+                }
+            }
+            Self::Cmd => (PathBuf::from("cmd"), &["/C"]),
+            Self::PowerShell => (
+                PathBuf::from("powershell"),
+                &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+            ),
+            Self::Python3 => {
+                if cfg!(windows) {
+                    (PathBuf::from("python"), &[])
+                } else {
+                    (PathBuf::from("python3"), &[])
+                }
+            }
+            Self::Node => (PathBuf::from("node"), &[]),
         }
     }
+}
+
+#[cfg(windows)]
+fn resolve_windows_bash() -> PathBuf {
+    for candidate in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return path;
+        }
+    }
+    PathBuf::from("bash")
 }
 
 fn parse_runtime(raw: &str) -> Result<Runtime, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(Runtime::Bash),
         "sh" => Ok(Runtime::Sh),
+        "cmd" | "bat" => Ok(Runtime::Cmd),
+        "powershell" | "pwsh" | "ps1" => Ok(Runtime::PowerShell),
         "python3" | "python" | "py" => Ok(Runtime::Python3),
         "node" | "js" => Ok(Runtime::Node),
         other => Err(format!(
-            "Unsupported runtime {other:?}. Use \"bash\", \"python3\", or \"node\"."
+            "Unsupported runtime {other:?}. Use \"bash\", \"python3\", \"node\", \"cmd\", or \"powershell\"."
         )),
     }
 }
@@ -557,21 +604,26 @@ mod tests {
         let workspace = std::env::temp_dir();
         let cancel = AtomicBool::new(false);
         let mut pad = Scratchpad::default();
+        let (name, runtime, code, expected_snippet) = if cfg!(windows) {
+            ("greet.cmd", "cmd", "@echo hello:%1", "hello:%1")
+        } else {
+            ("greet.sh", "bash", "echo \"hello:$1\"", "hello:$1")
+        };
 
         let created = pad
             .execute(
                 &workspace,
                 &json!({
-                    "name": "greet.sh",
-                    "runtime": "bash",
-                    "code": "echo \"hello:$1\"",
+                    "name": name,
+                    "runtime": runtime,
+                    "code": code,
                     "args": ["turnq"]
                 }),
                 4096,
                 &cancel,
             )
             .expect("create and run");
-        assert_eq!(created["ok"], json!(true));
+        assert_eq!(created["ok"], json!(true), "payload: {created}");
         assert_eq!(created["wrote"], json!(true));
         assert_eq!(created["exit_code"], json!(0));
         assert_eq!(created["stdout"].as_str().unwrap().trim(), "hello:turnq");
@@ -582,25 +634,25 @@ mod tests {
             .execute(
                 &workspace,
                 &json!({
-                    "name": "greet.sh",
-                    "runtime": "bash",
+                    "name": name,
+                    "runtime": runtime,
                     "args": ["again"]
                 }),
                 4096,
                 &cancel,
             )
             .expect("rerun existing");
-        assert_eq!(rerun["ok"], json!(true));
+        assert_eq!(rerun["ok"], json!(true), "payload: {rerun}");
         assert_eq!(rerun["wrote"], json!(false));
         assert_eq!(rerun["stdout"].as_str().unwrap().trim(), "hello:again");
 
-        let (entry, content) = pad.read_script("greet.sh").expect("read saved script");
-        assert_eq!(entry.name, "greet.sh");
-        assert!(content.contains("hello:$1"));
+        let (entry, content) = pad.read_script(name).expect("read saved script");
+        assert_eq!(entry.name, name);
+        assert!(content.contains(expected_snippet));
 
         pad.clear();
         assert_eq!(pad.count(), 0);
-        assert!(pad.read_script("greet.sh").is_err());
+        assert!(pad.read_script(name).is_err());
     }
 
     #[test]
