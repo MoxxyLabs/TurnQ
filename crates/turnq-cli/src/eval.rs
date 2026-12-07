@@ -619,6 +619,7 @@ fn run_task(
             disabled_adapters: selection.disabled_adapters.clone(),
             thinking: selection.thinking,
             context_tokens_override: selection.context_tokens_override,
+            computer_control_override: Some(false),
         };
 
         session.clear_history();

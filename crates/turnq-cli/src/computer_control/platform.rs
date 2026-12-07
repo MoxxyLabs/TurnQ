@@ -1,0 +1,446 @@
+//! Shared cross-platform backend types and OS dispatch for native computer control.
+
+use super::keys::KeyCombo;
+use super::tree::{AppTree, IndexRegistry, Rect};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppRecord {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: Option<String>,
+    pub(crate) running: bool,
+}
+
+impl AppRecord {
+    pub(crate) fn bundle_name(&self) -> Option<&str> {
+        let path = self.path.as_deref()?;
+        let file = std::path::Path::new(path).file_name()?.to_str()?;
+        Some(file.strip_suffix(".app").unwrap_or(file))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    Resolved(AppRecord),
+    Ambiguous(Vec<AppRecord>),
+    NotFound,
+}
+
+pub(crate) fn page_apps(
+    apps: &[AppRecord],
+    query: Option<&str>,
+    limit: usize,
+) -> (Vec<AppRecord>, bool) {
+    let needle = query.unwrap_or("").trim().to_ascii_lowercase();
+    let matching: Vec<AppRecord> = if needle.is_empty() {
+        apps.to_vec()
+    } else {
+        apps.iter()
+            .filter(|app| {
+                let hay = format!(
+                    "{} {} {}",
+                    app.name,
+                    app.id,
+                    app.bundle_name().unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                hay.contains(&needle)
+            })
+            .cloned()
+            .collect()
+    };
+    let truncated = matching.len() > limit;
+    (matching.into_iter().take(limit).collect(), truncated)
+}
+
+pub(crate) fn resolve_in_catalog(request: &str, apps: &[AppRecord]) -> Resolution {
+    let wanted = request.trim().to_ascii_lowercase();
+    if let Some(by_id) = apps.iter().find(|a| a.id.to_ascii_lowercase() == wanted) {
+        return Resolution::Resolved(by_id.clone());
+    }
+    let name = if !wanted.starts_with('/') {
+        wanted.strip_suffix(".app").unwrap_or(&wanted)
+    } else {
+        wanted.as_str()
+    };
+    let by_name: Vec<AppRecord> = apps
+        .iter()
+        .filter(|a| {
+            a.name.to_ascii_lowercase() == name
+                || a.bundle_name()
+                    .is_some_and(|bn| bn.to_ascii_lowercase() == name)
+        })
+        .cloned()
+        .collect();
+    if by_name.len() == 1 {
+        return Resolution::Resolved(by_name.into_iter().next().expect("checked len == 1"));
+    }
+    if by_name.len() > 1 {
+        return Resolution::Ambiguous(by_name);
+    }
+    if let Some(by_path) = apps.iter().find(|a| {
+        a.path
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase() == wanted)
+    }) {
+        return Resolution::Resolved(by_path.clone());
+    }
+    Resolution::NotFound
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PermissionsStatus {
+    pub(crate) accessibility: bool,
+    pub(crate) screen_recording: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StatusReport {
+    pub(crate) platform: &'static str,
+    pub(crate) ready: bool,
+    pub(crate) permissions: PermissionsStatus,
+    pub(crate) limitations: Vec<String>,
+    pub(crate) settings_opened: Option<bool>,
+}
+
+/// Vision token/resolution budget matching Moxxy & Qwen4 vision tiles (28px tiles, max 1568px / 1568 tiles).
+pub(crate) struct ImageBudget;
+
+impl ImageBudget {
+    const PX_PER_TILE: u32 = 28;
+    const MAX_EDGE: u32 = 1568;
+    const MAX_TILES: u32 = 1568;
+
+    fn tiles(width: u32, height: u32) -> u32 {
+        let tx = width.div_ceil(Self::PX_PER_TILE);
+        let ty = height.div_ceil(Self::PX_PER_TILE);
+        tx.saturating_mul(ty)
+    }
+
+    fn fits(width: u32, height: u32) -> bool {
+        width <= Self::MAX_EDGE
+            && height <= Self::MAX_EDGE
+            && Self::tiles(width, height) <= Self::MAX_TILES
+    }
+
+    pub(crate) fn fit(width: u32, height: u32) -> (u32, u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if Self::fits(width, height) {
+            return (width, height);
+        }
+        if height > width {
+            let (h, w) = Self::fit(height, width);
+            return (w, h);
+        }
+        let aspect = f64::from(width) / f64::from(height);
+        let height_for = |w: u32| -> u32 { ((f64::from(w) / aspect).round() as u32).max(1) };
+        let mut low = 1u32;
+        let mut high = width;
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if Self::fits(mid, height_for(mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        (low, height_for(low))
+    }
+}
+
+/// Maps screenshot pixel coordinates back into global OS screen points.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoordinateFrame {
+    pub(crate) window: Rect,
+    pub(crate) image_width: u32,
+    pub(crate) image_height: u32,
+}
+
+impl CoordinateFrame {
+    pub(crate) fn screen_point(self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if self.image_width == 0
+            || self.image_height == 0
+            || self.window.width <= 0.0
+            || self.window.height <= 0.0
+        {
+            return None;
+        }
+        let scale_x = f64::from(self.image_width) / self.window.width;
+        let scale_y = f64::from(self.image_height) / self.window.height;
+        Some((self.window.x + x / scale_x, self.window.y + y / scale_y))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedImage {
+    pub(crate) media_type: &'static str,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    Element(usize),
+    Point { x: f64, y: f64 },
+    Focused,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ComputerAction {
+    Click {
+        target: Target,
+        button: MouseButton,
+        click_count: u32,
+        modifiers: Vec<super::keys::Modifier>,
+    },
+    TypeText {
+        element_index: Option<usize>,
+        text: String,
+    },
+    PressKey {
+        combo: KeyCombo,
+        repeat: u32,
+    },
+    Scroll {
+        target: Target,
+        direction: ScrollDirection,
+        pages: f64,
+    },
+    Drag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    },
+    SetValue {
+        element_index: usize,
+        value: String,
+    },
+    PerformSecondaryAction {
+        element_index: usize,
+        action: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActionOutcome {
+    pub(crate) status: &'static str,
+    pub(crate) method: String,
+    pub(crate) detail: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ComputerError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl ComputerError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Platform-specific live handle bag attached to an observation (e.g. retained `AXUIElement`s on macOS).
+#[cfg(target_os = "macos")]
+pub(crate) type LiveHandles = super::macos::MacHandles;
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct LiveHandles;
+
+pub(crate) struct Observation {
+    pub(crate) tree: AppTree,
+    pub(crate) screenshot: Option<CapturedImage>,
+    pub(crate) screenshot_unavailable: Option<String>,
+    pub(crate) frame: Option<CoordinateFrame>,
+    pub(crate) file_panel: bool,
+    pub(crate) handles: LiveHandles,
+}
+
+pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::status(open_settings)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = open_settings;
+        let platform = if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            "linux"
+        };
+        StatusReport {
+            platform,
+            ready: false,
+            permissions: PermissionsStatus {
+                accessibility: false,
+                screen_recording: false,
+            },
+            limitations: vec![
+                "Native computer control is currently implemented for macOS; Linux and Windows backends are not built yet."
+                    .to_owned(),
+            ],
+            settings_opened: None,
+        }
+    }
+}
+
+pub(crate) fn list_apps(query: Option<&str>, limit: usize) -> (Vec<AppRecord>, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let apps = super::macos::scan_apps();
+        page_apps(&apps, query, limit)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (query, limit);
+        (Vec::new(), false)
+    }
+}
+
+pub(crate) fn resolve_apps(names: &[String]) -> Vec<(String, Resolution)> {
+    #[cfg(target_os = "macos")]
+    {
+        let apps = super::macos::scan_apps();
+        names
+            .iter()
+            .map(|req| (req.clone(), resolve_in_catalog(req, &apps)))
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        names
+            .iter()
+            .map(|req| (req.clone(), Resolution::NotFound))
+            .collect()
+    }
+}
+
+pub(crate) fn observe(
+    app_id: &str,
+    app_name: &str,
+    capture_screenshot: bool,
+    registry: &mut IndexRegistry,
+) -> Result<Observation, ComputerError> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::observe(app_id, app_name, capture_screenshot, registry)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_id, app_name, capture_screenshot, registry);
+        Err(ComputerError::new(
+            "platform_unsupported",
+            "Native computer control is currently implemented for macOS only.",
+        ))
+    }
+}
+
+pub(crate) fn perform_action(
+    app_id: &str,
+    app_name: &str,
+    action: &ComputerAction,
+    previous: Option<&Observation>,
+) -> Result<ActionOutcome, ComputerError> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::perform_action(app_id, app_name, action, previous)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_id, app_name, action, previous);
+        Err(ComputerError::new(
+            "platform_unsupported",
+            "Native computer control is currently implemented for macOS only.",
+        ))
+    }
+}
+
+pub(crate) fn zoom_region(
+    previous: &Observation,
+    region: [u32; 4],
+) -> Result<CapturedImage, ComputerError> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::zoom_region(previous, region)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (previous, region);
+        Err(ComputerError::new(
+            "platform_unsupported",
+            "Native computer control is currently implemented for macOS only.",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_budget_fits_large_retina_window_preserving_aspect() {
+        let (w, h) = ImageBudget::fit(3024, 1964);
+        assert!(w <= 1568 && h <= 1568);
+        assert!(ImageBudget::tiles(w, h) <= 1568);
+        let orig = 3024.0 / 1964.0;
+        let fitted = f64::from(w) / f64::from(h);
+        assert!((orig - fitted).abs() < 0.02);
+    }
+
+    #[test]
+    fn resolves_apps_by_id_name_and_bundle_name() {
+        let apps = vec![
+            AppRecord {
+                id: "com.apple.calculator".into(),
+                name: "Kalkulator".into(),
+                path: Some("/System/Applications/Calculator.app".into()),
+                running: true,
+            },
+            AppRecord {
+                id: "com.apple.Safari".into(),
+                name: "Safari".into(),
+                path: Some("/Applications/Safari.app".into()),
+                running: false,
+            },
+        ];
+        assert!(matches!(
+            resolve_in_catalog("Calculator", &apps),
+            Resolution::Resolved(r) if r.id == "com.apple.calculator"
+        ));
+        assert!(matches!(
+            resolve_in_catalog("Kalkulator", &apps),
+            Resolution::Resolved(r) if r.id == "com.apple.calculator"
+        ));
+        assert!(matches!(
+            resolve_in_catalog("com.apple.safari", &apps),
+            Resolution::Resolved(r) if r.name == "Safari"
+        ));
+        assert_eq!(
+            resolve_in_catalog("UnknownApp", &apps),
+            Resolution::NotFound
+        );
+    }
+}

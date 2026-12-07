@@ -1,6 +1,7 @@
 //! Tools the model may call: workspace coding tools, LoRA adapter selection and MCP servers.
 use super::{check_cancel, Failure, Selection, Session};
 use crate::coding_tools::{self, BuiltinTool};
+use crate::computer_control::{self, ComputerTool};
 use crate::config::Profile;
 use crate::events::{Decision, TurnOutput};
 use crate::mcp::{self, Mcp};
@@ -16,6 +17,7 @@ pub(crate) struct RegisteredTool {
 
 enum Host {
     Builtin(BuiltinTool),
+    Computer(ComputerTool),
     Adapter,
     Mcp(mcp::Tool),
     McpLoad,
@@ -107,15 +109,17 @@ pub(super) fn arguments(call: &Value) -> Option<Value> {
 /// With `wait`, MCP servers still connecting are waited for, unless `wait` cancels.
 pub(crate) fn discover(
     profile: &Profile,
+    computer_control: bool,
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
-    discover_with_adapters(profile, &profile.adapters, servers, wait)
+    discover_with_adapters(profile, &profile.adapters, computer_control, servers, wait)
 }
 
 pub(crate) fn discover_with_adapters(
     profile: &Profile,
     enabled_adapters: &[String],
+    computer_control: bool,
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
@@ -127,6 +131,17 @@ pub(crate) fn discover_with_adapters(
                 RegisteredTool {
                     definition: tool.definition(),
                     host: Host::Builtin(*tool),
+                },
+            );
+        }
+    }
+    if computer_control {
+        for tool in ComputerTool::ALL {
+            tools.insert(
+                tool.name().to_owned(),
+                RegisteredTool {
+                    definition: tool.definition(),
+                    host: Host::Computer(*tool),
                 },
             );
         }
@@ -175,10 +190,15 @@ pub(crate) fn discover_with_adapters(
 
 impl Session {
     /// Names of the tools this profile offers to the model now.
-    pub(crate) fn tool_names(&self, profile: &Profile) -> Vec<String> {
-        discover(profile, &self.mcp, None)
-            .map(|tools| tools.into_keys().collect())
-            .unwrap_or_default()
+    pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
+        discover(
+            selection.profile,
+            selection.computer_control_enabled(),
+            &self.mcp,
+            None,
+        )
+        .map(|tools| tools.into_keys().collect())
+        .unwrap_or_default()
     }
 }
 
@@ -373,6 +393,68 @@ impl Session {
                 ));
             }
         }
+        let pending_computer_access =
+            if matches!(&tool.host, Host::Computer(ComputerTool::RequestAccess)) {
+                match self.computer.prepare_access_request(&arguments) {
+                    Ok(pending) => {
+                        let decision = out.approve(&pending.approval)?;
+                        check_cancel(cancel)?;
+                        match decision {
+                            Decision::Allow | Decision::AllowForChat | Decision::AllowServer => {
+                                Some(pending)
+                            }
+                            Decision::Decline | Decision::Unavailable => {
+                                let summary = if decision == Decision::Decline {
+                                    "declined"
+                                } else {
+                                    "needs approval"
+                                };
+                                out.event("tool.started", started_fields.clone())?;
+                                let mut completed =
+                                    json!({"name": name, "ok": false, "summary": summary});
+                                if let Some(d) = &detail {
+                                    completed["detail"] = json!(d);
+                                }
+                                if out.is_observed() {
+                                    completed["output"] = json!(truncate_detail_text(
+                                        computer_control::COMPUTER_REFUSAL
+                                    ));
+                                }
+                                out.event("tool.completed", completed)?;
+                                return Ok(ToolResult::new(
+                                    id,
+                                    json!({
+                                        "error": computer_control::COMPUTER_REFUSAL,
+                                        "code": "permission_denied",
+                                    })
+                                    .to_string(),
+                                    false,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    Err(err_payload) => {
+                        out.event("tool.started", started_fields.clone())?;
+                        let err_msg = err_payload["error"].as_str().unwrap_or("invalid arguments");
+                        let mut completed = json!({
+                            "name": name,
+                            "ok": false,
+                            "summary": clip_one_line(err_msg, 56),
+                        });
+                        if let Some(d) = &detail {
+                            completed["detail"] = json!(d);
+                        }
+                        if out.is_observed() {
+                            completed["output"] = json!(truncate_detail_text(err_msg));
+                        }
+                        out.event("tool.completed", completed)?;
+                        return Ok(ToolResult::new(id, err_payload.to_string(), false, true));
+                    }
+                }
+            } else {
+                None
+            };
         out.event("tool.started", started_fields)?;
         let started_at = std::time::Instant::now();
         let (mut result, mut images) = match &tool.host {
@@ -393,6 +475,14 @@ impl Session {
                     }
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
+            }
+            Host::Computer(ComputerTool::RequestAccess) => {
+                let pending = pending_computer_access.expect("prepared and approved above");
+                (self.computer.commit_access_request(pending), Vec::new())
+            }
+            Host::Computer(computer_tool) => {
+                self.computer
+                    .execute(*computer_tool, &arguments, selection.supports_vision())
             }
             Host::Adapter => (
                 routing
@@ -566,6 +656,52 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
             (None, Some(tool)) => tool.to_owned(),
             (None, None) => return None,
         },
+        "computer_request_access" => {
+            let apps = obj
+                .get("apps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())?;
+            apps
+        }
+        "computer_list_apps" => pick("query").map(ToOwned::to_owned).unwrap_or_default(),
+        "computer_get_app_state" | "computer_zoom" => pick("app")?.to_owned(),
+        "computer_click" => {
+            let app = pick("app")?;
+            if let Some(idx) = obj.get("element_index").and_then(Value::as_u64) {
+                format!("{app} [{idx}]")
+            } else if let (Some(x), Some(y)) = (
+                obj.get("x").and_then(Value::as_f64),
+                obj.get("y").and_then(Value::as_f64),
+            ) {
+                format!("{app} ({x:.0}, {y:.0})")
+            } else {
+                app.to_owned()
+            }
+        }
+        "computer_type_text" => format!("{} {:?}", pick("app")?, pick("text").unwrap_or("")),
+        "computer_press_key" => format!("{} {}", pick("app")?, pick("key").unwrap_or("")),
+        "computer_scroll" => format!("{} {}", pick("app")?, pick("direction").unwrap_or("")),
+        "computer_drag" => pick("app")?.to_owned(),
+        "computer_set_value" => {
+            let app = pick("app")?;
+            match obj.get("element_index").and_then(Value::as_u64) {
+                Some(idx) => format!("{app} [{idx}]"),
+                None => app.to_owned(),
+            }
+        }
+        "computer_perform_secondary_action" => {
+            format!(
+                "{} {}",
+                pick("app")?,
+                pick("secondary_action").unwrap_or("")
+            )
+        }
         _ => return None,
     };
     let clipped = clip_one_line(&raw, 72);
@@ -625,6 +761,27 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             }
             let noun = if shown == 1 { "tool" } else { "tools" };
             return (true, Some(format!("{shown} {noun}")));
+        }
+    }
+    if name.starts_with("computer_") {
+        if let Some(status) = result
+            .get("outcome")
+            .and_then(|o| o.get("status"))
+            .and_then(Value::as_str)
+        {
+            return (true, Some(status.to_owned()));
+        }
+        if let Some(arr) = result.get("apps").and_then(Value::as_array) {
+            return (true, Some(format!("{} apps", arr.len())));
+        }
+        if let Some(arr) = result.get("granted").and_then(Value::as_array) {
+            return (true, Some(format!("{} granted", arr.len())));
+        }
+        if let Some(ready) = result.get("ready").and_then(Value::as_bool) {
+            return (
+                true,
+                Some(if ready { "ready" } else { "not ready" }.to_owned()),
+            );
         }
     }
     (true, None)

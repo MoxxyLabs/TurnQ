@@ -223,6 +223,8 @@ pub struct Profile {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub coding_tools: bool,
+    #[serde(default)]
+    pub computer_control: bool,
     pub max_tool_output_bytes: Option<usize>,
     /// Ignored. Kept so older config.toml files written by `turnq install` still load.
     #[allow(dead_code)]
@@ -278,9 +280,9 @@ impl Config {
             // TOML diagnostics may include configuration values. Report the
             // parser's message and location without echoing the source line.
             let line = error.span().map(|span| {
-                content[..span.start]
-                    .bytes()
-                    .filter(|b| *b == b'\n')
+                content.as_bytes()[..span.start.min(content.len())]
+                    .iter()
+                    .filter(|b| **b == b'\n')
                     .count()
                     + 1
             });

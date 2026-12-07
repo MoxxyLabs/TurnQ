@@ -58,6 +58,7 @@ pub struct Selection<'a> {
     pub disabled_adapters: BTreeSet<String>,
     pub thinking: Thinking,
     pub context_tokens_override: Option<u32>,
+    pub computer_control_override: Option<bool>,
 }
 
 impl<'a> Selection<'a> {
@@ -75,7 +76,13 @@ impl<'a> Selection<'a> {
             disabled_adapters: BTreeSet::new(),
             thinking: profile.thinking(),
             context_tokens_override: None,
+            computer_control_override: None,
         })
+    }
+
+    pub(crate) fn computer_control_enabled(&self) -> bool {
+        self.computer_control_override
+            .unwrap_or(self.profile.computer_control)
     }
 
     pub fn set_context_tokens(&mut self, tokens: u32) -> Result<(), String> {
@@ -148,6 +155,7 @@ pub struct Session {
     // A compaction the user has not been told about yet.
     compacted: Option<compaction::Report>,
     pub(crate) mcp: crate::mcp::Mcp,
+    pub(crate) computer: crate::computer_control::ComputerState,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -303,6 +311,7 @@ impl Session {
         let profile = selection.profile.clone();
         let adapter = selection.adapter.clone();
         let thinking = selection.thinking;
+        let computer_control = selection.computer_control_enabled();
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
         self.provider.prewarm_async(
@@ -314,6 +323,7 @@ impl Session {
                     project.as_ref(),
                     adapter.as_ref(),
                     thinking,
+                    computer_control,
                     &mcp,
                     cancel,
                 )
@@ -460,7 +470,11 @@ impl Session {
                 .project_instructions
                 .as_ref()
                 .and_then(|(_, loaded)| loaded.as_ref());
-            if let Some(system) = system_message(selection.profile, project) {
+            if let Some(system) = system_message(
+                selection.profile,
+                project,
+                selection.computer_control_enabled(),
+            ) {
                 bytes = bytes.saturating_add(context_cost(&system));
             }
         }
@@ -484,11 +498,13 @@ impl Session {
             return Ok(COMPACT.into());
         }
         let project = self.project_instructions().cloned();
-        let system = system_message(selection.profile, project.as_ref());
-        let definitions: Vec<_> = tools::discover(selection.profile, &self.mcp, Some(cancel))?
-            .values()
-            .map(|tool| tool.definition.clone())
-            .collect();
+        let computer_control = selection.computer_control_enabled();
+        let system = system_message(selection.profile, project.as_ref(), computer_control);
+        let definitions: Vec<_> =
+            tools::discover(selection.profile, computer_control, &self.mcp, Some(cancel))?
+                .values()
+                .map(|tool| tool.definition.clone())
+                .collect();
         let adapter = self
             .applied_adapter
             .as_ref()
@@ -523,6 +539,7 @@ impl Session {
         self.last_usage = ReportedUsage::default();
         self.anchor = None;
         self.project_instructions = None;
+        self.computer.reset();
     }
 
     pub fn history(&self) -> &[Vec<Value>] {
@@ -662,14 +679,20 @@ impl Session {
                 selection.adapter.as_ref(),
             )
         });
-        let registry =
-            tools::discover_with_adapters(profile, &enabled_adapters, &self.mcp, Some(cancel))?;
+        let computer_control = selection.computer_control_enabled();
+        let registry = tools::discover_with_adapters(
+            profile,
+            &enabled_adapters,
+            computer_control,
+            &self.mcp,
+            Some(cancel),
+        )?;
         let definitions: Vec<_> = registry
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
         let project = self.project_instructions().cloned();
-        let system = system_message(profile, project.as_ref());
+        let system = system_message(profile, project.as_ref(), computer_control);
         let mut current = vec![input.user_message()];
         let outcome = self.steps(
             selection,
@@ -1559,18 +1582,19 @@ fn opening(
     project: Option<&instructions::ProjectInstructions>,
     adapter: Option<&AdapterSelection>,
     thinking: Thinking,
+    computer_control: bool,
     mcp: &crate::mcp::Mcp,
     cancel: &AtomicBool,
 ) -> Option<provider::Opening> {
     if profile.lora_routing.is_some() {
         return None;
     }
-    let tools: Vec<_> = tools::discover(profile, mcp, Some(cancel))
+    let tools: Vec<_> = tools::discover(profile, computer_control, mcp, Some(cancel))
         .ok()?
         .values()
         .map(|tool| tool.definition.clone())
         .collect();
-    let system = system_message(profile, project);
+    let system = system_message(profile, project, computer_control);
     if system.is_none() && tools.is_empty() {
         return None;
     }
@@ -1748,19 +1772,27 @@ fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
 fn system_message(
     profile: &Profile,
     project: Option<&instructions::ProjectInstructions>,
+    computer_control: bool,
 ) -> Option<Value> {
-    let base = profile
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(base) = profile
         .system_prompt
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let content = match (base, project) {
-        (Some(base), Some(project)) => format!("{base}\n\n{}", project.prompt_block),
-        (Some(base), None) => base.to_owned(),
-        (None, Some(project)) => project.prompt_block.clone(),
-        (None, None) => return None,
-    };
-    Some(json!({"role": "system", "content": content}))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(base.to_owned());
+    }
+    if let Some(project) = project {
+        parts.push(project.prompt_block.clone());
+    }
+    if computer_control {
+        parts.push(crate::computer_control::guidance());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(json!({"role": "system", "content": parts.join("\n\n")}))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
@@ -1810,6 +1842,7 @@ mod tests {
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            computer_control_override: None,
         }
     }
 
@@ -2359,6 +2392,7 @@ system_prompt = "Instructions"
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            computer_control_override: None,
         };
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
@@ -2406,18 +2440,20 @@ system_prompt = "Instructions"
             "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=131072",
         )
         .unwrap();
-        assert!(system_message(&profile, None).is_none());
+        assert!(system_message(&profile, None, false).is_none());
 
-        let defs_a: Vec<Value> = tools::discover(&profile, &crate::mcp::Mcp::default(), None)
-            .unwrap()
-            .into_values()
-            .map(|t| t.definition)
-            .collect();
-        let defs_b: Vec<Value> = tools::discover(&profile, &crate::mcp::Mcp::default(), None)
-            .unwrap()
-            .into_values()
-            .map(|t| t.definition)
-            .collect();
+        let defs_a: Vec<Value> =
+            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None)
+                .unwrap()
+                .into_values()
+                .map(|t| t.definition)
+                .collect();
+        let defs_b: Vec<Value> =
+            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None)
+                .unwrap()
+                .into_values()
+                .map(|t| t.definition)
+                .collect();
         let bytes_a = serde_json::to_vec(&defs_a).unwrap();
         let bytes_b = serde_json::to_vec(&defs_b).unwrap();
         assert_eq!(bytes_a, bytes_b);
@@ -2432,14 +2468,14 @@ system_prompt = "Instructions"
 
         profile.system_prompt = Some("Concise repository assistant.".into());
         assert_eq!(
-            system_message(&profile, None),
+            system_message(&profile, None, false),
             Some(json!({"role":"system","content":"Concise repository assistant."}))
         );
         let project = instructions::ProjectInstructions {
             sources: vec!["AGENTS.md".into()],
             prompt_block: "# Project Instructions\n\n## AGENTS.md\nRun tests.".into(),
         };
-        let combined = system_message(&profile, Some(&project)).unwrap();
+        let combined = system_message(&profile, Some(&project), false).unwrap();
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
@@ -2616,6 +2652,7 @@ system_prompt = "Instructions"
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            computer_control_override: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
@@ -2710,5 +2747,106 @@ system_prompt = "Instructions"
             .unwrap_err();
         assert_eq!(err.code, "vision_disabled");
         assert!(err.message.contains("Visual recognition is turned off"));
+    }
+
+    #[test]
+    fn computer_control_is_opt_in_and_injects_tools_and_guidance_only_when_enabled() {
+        let mut profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+"#,
+        )
+        .unwrap();
+        assert!(!profile.computer_control);
+        let off_tools =
+            tools::discover(&profile, false, &crate::mcp::Mcp::default(), None).unwrap();
+        assert!(!off_tools.contains_key("computer_status"));
+        assert!(system_message(&profile, None, false).is_none());
+
+        profile.computer_control = true;
+        let on_tools = tools::discover(&profile, true, &crate::mcp::Mcp::default(), None).unwrap();
+        assert!(on_tools.contains_key("computer_status"));
+        assert!(on_tools.contains_key("computer_request_access"));
+        assert!(on_tools.contains_key("computer_click"));
+        assert!(on_tools.contains_key("computer_zoom"));
+        let sys = system_message(&profile, None, true).unwrap();
+        assert!(sys["content"]
+            .as_str()
+            .unwrap()
+            .contains("[TurnQ Computer Control]"));
+    }
+
+    #[test]
+    fn computer_request_access_respects_user_approval_and_resets_on_clear_history() {
+        use crate::events::{ApprovalRequest, Decision};
+        use std::sync::{Arc, Mutex};
+
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+computer_control = true
+"#,
+        )
+        .unwrap();
+        let sel = selection(&profile);
+        let registry = tools::discover(&profile, true, &crate::mcp::Mcp::default(), None).unwrap();
+        let mut session = Session::new();
+        let cancel = AtomicBool::new(false);
+
+        let call = json!({
+            "id": "call_cc_1",
+            "type": "function",
+            "function": {
+                "name": "computer_request_access",
+                "arguments": json!({
+                    "apps": ["Calculator"],
+                    "reason": "Add two numbers"
+                }).to_string(),
+            }
+        });
+
+        let seen_prompt = Arc::new(Mutex::new(String::new()));
+        let seen_prompt_clone = Arc::clone(&seen_prompt);
+        let mut decline = move |req: &ApprovalRequest| {
+            *seen_prompt_clone.lock().unwrap() = req.question();
+            Ok(Decision::Decline)
+        };
+        let mut sink = Vec::new();
+        let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, 1).with_approver(&mut decline);
+        let mut ids = BTreeSet::new();
+        let res = session
+            .run_tool(
+                &sel, &call, &registry, &mut ids, None, None, &cancel, &mut out,
+            )
+            .unwrap();
+        assert!(!res.ok);
+        let body: Value = serde_json::from_str(res.message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(body["code"], "permission_denied");
+        assert!(seen_prompt.lock().unwrap().contains("Add two numbers"));
+
+        let mut approve = |_: &ApprovalRequest| Ok(Decision::AllowForChat);
+        let mut out2 = TurnOutput::new(&mut sink, OutputMode::Plain, 2).with_approver(&mut approve);
+        let mut ids2 = BTreeSet::new();
+        let res2 = session
+            .run_tool(
+                &sel, &call, &registry, &mut ids2, None, None, &cancel, &mut out2,
+            )
+            .unwrap();
+        assert!(res2.ok);
+        let body2: Value = serde_json::from_str(res2.message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(body2["kind"], "computer_access");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                !body2["granted"].as_array().unwrap().is_empty(),
+                "Calculator should resolve on macOS: {body2}"
+            );
+        }
+        session.clear_history();
+        assert!(session
+            .computer
+            .status_summary(true)
+            .contains("Granted apps in this chat: none"));
     }
 }

@@ -29,6 +29,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/logs", "Show TurnQ or engine log tail"),
     ("/tools", "List tools available to the model"),
     (
+        "/computer",
+        "Enable, disable, or inspect desktop computer control: on, off, status",
+    ),
+    (
         "/mcp",
         "Show MCP servers, /mcp load|unload NAME, /mcp login NAME, or /mcp reload",
     ),
@@ -429,15 +433,32 @@ fn handle_command<'a>(
             set_adapter(current, session, name, words.get(1).copied(), console)?
         }
         ("tools", []) => {
-            let tools = session.tool_names(current.profile);
+            let tools = session.tool_names(current);
             if tools.is_empty() {
-                console.notice("This profile gives the model no tools. Set coding_tools = true in the profile to let it read and edit files, or add an MCP server with turnq mcp add.")?;
+                console.notice("This profile gives the model no tools. Set coding_tools = true in the profile to let it read and edit files, run /computer on for desktop control, or add an MCP server with turnq mcp add.")?;
             } else {
                 console.notice(&format!(
                     "Tools available to the model\n{}",
                     tools.join("\n")
                 ))?;
             }
+        }
+        ("computer", [] | ["status"]) => {
+            console.notice(&session.computer.status_summary(current.computer_control_enabled()))?;
+        }
+        ("computer", ["on" | "enable"]) => {
+            current.computer_control_override = Some(true);
+            let mut summary = session.computer.status_summary(true);
+            summary.push_str("\nThe model now has computer_* tools for this chat (each app still requires your approval via computer_request_access).");
+            console.notice(&summary)?;
+        }
+        ("computer", ["off" | "disable"]) => {
+            current.computer_control_override = Some(false);
+            session.computer.reset();
+            console.notice("Computer control disabled for this chat and active app grants cleared.")?;
+        }
+        ("computer", _) => {
+            console.notice("Use /computer on, /computer off, or /computer status.")?;
         }
         ("mcp", []) => {
             session.mcp.take_failures();
@@ -1496,8 +1517,13 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         Backend::LocalEndpoint { .. } => "server-managed",
         Backend::Demo => "on",
     };
+    let computer = if current.computer_control_enabled() {
+        "\n  Computer on"
+    } else {
+        ""
+    };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}{computer}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,

@@ -21,10 +21,28 @@ pub(crate) struct ApprovalRequest {
     pub tool: String,
     /// The arguments as compact JSON, shortened for display. Empty when there are none.
     pub arguments: String,
+    /// Custom human-facing prompt for non-MCP approvals (such as computer control access).
+    pub custom_question: Option<String>,
 }
 
 impl ApprovalRequest {
+    pub(crate) fn computer_access(question: String) -> Self {
+        Self {
+            server: "computer".to_owned(),
+            tool: "computer_request_access".to_owned(),
+            arguments: String::new(),
+            custom_question: Some(question),
+        }
+    }
+
+    pub(crate) fn is_computer_access(&self) -> bool {
+        self.custom_question.is_some()
+    }
+
     pub(crate) fn question(&self) -> String {
+        if let Some(custom) = &self.custom_question {
+            return custom.clone();
+        }
         let call = if self.arguments.is_empty() {
             self.tool.clone()
         } else {
@@ -152,11 +170,27 @@ impl<'a> TurnOutput<'a> {
 fn ask_in_terminal(request: &ApprovalRequest) -> io::Result<Decision> {
     let question = terminal_text(&request.question());
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        eprintln!(
-            "\n{question} TurnQ cannot ask here, so the call is declined. Set approval = \"auto\" under [mcp_servers.{}] in config.toml to allow its tools without asking.",
-            request.server
-        );
+        if request.is_computer_access() {
+            eprintln!(
+                "\n{question} TurnQ cannot ask here, so computer control access is declined."
+            );
+        } else {
+            eprintln!(
+                "\n{question} TurnQ cannot ask here, so the call is declined. Set approval = \"auto\" under [mcp_servers.{}] in config.toml to allow its tools without asking.",
+                request.server
+            );
+        }
         return Ok(Decision::Unavailable);
+    }
+    if request.is_computer_access() {
+        eprint!("\n{question} [y]es for this chat, [N]o: ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer)?;
+        return Ok(match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Decision::AllowForChat,
+            _ => Decision::Decline,
+        });
     }
     eprint!("\n{question} [y]es, [a]lways in this chat, always for this [s]erver, [N]o: ");
     io::stderr().flush()?;

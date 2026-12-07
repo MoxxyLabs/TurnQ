@@ -817,6 +817,7 @@ impl Mcp {
             server: server.name.clone(),
             tool: tool.remote.clone(),
             arguments: shown,
+            custom_question: None,
         })
     }
 

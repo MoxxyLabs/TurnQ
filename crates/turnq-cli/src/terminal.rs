@@ -620,6 +620,24 @@ impl Chat {
         request: &ApprovalRequest,
         cancel: &AtomicBool,
     ) -> io::Result<Decision> {
+        if request.is_computer_access() {
+            let choices = [
+                Choice::new(
+                    "Allow for this chat",
+                    "Grant these app permissions until /new or TurnQ exits",
+                ),
+                Choice::new("Decline", "Stop without controlling these apps"),
+            ];
+            return Ok(match self.select(&request.question(), &choices, 0)? {
+                Some(0) => Decision::AllowForChat,
+                Some(_) => Decision::Decline,
+                None => {
+                    cancel.store(true, Ordering::Relaxed);
+                    self.phase = Phase::Cancelling;
+                    Decision::Decline
+                }
+            });
+        }
         let choices = [
             Choice::new("Allow", "Run it this time"),
             Choice::new(
