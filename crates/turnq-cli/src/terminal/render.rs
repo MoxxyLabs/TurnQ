@@ -495,6 +495,157 @@ impl Frame {
         self.on(Ground::Ink);
         Ok(())
     }
+
+    fn write_plan_dock(
+        &mut self,
+        rows: Range<usize>,
+        items: &[crate::todo::TodoItem],
+        glyphs: &Glyphs,
+    ) -> io::Result<()> {
+        if rows.is_empty() || items.is_empty() {
+            return Ok(());
+        }
+        self.on(Ground::Surface);
+        for y in rows.clone() {
+            self.fill(0, y, self.width)?;
+        }
+
+        let done = items
+            .iter()
+            .filter(|i| i.status == crate::todo::TodoStatus::Done)
+            .count();
+        let total = items.len();
+        let all_done = done == total;
+        let focus = items
+            .iter()
+            .find(|i| i.status == crate::todo::TodoStatus::InProgress)
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|i| i.status == crate::todo::TodoStatus::Pending)
+            });
+
+        let hint = if self.width >= 58 {
+            "/tasks to view"
+        } else {
+            "/tasks"
+        };
+        let hint_w = width(hint);
+        let right_x = self.width.saturating_sub(hint_w + 1);
+
+        let top_y = rows.start;
+        let mut x = 1;
+        let (icon, icon_tone) = if all_done {
+            (glyphs.ok, Tone::Good)
+        } else {
+            (glyphs.fold_closed, Tone::Accent)
+        };
+        let lead = format!("{icon} ");
+        self.write(x, top_y, &lead, icon_tone, true, glyphs)?;
+        x += width(&lead);
+
+        let count_text = if all_done {
+            format!("{done}/{total} done")
+        } else {
+            format!("{done}/{total}")
+        };
+        let count_tone = if all_done { Tone::Good } else { Tone::Gold };
+        self.write(x, top_y, &count_text, count_tone, true, glyphs)?;
+        x += width(&count_text);
+
+        if !all_done {
+            let room = right_x.saturating_sub(x + 3);
+            if let (Some(step), true) = (focus, room >= 6) {
+                let active_label = format!(" [{}]", step.title);
+                self.write(
+                    x,
+                    top_y,
+                    &clip(&active_label, room, glyphs),
+                    Tone::Body,
+                    false,
+                    glyphs,
+                )?;
+            }
+        }
+        if right_x > x {
+            let marks = [(0.."/tasks".len(), Mark::Tint(Tone::Accent))];
+            self.write_parts(
+                (right_x, top_y),
+                hint,
+                Tone::Muted,
+                false,
+                glyphs,
+                Spans::marked(&marks),
+            )?;
+        }
+
+        if rows.len() == 1 {
+            self.on(Ground::Ink);
+            return Ok(());
+        }
+
+        let step_slots = rows.len().saturating_sub(1);
+        let focus_idx = items
+            .iter()
+            .position(|i| i.status == crate::todo::TodoStatus::InProgress)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|i| i.status == crate::todo::TodoStatus::Pending)
+            })
+            .unwrap_or(0);
+        let start_idx = if focus_idx > 0 && step_slots >= 2 {
+            (focus_idx - 1).min(items.len().saturating_sub(step_slots))
+        } else {
+            focus_idx.min(items.len().saturating_sub(step_slots))
+        };
+        let end_idx = (start_idx + step_slots).min(items.len());
+        let hidden = items.len().saturating_sub(end_idx);
+
+        for (slot, item) in items[start_idx..end_idx].iter().enumerate() {
+            let y = top_y + 1 + slot;
+            let (step_icon, step_icon_tone, text_tone, bold) = match item.status {
+                crate::todo::TodoStatus::Done => (glyphs.ok, Tone::Good, Tone::Muted, false),
+                crate::todo::TodoStatus::InProgress => {
+                    (glyphs.fold_closed, Tone::Accent, Tone::Body, true)
+                }
+                crate::todo::TodoStatus::Pending => (glyphs.hollow, Tone::Muted, Tone::Soft, false),
+            };
+            self.write(3, y, step_icon, step_icon_tone, bold, glyphs)?;
+            let is_last_slot = slot + 1 == end_idx - start_idx;
+            let more_tag = if is_last_slot && hidden > 0 {
+                format!("+{hidden} more")
+            } else {
+                String::new()
+            };
+            let more_w = width(&more_tag);
+            let text_limit = if more_w > 0 && self.width > more_w + 10 {
+                self.width.saturating_sub(5 + more_w + 2)
+            } else {
+                self.width.saturating_sub(6)
+            };
+            self.write(
+                5,
+                y,
+                &clip(&item.title, text_limit, glyphs),
+                text_tone,
+                bold,
+                glyphs,
+            )?;
+            if more_w > 0 && self.width > more_w + 10 {
+                self.write(
+                    self.width.saturating_sub(more_w + 1),
+                    y,
+                    &more_tag,
+                    Tone::Muted,
+                    false,
+                    glyphs,
+                )?;
+            }
+        }
+        self.on(Ground::Ink);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -503,6 +654,7 @@ struct Layout {
     goal_bar: Option<usize>,
     body: usize,
     overlay: usize,
+    plan_bar: Option<(usize, usize)>,
     /// The rule above the input, or the top of its box.
     top: usize,
     input: usize,
@@ -510,7 +662,14 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(rows: usize, draft: usize, overlay: usize, boxed: bool, has_goal: bool) -> Self {
+    fn new(
+        rows: usize,
+        draft: usize,
+        overlay: usize,
+        boxed: bool,
+        has_goal: bool,
+        plan_rows: usize,
+    ) -> Self {
         let roomy = rows >= 12;
         let header = usize::from(roomy);
         let goal_bar = (has_goal && rows >= 5).then_some(header + 1);
@@ -523,15 +682,24 @@ impl Layout {
         let footer = rows.saturating_sub(1);
         let input = footer.saturating_sub(draft.max(1) + usize::from(boxed));
         let top = input.saturating_sub(1);
+        let max_plan_rows = top.saturating_sub(body + 2);
+        let used_plan = plan_rows.min(max_plan_rows);
+        let plan_bar = (used_plan > 0).then(|| (top.saturating_sub(used_plan), top));
+        let dock_top = plan_bar.map_or(top, |(start, _)| start);
         Self {
             header,
             goal_bar,
             body,
-            overlay: top.saturating_sub(overlay),
+            overlay: dock_top.saturating_sub(overlay),
+            plan_bar,
             top,
             input,
             footer,
         }
+    }
+
+    fn dock_top(&self) -> usize {
+        self.plan_bar.map_or(self.top, |(start, _)| start)
     }
 }
 
@@ -584,10 +752,11 @@ impl Arrangement<'_> {
     /// The rows of the conversation.
     fn body(&self) -> Range<usize> {
         // A boxed composer keeps one empty row between itself and the transcript.
-        let end = self
+        let base_end = self
             .layout
-            .overlay
-            .min(self.layout.top - usize::from(self.boxed));
+            .dock_top()
+            .saturating_sub(usize::from(self.boxed));
+        let end = self.layout.overlay.min(base_end);
         self.layout.body..end.max(self.layout.body)
     }
 }
@@ -620,8 +789,10 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
         .min(draft.len() - visible_draft);
     let palette = chat.current_overlay();
     let has_goal = chat.header.goal.is_some();
-    let preliminary = Layout::new(rows, visible_draft, 0, boxed, has_goal);
-    let overlay_room = preliminary.top.saturating_sub(preliminary.body);
+    let todo_items = chat.todo_items();
+    let plan_rows = desired_plan_rows(&todo_items, rows, palette.is_some());
+    let preliminary = Layout::new(rows, visible_draft, 0, boxed, has_goal, plan_rows);
+    let overlay_room = preliminary.dock_top().saturating_sub(preliminary.body);
     let picker_controls = usize::from(overlay_room >= 3);
     let max_choices = if rows < 6 {
         0
@@ -649,7 +820,28 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
         palette,
         choices_shown,
         picker_controls,
-        layout: Layout::new(rows, visible_draft, overlay_height, boxed, has_goal),
+        layout: Layout::new(
+            rows,
+            visible_draft,
+            overlay_height,
+            boxed,
+            has_goal,
+            plan_rows,
+        ),
+    }
+}
+
+fn desired_plan_rows(items: &[crate::todo::TodoItem], rows: usize, overlay_open: bool) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let all_done = items
+        .iter()
+        .all(|i| i.status == crate::todo::TodoStatus::Done);
+    if all_done || overlay_open || rows < 18 {
+        1
+    } else {
+        1 + items.len().min(3)
     }
 }
 
@@ -770,8 +962,9 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
 
     if let Some(palette) = palette.filter(|_| choices_shown > 0) {
         let border_row = layout.overlay;
+        let overlay_end = layout.dock_top();
         frame.on(Ground::Surface);
-        for y in border_row..layout.top {
+        for y in border_row..overlay_end {
             frame.fill(0, y, frame.width)?;
         }
         frame.write(0, border_row, &rule, Tone::Rule, false, glyphs)?;
@@ -848,6 +1041,13 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         frame.on(Ground::Ink);
     }
 
+    if let Some((plan_start, plan_end)) = layout.plan_bar {
+        let items = chat.todo_items();
+        if !items.is_empty() {
+            frame.write_plan_dock(plan_start..plan_end, &items, glyphs)?;
+        }
+    }
+
     // The box is brightest when it is the user's turn to write.
     let edge = if chat.phase == Phase::Ready {
         Tone::Muted
@@ -898,7 +1098,7 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             )?;
         }
     }
-    let (status, status_marks) = status_fields(&chat.header);
+    let (status, status_marks) = status_fields(&chat.header, chat.running_bg_count());
     let keys = keybindings(chat, frame.width);
     let inset = usize::from(boxed);
     let both = width(&status) + width(keys) + 3 + 2 * inset <= frame.width;
@@ -929,7 +1129,7 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
 
 /// What the next message will run with, and the runs that hold the values. The
 /// context meter sits in the header.
-fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
+fn status_fields(header: &Header, running_processes: usize) -> (String, Vec<(Range<usize>, Mark)>) {
     let mut text = String::from("Thinking ");
     let mut marks = Vec::new();
     let mut value = |text: &mut String, value: &str, tone: Tone| {
@@ -961,9 +1161,13 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         text.push_str(" · Computer ");
         value(&mut text, "on", Tone::Good);
     }
-    if header.bg_tasks > 0 {
+    if running_processes > 0 {
         text.push_str(" · ");
-        let label = format!("{} bg", header.bg_tasks);
+        let label = if running_processes == 1 {
+            "1 process".to_owned()
+        } else {
+            format!("{running_processes} processes")
+        };
         value(&mut text, &label, Tone::Good);
     }
     (text, marks)
@@ -1813,14 +2017,17 @@ mod tests {
 
     #[test]
     fn compact_layout_reserves_composer_and_scrolls_choices() {
-        let layout = Layout::new(8, 1, 3, false, false);
+        let layout = Layout::new(8, 1, 3, false, false, 0);
         assert!(layout.overlay < layout.input && layout.input < layout.footer);
         assert!(layout.goal_bar.is_none());
-        let boxed = Layout::new(30, 2, 0, true, false);
+        assert!(layout.plan_bar.is_none());
+        let boxed = Layout::new(30, 2, 0, true, false, 0);
         assert_eq!((boxed.top, boxed.input, boxed.footer), (25, 26, 29));
-        let with_goal = Layout::new(30, 2, 0, true, true);
+        let with_goal = Layout::new(30, 2, 0, true, true, 0);
         assert_eq!(with_goal.goal_bar, Some(boxed.header + 1));
         assert_eq!(with_goal.body, boxed.body + 1);
+        let with_plan = Layout::new(30, 2, 0, true, false, 3);
+        assert_eq!(with_plan.plan_bar, Some((boxed.top - 3, boxed.top)));
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
     }
@@ -1892,16 +2099,16 @@ mod tests {
     #[test]
     fn footer_names_thinking_speed_and_an_active_adapter() {
         let mut header = test_header("kern-27b", "llama.cpp", 0, 1000);
-        assert_eq!(status_fields(&header).0, "Thinking off");
+        assert_eq!(status_fields(&header, 0).0, "Thinking off");
         header.thinking = Thinking::Low;
         header.speed = Some(41.6);
         header.adapter = "auto · nextjs16 @ 1".into();
-        let (text, marks) = status_fields(&header);
+        let (text, marks) = status_fields(&header, 0);
         assert_eq!(text, "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1");
 
         header.computer_control = true;
         assert_eq!(
-            status_fields(&header).0,
+            status_fields(&header, 0).0,
             "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
         );
         // Active goal is pinned in the top bar below the header, not repeated in the footer.
@@ -1913,8 +2120,12 @@ mod tests {
             current_step: Some("Run tests".into()),
         });
         assert_eq!(
-            status_fields(&header).0,
-            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
+            status_fields(&header, 1).0,
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on · 1 process"
+        );
+        assert_eq!(
+            status_fields(&header, 2).0,
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on · 2 processes"
         );
         header.computer_control = false;
         header.goal = None;
@@ -1926,7 +2137,7 @@ mod tests {
         header.thinking = Thinking::Auto;
         header.speed = Some(7.3);
         header.adapter = "off".into();
-        assert_eq!(status_fields(&header).0, "Thinking auto · 7.3 tok/s");
+        assert_eq!(status_fields(&header, 0).0, "Thinking auto · 7.3 tok/s");
     }
 
     #[test]

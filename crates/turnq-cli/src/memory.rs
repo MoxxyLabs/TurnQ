@@ -158,6 +158,10 @@ impl ChatMemory {
         self.entries.is_empty()
     }
 
+    pub fn entries(&self) -> Vec<MemoryEntry> {
+        self.entries.values().cloned().collect()
+    }
+
     pub fn remove(&mut self, raw_key: &str) -> bool {
         let Some(key) = normalize_key(raw_key) else {
             return false;
@@ -410,15 +414,14 @@ pub fn save_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_SAVE,
-            "description": "Proactively save/update key findings, paths, commands, or decisions to chat memory so they survive compaction (empty content deletes).",
+            "description": "Save/update a persistent chat memory note (empty content deletes).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
                     "content": { "type": "string" }
                 },
-                "required": ["key", "content"],
-                "additionalProperties": false
+                "required": ["key", "content"]
             }
         }
     })
@@ -429,14 +432,13 @@ pub fn recall_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_RECALL,
-            "description": "Read a memory note by key, search by query, or omit both to list.",
+            "description": "Read a chat memory note by key, search by query, or list all.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
                     "query": { "type": "string" }
-                },
-                "additionalProperties": false
+                }
             }
         }
     })

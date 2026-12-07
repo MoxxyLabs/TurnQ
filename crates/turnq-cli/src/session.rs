@@ -204,6 +204,7 @@ pub struct Session {
     memory_nudged: bool,
     pub(crate) tasks: std::sync::Arc<crate::bg_tasks::TaskManager>,
     pub(crate) scratch: crate::scratch::Scratchpad,
+    pub(crate) todo: std::sync::Arc<crate::todo::TodoStore>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -614,6 +615,7 @@ impl Session {
         self.memory_nudged = false;
         self.tasks.clear_all();
         self.scratch.clear();
+        self.todo.clear();
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -664,6 +666,9 @@ impl Session {
         }
         if let Some(tasks_index) = self.tasks.compaction_index() {
             parts.push(tasks_index);
+        }
+        if let Some(todo_index) = self.todo.compaction_index() {
+            parts.push(todo_index);
         }
         parts.join("\n\n")
     }
@@ -768,6 +773,7 @@ impl Session {
 
     pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
         self.tasks.clear_all();
+        self.todo.clear();
         self.memory_nudged = false;
         self.history = history;
         self.last_usage = ReportedUsage::default();
@@ -1951,6 +1957,7 @@ fn first_user_prompt(turns: &[Vec<Value>]) -> Option<String> {
 fn strip_session_indexes(text: &str) -> &str {
     let mut trimmed = text.trim_end();
     for marker in [
+        crate::todo::COMPACTION_HEADER,
         crate::bg_tasks::COMPACTION_HEADER,
         crate::memory::COMPACTION_HEADER,
     ] {

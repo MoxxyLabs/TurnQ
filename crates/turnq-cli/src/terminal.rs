@@ -385,6 +385,8 @@ pub(crate) struct Chat {
     spinner_tick: usize,
     prewarm: Option<Arc<Mutex<Option<String>>>>,
     prewarm_last: Option<String>,
+    tasks: Option<Arc<crate::bg_tasks::TaskManager>>,
+    todo: Option<Arc<crate::todo::TodoStore>>,
 }
 
 impl Chat {
@@ -421,6 +423,8 @@ impl Chat {
             spinner_tick: 0,
             prewarm: None,
             prewarm_last: None,
+            tasks: None,
+            todo: None,
         })
     }
 
@@ -450,6 +454,25 @@ impl Chat {
     }
     pub(crate) fn set_live_commands(&mut self, handler: Option<LiveCommandHandler>) {
         self.live_commands = handler;
+    }
+    pub(crate) fn set_tasks(&mut self, tasks: Arc<crate::bg_tasks::TaskManager>) {
+        self.tasks = Some(tasks);
+    }
+    pub(crate) fn set_todo(&mut self, todo: Arc<crate::todo::TodoStore>) {
+        self.todo = Some(todo);
+    }
+    pub(super) fn todo_items(&self) -> Vec<crate::todo::TodoItem> {
+        self.todo
+            .as_ref()
+            .map(|store| store.items())
+            .unwrap_or_default()
+    }
+    pub(super) fn running_bg_count(&self) -> usize {
+        if let Some(tasks) = &self.tasks {
+            tasks.running_count()
+        } else {
+            self.header.bg_tasks
+        }
     }
     pub(crate) fn notice(&mut self, text: impl AsRef<str>) {
         self.push(Role::Notice, text.as_ref());
@@ -569,6 +592,13 @@ impl Chat {
             }
             if self.prewarm.is_some() && !event::poll(SPINNER_INTERVAL)? {
                 self.spinner_tick = self.spinner_tick.wrapping_add(1);
+                render::draw(self)?;
+                continue;
+            }
+            if self.prewarm.is_none()
+                && self.running_bg_count() > 0
+                && !event::poll(Duration::from_millis(750))?
+            {
                 render::draw(self)?;
                 continue;
             }
@@ -2240,6 +2270,8 @@ mod tests {
             prewarm: None,
             prewarm_last: None,
             history_pager: None,
+            tasks: None,
+            todo: None,
         }
     }
 
@@ -2954,5 +2986,37 @@ mod tests {
         assert_eq!(banner.done, 2);
         assert_eq!(banner.total, 3);
         assert_eq!(banner.current_step.as_deref(), Some("Run tests"));
+    }
+
+    #[test]
+    fn active_plan_docks_above_input_and_collapses_when_completed() {
+        let mut chat = test_chat();
+        chat.user("Refactor module");
+        let body_idle = render::body(&chat).expect("body without plan");
+
+        let store = Arc::new(crate::todo::TodoStore::default());
+        store.execute(&serde_json::json!({
+            "items": [
+                {"id": "1", "title": "Inspect code", "status": "done"},
+                {"id": "2", "title": "Edit module", "status": "in_progress"},
+                {"id": "3", "title": "Run tests", "status": "pending"}
+            ]
+        }));
+        chat.set_todo(Arc::clone(&store));
+
+        let body_active = render::body(&chat).expect("body with active plan");
+        // Header + 3 visible steps = 4 dock rows.
+        assert_eq!(body_active.rows.end, body_idle.rows.end - 4);
+
+        // When all items are done, plan collapses to a single compact row.
+        store.execute(&serde_json::json!({
+            "items": [
+                {"id": "1", "title": "Inspect code", "status": "done"},
+                {"id": "2", "title": "Edit module", "status": "done"},
+                {"id": "3", "title": "Run tests", "status": "done"}
+            ]
+        }));
+        let body_done = render::body(&chat).expect("body with done plan");
+        assert_eq!(body_done.rows.end, body_idle.rows.end - 1);
     }
 }

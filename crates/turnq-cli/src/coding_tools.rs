@@ -69,7 +69,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Read a workspace UTF-8 file (1-based lines) or image. Use offset/limit for large files.",
+                    "description": "Read a workspace file (1-based lines) or image. Supports offset/limit.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -77,8 +77,7 @@ impl BuiltinTool {
                             "offset": { "type": "integer", "minimum": 1 },
                             "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
                         },
-                        "required": ["path"],
-                        "additionalProperties": false
+                        "required": ["path"]
                     }
                 }
             }),
@@ -86,15 +85,14 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Find workspace files by glob (*, **, ?), respecting .gitignore.",
+                    "description": "Find workspace files by glob (*, **, ?).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "pattern": { "type": "string" },
                             "path": { "type": "string" }
                         },
-                        "required": ["pattern"],
-                        "additionalProperties": false
+                        "required": ["pattern"]
                     }
                 }
             }),
@@ -102,7 +100,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Search workspace files for a regex or literal pattern.",
+                    "description": "Search workspace files for a regex or literal.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -112,8 +110,7 @@ impl BuiltinTool {
                             "case_insensitive": { "type": "boolean" },
                             "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
                         },
-                        "required": ["pattern"],
-                        "additionalProperties": false
+                        "required": ["pattern"]
                     }
                 }
             }),
@@ -121,7 +118,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Replace an exact string in a workspace file (unique unless replace_all=true).",
+                    "description": "Replace exact string in file (unique unless replace_all=true).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -130,8 +127,7 @@ impl BuiltinTool {
                             "new_string": { "type": "string" },
                             "replace_all": { "type": "boolean" }
                         },
-                        "required": ["path", "old_string", "new_string"],
-                        "additionalProperties": false
+                        "required": ["path", "old_string", "new_string"]
                     }
                 }
             }),
@@ -139,15 +135,14 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Create or overwrite a UTF-8 file in the workspace.",
+                    "description": "Create or overwrite a workspace file.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "content": { "type": "string" }
                         },
-                        "required": ["path", "content"],
-                        "additionalProperties": false
+                        "required": ["path", "content"]
                     }
                 }
             }),
@@ -155,7 +150,7 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Run a shell command in workspace root. background=true starts a task (task_manage).",
+                    "description": "Run shell command in workspace. background=true uses task_manage.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -164,8 +159,7 @@ impl BuiltinTool {
                             "background": { "type": "boolean" },
                             "wait_secs": { "type": "integer", "minimum": 0, "maximum": 15 }
                         },
-                        "required": ["command"],
-                        "additionalProperties": false
+                        "required": ["command"]
                     }
                 }
             }),

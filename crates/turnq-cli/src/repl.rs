@@ -19,6 +19,14 @@ const COMMANDS: &[(&str, &str)] = &[
         "Autonomous Goal Mode: /goal <objective>, status, resume, stop",
     ),
     (
+        "/tasks",
+        "View or clear the model's current task checklist (/tasks, clear)",
+    ),
+    (
+        "/processes",
+        "Inspect logs or stop background processes (/processes, logs ID, stop ID|all)",
+    ),
+    (
         "/think",
         "Choose reasoning mode: off, low, medium, high, on, auto",
     ),
@@ -48,10 +56,6 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "/memory",
         "View or clear this chat's working memory (/memory, clear, rm KEY)",
-    ),
-    (
-        "/tasks",
-        "Inspect logs or stop background tasks (/tasks, logs ID, stop ID|all)",
     ),
     (
         "/scratch",
@@ -121,10 +125,12 @@ pub(crate) fn run(
         StartupResume::None => {
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
+            session.todo.bind_session(meta.id.clone());
         }
         StartupResume::Pick => {
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
+            session.todo.bind_session(meta.id.clone());
             open_picker_on_start = true;
         }
         StartupResume::Loaded(summary) => {
@@ -323,24 +329,23 @@ fn handle_command<'a>(
         ))?,
         ("reasoning", []) => console.reasoning()?,
         ("activity", []) => console.activity()?,
+        ("engine", []) if console.is_screen() => {
+            select_engine(session, console)?;
+        }
         ("engine", [] | ["status"]) => {
             let st = crate::provider::daemon::status();
             console.notice(crate::provider::daemon::render_status(&st).trim_end())?;
         }
         ("engine", ["stop"]) => {
-            session.provider.stop();
-            match crate::provider::daemon::stop() {
-                Ok(res) => console.notice(&res.message)?,
-                Err(err) => console.notice(&err)?,
-            }
+            engine_stop(session, console)?;
         }
         ("engine", _) => console.notice("Use /engine, /engine status or /engine stop.")?,
+        ("logs", []) if console.is_screen() => {
+            select_logs(console)?;
+        }
         ("logs", []) => show_logs(console, false)?,
         ("logs", ["engine"]) => show_logs(console, true)?,
-        ("logs", ["clear"]) => match crate::logging::clear_logs() {
-            Ok(msg) => console.notice(&msg)?,
-            Err(err) => console.notice(&err)?,
-        },
+        ("logs", ["clear"]) => clear_logs_cmd(console)?,
         ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
             let stopped_tasks = session.tasks.running_count();
@@ -350,6 +355,7 @@ fn handle_command<'a>(
             *meta = SessionMeta::fresh();
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
+            session.todo.bind_session(meta.id.clone());
             console.clear()?;
             console.update(current, session);
             if stopped_tasks > 0 {
@@ -401,6 +407,9 @@ fn handle_command<'a>(
                 Err(error) => console.notice(&failure_text(&error, !console.is_screen()))?,
             }
         }
+        ("memory", []) if console.is_screen() => {
+            select_memory(session, console)?;
+        }
         ("memory", [] | ["list"]) => {
             console.notice(&session.memory.format_summary())?;
         }
@@ -420,36 +429,36 @@ fn handle_command<'a>(
         ("memory", _) => {
             console.notice("Use /memory to inspect notes, /memory clear to wipe, or /memory rm KEY.")?;
         }
-        ("tasks" | "bg", []) => {
+        ("processes" | "bg", []) => {
             handle_tasks_interactive(current, session, console)?;
         }
-        ("tasks" | "bg", ["list"]) => {
+        ("processes" | "bg", ["list"]) => {
             console.notice(&session.tasks.format_summary())?;
         }
-        ("tasks" | "bg", ["logs" | "status", id]) => {
+        ("processes" | "bg", ["logs" | "status", id]) => {
             show_task_logs(session, console, id)?;
         }
-        ("tasks" | "bg", ["stop" | "kill", "all"]) => {
+        ("processes" | "bg", ["stop" | "kill", "all"]) => {
             let stopped = session.tasks.stop_all();
             console.update(current, session);
             if stopped == 0 {
-                console.notice("No running background tasks to stop.")?;
+                console.notice("No running background processes to stop.")?;
             } else {
-                let noun = if stopped == 1 { "task" } else { "tasks" };
+                let noun = if stopped == 1 { "process" } else { "processes" };
                 console.notice(&format!("Stopped {stopped} background {noun}."))?;
             }
         }
-        ("tasks" | "bg", ["stop" | "kill", id]) => match session.tasks.stop_one(id) {
+        ("processes" | "bg", ["stop" | "kill", id]) => match session.tasks.stop_one(id) {
             Ok((snap, was_running)) => {
                 console.update(current, session);
                 if was_running {
                     console.notice(&format!(
-                        "Stopped background task {} ({}).",
+                        "Stopped background process {} ({}).",
                         snap.id, snap.command
                     ))?;
                 } else {
                     console.notice(&format!(
-                        "Background task {} was already {}.",
+                        "Background process {} was already {}.",
                         snap.id,
                         snap.status_label()
                     ))?;
@@ -457,48 +466,49 @@ fn handle_command<'a>(
             }
             Err(err) => console.notice(&err)?,
         },
-        ("tasks" | "bg", ["clear"]) => {
+        ("processes" | "bg", ["clear"]) => {
             let stopped = session.tasks.clear_all();
             console.update(current, session);
             if stopped > 0 {
-                let noun = if stopped == 1 { "task" } else { "tasks" };
+                let noun = if stopped == 1 { "process" } else { "processes" };
                 console.notice(&format!(
-                    "Cleared background tasks (stopped {stopped} running {noun})."
+                    "Cleared background processes (stopped {stopped} running {noun})."
                 ))?;
             } else {
-                console.notice("Cleared background task history.")?;
+                console.notice("Cleared background process history.")?;
             }
         }
-        ("tasks" | "bg", _) => {
+        ("processes" | "bg", _) => {
             console.notice(
-                "Use /tasks to manage tasks, /tasks list, /tasks logs ID, /tasks stop ID|all, or /tasks clear.",
+                "Use /processes to manage processes, /processes list, /processes logs ID, /processes stop ID|all, or /processes clear.",
             )?;
+        }
+        ("tasks" | "plan" | "todo", []) if console.is_screen() => {
+            select_plan(session, console)?;
+        }
+        ("tasks" | "plan" | "todo", [] | ["list" | "status"]) => {
+            console.notice(&session.todo.format_summary())?;
+        }
+        ("tasks" | "plan" | "todo", ["clear"]) => {
+            let (_, total) = session.todo.counts();
+            session.todo.clear();
+            if total == 0 {
+                console.notice("No tasks to clear.")?;
+            } else {
+                console.notice("Task checklist cleared.")?;
+            }
+        }
+        ("tasks" | "plan" | "todo", _) => {
+            console.notice("Use /tasks to inspect the checklist or /tasks clear to dismiss it.")?;
+        }
+        ("scratch", []) if console.is_screen() => {
+            select_scratch(session, console)?;
         }
         ("scratch", [] | ["list"]) => {
             console.notice(&session.scratch.format_summary())?;
         }
-        ("scratch", ["view" | "cat" | "show", name]) => match session.scratch.read_script(name) {
-            Ok((entry, content)) => {
-                console.notice(&format!(
-                    "{} ({} B · {})\n\n{}",
-                    entry.name,
-                    entry.bytes,
-                    entry.path.display(),
-                    content.trim_end()
-                ))?;
-            }
-            Err(err) => console.notice(&err)?,
-        },
-        ("scratch", ["clear"]) => {
-            let count = session.scratch.count();
-            session.scratch.clear();
-            if count == 0 {
-                console.notice("No scratchpad scripts to clear.")?;
-            } else {
-                let noun = if count == 1 { "script" } else { "scripts" };
-                console.notice(&format!("Cleared {count} scratchpad {noun}."))?;
-            }
-        }
+        ("scratch", ["view" | "cat" | "show", name]) => show_scratch_script(session, console, name)?,
+        ("scratch", ["clear"]) => clear_scratch_cmd(session, console)?,
         ("scratch", _) => {
             console.notice(
                 "Use /scratch to list scripts, /scratch view NAME to inspect one, or /scratch clear to remove them.",
@@ -596,175 +606,49 @@ fn handle_command<'a>(
                 ))?;
             }
         }
+        ("computer", []) if console.is_screen() => {
+            select_computer(current, session, console)?;
+        }
         ("computer", [] | ["status"]) => {
             console.notice(&session.computer.status_summary(current.computer_control_enabled()))?;
         }
         ("computer", ["on" | "enable"]) => {
-            let already_on = current.computer_control_enabled();
-            current.computer_control_override = Some(true);
-            let (prompted_ax, prompted_sr) = session.computer.request_permissions();
-            console.update(current, session);
-            let mut summary = if already_on {
-                format!(
-                    "Computer control is already on.\n{}",
-                    session.computer.status_summary(true)
-                )
-            } else {
-                session.computer.status_summary(true)
-            };
-            match (prompted_ax, prompted_sr) {
-                (true, true) => summary.push_str(
-                    "\nRequested macOS Accessibility and Screen Recording permissions. Approve them in System Settings if prompted.",
-                ),
-                (true, false) => summary.push_str(
-                    "\nRequested macOS Accessibility permission. Approve it in System Settings if prompted.",
-                ),
-                (false, true) => summary.push_str(
-                    "\nRequested macOS Screen Recording permission. Approve it in System Settings if prompted.",
-                ),
-                (false, false) => {}
-            }
-            summary.push_str("\nThe model now has computer_* tools for this chat (each app still requires your approval via computer_request_access).");
-            console.notice(&summary)?;
+            computer_enable(current, session, console)?;
         }
         ("computer", ["off" | "disable"]) => {
-            let was_on = current.computer_control_enabled();
-            current.computer_control_override = Some(false);
-            session.computer.reset();
-            console.update(current, session);
-            if was_on {
-                console.notice(
-                    "Computer control disabled for this chat and active app grants cleared.",
-                )?;
-            } else {
-                console.notice("Computer control is already off. Use /computer on to enable.")?;
-            }
+            computer_disable(current, session, console)?;
         }
         ("computer", _) => {
             console.notice("Use /computer on, /computer off, or /computer status.")?;
         }
+        ("foundry", []) if console.is_screen() => {
+            select_foundry(current, session, console)?;
+        }
         ("foundry", [] | ["status"]) => {
-            let st = crate::foundry::status();
-            let workspace = session.workspace_dir().ok();
-            let active = current.active_foundry_indexes(workspace.as_deref());
-            let session_line =
-                crate::foundry::session_status_line(current.foundry_enabled(), &active);
-            console.notice(&format!(
-                "{}\nSession:    {session_line}",
-                crate::foundry::render_status(&st).trim_end()
-            ))?;
+            foundry_status(current, session, console)?;
         }
-        ("foundry", ["on" | "enable"]) => match crate::foundry::session_entitlement_check() {
-            Ok(()) => {
-                current.foundry_override = Some(true);
-                let workspace = session.workspace_dir().ok();
-                let active = current.active_foundry_indexes(workspace.as_deref());
-                console.update(current, session);
-                let msg = if active.is_empty() {
-                    "TurnQ Foundry RAG enabled for this chat, but no index matches this workspace yet.\nRun /foundry index (or /foundry use NAME) to attach one.".to_owned()
-                } else {
-                    format!(
-                        "TurnQ Foundry RAG enabled for this chat (indexes: {}).\nRelevant context will be prefetched automatically and `foundry_search` is available to the model.",
-                        active.join(", ")
-                    )
-                };
-                console.notice(&msg)?;
-            }
-            Err(reason) => {
-                console.notice(&format!("Cannot enable TurnQ Foundry: {reason}"))?;
-            }
-        },
+        ("foundry", ["on" | "enable"]) => {
+            foundry_enable(current, session, console)?;
+        }
         ("foundry", ["off" | "disable"]) => {
-            let was_on = current.foundry_enabled();
-            current.foundry_override = Some(false);
-            console.update(current, session);
-            if was_on {
-                console.notice("TurnQ Foundry RAG disabled for this chat.")?;
-            } else {
-                console.notice("TurnQ Foundry RAG is already off. Use /foundry on to enable.")?;
-            }
+            foundry_disable(current, session, console)?;
         }
-        ("foundry", ["list"]) => match crate::foundry::list_indexes() {
-            Ok(list) if list.is_empty() => {
-                console.notice(
-                    "No local Foundry indexes yet. Run /foundry index to index this workspace.",
-                )?;
-            }
-            Ok(list) => {
-                let lines: Vec<String> = list
-                    .iter()
-                    .map(|idx| {
-                        format!(
-                            "  {}  ({} files, {} chunks, source: {})",
-                            idx.name, idx.files_count, idx.chunks_count, idx.source_path
-                        )
-                    })
-                    .collect();
-                console.notice(&format!("Local Foundry indexes:\n{}", lines.join("\n")))?;
-            }
-            Err(err) => console.notice(&format!("Cannot list Foundry indexes: {err}"))?,
-        },
+        ("foundry", ["list"]) => {
+            foundry_list(console)?;
+        }
         ("foundry", ["index", rest @ ..]) => {
-            if let Err(reason) = crate::foundry::session_entitlement_check() {
-                console.notice(&format!("Cannot index with TurnQ Foundry: {reason}"))?;
-                return Ok(CommandResult::Continue);
-            }
-            let target = match rest {
-                [] => session
-                    .workspace_dir()
-                    .unwrap_or_else(|_| PathBuf::from(".")),
-                [path] => PathBuf::from(path),
-                _ => {
-                    console.notice("Use /foundry index [PATH].")?;
-                    return Ok(CommandResult::Continue);
-                }
-            };
-            match crate::foundry::build_index(&target, None, true) {
-                Ok(summary) => {
-                    current.foundry_override = Some(true);
-                    current.foundry_indexes_override = Some(vec![summary.name.clone()]);
-                    console.update(current, session);
-                    console.notice(&format!(
-                        "Indexed {} -> Foundry index {:?} ({} files, {} chunks, {} commits, {:.1} KB).\nFoundry RAG is now active for this chat.",
-                        summary.source_path,
-                        summary.name,
-                        summary.files_count,
-                        summary.chunks_count,
-                        summary.commits_count,
-                        summary.size_bytes as f64 / 1024.0
-                    ))?;
-                }
-                Err(err) => {
-                    console.notice(&format!("Foundry indexing failed: {err}"))?;
-                }
-            }
+            foundry_index(current, session, console, rest)?;
         }
         ("foundry", ["use", name]) => {
-            if let Err(reason) = crate::foundry::session_entitlement_check() {
-                console.notice(&format!("Cannot enable TurnQ Foundry: {reason}"))?;
-                return Ok(CommandResult::Continue);
-            }
-            match crate::foundry::load_index(name) {
-                Ok(idx) => {
-                    current.foundry_override = Some(true);
-                    current.foundry_indexes_override = Some(vec![idx.name.clone()]);
-                    console.update(current, session);
-                    console.notice(&format!(
-                        "Attached Foundry index {:?} ({} files, {} chunks). Foundry RAG is now active for this chat.",
-                        idx.name,
-                        idx.files_count,
-                        idx.chunks.len()
-                    ))?;
-                }
-                Err(err) => {
-                    console.notice(&format!("Cannot load Foundry index {name:?}: {err}"))?;
-                }
-            }
+            foundry_use(current, session, console, name)?;
         }
         ("foundry", _) => {
             console.notice(
                 "Use /foundry on, /foundry off, /foundry index [PATH], /foundry use NAME, /foundry list, or /foundry status.",
             )?;
+        }
+        ("mcp", []) if console.is_screen() && !config.mcp_servers.is_empty() => {
+            return select_mcp(config, session, console, cancel);
         }
         ("mcp", []) => {
             session.mcp.take_failures();
@@ -773,25 +657,7 @@ fn handle_command<'a>(
         ("mcp", ["load", name]) => mcp_load_cmd(session, console, name, cancel)?,
         ("mcp", ["unload", name]) => mcp_unload_cmd(session, console, name)?,
         ("mcp", ["login", name]) => mcp_login(config, session, console, name, cancel)?,
-        ("mcp", ["reload"]) => {
-            let updated = match Config::load(Some(config.path().to_path_buf())) {
-                Ok(updated) => updated,
-                Err(error) => {
-                    console.notice(&format!("Cannot reload the MCP servers. {error}"))?;
-                    return Ok(CommandResult::Continue);
-                }
-            };
-            session.mcp = crate::mcp::Mcp::start(&updated.mcp_servers, Some(updated.path()));
-            console.notice(&match updated.mcp_servers.len() {
-                0 => format!("No MCP servers are configured in {}.", updated.path().display()),
-                count => format!(
-                    "Reloaded {count} MCP server{} from {}. /mcp shows their status.",
-                    if count == 1 { "" } else { "s" },
-                    updated.path().display()
-                ),
-            })?;
-            return Ok(CommandResult::Reload(Box::new(updated)));
-        }
+        ("mcp", ["reload"]) => return mcp_reload_cmd(config, session, console),
         ("mcp", _) => console.notice(
             "Use /mcp to see the servers, /mcp load NAME or /mcp unload NAME to connect/disconnect, /mcp login NAME to sign in, or /mcp reload after editing the config.",
         )?,
@@ -803,6 +669,555 @@ fn handle_command<'a>(
         ))?,
     }
     Ok(CommandResult::Continue)
+}
+
+fn select_engine(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    let st = crate::provider::daemon::status();
+    let status_detail = if st.running {
+        "● running · Show model, PID, and memory"
+    } else {
+        "○ stopped · Show engine status"
+    };
+    let choices = vec![
+        Choice::new("status", status_detail),
+        Choice::new("stop", "Unload the model and stop llama-server"),
+    ];
+    match console.select("Local engine", &choices, 0)? {
+        Some(0) => console.notice(crate::provider::daemon::render_status(&st).trim_end()),
+        Some(1) => engine_stop(session, console),
+        _ => Ok(()),
+    }
+}
+
+fn engine_stop(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    session.provider.stop();
+    match crate::provider::daemon::stop() {
+        Ok(res) => console.notice(&res.message),
+        Err(err) => console.notice(&err),
+    }
+}
+
+fn select_logs(console: &mut Console) -> io::Result<()> {
+    let choices = vec![
+        Choice::new("turnq", "Show recent TurnQ application logs"),
+        Choice::new("engine", "Show recent llama-server engine logs"),
+        Choice::new("clear", "Clear TurnQ and engine log files"),
+    ];
+    match console.select("Logs", &choices, 0)? {
+        Some(0) => show_logs(console, false),
+        Some(1) => show_logs(console, true),
+        Some(2) => clear_logs_cmd(console),
+        _ => Ok(()),
+    }
+}
+
+fn clear_logs_cmd(console: &mut Console) -> io::Result<()> {
+    match crate::logging::clear_logs() {
+        Ok(msg) => console.notice(&msg),
+        Err(err) => console.notice(&err),
+    }
+}
+
+fn select_memory(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    let entries = session.memory.entries();
+    if entries.is_empty() {
+        return console.notice(&session.memory.format_summary());
+    }
+    let count = entries.len();
+    let noun = if count == 1 { "note" } else { "notes" };
+    let mut choices = vec![Choice::new(
+        "View all notes",
+        format!("Show summary of all {count} saved {noun}"),
+    )];
+    for entry in &entries {
+        let one_line: String = entry
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = if one_line.chars().count() > 54 {
+            let head: String = one_line.chars().take(53).collect();
+            format!("{head}…")
+        } else {
+            one_line
+        };
+        choices.push(Choice::new(
+            entry.key.clone(),
+            format!("{} B · {preview}", entry.content.len()),
+        ));
+    }
+    let clear_index = choices.len();
+    choices.push(Choice::new(
+        "Clear all memory",
+        format!("Delete all {count} saved {noun} in this chat"),
+    ));
+    let Some(selected) = console.select("Chat memory", &choices, 0)? else {
+        return Ok(());
+    };
+    if selected == 0 {
+        return console.notice(&session.memory.format_summary());
+    }
+    if selected == clear_index {
+        session.memory.clear();
+        return console.notice("Chat memory cleared.");
+    }
+    let entry = &entries[selected - 1];
+    let actions = vec![
+        Choice::new(
+            "View full note",
+            format!("Show complete text of {:?}", entry.key),
+        ),
+        Choice::new(
+            "Delete note",
+            format!("Remove {:?} from chat memory", entry.key),
+        ),
+    ];
+    match console.select(&format!("Memory: {}", entry.key), &actions, 0)? {
+        Some(0) => console.notice(&format!(
+            "{} ({} B)\n\n{}",
+            entry.key,
+            entry.content.len(),
+            entry.content
+        )),
+        Some(1) => {
+            let key = entry.key.clone();
+            session.memory.remove(&key);
+            console.notice(&format!("Removed memory key {key:?}."))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn select_plan(session: &Session, console: &mut Console) -> io::Result<()> {
+    let (done, total) = session.todo.counts();
+    if total == 0 {
+        return console.notice(&session.todo.format_summary());
+    }
+    let choices = vec![
+        Choice::new(
+            "view",
+            format!("Show all {total} steps ({done}/{total} done)"),
+        ),
+        Choice::new("clear", "Dismiss the current task checklist"),
+    ];
+    match console.select("Task plan", &choices, 0)? {
+        Some(0) => console.notice(&session.todo.format_summary()),
+        Some(1) => {
+            session.todo.clear();
+            console.notice("Task checklist cleared.")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn select_scratch(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    let entries = session.scratch.list();
+    if entries.is_empty() {
+        return console.notice(&session.scratch.format_summary());
+    }
+    let count = entries.len();
+    let noun = if count == 1 { "script" } else { "scripts" };
+    let mut choices: Vec<Choice> = entries
+        .iter()
+        .map(|entry| {
+            Choice::new(
+                entry.name.clone(),
+                format!("{} B · Enter to view script", entry.bytes),
+            )
+        })
+        .collect();
+    let clear_index = choices.len();
+    choices.push(Choice::new(
+        "Clear all scripts",
+        format!("Remove all {count} scratchpad {noun}"),
+    ));
+    let Some(selected) = console.select("Scratchpad", &choices, 0)? else {
+        return Ok(());
+    };
+    if selected == clear_index {
+        clear_scratch_cmd(session, console)
+    } else {
+        show_scratch_script(session, console, &entries[selected].name)
+    }
+}
+
+fn show_scratch_script(session: &Session, console: &mut Console, name: &str) -> io::Result<()> {
+    match session.scratch.read_script(name) {
+        Ok((entry, content)) => console.notice(&format!(
+            "{} ({} B · {})\n\n{}",
+            entry.name,
+            entry.bytes,
+            entry.path.display(),
+            content.trim_end()
+        )),
+        Err(err) => console.notice(&err),
+    }
+}
+
+fn clear_scratch_cmd(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    let count = session.scratch.count();
+    session.scratch.clear();
+    if count == 0 {
+        console.notice("No scratchpad scripts to clear.")
+    } else {
+        let noun = if count == 1 { "script" } else { "scripts" };
+        console.notice(&format!("Cleared {count} scratchpad {noun}."))
+    }
+}
+
+fn select_computer(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let enabled = current.computer_control_enabled();
+    let choices = vec![
+        Choice::new(
+            "on",
+            if enabled {
+                "● active · Desktop computer control enabled"
+            } else {
+                "Enable desktop computer control (computer_* tools)"
+            },
+        ),
+        Choice::new(
+            "off",
+            if !enabled {
+                "● active · Desktop computer control disabled"
+            } else {
+                "Disable desktop computer control and clear app grants"
+            },
+        ),
+        Choice::new("status", "Check permissions and granted apps"),
+    ];
+    let initial = if enabled { 0 } else { 1 };
+    match console.select("Computer control", &choices, initial)? {
+        Some(0) => computer_enable(current, session, console),
+        Some(1) => computer_disable(current, session, console),
+        Some(2) => console.notice(&session.computer.status_summary(enabled)),
+        _ => Ok(()),
+    }
+}
+
+fn computer_enable(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let already_on = current.computer_control_enabled();
+    current.computer_control_override = Some(true);
+    let (prompted_ax, prompted_sr) = session.computer.request_permissions();
+    console.update(current, session);
+    let mut summary = if already_on {
+        format!(
+            "Computer control is already on.\n{}",
+            session.computer.status_summary(true)
+        )
+    } else {
+        session.computer.status_summary(true)
+    };
+    match (prompted_ax, prompted_sr) {
+        (true, true) => summary.push_str(
+            "\nRequested macOS Accessibility and Screen Recording permissions. Approve them in System Settings if prompted.",
+        ),
+        (true, false) => summary.push_str(
+            "\nRequested macOS Accessibility permission. Approve it in System Settings if prompted.",
+        ),
+        (false, true) => summary.push_str(
+            "\nRequested macOS Screen Recording permission. Approve it in System Settings if prompted.",
+        ),
+        (false, false) => {}
+    }
+    summary.push_str("\nThe model now has computer_* tools for this chat (each app still requires your approval via computer_request_access).");
+    console.notice(&summary)
+}
+
+fn computer_disable(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let was_on = current.computer_control_enabled();
+    current.computer_control_override = Some(false);
+    session.computer.reset();
+    console.update(current, session);
+    if was_on {
+        console.notice("Computer control disabled for this chat and active app grants cleared.")
+    } else {
+        console.notice("Computer control is already off. Use /computer on to enable.")
+    }
+}
+
+fn select_foundry(
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let enabled = current.foundry_enabled();
+    let local_indexes = crate::foundry::list_indexes().unwrap_or_default();
+    let mut choices = vec![
+        Choice::new(
+            "on",
+            if enabled {
+                "● active · Foundry RAG enabled for this chat"
+            } else {
+                "Enable TurnQ Foundry RAG for this chat"
+            },
+        ),
+        Choice::new(
+            "off",
+            if !enabled {
+                "● active · Foundry RAG disabled"
+            } else {
+                "Disable TurnQ Foundry RAG for this chat"
+            },
+        ),
+        Choice::new("index", "Index the current workspace"),
+        Choice::new("list", "List local Foundry indexes"),
+        Choice::new("status", "Show Foundry entitlement and active indexes"),
+    ];
+    for idx in &local_indexes {
+        choices.push(Choice::new(
+            format!("use {}", idx.name),
+            format!("{} files, {} chunks", idx.files_count, idx.chunks_count),
+        ));
+    }
+    let initial = if enabled { 0 } else { 1 };
+    let Some(selected) = console.select("TurnQ Foundry RAG", &choices, initial)? else {
+        return Ok(());
+    };
+    match selected {
+        0 => foundry_enable(current, session, console),
+        1 => foundry_disable(current, session, console),
+        2 => foundry_index(current, session, console, &[]),
+        3 => foundry_list(console),
+        4 => foundry_status(current, session, console),
+        i => {
+            if let Some(idx) = local_indexes.get(i - 5) {
+                foundry_use(current, session, console, &idx.name)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn foundry_status(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let st = crate::foundry::status();
+    let workspace = session.workspace_dir().ok();
+    let active = current.active_foundry_indexes(workspace.as_deref());
+    let session_line = crate::foundry::session_status_line(current.foundry_enabled(), &active);
+    console.notice(&format!(
+        "{}\nSession:    {session_line}",
+        crate::foundry::render_status(&st).trim_end()
+    ))
+}
+
+fn foundry_enable(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    match crate::foundry::session_entitlement_check() {
+        Ok(()) => {
+            current.foundry_override = Some(true);
+            let workspace = session.workspace_dir().ok();
+            let active = current.active_foundry_indexes(workspace.as_deref());
+            console.update(current, session);
+            let msg = if active.is_empty() {
+                "TurnQ Foundry RAG enabled for this chat, but no index matches this workspace yet.\nRun /foundry index (or /foundry use NAME) to attach one.".to_owned()
+            } else {
+                format!(
+                    "TurnQ Foundry RAG enabled for this chat (indexes: {}).\nRelevant context will be prefetched automatically and `foundry_search` is available to the model.",
+                    active.join(", ")
+                )
+            };
+            console.notice(&msg)
+        }
+        Err(reason) => console.notice(&format!("Cannot enable TurnQ Foundry: {reason}")),
+    }
+}
+
+fn foundry_disable(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let was_on = current.foundry_enabled();
+    current.foundry_override = Some(false);
+    console.update(current, session);
+    if was_on {
+        console.notice("TurnQ Foundry RAG disabled for this chat.")
+    } else {
+        console.notice("TurnQ Foundry RAG is already off. Use /foundry on to enable.")
+    }
+}
+
+fn foundry_list(console: &mut Console) -> io::Result<()> {
+    match crate::foundry::list_indexes() {
+        Ok(list) if list.is_empty() => console
+            .notice("No local Foundry indexes yet. Run /foundry index to index this workspace."),
+        Ok(list) => {
+            let lines: Vec<String> = list
+                .iter()
+                .map(|idx| {
+                    format!(
+                        "  {}  ({} files, {} chunks, source: {})",
+                        idx.name, idx.files_count, idx.chunks_count, idx.source_path
+                    )
+                })
+                .collect();
+            console.notice(&format!("Local Foundry indexes:\n{}", lines.join("\n")))
+        }
+        Err(err) => console.notice(&format!("Cannot list Foundry indexes: {err}")),
+    }
+}
+
+fn foundry_index(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    rest: &[&str],
+) -> io::Result<()> {
+    if let Err(reason) = crate::foundry::session_entitlement_check() {
+        return console.notice(&format!("Cannot index with TurnQ Foundry: {reason}"));
+    }
+    let target = match rest {
+        [] => session
+            .workspace_dir()
+            .unwrap_or_else(|_| PathBuf::from(".")),
+        [path] => PathBuf::from(path),
+        _ => return console.notice("Use /foundry index [PATH]."),
+    };
+    match crate::foundry::build_index(&target, None, true) {
+        Ok(summary) => {
+            current.foundry_override = Some(true);
+            current.foundry_indexes_override = Some(vec![summary.name.clone()]);
+            console.update(current, session);
+            console.notice(&format!(
+                "Indexed {} -> Foundry index {:?} ({} files, {} chunks, {} commits, {:.1} KB).\nFoundry RAG is now active for this chat.",
+                summary.source_path,
+                summary.name,
+                summary.files_count,
+                summary.chunks_count,
+                summary.commits_count,
+                summary.size_bytes as f64 / 1024.0
+            ))
+        }
+        Err(err) => console.notice(&format!("Foundry indexing failed: {err}")),
+    }
+}
+
+fn foundry_use(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    name: &str,
+) -> io::Result<()> {
+    if let Err(reason) = crate::foundry::session_entitlement_check() {
+        return console.notice(&format!("Cannot enable TurnQ Foundry: {reason}"));
+    }
+    match crate::foundry::load_index(name) {
+        Ok(idx) => {
+            current.foundry_override = Some(true);
+            current.foundry_indexes_override = Some(vec![idx.name.clone()]);
+            console.update(current, session);
+            console.notice(&format!(
+                "Attached Foundry index {:?} ({} files, {} chunks). Foundry RAG is now active for this chat.",
+                idx.name,
+                idx.files_count,
+                idx.chunks.len()
+            ))
+        }
+        Err(err) => console.notice(&format!("Cannot load Foundry index {name:?}: {err}")),
+    }
+}
+
+fn select_mcp(
+    config: &Config,
+    session: &mut Session,
+    console: &mut Console,
+    cancel: &AtomicBool,
+) -> io::Result<CommandResult> {
+    let server_names: Vec<String> = config.mcp_servers.keys().cloned().collect();
+    let mut choices = vec![Choice::new("status", "Show MCP server connection summary")];
+    for name in &server_names {
+        let server = &config.mcp_servers[name];
+        let kind = if let Some(url) = &server.url {
+            format!("remote · {url}")
+        } else {
+            "local stdio".to_owned()
+        };
+        let state = if session.mcp.is_server_idle(name) {
+            "○ idle"
+        } else {
+            "● connected"
+        };
+        choices.push(Choice::new(name.clone(), format!("{state} · {kind}")));
+    }
+    let reload_index = choices.len();
+    choices.push(Choice::new("reload", "Reload MCP servers from config.toml"));
+    let Some(selected) = console.select("MCP servers", &choices, 0)? else {
+        return Ok(CommandResult::Continue);
+    };
+    if selected == 0 {
+        session.mcp.take_failures();
+        console.notice(&session.mcp.summary())?;
+        return Ok(CommandResult::Continue);
+    }
+    if selected == reload_index {
+        return mcp_reload_cmd(config, session, console);
+    }
+    let name = &server_names[selected - 1];
+    let server = &config.mcp_servers[name];
+    let mut actions = vec![
+        Choice::new("load", format!("Connect to {name} and list its tools")),
+        Choice::new("unload", format!("Disconnect {name} (return to idle)")),
+    ];
+    let has_login = server.url.is_some() && server.bearer_token_env_var.is_none();
+    if has_login {
+        actions.push(Choice::new(
+            "login",
+            format!("Sign in to {name} in browser"),
+        ));
+    }
+    match console.select(&format!("MCP: {name}"), &actions, 0)? {
+        Some(0) => mcp_load_cmd(session, console, name, cancel)?,
+        Some(1) => mcp_unload_cmd(session, console, name)?,
+        Some(2) if has_login => mcp_login(config, session, console, name, cancel)?,
+        _ => {}
+    }
+    Ok(CommandResult::Continue)
+}
+
+fn mcp_reload_cmd(
+    config: &Config,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<CommandResult> {
+    let updated = match Config::load(Some(config.path().to_path_buf())) {
+        Ok(updated) => updated,
+        Err(error) => {
+            console.notice(&format!("Cannot reload the MCP servers. {error}"))?;
+            return Ok(CommandResult::Continue);
+        }
+    };
+    session.mcp = crate::mcp::Mcp::start(&updated.mcp_servers, Some(updated.path()));
+    console.notice(&match updated.mcp_servers.len() {
+        0 => format!(
+            "No MCP servers are configured in {}.",
+            updated.path().display()
+        ),
+        count => format!(
+            "Reloaded {count} MCP server{} from {}. /mcp shows their status.",
+            if count == 1 { "" } else { "s" },
+            updated.path().display()
+        ),
+    })?;
+    Ok(CommandResult::Reload(Box::new(updated)))
 }
 
 /// Connect one MCP server immediately and display its tools.
@@ -1041,6 +1456,31 @@ fn handle_goal(
     let parsed = match crate::goal::parse_slash_command(arguments) {
         Ok(cmd) => cmd,
         Err(err) => return console.notice(&err),
+    };
+    let parsed = if arguments.trim().is_empty() && console.is_screen() && session.goal.is_some() {
+        let resumable = session
+            .goal
+            .as_ref()
+            .is_some_and(|g| g.state.status.is_resumable());
+        let mut choices = vec![Choice::new(
+            "status",
+            "Show checklist, progress, and last checks",
+        )];
+        let mut actions = vec![crate::goal::GoalCommand::Status];
+        if resumable {
+            choices.push(Choice::new("resume", "Continue autonomous execution"));
+            actions.push(crate::goal::GoalCommand::Resume);
+        }
+        choices.push(Choice::new("stop", "Cancel and clear the current goal"));
+        actions.push(crate::goal::GoalCommand::Stop);
+        choices.push(Choice::new("help", "Show /goal options and examples"));
+        actions.push(crate::goal::GoalCommand::Help);
+        let Some(idx) = console.select("Goal Mode", &choices, 0)? else {
+            return Ok(());
+        };
+        actions.swap_remove(idx)
+    } else {
+        parsed
     };
     match parsed {
         crate::goal::GoalCommand::Help => {
@@ -1537,6 +1977,7 @@ fn install_resumed(
     session.restore_history(resumed.model_turns);
     let mem_count = session.memory.load_for_session(meta.id.clone());
     session.scratch.bind_session(meta.id.clone());
+    session.todo.load_for_session(meta.id.clone());
     session.attach_resumed_memory_index();
     let mem_hint = if mem_count > 0 {
         let noun = if mem_count == 1 { "note" } else { "notes" };
@@ -2333,7 +2774,7 @@ fn help_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: /status, /goal status, /tasks, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
+        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: /status, /goal status, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
     )
 }
 
@@ -2357,6 +2798,7 @@ struct LiveContext {
     speed: Option<f64>,
     tools: Vec<String>,
     tasks: Arc<crate::bg_tasks::TaskManager>,
+    todo: Arc<crate::todo::TodoStore>,
 }
 
 impl LiveContext {
@@ -2405,6 +2847,7 @@ impl LiveContext {
             speed: session.last_usage.tokens_per_second,
             tools: session.tool_names(current),
             tasks: Arc::clone(&session.tasks),
+            todo: Arc::clone(&session.todo),
         }
     }
 
@@ -2428,8 +2871,12 @@ impl LiveContext {
             };
             format!("\n  Memory   {memory_count} {noun} (/memory to view)")
         };
-        let tasks_line = self
+        let processes_line = self
             .tasks
+            .status_line()
+            .map_or_else(String::new, |line| format!("\n  Procs    {line}"));
+        let tasks_line = self
+            .todo
             .status_line()
             .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
         let scratch_count = crate::scratch::list_for_session(&self.session_id).len();
@@ -2451,7 +2898,7 @@ impl LiveContext {
             format!("\n  Speed    {speed:.1} tokens/s")
         });
         format!(
-            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{scratch_line}{project}{speed}",
+            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
             self.profile_name,
             self.provider_label,
             self.model,
@@ -2494,49 +2941,49 @@ impl LiveContext {
                     refresh_bg_tasks: None,
                 }
             }
-            ("tasks" | "bg", [] | ["list"]) => terminal::LiveModal {
-                title: "Background Tasks (live)".to_owned(),
+            ("processes" | "bg", [] | ["list"]) => terminal::LiveModal {
+                title: "Background Processes (live)".to_owned(),
                 body: self.tasks.format_summary(),
-                refresh_command: Some("/tasks".to_owned()),
+                refresh_command: Some("/processes".to_owned()),
                 refresh_bg_tasks: Some(self.tasks.running_count()),
             },
-            ("tasks" | "bg", ["logs" | "status", id]) => terminal::LiveModal {
-                title: format!("Task Logs: {id} (live)"),
+            ("processes" | "bg", ["logs" | "status", id]) => terminal::LiveModal {
+                title: format!("Process Logs: {id} (live)"),
                 body: format_task_logs(&self.tasks, id),
-                refresh_command: Some(format!("/tasks logs {id}")),
+                refresh_command: Some(format!("/processes logs {id}")),
                 refresh_bg_tasks: Some(self.tasks.running_count()),
             },
-            ("tasks" | "bg", ["stop" | "kill", "all"]) => {
+            ("processes" | "bg", ["stop" | "kill", "all"]) => {
                 let stopped = self.tasks.stop_all();
                 let msg = if stopped == 0 {
-                    "No running background tasks to stop.".to_owned()
+                    "No running background processes to stop.".to_owned()
                 } else {
-                    let noun = if stopped == 1 { "task" } else { "tasks" };
+                    let noun = if stopped == 1 { "process" } else { "processes" };
                     format!("Stopped {stopped} background {noun}.")
                 };
                 terminal::LiveModal {
-                    title: "Background Tasks".to_owned(),
+                    title: "Background Processes".to_owned(),
                     body: format!("{msg}\n\n{}", self.tasks.format_summary()),
-                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_command: Some("/processes".to_owned()),
                     refresh_bg_tasks: Some(self.tasks.running_count()),
                 }
             }
-            ("tasks" | "bg", ["stop" | "kill", id]) => {
+            ("processes" | "bg", ["stop" | "kill", id]) => {
                 let msg = match self.tasks.stop_one(id) {
                     Ok((snap, true)) => {
-                        format!("Stopped background task {} ({}).", snap.id, snap.command)
+                        format!("Stopped background process {} ({}).", snap.id, snap.command)
                     }
                     Ok((snap, false)) => format!(
-                        "Background task {} was already {}.",
+                        "Background process {} was already {}.",
                         snap.id,
                         snap.status_label()
                     ),
                     Err(err) => err,
                 };
                 terminal::LiveModal {
-                    title: "Background Tasks".to_owned(),
+                    title: "Background Processes".to_owned(),
                     body: format!("{msg}\n\n{}", self.tasks.format_summary()),
-                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_command: Some("/processes".to_owned()),
                     refresh_bg_tasks: Some(self.tasks.running_count()),
                 }
             }
@@ -2546,6 +2993,21 @@ impl LiveContext {
                 refresh_command: Some("/memory".to_owned()),
                 refresh_bg_tasks: None,
             },
+            ("tasks" | "plan" | "todo", [] | ["list" | "status"]) => terminal::LiveModal {
+                title: "Tasks (live)".to_owned(),
+                body: self.todo.format_summary(),
+                refresh_command: Some("/tasks".to_owned()),
+                refresh_bg_tasks: None,
+            },
+            ("tasks" | "plan" | "todo", ["clear"]) => {
+                self.todo.clear();
+                terminal::LiveModal {
+                    title: "Tasks".to_owned(),
+                    body: "Task checklist cleared.".to_owned(),
+                    refresh_command: Some("/tasks".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
             ("scratch", [] | ["list"]) => terminal::LiveModal {
                 title: "Scratchpad (live)".to_owned(),
                 body: crate::scratch::format_summary_for_session(&self.session_id),
@@ -2627,7 +3089,7 @@ impl LiveContext {
             _ => terminal::LiveModal {
                 title: "Turn in progress".to_owned(),
                 body: format!(
-                    "Cannot run /{name} while a turn is running.\nWait for the reply to finish or press Ctrl+C to cancel first.\n\nCommands available live right now:\n  /status          Model, engine, context, goal, memory, tasks & scratchpad\n  /goal status     Live Goal Mode checklist and verification progress\n  /tasks           Background tasks (/tasks logs ID, /tasks stop ID|all)\n  /memory          Saved per-chat working memory notes\n  /scratch         Temporary scratchpad scripts (/scratch view NAME)\n  /logs            TurnQ or /logs engine tail\n  /tools           Available model tools\n  /activity        Toggle live tool calls (or Ctrl+O)\n  /reasoning       Toggle live reasoning (or Ctrl+R)\n  /help            Full command and key reference"
+                    "Cannot run /{name} while a turn is running.\nWait for the reply to finish or press Ctrl+C to cancel first.\n\nCommands available live right now:\n  /status          Model, engine, context, goal, memory, tasks & scratchpad\n  /goal status     Live Goal Mode checklist and verification progress\n  /tasks           Current model task checklist (/tasks clear)\n  /processes       Background processes (/processes logs ID, /processes stop ID|all)\n  /memory          Saved per-chat working memory notes\n  /scratch         Temporary scratchpad scripts (/scratch view NAME)\n  /logs            TurnQ or /logs engine tail\n  /tools           Available model tools\n  /activity        Toggle live tool calls (or Ctrl+O)\n  /reasoning       Toggle live reasoning (or Ctrl+R)\n  /help            Full command and key reference"
                 ),
                 refresh_command: None,
                 refresh_bg_tasks: None,
@@ -2700,8 +3162,12 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         let noun = if n == 1 { "entry" } else { "entries" };
         format!("\n  Memory   {n} {noun} (/memory to view)")
     };
-    let tasks_line = session
+    let processes_line = session
         .tasks
+        .status_line()
+        .map_or_else(String::new, |line| format!("\n  Procs    {line}"));
+    let tasks_line = session
+        .todo
         .status_line()
         .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
     let scratch_line = {
@@ -2714,7 +3180,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         }
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{memory_line}{tasks_line}{scratch_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -2810,9 +3276,10 @@ impl Console {
 
     fn open(current: &Selection<'_>, session: &Session) -> io::Result<Self> {
         if terminal::enabled() {
-            return Ok(Self::Screen(Box::new(Chat::open(header(
-                current, session, None,
-            ))?)));
+            let mut chat = Chat::open(header(current, session, None))?;
+            chat.set_tasks(Arc::clone(&session.tasks));
+            chat.set_todo(Arc::clone(&session.todo));
+            return Ok(Self::Screen(Box::new(chat)));
         }
         let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut ui = io::stderr().lock();
@@ -3046,12 +3513,44 @@ impl Console {
         ));
         choices.push(Choice::new("/engine stop", "Unload the model from memory"));
         choices.push(Choice::new(
+            "/computer on",
+            "Enable desktop computer control for this chat",
+        ));
+        choices.push(Choice::new(
+            "/computer off",
+            "Disable desktop computer control and clear app grants",
+        ));
+        choices.push(Choice::new(
+            "/computer status",
+            "Check computer control permissions and granted apps",
+        ));
+        choices.push(Choice::new(
+            "/foundry on",
+            "Enable TurnQ Foundry RAG for this chat",
+        ));
+        choices.push(Choice::new(
+            "/foundry off",
+            "Disable TurnQ Foundry RAG for this chat",
+        ));
+        choices.push(Choice::new(
+            "/foundry index",
+            "Index the current workspace for Foundry RAG",
+        ));
+        choices.push(Choice::new(
+            "/foundry status",
+            "Show Foundry RAG status and active indexes",
+        ));
+        choices.push(Choice::new(
             "/memory clear",
             "Clear all saved notes in this chat's working memory",
         ));
         choices.push(Choice::new(
-            "/tasks stop all",
-            "Stop all running background tasks in this chat",
+            "/tasks clear",
+            "Dismiss the model's current task checklist",
+        ));
+        choices.push(Choice::new(
+            "/processes stop all",
+            "Stop all running background processes in this chat",
         ));
         choices.push(Choice::new(
             "/scratch clear",
@@ -3065,6 +3564,7 @@ impl Console {
             "/logs engine",
             "Show recent llama-server log lines",
         ));
+        choices.push(Choice::new("/logs clear", "Clear TurnQ and engine logs"));
         if current.profile.lora_routing.is_some() {
             choices.push(Choice::new(
                 "/adapters auto",

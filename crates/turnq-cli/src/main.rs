@@ -29,6 +29,7 @@ mod session;
 mod session_store;
 mod setup;
 mod terminal;
+mod todo;
 mod update;
 
 use config::{AdapterSelection, Config};

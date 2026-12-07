@@ -24,6 +24,7 @@ enum Host {
     MemoryRecall,
     TaskManage,
     ScratchScript,
+    TodoWrite,
     GoalUpdate,
     GoalFinish,
     Adapter,
@@ -180,6 +181,13 @@ pub(crate) fn discover_with_adapters(
             RegisteredTool {
                 definition: crate::scratch::tool_definition(),
                 host: Host::ScratchScript,
+            },
+        );
+        tools.insert(
+            crate::todo::TOOL_NAME.to_owned(),
+            RegisteredTool {
+                definition: crate::todo::tool_definition(),
+                host: Host::TodoWrite,
             },
         );
     }
@@ -636,6 +644,7 @@ impl Session {
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
+            Host::TodoWrite => (self.todo.execute(&arguments), Vec::new()),
             Host::GoalUpdate => {
                 let workspace = self.workspace_dir().map_err(|error| {
                     Failure::new("configuration", format!("Workspace unavailable: {error}."))
@@ -866,6 +875,14 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
             (Some(n), None) => n.to_owned(),
             _ => return None,
         },
+        crate::todo::TOOL_NAME => {
+            let count = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let noun = if count == 1 { "step" } else { "steps" };
+            format!("{count} {noun}")
+        }
         crate::goal::TOOL_UPDATE => pick("summary")?.to_owned(),
         crate::goal::TOOL_FINISH => {
             let status = pick("status").unwrap_or("done");
@@ -1037,6 +1054,14 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
                 return (true, Some(status.to_owned()));
             }
             return (true, Some(format!("{id} {status}")));
+        }
+    }
+    if name == crate::todo::TOOL_NAME {
+        if let (Some(done), Some(total)) = (
+            result.get("done").and_then(Value::as_u64),
+            result.get("total").and_then(Value::as_u64),
+        ) {
+            return (true, Some(format!("{done}/{total} done")));
         }
     }
     if name == crate::scratch::TOOL_NAME {

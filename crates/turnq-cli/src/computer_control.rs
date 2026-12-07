@@ -437,8 +437,7 @@ pub(crate) fn screenshot_tool_definition() -> Value {
                     "display": { "type": "integer", "minimum": 1 },
                     "region": { "type": "array", "items": { "type": "integer" } },
                     "save_path": { "type": "string" }
-                },
-                "additionalProperties": false
+                }
             }
         }
     })

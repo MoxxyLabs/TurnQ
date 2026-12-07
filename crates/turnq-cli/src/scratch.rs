@@ -520,7 +520,7 @@ pub fn tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Write and run a private per-chat scratch script (outside git). Omit code to re-run.",
+            "description": "Write and run a private chat scratch script (outside git). Omit code to re-run.",
             "parameters": {
                 "type": "object",
                 "properties": {

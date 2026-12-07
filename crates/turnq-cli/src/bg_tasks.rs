@@ -750,7 +750,7 @@ impl TaskManager {
                 out.push_str(&format!("\n    last: {last}"));
             }
         }
-        out.push_str("\n\nUse /tasks logs ID, /tasks stop ID, or /tasks stop all.");
+        out.push_str("\n\nUse /processes logs ID, /processes stop ID, or /processes stop all.");
         out
     }
 
@@ -772,7 +772,7 @@ impl TaskManager {
             })
             .collect();
         Some(format!(
-            "{} running ({}) · /tasks",
+            "{} running ({}) · /processes",
             running.len(),
             preview.join(", ")
         ))
@@ -784,7 +784,7 @@ pub fn manage_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_MANAGE,
-            "description": "List, inspect logs, send stdin input to, or stop background tasks started in this chat.",
+            "description": "Manage background tasks: list, status/logs, stdin input, or stop.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -793,8 +793,7 @@ pub fn manage_tool_definition() -> Value {
                     "input": { "type": "string" },
                     "tail_lines": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
-                "required": ["action"],
-                "additionalProperties": false
+                "required": ["action"]
             }
         }
     })
