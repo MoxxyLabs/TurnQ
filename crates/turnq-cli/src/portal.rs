@@ -1949,7 +1949,11 @@ fn extract_error_detail(body: &str) -> String {
     if trimmed.is_empty() {
         "empty response".into()
     } else if trimmed.len() > 240 {
-        format!("{}...", &trimmed[..240])
+        let mut end = 240;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
     } else {
         trimmed.to_owned()
     }
@@ -2290,5 +2294,13 @@ mod tests {
         assert!(table.contains("2 shards (auto)"), "{table}");
         assert!(table.contains("mod-nextjs16-jsts-qwen4"), "{table}");
         assert!(table.contains("342.4 MB"), "{table}");
+    }
+
+    #[test]
+    fn extract_error_detail_truncates_on_utf8_boundary() {
+        // 239 ASCII bytes followed by a 2-byte 'ż' puts byte 240 inside 'ż'.
+        let body = format!("{}żółć", "a".repeat(239));
+        let detail = extract_error_detail(&body);
+        assert_eq!(detail, format!("{}...", "a".repeat(239)));
     }
 }

@@ -745,7 +745,10 @@ impl Message {
                         (named..detailed, Tone::Soft),
                     ] {
                         let end = bytes.end.min(wrapped.len());
-                        if bytes.start < end && wrapped.is_char_boundary(end) {
+                        if bytes.start < end
+                            && wrapped.is_char_boundary(bytes.start)
+                            && wrapped.is_char_boundary(end)
+                        {
                             line.marks.push((
                                 bytes.start + prefix_len..end + prefix_len,
                                 Mark::Tint(tint),
@@ -1213,5 +1216,21 @@ mod tests {
         assert!(expanded
             .iter()
             .any(|l| l.action == Some(ActivityTarget::Item(0)) && l.left.contains("✗ edit_file")));
+    }
+
+    #[test]
+    fn renders_polish_and_multibyte_assistant_replies_without_panicking() {
+        let reply = Message::new(
+            Role::Assistant,
+            "Żółć i gęśla jaźń.\nżeby **środowisko** i `źródło` działały\n- ąćęłńóśźż\n```rs\nż = 1;\n```\n— koniec",
+        );
+        for width in [4, 8, 24, 80] {
+            let lines = reply.lines(width);
+            assert!(!lines.is_empty());
+        }
+        let wide = reply.lines(80);
+        assert!(wide.iter().any(|l| l.left.contains("Żółć i gęśla jaźń.")));
+        assert!(wide.iter().any(|l| l.left.contains("ż = 1;")));
+        assert!(wide.iter().any(|l| l.left.contains("— koniec")));
     }
 }

@@ -72,9 +72,17 @@ pub(super) fn row<'a>(line: &'a str, fence: &mut Option<Fence>) -> Row<'a> {
     let unindented = line.trim_start_matches(' ');
     let indent = line.len() - unindented.len();
     let mark = unindented.bytes().next().unwrap_or_default();
-    let length = unindented.bytes().take_while(|byte| *byte == mark).count();
-    let is_fence = matches!(mark, b'`' | b'~') && length >= 3;
-    let rest = unindented[length.min(unindented.len())..].trim();
+    let length = if matches!(mark, b'`' | b'~') {
+        unindented.bytes().take_while(|byte| *byte == mark).count()
+    } else {
+        0
+    };
+    let is_fence = length >= 3;
+    let rest = if is_fence {
+        unindented[length..].trim()
+    } else {
+        ""
+    };
     match fence {
         Some(open) if is_fence && mark == open.mark && length >= open.length && rest.is_empty() => {
             *fence = None;
@@ -333,5 +341,25 @@ mod tests {
         ));
         // Three backticks around text on one line are a code span.
         assert!(matches!(row("```inline```", &mut None), Row::Prose(_)));
+    }
+
+    #[test]
+    fn lines_starting_with_multibyte_utf8_do_not_panic() {
+        for line in [
+            "ż",
+            "Żółć i gęśla jaźń",
+            "  środowisko **testowe** i `ż`",
+            "— myślnik",
+            "🚀 start",
+        ] {
+            let prose = read(line);
+            assert!(!prose.text.is_empty(), "{line}");
+        }
+
+        let mut fence = None;
+        assert!(matches!(row("```", &mut fence), Row::FenceOpen("")));
+        assert!(matches!(row("ż = 1", &mut fence), Row::Code("ż = 1")));
+        assert!(matches!(row("  Żółw", &mut fence), Row::Code("  Żółw")));
+        assert!(matches!(row("```", &mut fence), Row::FenceClose));
     }
 }
