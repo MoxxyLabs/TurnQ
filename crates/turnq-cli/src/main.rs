@@ -90,6 +90,7 @@ struct Args {
     review: bool,
     no_review: bool,
     no_auto_check: bool,
+    yolo: bool,
     positionals: Vec<String>,
 }
 
@@ -301,6 +302,11 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--context requires turnq, turnq resume, turnq run, turnq goal, or turnq eval.",
         ));
     }
+    if args.yolo && !args.positionals.is_empty() && !is_run && !is_goal && !is_resume {
+        return Err(CliError::usage(
+            "--yolo (--auto-approve) requires turnq, turnq resume, turnq run, or turnq goal.",
+        ));
+    }
     if args.continue_last && !args.positionals.is_empty() {
         return Err(CliError::usage(
             "--continue (-c) starts the chat directly and cannot be combined with a subcommand.",
@@ -381,7 +387,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         [command, ..] if command == "resume" => run_resume(args),
         [command] if command == "setup" => {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            setup_and_chat(path, args.profile.as_deref(), None)
+            setup_and_chat(path, args.profile.as_deref(), None, false)
         }
         [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" || command == "goal" => run_once(args),
@@ -410,7 +416,7 @@ fn interactive(args: Args) -> Result<(), CliError> {
         && setup::has_terminal()
         && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        return setup_and_chat(path, args.profile.as_deref(), args.context);
+        return setup_and_chat(path, args.profile.as_deref(), args.context, args.yolo);
     }
     let config = Config::load(Some(path)).map_err(CliError::usage)?;
     if args.continue_last {
@@ -427,6 +433,7 @@ fn interactive(args: Args) -> Result<(), CliError> {
             config,
             profile,
             args.context,
+            args.yolo,
             repl::StartupResume::Loaded(saved),
         );
     }
@@ -434,6 +441,7 @@ fn interactive(args: Args) -> Result<(), CliError> {
         config,
         args.profile.as_deref(),
         args.context,
+        args.yolo,
         repl::StartupResume::None,
     )
 }
@@ -479,19 +487,21 @@ fn run_resume(args: Args) -> Result<(), CliError> {
         _ => None,
     };
     let profile = args.profile.as_deref().or(saved_profile.as_deref());
-    repl::run(config, profile, args.context, startup)
+    repl::run(config, profile, args.context, args.yolo, startup)
 }
 
 fn setup_and_chat(
     path: PathBuf,
     profile: Option<&str>,
     initial_context: Option<u32>,
+    initial_yolo: bool,
 ) -> Result<(), CliError> {
     if let Some((config, name)) = setup::run(path, profile)? {
         repl::run(
             config,
             Some(&name),
             initial_context,
+            initial_yolo,
             repl::StartupResume::None,
         )?;
     }
@@ -734,6 +744,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.no_auto_check = true;
                     continue;
                 }
+                Some("--yolo" | "--auto-approve") if !args.yolo => {
+                    args.yolo = true;
+                    continue;
+                }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
                     return Err(CliError::usage(format!(
                         "Unexpected option {flag:?}. Use turnq --help."
@@ -817,6 +831,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
+    session.yolo_mode = args.yolo;
     session.mcp = mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     if let Some(adapter) = args.adapter {
         if adapter == "off" {
@@ -1703,5 +1718,24 @@ fn adapter_scale(value: &str) -> Result<f64, String> {
         Ok(scale)
     } else {
         Err("Adapter scale must be a finite number from 0 to 2.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_accepts_yolo_and_auto_approve_aliases() {
+        let a = parse_args(vec![OsString::from("--yolo")]).unwrap();
+        assert!(a.yolo);
+        let b = parse_args(vec![
+            OsString::from("run"),
+            OsString::from("--auto-approve"),
+            OsString::from("hello"),
+        ])
+        .unwrap();
+        assert!(b.yolo);
+        assert_eq!(b.positionals, vec!["run", "hello"]);
     }
 }

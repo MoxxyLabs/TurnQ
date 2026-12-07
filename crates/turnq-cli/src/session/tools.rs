@@ -446,7 +446,11 @@ impl Session {
         };
         if let Some(request) = mcp_target.and_then(|(remote, args)| self.mcp.approval(remote, args))
         {
-            let decision = out.approve(&request)?;
+            let decision = if self.auto_approve_active() {
+                Decision::Allow
+            } else {
+                out.approve(&request)?
+            };
             check_cancel(cancel)?;
             let refusal = match decision {
                 Decision::Allow => None,
@@ -491,7 +495,11 @@ impl Session {
             if matches!(&tool.host, Host::Computer(ComputerTool::RequestAccess)) {
                 match self.computer.prepare_access_request(&arguments) {
                     Ok(pending) => {
-                        let decision = out.approve(&pending.approval)?;
+                        let decision = if self.auto_approve_active() {
+                            Decision::AllowForChat
+                        } else {
+                            out.approve(&pending.approval)?
+                        };
                         check_cancel(cancel)?;
                         match decision {
                             Decision::Allow | Decision::AllowForChat | Decision::AllowServer => {

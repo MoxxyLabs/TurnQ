@@ -35,6 +35,7 @@ const CORAL: Color = rgb(238, 108, 94);
 const IRIS: Color = rgb(165, 160, 215);
 const SELECTION: Color = rgb(70, 64, 108);
 const METER_CELLS: usize = 10;
+const GOAL_METER_CELLS: usize = 5;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -423,74 +424,178 @@ impl Frame {
         self.on(Ground::Surface);
         self.fill(0, row, self.width)?;
 
-        let mut right_parts: Vec<(&str, Tone)> = Vec::new();
-        let count_str = if banner.total > 0 {
-            Some(format!("{}/{}", banner.done, banner.total))
+        let (status_tone, status_icon, status_tag) = match banner.status.as_str() {
+            "" | "running" => (Tone::Accent, None, None),
+            "done" => (
+                Tone::Good,
+                Some(glyphs.ok),
+                (banner.total == 0).then_some("done"),
+            ),
+            "paused" => (Tone::Gold, None, Some("paused")),
+            "budget_exceeded" => (Tone::Bad, Some(glyphs.fail), Some("budget")),
+            other => (Tone::Bad, Some(glyphs.fail), Some(other)),
+        };
+
+        let count_str = (banner.total > 0).then(|| format!("{}/{}", banner.done, banner.total));
+        let count_tone = if banner.total > 0 && banner.done >= banner.total {
+            Tone::Good
+        } else {
+            Tone::Gold
+        };
+        let show_meter = banner.total > 0 && self.width >= 84;
+        let hint = if self.width >= 72 {
+            Some("/goal status")
+        } else if self.width >= 48 {
+            Some("/goal")
         } else {
             None
         };
-        if let Some(ref count) = count_str {
-            let tone = if banner.done >= banner.total {
-                Tone::Good
-            } else {
-                Tone::Gold
-            };
-            right_parts.push((count.as_str(), tone));
-        }
-        let show_hint = self.width >= 60;
-        let hint_sep = if count_str.is_some() {
-            " · /goal status"
+
+        let meter_w = if show_meter { GOAL_METER_CELLS + 1 } else { 0 };
+        let count_w = count_str.as_deref().map_or(0, width);
+        let sep_w = if count_w > 0 && hint.is_some() {
+            width(" · ")
         } else {
-            "/goal status"
+            0
         };
-        if show_hint {
-            right_parts.push((hint_sep, Tone::Muted));
-        }
-        let right_width: usize = right_parts.iter().map(|(s, _)| width(s)).sum();
-        let right_x = self.width.saturating_sub(right_width + 1);
+        let hint_w = hint.map_or(0, width);
+        let right_width = meter_w + count_w + sep_w + hint_w;
+        let right_x = if right_width > 0 {
+            self.width.saturating_sub(right_width + 1)
+        } else {
+            self.width.saturating_sub(1)
+        };
 
-        let mut x = 1;
-        let label = format!("{} Goal", glyphs.mark);
-        self.write(x, row, &label, Tone::Accent, true, glyphs)?;
-        x += width(&label);
+        // Left accent rail grounds the strip visually without repeating the header's ◆ brand mark.
+        self.write(0, row, glyphs.bar, status_tone, false, glyphs)?;
+        let mut x = 2;
+        let badge = match status_icon {
+            Some(icon) => format!("{icon} Goal"),
+            None => "Goal".to_owned(),
+        };
+        self.write(x, row, &badge, status_tone, true, glyphs)?;
+        x += width(&badge);
 
-        if banner.status != "running" && !banner.status.is_empty() {
-            let tag = format!(" ({})", banner.status);
-            let tone = match banner.status.as_str() {
-                "done" => Tone::Good,
-                "paused" => Tone::Gold,
-                _ => Tone::Bad,
-            };
-            if x + width(&tag) + 2 < right_x {
-                self.write(x, row, &tag, tone, false, glyphs)?;
-                x += width(&tag);
+        if let Some(tag) = status_tag {
+            let tag_sep = " · ";
+            let needed = width(tag_sep) + width(tag);
+            if x + needed + 2 < right_x {
+                self.write(x, row, tag_sep, Tone::Rule, false, glyphs)?;
+                x += width(tag_sep);
+                self.write(x, row, tag, status_tone, false, glyphs)?;
+                x += width(tag);
             }
         }
 
-        let summary_room = right_x.saturating_sub(x + 4);
+        let summary_start = x + 2;
+        let summary_room = right_x.saturating_sub(summary_start + 2);
         if summary_room >= 6 {
-            let summary = match (&banner.current_step, banner.status.as_str()) {
-                (Some(step), "running") if !step.is_empty() => {
-                    format!("{} {} {}", banner.objective, glyphs.chevron, step)
+            let active_step = banner
+                .current_step
+                .as_deref()
+                .filter(|step| !step.is_empty() && banner.status == "running");
+            if let Some(step) = active_step {
+                let sep = format!(" {} ", glyphs.chevron);
+                let sep_cells = width(&sep);
+                let obj_cells = width(&banner.objective);
+                let step_cells = width(step);
+                if obj_cells + sep_cells + step_cells <= summary_room {
+                    self.write(
+                        summary_start,
+                        row,
+                        &banner.objective,
+                        Tone::Soft,
+                        false,
+                        glyphs,
+                    )?;
+                    let sep_x = summary_start + obj_cells;
+                    self.write(sep_x, row, &sep, Tone::Muted, false, glyphs)?;
+                    self.write(sep_x + sep_cells, row, step, Tone::Body, false, glyphs)?;
+                } else if summary_room >= sep_cells + 10 {
+                    let max_step = (summary_room - sep_cells) / 2;
+                    let step_budget = step_cells.min(max_step.max(6));
+                    let obj_budget = summary_room.saturating_sub(sep_cells + step_budget);
+                    let obj_text = clip(&banner.objective, obj_budget, glyphs);
+                    let step_text = clip(step, step_budget, glyphs);
+                    self.write(summary_start, row, &obj_text, Tone::Soft, false, glyphs)?;
+                    let sep_x = summary_start + width(&obj_text);
+                    self.write(sep_x, row, &sep, Tone::Muted, false, glyphs)?;
+                    self.write(
+                        sep_x + sep_cells,
+                        row,
+                        &step_text,
+                        Tone::Body,
+                        false,
+                        glyphs,
+                    )?;
+                } else {
+                    let combined = format!("{}{sep}{step}", banner.objective);
+                    self.write(
+                        summary_start,
+                        row,
+                        &clip(&combined, summary_room, glyphs),
+                        Tone::Body,
+                        false,
+                        glyphs,
+                    )?;
                 }
-                _ => banner.objective.clone(),
-            };
-            self.write(x, row, " · ", Tone::Rule, false, glyphs)?;
-            x += width(" · ");
-            self.write(
-                x,
-                row,
-                &clip(&summary, summary_room, glyphs),
-                Tone::Body,
-                false,
-                glyphs,
-            )?;
+            } else {
+                self.write(
+                    summary_start,
+                    row,
+                    &clip(&banner.objective, summary_room, glyphs),
+                    Tone::Body,
+                    false,
+                    glyphs,
+                )?;
+            }
         }
 
-        let mut rx = right_x;
-        for (part, tone) in right_parts {
-            self.write(rx, row, part, tone, false, glyphs)?;
-            rx += width(part);
+        if right_width > 0 && right_x > x {
+            let mut rx = right_x;
+            if show_meter {
+                let filled = if banner.done >= banner.total {
+                    GOAL_METER_CELLS
+                } else if banner.done == 0 {
+                    0
+                } else {
+                    ((banner.done * GOAL_METER_CELLS + banner.total / 2) / banner.total)
+                        .clamp(1, GOAL_METER_CELLS - 1)
+                };
+                let free_glyph = if self.color {
+                    glyphs.filled
+                } else {
+                    glyphs.empty
+                };
+                if filled > 0 {
+                    let used = glyphs.filled.repeat(filled);
+                    self.write(rx, row, &used, count_tone, false, glyphs)?;
+                }
+                if filled < GOAL_METER_CELLS {
+                    let rest = free_glyph.repeat(GOAL_METER_CELLS - filled);
+                    self.write(rx + filled, row, &rest, Tone::Rule, false, glyphs)?;
+                }
+                rx += GOAL_METER_CELLS + 1;
+            }
+            if let Some(ref count) = count_str {
+                self.write(rx, row, count, count_tone, true, glyphs)?;
+                rx += count_w;
+            }
+            if sep_w > 0 {
+                self.write(rx, row, " · ", Tone::Rule, false, glyphs)?;
+                rx += sep_w;
+            }
+            if let Some(hint) = hint {
+                let marks = [(0.."/goal".len(), Mark::Tint(Tone::Accent))];
+                self.write_parts(
+                    (rx, row),
+                    hint,
+                    Tone::Muted,
+                    false,
+                    glyphs,
+                    Spans::marked(&marks),
+                )?;
+            }
         }
         self.on(Ground::Ink);
         Ok(())
@@ -651,9 +756,10 @@ impl Frame {
 #[derive(Clone, Copy)]
 struct Layout {
     header: usize,
-    goal_bar: Option<usize>,
     body: usize,
     overlay: usize,
+    overlay_end: usize,
+    goal_bar: Option<usize>,
     plan_bar: Option<(usize, usize)>,
     /// The rule above the input, or the top of its box.
     top: usize,
@@ -672,25 +778,38 @@ impl Layout {
     ) -> Self {
         let roomy = rows >= 12;
         let header = usize::from(roomy);
-        let goal_bar = (has_goal && rows >= 5).then_some(header + 1);
-        let body = match (roomy, goal_bar) {
-            (true, Some(bar)) => bar + 3,
-            (true, None) => header + 3,
-            (false, Some(bar)) => bar + 1,
-            (false, None) => header + 1,
-        };
+        let body = if roomy { header + 3 } else { header + 1 };
         let footer = rows.saturating_sub(1);
         let input = footer.saturating_sub(draft.max(1) + usize::from(boxed));
         let top = input.saturating_sub(1);
-        let max_plan_rows = top.saturating_sub(body + 2);
+
+        // Dock live progress (goal bar + optional task checklist) above the composer
+        // so the top header stays clean and calm.
+        let available_dock = top.saturating_sub(body + 2);
+        let goal_gap = usize::from(boxed && has_goal && available_dock >= 2);
+        let goal_need = if has_goal && available_dock >= 1 {
+            1 + goal_gap
+        } else {
+            0
+        };
+
+        let max_plan_rows = available_dock.saturating_sub(goal_need);
         let used_plan = plan_rows.min(max_plan_rows);
         let plan_bar = (used_plan > 0).then(|| (top.saturating_sub(used_plan), top));
-        let dock_top = plan_bar.map_or(top, |(start, _)| start);
+
+        let plan_top = plan_bar.map_or(top, |(start, _)| start);
+        let goal_bar = (goal_need > 0).then(|| plan_top.saturating_sub(goal_need));
+
+        let dock_top = goal_bar.unwrap_or(plan_top);
+        let overlay_gap =
+            usize::from(boxed && goal_bar.is_some() && overlay > 0 && dock_top > body + 1);
+        let overlay_end = dock_top.saturating_sub(overlay_gap);
         Self {
             header,
-            goal_bar,
             body,
-            overlay: dock_top.saturating_sub(overlay),
+            overlay: overlay_end.saturating_sub(overlay),
+            overlay_end,
+            goal_bar,
             plan_bar,
             top,
             input,
@@ -699,7 +818,9 @@ impl Layout {
     }
 
     fn dock_top(&self) -> usize {
-        self.plan_bar.map_or(self.top, |(start, _)| start)
+        self.goal_bar
+            .or_else(|| self.plan_bar.map(|(start, _)| start))
+            .unwrap_or(self.top)
     }
 }
 
@@ -792,7 +913,10 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
     let todo_items = chat.todo_items();
     let plan_rows = desired_plan_rows(&todo_items, rows, palette.is_some());
     let preliminary = Layout::new(rows, visible_draft, 0, boxed, has_goal, plan_rows);
-    let overlay_room = preliminary.dock_top().saturating_sub(preliminary.body);
+    let overlay_gap = usize::from(boxed && preliminary.goal_bar.is_some());
+    let overlay_room = preliminary
+        .dock_top()
+        .saturating_sub(preliminary.body + overlay_gap);
     let picker_controls = usize::from(overlay_room >= 3);
     let max_choices = if rows < 6 {
         0
@@ -944,12 +1068,9 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
     } = arrangement;
 
     frame.write_header(layout.header, chat)?;
-    if let (Some(bar_row), Some(banner)) = (layout.goal_bar, chat.header.goal.as_ref()) {
-        frame.write_goal_bar(bar_row, banner, glyphs)?;
-    }
     let rule = glyphs.line.repeat(frame.width);
-    let rule_row = layout.goal_bar.map_or(layout.header + 1, |bar| bar + 1);
-    if rows >= 12 && rule_row < layout.top {
+    let rule_row = layout.header + 1;
+    if rows >= 12 && rule_row < layout.dock_top() {
         frame.write(0, rule_row, &rule, Tone::Rule, false, glyphs)?;
     }
 
@@ -962,7 +1083,7 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
 
     if let Some(palette) = palette.filter(|_| choices_shown > 0) {
         let border_row = layout.overlay;
-        let overlay_end = layout.dock_top();
+        let overlay_end = layout.overlay_end;
         frame.on(Ground::Surface);
         for y in border_row..overlay_end {
             frame.fill(0, y, frame.width)?;
@@ -1039,6 +1160,10 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
             write_keys(&mut frame, 1, option_row + choices_shown, controls, glyphs)?;
         }
         frame.on(Ground::Ink);
+    }
+
+    if let (Some(bar_row), Some(banner)) = (layout.goal_bar, chat.header.goal.as_ref()) {
+        frame.write_goal_bar(bar_row, banner, glyphs)?;
     }
 
     if let Some((plan_start, plan_end)) = layout.plan_bar {
@@ -1160,6 +1285,10 @@ fn status_fields(header: &Header, running_processes: usize) -> (String, Vec<(Ran
     if header.computer_control {
         text.push_str(" · Computer ");
         value(&mut text, "on", Tone::Good);
+    }
+    if header.yolo {
+        text.push_str(" · YOLO ");
+        value(&mut text, "on", Tone::Gold);
     }
     if running_processes > 0 {
         text.push_str(" · ");
@@ -2024,12 +2153,85 @@ mod tests {
         let boxed = Layout::new(30, 2, 0, true, false, 0);
         assert_eq!((boxed.top, boxed.input, boxed.footer), (25, 26, 29));
         let with_goal = Layout::new(30, 2, 0, true, true, 0);
-        assert_eq!(with_goal.goal_bar, Some(boxed.header + 1));
-        assert_eq!(with_goal.body, boxed.body + 1);
+        // Goal docks above the composer with a 1-row breathing gap and never pushes the header/body top.
+        assert_eq!(with_goal.body, boxed.body);
+        assert_eq!(with_goal.goal_bar, Some(boxed.top - 2));
+        let with_goal_and_plan = Layout::new(30, 2, 0, true, true, 3);
+        assert_eq!(
+            with_goal_and_plan.plan_bar,
+            Some((boxed.top - 3, boxed.top))
+        );
+        assert_eq!(with_goal_and_plan.goal_bar, Some(boxed.top - 5));
+        let with_goal_and_overlay = Layout::new(30, 2, 5, true, true, 0);
+        assert_eq!(
+            with_goal_and_overlay.overlay_end,
+            with_goal_and_overlay.goal_bar.unwrap() - 1
+        );
         let with_plan = Layout::new(30, 2, 0, true, false, 3);
         assert_eq!(with_plan.plan_bar, Some((boxed.top - 3, boxed.top)));
+        let compact_goal = Layout::new(10, 1, 0, false, true, 0);
+        assert_eq!(compact_goal.goal_bar, Some(compact_goal.top - 1));
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
+    }
+
+    #[test]
+    fn goal_bar_uses_accent_rail_keeps_step_visible_and_renders_progress_meter() {
+        let banner = GoalBanner {
+            objective: "Refactor the entire authentication middleware across all services".into(),
+            status: "running".into(),
+            done: 3,
+            total: 5,
+            current_step: Some("Run integration tests".into()),
+        };
+        let mut frame = Frame::new((96, 10), false);
+        frame.write_goal_bar(4, &banner, &Glyphs::UNICODE).unwrap();
+        let row = String::from_utf8(frame.lines[4].clone()).unwrap();
+        assert!(row.contains("▌"), "{row:?}");
+        assert!(row.contains("Goal"), "{row:?}");
+        assert!(
+            !row.contains("◆"),
+            "should not reuse header brand mark: {row:?}"
+        );
+        assert!(row.contains("›"), "{row:?}");
+        assert!(row.contains("Run integration tests"), "{row:?}");
+        assert!(row.contains("━━━") && row.contains("┄┄"), "{row:?}");
+        assert!(row.contains("3/5"), "{row:?}");
+        assert!(row.contains("/goal") && row.contains(" status"), "{row:?}");
+
+        let done_banner = GoalBanner {
+            objective: "Ship release".into(),
+            status: "done".into(),
+            done: 4,
+            total: 4,
+            current_step: None,
+        };
+        let mut done_frame = Frame::new((96, 10), false);
+        done_frame
+            .write_goal_bar(4, &done_banner, &Glyphs::UNICODE)
+            .unwrap();
+        let done_row = String::from_utf8(done_frame.lines[4].clone()).unwrap();
+        assert!(done_row.contains("✓ Goal"), "{done_row:?}");
+        assert!(done_row.contains("━━━━━"), "{done_row:?}");
+        assert!(done_row.contains("4/4"), "{done_row:?}");
+
+        let paused_banner = GoalBanner {
+            objective: "Ship release".into(),
+            status: "paused".into(),
+            done: 1,
+            total: 4,
+            current_step: Some("Hidden while paused".into()),
+        };
+        let mut paused_frame = Frame::new((96, 10), false);
+        paused_frame
+            .write_goal_bar(4, &paused_banner, &Glyphs::UNICODE)
+            .unwrap();
+        let paused_row = String::from_utf8(paused_frame.lines[4].clone()).unwrap();
+        assert!(paused_row.contains("paused"), "{paused_row:?}");
+        assert!(
+            !paused_row.contains("Hidden while paused"),
+            "{paused_row:?}"
+        );
     }
 
     fn test_header(model: &str, provider: &str, used: usize, limit: usize) -> Header {
@@ -2045,6 +2247,7 @@ mod tests {
             thinking: Thinking::Off,
             vision: true,
             computer_control: false,
+            yolo: false,
             bg_tasks: 0,
             goal: None,
             speed: None,
@@ -2111,7 +2314,7 @@ mod tests {
             status_fields(&header, 0).0,
             "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
         );
-        // Active goal is pinned in the top bar below the header, not repeated in the footer.
+        // Active goal is docked above the input, not repeated in the footer.
         header.goal = Some(GoalBanner {
             objective: "Ship release".into(),
             status: "running".into(),
@@ -2128,6 +2331,12 @@ mod tests {
             "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on · 2 processes"
         );
         header.computer_control = false;
+        header.yolo = true;
+        assert_eq!(
+            status_fields(&header, 0).0,
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · YOLO on"
+        );
+        header.yolo = false;
         header.goal = None;
         let values: Vec<_> = marks
             .iter()

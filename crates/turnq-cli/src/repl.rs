@@ -45,6 +45,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Enable, disable, or inspect desktop computer control: on, off, status",
     ),
     (
+        "/yolo",
+        "Toggle YOLO mode (auto-approve all tool & app prompts): on, off, status",
+    ),
+    (
         "/foundry",
         "Enable, disable, index, or inspect TurnQ Foundry RAG: on, off, index, use, list, status",
     ),
@@ -103,6 +107,7 @@ pub(crate) fn run(
     config: Config,
     explicit_profile: Option<&str>,
     initial_context: Option<u32>,
+    initial_yolo: bool,
     startup_resume: StartupResume,
 ) -> Result<(), CliError> {
     let mut config = config;
@@ -116,6 +121,7 @@ pub(crate) fn run(
             .map_err(CliError::usage)?;
     }
     let mut session = Session::new();
+    session.yolo_mode = initial_yolo;
     let mut meta = SessionMeta::fresh();
     let mut resumed_ui: Option<(Vec<Vec<serde_json::Value>>, Option<terminal::HistoryPager>)> =
         None;
@@ -621,6 +627,21 @@ fn handle_command<'a>(
         ("computer", _) => {
             console.notice("Use /computer on, /computer off, or /computer status.")?;
         }
+        ("yolo" | "auto-approve", []) if console.is_screen() => {
+            select_yolo(current, session, console)?;
+        }
+        ("yolo" | "auto-approve", [] | ["status"]) => {
+            console.notice(&yolo_status_text(session))?;
+        }
+        ("yolo" | "auto-approve", ["on" | "enable"]) => {
+            yolo_enable(current, session, console)?;
+        }
+        ("yolo" | "auto-approve", ["off" | "disable"]) => {
+            yolo_disable(current, session, console)?;
+        }
+        ("yolo" | "auto-approve", _) => {
+            console.notice("Use /yolo on, /yolo off, or /yolo status.")?;
+        }
         ("foundry", []) if console.is_screen() => {
             select_foundry(current, session, console)?;
         }
@@ -945,6 +966,99 @@ fn computer_disable(
         console.notice("Computer control disabled for this chat and active app grants cleared.")
     } else {
         console.notice("Computer control is already off. Use /computer on to enable.")
+    }
+}
+
+fn yolo_status_line(yolo_mode: bool, goal_running: bool) -> &'static str {
+    if yolo_mode {
+        "on (/yolo off to disable)"
+    } else if goal_running {
+        "on (automatic in Goal Mode; /yolo on to keep after)"
+    } else {
+        "off (/yolo on to enable; always on in Goal Mode)"
+    }
+}
+
+fn yolo_status_text(session: &Session) -> String {
+    if session.yolo_mode {
+        "YOLO mode is on. All MCP tool and computer-control app prompts are auto-approved for this chat. Use /yolo off to disable.".to_owned()
+    } else if session.is_goal_running() {
+        "YOLO mode is active automatically while Goal Mode is running. Use /yolo on to keep auto-approve enabled after the goal finishes.".to_owned()
+    } else {
+        "YOLO mode is off. MCP tool and computer-control app prompts ask for approval (auto-approve is always on in Goal Mode). Use /yolo on to enable.".to_owned()
+    }
+}
+
+fn select_yolo(
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let enabled = session.yolo_mode;
+    let choices = vec![
+        Choice::new(
+            "on",
+            if enabled {
+                "● active · Auto-approve all tool and app prompts"
+            } else {
+                "Auto-approve all MCP tool and app access prompts in this chat"
+            },
+        ),
+        Choice::new(
+            "off",
+            if !enabled {
+                "● active · Ask before non-read-only tools (auto in Goal Mode)"
+            } else {
+                "Restore interactive approval prompts (Goal Mode still auto-approves)"
+            },
+        ),
+        Choice::new("status", "Show current YOLO mode state"),
+    ];
+    let initial = if enabled { 0 } else { 1 };
+    match console.select("YOLO mode (auto-approve)", &choices, initial)? {
+        Some(0) => yolo_enable(current, session, console),
+        Some(1) => yolo_disable(current, session, console),
+        Some(2) => console.notice(&yolo_status_text(session)),
+        _ => Ok(()),
+    }
+}
+
+fn yolo_enable(
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let already_on = session.yolo_mode;
+    session.yolo_mode = true;
+    console.update(current, session);
+    if already_on {
+        console
+            .notice("YOLO mode is already on. All tool and app access prompts are auto-approved.")
+    } else {
+        console.notice(
+            "YOLO mode enabled for this chat: MCP tool calls and computer-control app requests will be auto-approved. Use /yolo off to disable.",
+        )
+    }
+}
+
+fn yolo_disable(
+    current: &Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let was_on = session.yolo_mode;
+    session.yolo_mode = false;
+    console.update(current, session);
+    if was_on {
+        if session.is_goal_running() {
+            console.notice(
+                "YOLO mode disabled for normal chat (auto-approve remains active while Goal Mode is running).",
+            )
+        } else {
+            console.notice("YOLO mode disabled. Tool and app access prompts will ask for approval.")
+        }
+    } else {
+        console.notice("YOLO mode is already off. Use /yolo on to enable.")
     }
 }
 
@@ -1545,7 +1659,7 @@ fn handle_goal(
             };
             console.update(current, session);
             console.notice(&format!(
-                "Resuming goal ({badge}) — press Ctrl+C anytime to pause."
+                "Resuming goal ({badge} · YOLO auto-approve) — press Ctrl+C anytime to pause."
             ))?;
             run_goal_loop_repl(current, session, meta, console, cancel)
         }
@@ -1622,7 +1736,7 @@ fn handle_goal(
                     g.state.config.max_iterations
                 });
             console.notice(&format!(
-                "Goal Mode started (max {max_iters} iters · {time_desc}) — press Ctrl+C anytime to pause."
+                "Goal Mode started (max {max_iters} iters · {time_desc} · YOLO auto-approve) — press Ctrl+C anytime to pause."
             ))?;
             run_goal_loop_repl(current, session, meta, console, cancel)
         }
@@ -2788,6 +2902,7 @@ struct LiveContext {
     thinking_label: String,
     vision_label: String,
     computer_label: String,
+    yolo_label: String,
     foundry_label: String,
     adapter_label: String,
     context_used: usize,
@@ -2823,6 +2938,7 @@ impl LiveContext {
             "off (/computer on to enable)"
         }
         .to_owned();
+        let yolo_label = yolo_status_line(session.yolo_mode, session.is_goal_running()).to_owned();
         let workspace = session.workspace_dir().ok();
         let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
         let foundry_label =
@@ -2837,6 +2953,7 @@ impl LiveContext {
             thinking_label: current.thinking.label().to_owned(),
             vision_label,
             computer_label,
+            yolo_label,
             foundry_label,
             adapter_label: adapter(current, session),
             context_used: context.used,
@@ -2898,7 +3015,7 @@ impl LiveContext {
             format!("\n  Speed    {speed:.1} tokens/s")
         });
         format!(
-            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
+            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  YOLO     {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
             self.profile_name,
             self.provider_label,
             self.model,
@@ -2907,6 +3024,7 @@ impl LiveContext {
             self.thinking_label,
             self.vision_label,
             self.computer_label,
+            self.yolo_label,
             self.foundry_label,
             self.adapter_label,
             self.context_used,
@@ -2941,6 +3059,12 @@ impl LiveContext {
                     refresh_bg_tasks: None,
                 }
             }
+            ("yolo" | "auto-approve", [] | ["status"]) => terminal::LiveModal {
+                title: "YOLO Mode (live)".to_owned(),
+                body: format!("YOLO mode: {}", self.yolo_label),
+                refresh_command: None,
+                refresh_bg_tasks: None,
+            },
             ("processes" | "bg", [] | ["list"]) => terminal::LiveModal {
                 title: "Background Processes (live)".to_owned(),
                 body: self.tasks.format_summary(),
@@ -3149,6 +3273,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     } else {
         "off (/computer on to enable)"
     };
+    let yolo = yolo_status_line(session.yolo_mode, session.is_goal_running());
     let workspace = session.workspace_dir().ok();
     let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
     let foundry = crate::foundry::session_status_line(current.foundry_enabled(), &foundry_indexes);
@@ -3180,7 +3305,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         }
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -3227,6 +3352,7 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
         thinking: current.thinking,
         vision: current.supports_vision(),
         computer_control: current.computer_control_enabled(),
+        yolo: session.auto_approve_active(),
         bg_tasks: session.tasks.running_count(),
         goal: session.goal_banner(),
         speed: session.last_usage.tokens_per_second,

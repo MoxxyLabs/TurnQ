@@ -266,6 +266,7 @@ pub(crate) struct Header {
     pub(crate) thinking: Thinking,
     pub(crate) vision: bool,
     pub(crate) computer_control: bool,
+    pub(crate) yolo: bool,
     pub(crate) bg_tasks: usize,
     pub(crate) goal: Option<GoalBanner>,
     pub(crate) speed: Option<f64>,
@@ -282,6 +283,7 @@ impl Header {
             thinking: self.thinking,
             vision: self.vision,
             computer_control: self.computer_control,
+            yolo: self.yolo,
             bg_tasks: self.bg_tasks,
             goal: self.goal.map(GoalBanner::cleaned),
             speed: self.speed,
@@ -2241,6 +2243,7 @@ mod tests {
                 thinking: Thinking::Off,
                 vision: true,
                 computer_control: false,
+                yolo: false,
                 bg_tasks: 0,
                 goal: None,
                 speed: None,
@@ -2954,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn active_goal_pins_top_bar_below_header_and_updates_live() {
+    fn active_goal_docks_above_input_and_updates_live() {
         let mut chat = test_chat();
         chat.user("Run goal");
         let body_without_goal = render::body(&chat).expect("body without goal");
@@ -2967,7 +2970,8 @@ mod tests {
             current_step: Some("Fix keys".into()),
         });
         let body_with_goal = render::body(&chat).expect("body with goal");
-        assert_eq!(body_with_goal.rows.start, body_without_goal.rows.start + 1);
+        assert_eq!(body_with_goal.rows.start, body_without_goal.rows.start);
+        assert_eq!(body_with_goal.rows.end, body_without_goal.rows.end - 2);
 
         chat.delta(
             TurnChunk::read(

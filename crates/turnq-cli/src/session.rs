@@ -199,6 +199,7 @@ pub struct Session {
     compacted: Option<compaction::Report>,
     pub(crate) mcp: crate::mcp::Mcp,
     pub(crate) computer: crate::computer_control::ComputerState,
+    pub(crate) yolo_mode: bool,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
     pub(crate) memory: crate::memory::ChatMemory,
     memory_nudged: bool,
@@ -622,6 +623,12 @@ impl Session {
         self.goal
             .as_ref()
             .is_some_and(|g| g.state.status == crate::goal::GoalStatus::Running)
+    }
+
+    /// True when tool/app approval prompts should be automatically accepted
+    /// (either explicitly enabled via YOLO mode or always while Goal Mode is running).
+    pub(crate) fn auto_approve_active(&self) -> bool {
+        self.yolo_mode || self.is_goal_running()
     }
 
     pub(crate) fn goal_badge(&self) -> Option<String> {
@@ -3425,6 +3432,102 @@ computer_control = true
             .computer
             .status_summary(true)
             .contains("Granted apps in this chat: none"));
+    }
+
+    #[test]
+    fn yolo_mode_and_goal_mode_auto_approve_without_prompting() {
+        use crate::events::{ApprovalRequest, Decision};
+        use std::sync::atomic::AtomicUsize;
+
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+computer_control = true
+"#,
+        )
+        .unwrap();
+        let sel = selection(&profile);
+        let registry = tools::discover(
+            &profile,
+            true,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let call = json!({
+            "id": "call_yolo_1",
+            "type": "function",
+            "function": {
+                "name": "computer_request_access",
+                "arguments": json!({
+                    "apps": ["Calculator"],
+                    "reason": "Autonomous goal step"
+                }).to_string(),
+            }
+        });
+
+        let prompts = AtomicUsize::new(0);
+        let mut fail_if_prompted = |_: &ApprovalRequest| {
+            prompts.fetch_add(1, Ordering::Relaxed);
+            Ok(Decision::Decline)
+        };
+
+        // 1. Explicit YOLO mode auto-approves without touching the approver callback.
+        let mut session = Session::new();
+        assert!(!session.auto_approve_active());
+        session.yolo_mode = true;
+        assert!(session.auto_approve_active());
+        let mut sink = Vec::new();
+        let mut out =
+            TurnOutput::new(&mut sink, OutputMode::Plain, 1).with_approver(&mut fail_if_prompted);
+        let mut ids = BTreeSet::new();
+        let res = session
+            .run_tool(
+                &sel, &call, &registry, &mut ids, None, None, &cancel, &mut out,
+            )
+            .unwrap();
+        assert!(res.ok);
+        assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+        // 2. Running Goal Mode automatically activates auto-approve even when yolo_mode is false.
+        session.yolo_mode = false;
+        session.computer.reset();
+        assert!(!session.auto_approve_active());
+        let state = crate::goal::GoalState::new(
+            "test-yolo-goal".into(),
+            "Run autonomously".into(),
+            std::path::Path::new("."),
+            crate::goal::GoalConfig::default(),
+        );
+        session.goal = Some(crate::goal::ActiveGoal::new(state, false));
+        assert!(session.auto_approve_active());
+        let mut out2 =
+            TurnOutput::new(&mut sink, OutputMode::Plain, 2).with_approver(&mut fail_if_prompted);
+        let mut ids2 = BTreeSet::new();
+        let res2 = session
+            .run_tool(
+                &sel, &call, &registry, &mut ids2, None, None, &cancel, &mut out2,
+            )
+            .unwrap();
+        assert!(res2.ok);
+        assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+        // 3. Once the goal pauses and yolo_mode is false, approval prompts return.
+        session.goal.as_mut().unwrap().state.status = crate::goal::GoalStatus::Paused;
+        assert!(!session.auto_approve_active());
+        let mut out3 =
+            TurnOutput::new(&mut sink, OutputMode::Plain, 3).with_approver(&mut fail_if_prompted);
+        let mut ids3 = BTreeSet::new();
+        let res3 = session
+            .run_tool(
+                &sel, &call, &registry, &mut ids3, None, None, &cancel, &mut out3,
+            )
+            .unwrap();
+        assert!(!res3.ok);
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -38,6 +38,8 @@ Options:
   --config FILE       Configuration path (or TURNQ_CONFIG)
   --profile NAME      Model profile (or TURNQ_PROFILE, or default_profile)
   --context TOKENS    Override context window size for this run (e.g. 16k, 32768)
+  --yolo              Auto-approve all tool and app access prompts (alias --auto-approve;
+                      always enabled in Goal Mode)
   -h, --help          Show this help (turnq COMMAND --help for one command,
                       turnq --help-all for every option)
   -V, --version       Print the version
@@ -48,10 +50,10 @@ pub const FULL_HELP: &str = "\
 TurnQ | Local chat and coding terminal for KERN models (all commands)
 
 Chat:
-  turnq [--config FILE] [--profile NAME] [--context TOKENS] [--continue|-c]
-  turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS]
+  turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
+  turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
   turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
@@ -189,7 +191,8 @@ Options:
                       profile for this run
   --adapter NAME      Activate a registered LoRA adapter for this turn
   --scale N           Adapter scale (0..2, default 1)
-  --goal              Run in autonomous Goal Mode until verified completion
+  --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
+  --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
   --max-iters N       Maximum autonomous iterations (default 100, max 1000)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)
@@ -202,7 +205,8 @@ Options:
 Usage: turnq goal [OPTIONS] OBJECTIVE
 
 Run an autonomous long-horizon goal until every criterion is verified complete.
-Use `-` to read OBJECTIVE from stdin.
+YOLO mode (auto-approve for all tool and app access prompts) is always enabled
+while Goal Mode is running. Use `-` to read OBJECTIVE from stdin.
 
 Options:
   --config FILE       Configuration file path
@@ -333,8 +337,8 @@ Options:
         ),
         "resume" => Some(
             "\
-Usage: turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS]
-       turnq --continue (-c) [--config FILE] [--profile NAME] [--context TOKENS]
+Usage: turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
+       turnq --continue (-c) [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
 
 Resume a saved conversation from ~/.turnq/sessions/. With no ID in a terminal,
 opens the session picker. Pass an ID (or unique prefix/suffix) or --last to
