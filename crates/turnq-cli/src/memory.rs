@@ -26,6 +26,9 @@ pub const COMPACTION_HEADER: &str =
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 32;
+const MAX_AUTO_COMPACTION_SNAPSHOTS: usize = 6;
+const AUTO_COMPACTION_PREFIX: &str = "compaction-";
+pub const INITIAL_CONTEXT_KEY: &str = "initial-context";
 const MAX_KEY_CHARS: usize = 64;
 const MAX_CONTENT_BYTES: usize = 4 * 1024;
 const PREVIEW_CHARS: usize = 80;
@@ -71,6 +74,80 @@ impl ChatMemory {
         if let Some(id) = &self.session_id {
             delete(id);
         }
+    }
+
+    /// Capture the chat's original initial request/context once and pin it under
+    /// `initial-context` so it stays intact across any number of compactions.
+    pub fn record_initial_context(&mut self, text: &str) -> bool {
+        if self.entries.contains_key(INITIAL_CONTEXT_KEY) {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.len() < 8 {
+            return false;
+        }
+        let (stored, _) = truncate_utf8(trimmed, MAX_CONTENT_BYTES);
+        self.entries.insert(
+            INITIAL_CONTEXT_KEY.to_owned(),
+            MemoryEntry {
+                key: INITIAL_CONTEXT_KEY.to_owned(),
+                content: stored,
+                updated_at_ms: session_store::now_ms(),
+            },
+        );
+        self.persist();
+        true
+    }
+
+    /// Automatically persist a lossless snapshot of a compaction summary under
+    /// `compaction-1`, `compaction-2`, ... Always pins `compaction-1` as the primary
+    /// reference and rotates only newer intermediate snapshots (`compaction-2..N`) so
+    /// total auto-snapshots stay capped at 6 and never crowd out manual `memory_save` entries.
+    pub fn record_compaction_snapshot(&mut self, summary: &str) -> Option<String> {
+        let trimmed = summary.trim();
+        if trimmed.len() < 24 {
+            return None;
+        }
+        let mut auto_nums: Vec<usize> = self
+            .entries
+            .keys()
+            .filter_map(|k| {
+                k.strip_prefix(AUTO_COMPACTION_PREFIX)?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .collect();
+        auto_nums.sort_unstable();
+        while auto_nums.len() >= MAX_AUTO_COMPACTION_SNAPSHOTS {
+            // Always preserve compaction-1 as the main historical anchor; evict the oldest after it.
+            let drop_pos = auto_nums.iter().position(|&n| n > 1).unwrap_or(0);
+            let oldest = auto_nums.remove(drop_pos);
+            self.entries
+                .remove(&format!("{AUTO_COMPACTION_PREFIX}{oldest}"));
+        }
+        if self.entries.len() >= MAX_ENTRIES {
+            // Respect manual notes and compaction-1: only drop a rotatable auto-snapshot if full.
+            if let Some(drop_pos) = auto_nums.iter().position(|&n| n > 1) {
+                let oldest = auto_nums.remove(drop_pos);
+                self.entries
+                    .remove(&format!("{AUTO_COMPACTION_PREFIX}{oldest}"));
+            } else {
+                return None;
+            }
+        }
+        let next_num = auto_nums.last().copied().unwrap_or(0).saturating_add(1);
+        let key = format!("{AUTO_COMPACTION_PREFIX}{next_num}");
+        let (stored, _) = truncate_utf8(trimmed, MAX_CONTENT_BYTES);
+        self.entries.insert(
+            key.clone(),
+            MemoryEntry {
+                key: key.clone(),
+                content: stored,
+                updated_at_ms: session_store::now_ms(),
+            },
+        );
+        self.persist();
+        Some(key)
     }
 
     pub fn len(&self) -> usize {
@@ -269,8 +346,18 @@ impl ChatMemory {
         }
         const MAX_INDEX_BYTES: usize = 1600;
         let mut out = format!("{COMPACTION_HEADER}\n");
-        let total = self.entries.len();
-        for (idx, entry) in self.entries.values().enumerate() {
+        let ordered: Vec<&MemoryEntry> = self
+            .entries
+            .get(INITIAL_CONTEXT_KEY)
+            .into_iter()
+            .chain(
+                self.entries
+                    .values()
+                    .filter(|e| e.key != INITIAL_CONTEXT_KEY),
+            )
+            .collect();
+        let total = ordered.len();
+        for (idx, entry) in ordered.into_iter().enumerate() {
             let line = format!("- {}: {}\n", entry.key, preview(&entry.content));
             if out.len() + line.len() > MAX_INDEX_BYTES && idx > 0 {
                 let remaining = total - idx;
@@ -316,7 +403,7 @@ pub fn save_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_SAVE,
-            "description": "Save/update a chat memory note that survives compaction (empty content deletes).",
+            "description": "Proactively save/update key findings, paths, commands, or decisions to chat memory so they survive compaction (empty content deletes).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -534,5 +621,49 @@ mod tests {
         let loaded = load_from_path(&path).unwrap();
         assert_eq!(loaded, entries);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_compaction_snapshots_pin_initial_and_first_compaction() {
+        let mut mem = ChatMemory::default();
+        assert!(mem.record_initial_context("Build the TurnQ memory system with pinned anchors."));
+        // Second call does not overwrite the pinned initial context.
+        assert!(!mem.record_initial_context("Later follow-up message."));
+        mem.execute_save(&json!({"key": "arch", "content": "Rust CLI monorepo"}));
+        for i in 1..=8 {
+            let key = mem
+                .record_compaction_snapshot(&format!(
+                    "Compaction summary number {i} with key file paths and test commands."
+                ))
+                .unwrap();
+            assert_eq!(key, format!("compaction-{i}"));
+        }
+        // Keeps initial-context + manual note + compaction-1 (pinned) + 5 newest (compaction-4..=8).
+        assert_eq!(mem.len(), 8);
+        assert_eq!(
+            mem.execute_recall(&json!({"key": INITIAL_CONTEXT_KEY}))["found"],
+            true
+        );
+        assert_eq!(mem.execute_recall(&json!({"key": "arch"}))["found"], true);
+        assert_eq!(
+            mem.execute_recall(&json!({"key": "compaction-1"}))["found"],
+            true
+        );
+        assert_eq!(
+            mem.execute_recall(&json!({"key": "compaction-2"}))["found"],
+            false
+        );
+        assert_eq!(
+            mem.execute_recall(&json!({"key": "compaction-4"}))["found"],
+            true
+        );
+        assert_eq!(
+            mem.execute_recall(&json!({"key": "compaction-8"}))["found"],
+            true
+        );
+        // `initial-context` always appears first in the compaction index.
+        let idx = mem.compaction_index().unwrap();
+        let first_bullet = idx.lines().nth(1).unwrap();
+        assert!(first_bullet.starts_with("- initial-context:"));
     }
 }

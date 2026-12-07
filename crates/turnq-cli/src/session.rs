@@ -201,6 +201,7 @@ pub struct Session {
     pub(crate) computer: crate::computer_control::ComputerState,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
     pub(crate) memory: crate::memory::ChatMemory,
+    memory_nudged: bool,
     pub(crate) tasks: crate::bg_tasks::TaskManager,
 }
 
@@ -609,6 +610,7 @@ impl Session {
         self.computer.reset();
         self.goal = None;
         self.memory.clear();
+        self.memory_nudged = false;
         self.tasks.clear_all();
     }
 
@@ -749,6 +751,7 @@ impl Session {
 
     pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
         self.tasks.clear_all();
+        self.memory_nudged = false;
         self.history = history;
         self.last_usage = ReportedUsage::default();
         self.ratio = None;
@@ -908,6 +911,12 @@ impl Session {
             goal_active,
         );
         let clean_user_msg = input.user_message();
+        if self.history.is_empty()
+            && profile.coding_tools
+            && effective_context_tokens(selection) >= 4_096
+        {
+            self.memory.record_initial_context(&input.text);
+        }
         let mut injected_foundry_pack = false;
         let first_user_msg = if let Some(pack) =
             crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes)
@@ -1268,7 +1277,53 @@ impl Session {
             if !tool_images.is_empty() {
                 current.push(crate::images::tool_images_message(&tool_images));
             }
+            self.maybe_nudge_memory(selection, system, &definitions, current);
         }
+    }
+
+    /// Gently remind the model once per compaction cycle to save key facts via
+    /// `memory_save` when context usage crosses 75% of the compaction limit.
+    /// Injected into the latest tool result so normal-turn KV prefix cache stays
+    /// intact and strict role alternation is preserved.
+    fn maybe_nudge_memory(
+        &mut self,
+        selection: &Selection<'_>,
+        system: Option<&Value>,
+        definitions: &[Value],
+        current: &mut [Value],
+    ) {
+        if self.memory_nudged || !selection.profile.coding_tools {
+            return;
+        }
+        let window = Window::of(selection);
+        if window.context < 4_096 || window.limit == 0 {
+            return;
+        }
+        let fixed = fixed_cost(system, definitions);
+        let used = self.prompt_tokens(fixed, &self.history, current);
+        let pct = (used.saturating_mul(100)) / window.limit;
+        if pct < 75 {
+            return;
+        }
+        let Some(last_tool) = current.iter_mut().rev().find(|m| m["role"] == "tool") else {
+            return;
+        };
+        let Some(raw) = last_tool["content"].as_str() else {
+            return;
+        };
+        let hint = format!(
+            "Context is at {pct}% of the compaction limit. Call `memory_save` now for any key file paths, decisions, or commands you want preserved across compaction."
+        );
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("_turnq_hint".to_owned(), json!(hint));
+                last_tool["content"] = json!(parsed.to_string());
+                self.memory_nudged = true;
+                return;
+            }
+        }
+        last_tool["content"] = json!(format!("{raw}\n\n[TurnQ hint: {hint}]"));
+        self.memory_nudged = true;
     }
 
     /// Make the next request fit the context. Old tool results of the running
@@ -1602,6 +1657,14 @@ impl Session {
             Some(summary) => summary,
             None => compaction::digest(&covered, plan.summary)?,
         };
+        if selection.profile.coding_tools && window.context >= 4_096 {
+            if let Some(orig) = first_user_prompt(&covered) {
+                self.memory.record_initial_context(&orig);
+            }
+            let clean = strip_session_indexes(&summary);
+            self.memory.record_compaction_snapshot(clean);
+            self.memory_nudged = false;
+        }
         let summary = self.append_memory_index(summary);
         Ok(compaction::replace(&self.history, plan.split, &summary))
     }
@@ -1702,6 +1765,16 @@ impl Session {
                 compaction::digest(&combined, summary_budget)?
             }
         };
+        if selection.profile.coding_tools && window.context >= 4_096 {
+            if let Some(orig) =
+                first_user_prompt(&self.history).or_else(|| first_user_prompt(&[current.to_vec()]))
+            {
+                self.memory.record_initial_context(&orig);
+            }
+            let clean = strip_session_indexes(&summary);
+            self.memory.record_compaction_snapshot(clean);
+            self.memory_nudged = false;
+        }
         let summary = self.append_memory_index(summary);
         Ok(Some((split_idx, summary)))
     }
@@ -1837,6 +1910,25 @@ impl Session {
         self.history.push(current);
         self.last_usage.total = None;
     }
+}
+
+fn first_user_prompt(turns: &[Vec<Value>]) -> Option<String> {
+    for turn in turns {
+        for msg in turn {
+            if msg["role"] != "user" {
+                continue;
+            }
+            let Some(text) = crate::images::message_text(&msg["content"]) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Earlier conversation:\n") {
+                continue;
+            }
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 fn strip_session_indexes(text: &str) -> &str {
@@ -3524,5 +3616,50 @@ coding_tools = true
         session.clear_history();
         assert_eq!(session.tasks.running_count(), 0);
         assert!(session.tasks.snapshots().is_empty());
+    }
+
+    #[test]
+    fn memory_nudge_fires_once_at_high_context_usage_and_resets_on_clear() {
+        let profile: Profile = toml::from_str(
+            r#"provider = "demo"
+model = "demo"
+coding_tools = true
+context_tokens = 4096
+max_output_tokens = 1024
+"#,
+        )
+        .unwrap();
+        let sel = selection(&profile);
+        let mut session = Session::new();
+
+        // Fill history past 75% of the 3072-token compaction limit (~10 KB JSON -> >2500 tokens).
+        let big = "x".repeat(10_500);
+        let mut current = vec![
+            json!({"role": "user", "content": big}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": r#"{"ok":true}"#}),
+        ];
+        session.maybe_nudge_memory(&sel, None, &[], &mut current);
+        let parsed: Value = serde_json::from_str(current[1]["content"].as_str().unwrap()).unwrap();
+        assert!(parsed["_turnq_hint"]
+            .as_str()
+            .unwrap()
+            .contains("memory_save"));
+
+        // Second call in the same cycle does not re-nudge.
+        let mut current2 = vec![
+            json!({"role": "user", "content": "x".repeat(10_500)}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": r#"{"ok":true}"#}),
+        ];
+        session.maybe_nudge_memory(&sel, None, &[], &mut current2);
+        let parsed2: Value =
+            serde_json::from_str(current2[1]["content"].as_str().unwrap()).unwrap();
+        assert!(parsed2.get("_turnq_hint").is_none());
+
+        // Clearing history resets the one-shot nudge.
+        session.clear_history();
+        session.maybe_nudge_memory(&sel, None, &[], &mut current2);
+        let parsed3: Value =
+            serde_json::from_str(current2[1]["content"].as_str().unwrap()).unwrap();
+        assert!(parsed3.get("_turnq_hint").is_some());
     }
 }
