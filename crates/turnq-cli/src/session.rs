@@ -206,6 +206,7 @@ pub struct Session {
     pub(crate) tasks: std::sync::Arc<crate::bg_tasks::TaskManager>,
     pub(crate) scratch: crate::scratch::Scratchpad,
     pub(crate) todo: std::sync::Arc<crate::todo::TodoStore>,
+    pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -617,6 +618,7 @@ impl Session {
         self.tasks.clear_all();
         self.scratch.clear();
         self.todo.clear();
+        self.queue.clear();
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -1261,6 +1263,7 @@ impl Session {
                     check_cancel(cancel)?;
                     current.push(tools::skip_repeated_call(call, &mut ids, message, out)?);
                 }
+                self.inject_queued_steering(current, out)?;
                 continue;
             }
             let cut_off_at = completion.truncated.then_some(step_max_tokens);
@@ -1308,7 +1311,41 @@ impl Session {
                 current.push(crate::images::tool_images_message(&tool_images));
             }
             self.maybe_nudge_memory(selection, system, &definitions, current);
+            self.inject_queued_steering(current, out)?;
         }
+    }
+
+    /// Drain any user messages queued while the model was working and inject them
+    /// right before the next step so the user can steer the model in-turn.
+    fn inject_queued_steering(
+        &mut self,
+        current: &mut Vec<Value>,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<(), Failure> {
+        let steers = self.queue.drain_all();
+        if steers.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<String> = steers
+            .iter()
+            .map(|item| {
+                if item.input.text.trim().is_empty() {
+                    item.preview()
+                } else {
+                    item.input.text.clone()
+                }
+            })
+            .collect();
+        crate::queue::append_steering_message(current, &steers);
+        out.event(
+            "user.injected",
+            json!({
+                "texts": texts,
+                "count": steers.len(),
+            }),
+        )?;
+        let _ = out.status("Applying your queued message");
+        Ok(())
     }
 
     /// Gently remind the model once per compaction cycle to save key facts via
@@ -3528,6 +3565,154 @@ computer_control = true
             .unwrap();
         assert!(!res3.ok);
         assert_eq!(prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn queued_message_injects_in_turn_after_tool_step_and_steers_next_call() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("turnq-sess-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hello world").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let handle = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                captured_srv.lock().unwrap().push(req_json);
+
+                let sse_payload = if attempt == 0 {
+                    let chunk = serde_json::to_string(&json!({
+                        "choices":[{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_q_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"note.txt\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }))
+                    .unwrap();
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                } else {
+                    let chunk = serde_json::to_string(&json!({
+                        "choices":[{
+                            "index": 0,
+                            "delta": {"content": "Adjusted per your live steering."},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .unwrap();
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse_payload.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(sse_payload.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let profile: Profile = toml::from_str(&format!(
+            "provider='local-openai-compatible'\nmodel='mock-queue'\ncontext_tokens=16384\ncoding_tools=true\nbase_url='http://{addr}/v1'"
+        ))
+        .unwrap();
+        let sel = Selection {
+            name: "mock-queue",
+            profile: &profile,
+            backend: Backend::LocalEndpoint {
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: None,
+            },
+            adapter: None,
+            manual_adapter: false,
+            disabled_adapters: BTreeSet::new(),
+            thinking: Thinking::Auto,
+            context_tokens_override: None,
+            computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
+        };
+        let mut session = Session::new();
+        session.workspace_root = Some(dir.clone());
+        let queue_ref = Arc::clone(&session.queue);
+        let cancel = AtomicBool::new(false);
+        let injected_events = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let injected_obs = Arc::clone(&injected_events);
+        let mut observe = |kind: &str, fields: &Value| {
+            if kind == "tool.started" {
+                queue_ref.push(crate::images::PromptInput::text_only(
+                    "Focus only on the summary line",
+                ));
+            } else if kind == "user.injected" {
+                let texts: Vec<String> = fields["texts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect();
+                injected_obs.lock().unwrap().push(texts);
+            }
+            Ok(())
+        };
+        let mut out = TurnOutput::observe(1, &mut observe);
+        session
+            .generate(&sel, "Read note.txt", &cancel, &mut out)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert!(session.queue.is_empty());
+        assert_eq!(
+            *injected_events.lock().unwrap(),
+            vec![vec!["Focus only on the summary line".to_owned()]]
+        );
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let step2_msgs = reqs[1]["messages"].as_array().unwrap();
+        let last_msg = step2_msgs.last().unwrap();
+        assert_eq!(last_msg["role"], "user");
+        assert!(last_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("Focus only on the summary line"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -19,6 +19,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Autonomous Goal Mode: /goal <objective>, status, resume, stop",
     ),
     (
+        "/queue",
+        "View, edit, or clear queued steering messages (/queue, rm N, clear, send)",
+    ),
+    (
         "/tasks",
         "View or clear the model's current task checklist (/tasks, clear)",
     ),
@@ -642,6 +646,67 @@ fn handle_command<'a>(
         ("yolo" | "auto-approve", _) => {
             console.notice("Use /yolo on, /yolo off, or /yolo status.")?;
         }
+        ("queue", []) if console.is_screen() => {
+            select_queue(session, console)?;
+        }
+        ("queue", [] | ["list" | "status"]) => {
+            let paused = console.is_queue_paused();
+            console.notice(&session.queue.format_summary(paused))?;
+        }
+        ("queue", ["clear"]) => {
+            let n = session.queue.clear();
+            console.set_queue_paused(false);
+            if n == 0 {
+                console.notice("Message queue is already empty.")?;
+            } else {
+                let noun = if n == 1 { "message" } else { "messages" };
+                console.notice(&format!("Cleared {n} queued {noun}."))?;
+            }
+        }
+        ("queue", ["send" | "run" | "resume"]) => {
+            if session.queue.is_empty() {
+                console.notice("Message queue is empty.")?;
+            } else {
+                console.set_queue_paused(false);
+            }
+        }
+        ("queue", ["rm" | "remove" | "drop" | "delete", raw]) => match raw.parse::<usize>() {
+            Ok(idx) if idx >= 1 => match session.queue.remove_one_based(idx) {
+                Some(item) => {
+                    if session.queue.is_empty() {
+                        console.set_queue_paused(false);
+                    }
+                    console.notice(&format!("Removed queued #{idx}: {}", item.preview()))?;
+                }
+                None => {
+                    console.notice(&format!(
+                        "No queued message #{idx} ({} in queue).",
+                        session.queue.len()
+                    ))?;
+                }
+            },
+            _ => console.notice("Use /queue rm N (1-based index from /queue).")?,
+        },
+        ("queue", ["add", ..]) => {
+            let text = arguments
+                .trim_start()
+                .strip_prefix("add")
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                console.notice("Use /queue add <message>.")?;
+            } else {
+                session.queue.push(PromptInput::text_only(text));
+                console.set_queue_paused(true);
+                console.notice(&format!(
+                    "Queued ({} total). Use /queue send to run now or /queue to edit.",
+                    session.queue.len()
+                ))?;
+            }
+        }
+        ("queue", _) => {
+            console.notice("Use /queue, /queue rm N, /queue clear, /queue send, or /queue add <message>.")?;
+        }
         ("foundry", []) if console.is_screen() => {
             select_foundry(current, session, console)?;
         }
@@ -1059,6 +1124,103 @@ fn yolo_disable(
         }
     } else {
         console.notice("YOLO mode is already off. Use /yolo on to enable.")
+    }
+}
+
+fn select_queue(session: &mut Session, console: &mut Console) -> io::Result<()> {
+    let items = session.queue.snapshot();
+    let paused = console.is_queue_paused();
+    if items.is_empty() {
+        return console.notice(&session.queue.format_summary(paused));
+    }
+    let count = items.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let mut choices = Vec::new();
+    let send_index = if paused {
+        choices.push(Choice::new(
+            "Send queued messages now",
+            format!("Resume and run {count} queued {noun} in order"),
+        ));
+        Some(0usize)
+    } else {
+        None
+    };
+    let first_item_index = choices.len();
+    for (idx, item) in items.iter().enumerate() {
+        let preview = item.preview();
+        let short = if preview.chars().count() > 64 {
+            let head: String = preview.chars().take(63).collect();
+            format!("{head}…")
+        } else {
+            preview
+        };
+        let img_note = match item.input.images.len() {
+            0 => String::new(),
+            1 => " · 1 image".to_owned(),
+            k => format!(" · {k} images"),
+        };
+        choices.push(Choice::new(
+            format!("#{}  {short}", idx + 1),
+            format!("Edit, send, or remove{img_note}"),
+        ));
+    }
+    let clear_index = choices.len();
+    choices.push(Choice::new(
+        "Clear queue",
+        format!("Drop all {count} queued {noun}"),
+    ));
+    let title = if paused {
+        format!("Message queue ({count} · paused)")
+    } else {
+        format!("Message queue ({count})")
+    };
+    let Some(picked) = console.select(&title, &choices, 0)? else {
+        return Ok(());
+    };
+    if send_index == Some(picked) {
+        console.set_queue_paused(false);
+        return Ok(());
+    }
+    if picked == clear_index {
+        let n = session.queue.clear();
+        console.set_queue_paused(false);
+        let word = if n == 1 { "message" } else { "messages" };
+        return console.notice(&format!("Cleared {n} queued {word}."));
+    }
+    let one_based = picked - first_item_index + 1;
+    let actions = vec![
+        Choice::new(
+            "Edit in input",
+            "Remove from queue and load into the message box",
+        ),
+        Choice::new(
+            "Remove from queue",
+            format!("Drop queued message #{one_based}"),
+        ),
+    ];
+    match console.select(&format!("Queued #{one_based}"), &actions, 0)? {
+        Some(0) => {
+            if let Some(removed) = session.queue.remove_one_based(one_based) {
+                console.set_draft(removed.input);
+                if session.queue.is_empty() {
+                    console.set_queue_paused(false);
+                }
+            }
+            Ok(())
+        }
+        Some(1) => {
+            if let Some(removed) = session.queue.remove_one_based(one_based) {
+                if session.queue.is_empty() {
+                    console.set_queue_paused(false);
+                }
+                console.notice(&format!(
+                    "Removed queued #{one_based}: {}",
+                    removed.preview()
+                ))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1758,6 +1920,26 @@ fn run_goal_loop_repl(
 
     loop {
         cancel.store(false, Ordering::Relaxed);
+        let queued = session.queue.drain_all();
+        if !queued.is_empty() {
+            let mut steer_parts = Vec::with_capacity(queued.len());
+            for item in &queued {
+                let text = if item.input.text.trim().is_empty() {
+                    item.preview()
+                } else {
+                    item.input.text.trim().to_owned()
+                };
+                console.injected_user(&text)?;
+                steer_parts.push(text);
+            }
+            let steer_block = format!("{}{}", crate::queue::STEER_PREFIX, steer_parts.join("\n\n"));
+            pending_prompt = Some(match pending_prompt.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{steer_block}\n\n{existing}")
+                }
+                _ => steer_block,
+            });
+        }
         let ctx_percent = session.context_usage(current, None).percent();
         let has_history = !session.history().is_empty();
         let plan = {
@@ -2888,7 +3070,7 @@ fn help_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: /status, /goal status, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
+        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: type and press Enter to queue a steering message (injected before the next step); /status, /goal status, /queue, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
     )
 }
 
@@ -2914,6 +3096,7 @@ struct LiveContext {
     tools: Vec<String>,
     tasks: Arc<crate::bg_tasks::TaskManager>,
     todo: Arc<crate::todo::TodoStore>,
+    queue: Arc<crate::queue::MessageQueue>,
 }
 
 impl LiveContext {
@@ -2965,6 +3148,7 @@ impl LiveContext {
             tools: session.tool_names(current),
             tasks: Arc::clone(&session.tasks),
             todo: Arc::clone(&session.todo),
+            queue: Arc::clone(&session.queue),
         }
     }
 
@@ -2996,6 +3180,10 @@ impl LiveContext {
             .todo
             .status_line()
             .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+        let queue_line = self
+            .queue
+            .status_line()
+            .map_or_else(String::new, |line| format!("\n  Queue    {line}"));
         let scratch_count = crate::scratch::list_for_session(&self.session_id).len();
         let scratch_line = if scratch_count == 0 {
             String::new()
@@ -3015,7 +3203,7 @@ impl LiveContext {
             format!("\n  Speed    {speed:.1} tokens/s")
         });
         format!(
-            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  YOLO     {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
+            "{} ({}) · turn running\n  Model    {}\n  Engine   {}{}\n  Thinking {}\n  Vision   {}\n  Computer {}\n  YOLO     {}\n  Foundry  {}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}",
             self.profile_name,
             self.provider_label,
             self.model,
@@ -3065,6 +3253,64 @@ impl LiveContext {
                 refresh_command: None,
                 refresh_bg_tasks: None,
             },
+            ("queue", [] | ["list" | "status"]) => terminal::LiveModal {
+                title: "Message Queue (live)".to_owned(),
+                body: self.queue.format_summary(false),
+                refresh_command: Some("/queue".to_owned()),
+                refresh_bg_tasks: None,
+            },
+            ("queue", ["clear"]) => {
+                let n = self.queue.clear();
+                let msg = if n == 0 {
+                    "Message queue is already empty.".to_owned()
+                } else {
+                    let noun = if n == 1 { "message" } else { "messages" };
+                    format!("Cleared {n} queued {noun}.")
+                };
+                terminal::LiveModal {
+                    title: "Message Queue".to_owned(),
+                    body: format!("{msg}\n\n{}", self.queue.format_summary(false)),
+                    refresh_command: Some("/queue".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("queue", ["rm" | "remove" | "drop" | "delete", raw]) => {
+                let msg = match raw.parse::<usize>() {
+                    Ok(idx) if idx >= 1 => match self.queue.remove_one_based(idx) {
+                        Some(item) => format!("Removed queued #{idx}: {}", item.preview()),
+                        None => format!(
+                            "No queued message #{idx} ({} in queue).",
+                            self.queue.len()
+                        ),
+                    },
+                    _ => "Use /queue rm N (1-based index).".to_owned(),
+                };
+                terminal::LiveModal {
+                    title: "Message Queue (live)".to_owned(),
+                    body: format!("{msg}\n\n{}", self.queue.format_summary(false)),
+                    refresh_command: Some("/queue".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
+            ("queue", ["add", ..]) => {
+                let text = arguments
+                    .trim_start()
+                    .strip_prefix("add")
+                    .unwrap_or("")
+                    .trim();
+                let msg = if text.is_empty() {
+                    "Use /queue add <message>.".to_owned()
+                } else {
+                    self.queue.push(PromptInput::text_only(text));
+                    format!("Added to queue ({} total).", self.queue.len())
+                };
+                terminal::LiveModal {
+                    title: "Message Queue (live)".to_owned(),
+                    body: format!("{msg}\n\n{}", self.queue.format_summary(false)),
+                    refresh_command: Some("/queue".to_owned()),
+                    refresh_bg_tasks: None,
+                }
+            }
             ("processes" | "bg", [] | ["list"]) => terminal::LiveModal {
                 title: "Background Processes (live)".to_owned(),
                 body: self.tasks.format_summary(),
@@ -3295,6 +3541,10 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         .todo
         .status_line()
         .map_or_else(String::new, |line| format!("\n  Tasks    {line}"));
+    let queue_line = session
+        .queue
+        .status_line()
+        .map_or_else(String::new, |line| format!("\n  Queue    {line}"));
     let scratch_line = {
         let n = session.scratch.count();
         if n == 0 {
@@ -3305,7 +3555,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         }
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -3405,6 +3655,7 @@ impl Console {
             let mut chat = Chat::open(header(current, session, None))?;
             chat.set_tasks(Arc::clone(&session.tasks));
             chat.set_todo(Arc::clone(&session.todo));
+            chat.set_queue(Arc::clone(&session.queue));
             return Ok(Self::Screen(Box::new(chat)));
         }
         let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -3551,6 +3802,35 @@ impl Console {
         }
     }
 
+    fn injected_user(&mut self, text: &str) -> io::Result<()> {
+        match self {
+            Self::Screen(chat) => {
+                chat.injected_user(text);
+                Ok(())
+            }
+            Self::Plain { ui, .. } => writeln!(ui, "[queued] {}", terminal_text(text)),
+        }
+    }
+
+    fn set_queue_paused(&mut self, paused: bool) {
+        if let Self::Screen(chat) = self {
+            chat.set_queue_paused(paused);
+        }
+    }
+
+    fn is_queue_paused(&self) -> bool {
+        match self {
+            Self::Screen(chat) => chat.is_queue_paused(),
+            Self::Plain { .. } => false,
+        }
+    }
+
+    fn set_draft(&mut self, prompt: PromptInput) {
+        if let Self::Screen(chat) = self {
+            chat.set_draft(prompt);
+        }
+    }
+
     fn restore_history(
         &mut self,
         history: &[Vec<serde_json::Value>],
@@ -3650,6 +3930,19 @@ impl Console {
             "/computer status",
             "Check computer control permissions and granted apps",
         ));
+        choices.push(Choice::new(
+            "/yolo on",
+            "Auto-approve all MCP tool and app access prompts in this chat",
+        ));
+        choices.push(Choice::new(
+            "/yolo off",
+            "Restore interactive approval prompts outside Goal Mode",
+        ));
+        choices.push(Choice::new(
+            "/queue clear",
+            "Clear all queued steering messages",
+        ));
+        choices.push(Choice::new("/queue send", "Resume sending queued messages"));
         choices.push(Choice::new(
             "/foundry on",
             "Enable TurnQ Foundry RAG for this chat",
@@ -3814,6 +4107,13 @@ impl Console {
                             match data["detail"].as_str() {
                                 Some(detail) => eprintln!("[tool] {icon} {name} {detail}{meta}"),
                                 None => eprintln!("[tool] {icon} {name}{meta}"),
+                            }
+                        }
+                        "user.injected" if is_tty => {
+                            if let Some(texts) = data["texts"].as_array() {
+                                for text in texts.iter().filter_map(|v| v.as_str()) {
+                                    eprintln!("[queued -> model] {}", terminal_text(text));
+                                }
                             }
                         }
                         _ => {}

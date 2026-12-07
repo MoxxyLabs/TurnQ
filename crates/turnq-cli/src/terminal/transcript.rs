@@ -108,6 +108,7 @@ pub(crate) struct Message {
     needs_paragraph_break: bool,
     pub expanded: bool,
     pub activity_expanded: bool,
+    pub injected: bool,
     pub elapsed: Option<Duration>,
 }
 
@@ -144,6 +145,7 @@ impl Message {
             needs_paragraph_break: false,
             expanded: false,
             activity_expanded: false,
+            injected: false,
             elapsed: None,
         };
         message.append(text);
@@ -365,7 +367,15 @@ impl Message {
         let inner = width.saturating_sub(GUTTER).max(1);
         if self.role != Role::Assistant {
             let (lead, tone, room) = match self.role {
-                Role::User => (glyphs.bar, Tone::Gold, inner.saturating_sub(1).max(1)),
+                Role::User => (
+                    glyphs.bar,
+                    if self.injected {
+                        Tone::Think
+                    } else {
+                        Tone::Gold
+                    },
+                    inner.saturating_sub(1).max(1),
+                ),
                 _ => (glyphs.aside, Tone::Rule, inner),
             };
             // A notice's links, such as a sign-in URL, stay whole across its rows.
@@ -411,6 +421,14 @@ impl Message {
                     }
                     line.links = clip_links(&found, &range, lead.len() + 1);
                     lines.push(line);
+                }
+            }
+            if self.role == Role::User && self.injected {
+                if let Some(first) = lines.first_mut() {
+                    let tag = "in-turn";
+                    if render::width(&first.left) + render::width(tag) + 3 <= width {
+                        first.right = Some(tag.to_owned());
+                    }
                 }
             }
             return lines;

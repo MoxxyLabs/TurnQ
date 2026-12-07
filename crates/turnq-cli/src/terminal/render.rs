@@ -751,6 +751,151 @@ impl Frame {
         self.on(Ground::Ink);
         Ok(())
     }
+
+    fn write_queue_dock(
+        &mut self,
+        rows: Range<usize>,
+        items: &[crate::queue::QueuedMessage],
+        paused: bool,
+        glyphs: &Glyphs,
+    ) -> io::Result<()> {
+        if rows.is_empty() || items.is_empty() {
+            return Ok(());
+        }
+        self.on(Ground::Surface);
+        for y in rows.clone() {
+            self.fill(0, y, self.width)?;
+        }
+
+        let rail_tone = if paused { Tone::Gold } else { Tone::Think };
+        let hint = if self.width >= 60 {
+            "/queue to edit"
+        } else if self.width >= 42 {
+            "/queue"
+        } else {
+            ""
+        };
+        let hint_w = width(hint);
+        let right_x = if hint_w > 0 {
+            self.width.saturating_sub(hint_w + 1)
+        } else {
+            self.width.saturating_sub(1)
+        };
+
+        let top_y = rows.start;
+        self.write(0, top_y, glyphs.bar, rail_tone, false, glyphs)?;
+        let mut x = 2;
+        let badge = format!("Queue {}", items.len());
+        self.write(x, top_y, &badge, rail_tone, true, glyphs)?;
+        x += width(&badge);
+
+        if paused {
+            let tag = " · paused";
+            if x + width(tag) + 2 < right_x {
+                self.write(x, top_y, " · ", Tone::Rule, false, glyphs)?;
+                x += width(" · ");
+                self.write(x, top_y, "paused", Tone::Gold, false, glyphs)?;
+                x += width("paused");
+            }
+        }
+
+        let summary_start = x + 2;
+        let summary_room = right_x.saturating_sub(summary_start + 2);
+        if rows.len() == 1 {
+            if summary_room >= 6 {
+                let first = items[0].preview();
+                let summary = if items.len() > 1 {
+                    format!("{first} (+{} more)", items.len() - 1)
+                } else {
+                    first
+                };
+                self.write(
+                    summary_start,
+                    top_y,
+                    &clip(&summary, summary_room, glyphs),
+                    Tone::Body,
+                    false,
+                    glyphs,
+                )?;
+            }
+        } else if summary_room >= 12 {
+            let subtitle = if paused {
+                "use /queue send to run"
+            } else {
+                "will steer next step"
+            };
+            self.write(
+                summary_start,
+                top_y,
+                &clip(subtitle, summary_room, glyphs),
+                Tone::Muted,
+                false,
+                glyphs,
+            )?;
+        }
+
+        if hint_w > 0 && right_x > x {
+            let marks = [(0.."/queue".len(), Mark::Tint(Tone::Accent))];
+            self.write_parts(
+                (right_x, top_y),
+                hint,
+                Tone::Muted,
+                false,
+                glyphs,
+                Spans::marked(&marks),
+            )?;
+        }
+
+        if rows.len() == 1 {
+            self.on(Ground::Ink);
+            return Ok(());
+        }
+
+        let preview_slots = rows.len().saturating_sub(1);
+        let shown = items.len().min(preview_slots);
+        let hidden = items.len().saturating_sub(shown);
+        for (slot, item) in items[..shown].iter().enumerate() {
+            let y = top_y + 1 + slot;
+            self.write(0, y, glyphs.bar, rail_tone, false, glyphs)?;
+            let idx_label = format!("{}. ", slot + 1);
+            let idx_w = width(&idx_label);
+            self.write(2, y, &idx_label, Tone::Muted, false, glyphs)?;
+            let is_last = slot + 1 == shown;
+            let more_tag = if is_last && hidden > 0 {
+                format!("+{hidden} more")
+            } else {
+                String::new()
+            };
+            let more_w = width(&more_tag);
+            let text_x = 2 + idx_w;
+            let text_limit = if more_w > 0 && self.width > text_x + more_w + 4 {
+                self.width.saturating_sub(text_x + more_w + 3)
+            } else {
+                self.width.saturating_sub(text_x + 1)
+            };
+            let text_tone = if slot == 0 { Tone::Body } else { Tone::Soft };
+            self.write(
+                text_x,
+                y,
+                &clip(&item.preview(), text_limit, glyphs),
+                text_tone,
+                false,
+                glyphs,
+            )?;
+            if more_w > 0 && self.width > text_x + more_w + 4 {
+                self.write(
+                    self.width.saturating_sub(more_w + 1),
+                    y,
+                    &more_tag,
+                    Tone::Muted,
+                    false,
+                    glyphs,
+                )?;
+            }
+        }
+        self.on(Ground::Ink);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -761,6 +906,7 @@ struct Layout {
     overlay_end: usize,
     goal_bar: Option<usize>,
     plan_bar: Option<(usize, usize)>,
+    queue_bar: Option<(usize, usize)>,
     /// The rule above the input, or the top of its box.
     top: usize,
     input: usize,
@@ -775,6 +921,7 @@ impl Layout {
         boxed: bool,
         has_goal: bool,
         plan_rows: usize,
+        queue_rows: usize,
     ) -> Self {
         let roomy = rows >= 12;
         let header = usize::from(roomy);
@@ -783,26 +930,60 @@ impl Layout {
         let input = footer.saturating_sub(draft.max(1) + usize::from(boxed));
         let top = input.saturating_sub(1);
 
-        // Dock live progress (goal bar + optional task checklist) above the composer
+        // Dock live progress (goal bar, task checklist, and message queue) above the composer
         // so the top header stays clean and calm.
-        let available_dock = top.saturating_sub(body + 2);
-        let goal_gap = usize::from(boxed && has_goal && available_dock >= 2);
-        let goal_need = if has_goal && available_dock >= 1 {
-            1 + goal_gap
+        let mut cursor = top;
+        let min_dock = body + 2;
+
+        // 1. Message queue sits closest to the composer (with 1-row gap above boxed composer).
+        let queue_bar = if queue_rows > 0 && cursor > min_dock {
+            let room = cursor - min_dock;
+            let bottom_gap = usize::from(boxed && room >= 2);
+            let used = queue_rows.min(room - bottom_gap);
+            if used > 0 {
+                let end = cursor - bottom_gap;
+                let start = end - used;
+                cursor = start;
+                Some((start, end))
+            } else {
+                None
+            }
         } else {
-            0
+            None
         };
 
-        let max_plan_rows = available_dock.saturating_sub(goal_need);
-        let used_plan = plan_rows.min(max_plan_rows);
-        let plan_bar = (used_plan > 0).then(|| (top.saturating_sub(used_plan), top));
+        // 2. Plan dock sits above the queue (or directly above composer when queue is empty).
+        let plan_bar = if plan_rows > 0 && cursor > min_dock {
+            let room = cursor - min_dock;
+            let sep_gap = usize::from(boxed && queue_bar.is_some() && room >= 2);
+            let used = plan_rows.min(room - sep_gap);
+            if used > 0 {
+                let end = cursor - sep_gap;
+                let start = end - used;
+                cursor = start;
+                Some((start, end))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        let plan_top = plan_bar.map_or(top, |(start, _)| start);
-        let goal_bar = (goal_need > 0).then(|| plan_top.saturating_sub(goal_need));
+        // 3. Goal bar sits at the top of the dock with a 1-row gap below it when boxed.
+        let goal_bar = if has_goal && cursor > min_dock {
+            let room = cursor - min_dock;
+            let below_gap = usize::from(boxed && room >= 2);
+            let row = cursor - 1 - below_gap;
+            cursor = row;
+            Some(row)
+        } else {
+            None
+        };
 
-        let dock_top = goal_bar.unwrap_or(plan_top);
+        let dock_top = cursor;
+        let has_framed_dock = goal_bar.is_some() || queue_bar.is_some();
         let overlay_gap =
-            usize::from(boxed && goal_bar.is_some() && overlay > 0 && dock_top > body + 1);
+            usize::from(boxed && has_framed_dock && overlay > 0 && dock_top > body + 1);
         let overlay_end = dock_top.saturating_sub(overlay_gap);
         Self {
             header,
@@ -811,6 +992,7 @@ impl Layout {
             overlay_end,
             goal_bar,
             plan_bar,
+            queue_bar,
             top,
             input,
             footer,
@@ -820,6 +1002,7 @@ impl Layout {
     fn dock_top(&self) -> usize {
         self.goal_bar
             .or_else(|| self.plan_bar.map(|(start, _)| start))
+            .or_else(|| self.queue_bar.map(|(start, _)| start))
             .unwrap_or(self.top)
     }
 }
@@ -912,8 +1095,19 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
     let has_goal = chat.header.goal.is_some();
     let todo_items = chat.todo_items();
     let plan_rows = desired_plan_rows(&todo_items, rows, palette.is_some());
-    let preliminary = Layout::new(rows, visible_draft, 0, boxed, has_goal, plan_rows);
-    let overlay_gap = usize::from(boxed && preliminary.goal_bar.is_some());
+    let queue_items = chat.queue_items();
+    let queue_rows = desired_queue_rows(&queue_items, rows, palette.is_some());
+    let preliminary = Layout::new(
+        rows,
+        visible_draft,
+        0,
+        boxed,
+        has_goal,
+        plan_rows,
+        queue_rows,
+    );
+    let overlay_gap =
+        usize::from(boxed && (preliminary.goal_bar.is_some() || preliminary.queue_bar.is_some()));
     let overlay_room = preliminary
         .dock_top()
         .saturating_sub(preliminary.body + overlay_gap);
@@ -951,6 +1145,7 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
             boxed,
             has_goal,
             plan_rows,
+            queue_rows,
         ),
     }
 }
@@ -963,6 +1158,21 @@ fn desired_plan_rows(items: &[crate::todo::TodoItem], rows: usize, overlay_open:
         .iter()
         .all(|i| i.status == crate::todo::TodoStatus::Done);
     if all_done || overlay_open || rows < 18 {
+        1
+    } else {
+        1 + items.len().min(3)
+    }
+}
+
+fn desired_queue_rows(
+    items: &[crate::queue::QueuedMessage],
+    rows: usize,
+    overlay_open: bool,
+) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    if items.len() == 1 || overlay_open || rows < 18 {
         1
     } else {
         1 + items.len().min(3)
@@ -1173,6 +1383,18 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         }
     }
 
+    if let Some((queue_start, queue_end)) = layout.queue_bar {
+        let items = chat.queue_items();
+        if !items.is_empty() {
+            frame.write_queue_dock(
+                queue_start..queue_end,
+                &items,
+                chat.is_queue_paused(),
+                glyphs,
+            )?;
+        }
+    }
+
     // The box is brightest when it is the user's turn to write.
     let edge = if chat.phase == Phase::Ready {
         Tone::Muted
@@ -1198,10 +1420,17 @@ pub(super) fn draw(chat: &Chat) -> io::Result<()> {
         frame.write(x, layout.input, glyphs.chevron, Tone::Accent, true, glyphs)?;
     }
     if chat.editor.text().is_empty() {
+        let placeholder = if chat.phase == Phase::Ready {
+            "Message TurnQ"
+        } else if frame.width >= 48 {
+            "Queue a message to steer next step…"
+        } else {
+            "Queue a message…"
+        };
         frame.write(
             composer_x,
             layout.input,
-            "Message TurnQ",
+            placeholder,
             Tone::Muted,
             false,
             glyphs,
@@ -1324,8 +1553,10 @@ fn keybindings(chat: &Chat, width: usize) -> &'static str {
             "Ctrl+C copy · Del"
         }
     } else if chat.phase != Phase::Ready {
-        if width >= 44 {
-            "Ctrl+C cancel · / live commands"
+        if width >= 54 {
+            "Enter queue · Ctrl+C cancel · / live"
+        } else if width >= 34 {
+            "Enter queue · Ctrl+C cancel"
         } else if width < 16 {
             "^C cancel"
         } else {
@@ -2146,33 +2377,86 @@ mod tests {
 
     #[test]
     fn compact_layout_reserves_composer_and_scrolls_choices() {
-        let layout = Layout::new(8, 1, 3, false, false, 0);
+        let layout = Layout::new(8, 1, 3, false, false, 0, 0);
         assert!(layout.overlay < layout.input && layout.input < layout.footer);
         assert!(layout.goal_bar.is_none());
         assert!(layout.plan_bar.is_none());
-        let boxed = Layout::new(30, 2, 0, true, false, 0);
+        assert!(layout.queue_bar.is_none());
+        let boxed = Layout::new(30, 2, 0, true, false, 0, 0);
         assert_eq!((boxed.top, boxed.input, boxed.footer), (25, 26, 29));
-        let with_goal = Layout::new(30, 2, 0, true, true, 0);
+        let with_goal = Layout::new(30, 2, 0, true, true, 0, 0);
         // Goal docks above the composer with a 1-row breathing gap and never pushes the header/body top.
         assert_eq!(with_goal.body, boxed.body);
         assert_eq!(with_goal.goal_bar, Some(boxed.top - 2));
-        let with_goal_and_plan = Layout::new(30, 2, 0, true, true, 3);
+        let with_goal_and_plan = Layout::new(30, 2, 0, true, true, 3, 0);
         assert_eq!(
             with_goal_and_plan.plan_bar,
             Some((boxed.top - 3, boxed.top))
         );
         assert_eq!(with_goal_and_plan.goal_bar, Some(boxed.top - 5));
-        let with_goal_and_overlay = Layout::new(30, 2, 5, true, true, 0);
+        let with_goal_and_overlay = Layout::new(30, 2, 5, true, true, 0, 0);
         assert_eq!(
             with_goal_and_overlay.overlay_end,
             with_goal_and_overlay.goal_bar.unwrap() - 1
         );
-        let with_plan = Layout::new(30, 2, 0, true, false, 3);
+        let with_plan = Layout::new(30, 2, 0, true, false, 3, 0);
         assert_eq!(with_plan.plan_bar, Some((boxed.top - 3, boxed.top)));
-        let compact_goal = Layout::new(10, 1, 0, false, true, 0);
+        let with_queue = Layout::new(30, 2, 0, true, false, 0, 2);
+        assert_eq!(with_queue.queue_bar, Some((boxed.top - 3, boxed.top - 1)));
+        let with_all_three = Layout::new(30, 2, 0, true, true, 2, 1);
+        assert_eq!(
+            with_all_three.queue_bar,
+            Some((boxed.top - 2, boxed.top - 1))
+        );
+        assert_eq!(
+            with_all_three.plan_bar,
+            Some((boxed.top - 5, boxed.top - 3))
+        );
+        assert_eq!(with_all_three.goal_bar, Some(boxed.top - 7));
+        let compact_goal = Layout::new(10, 1, 0, false, true, 0, 0);
         assert_eq!(compact_goal.goal_bar, Some(compact_goal.top - 1));
         assert_eq!(selection_offset(7, 9, 4), 5);
         assert_eq!(selection_offset(0, 9, 4), 0);
+    }
+
+    #[test]
+    fn queue_dock_renders_single_and_multi_item_views() {
+        let q = crate::queue::MessageQueue::default();
+        q.push(crate::images::PromptInput::text_only(
+            "Use vitest instead of jest",
+        ));
+        let one = q.snapshot();
+        let mut frame = Frame::new((90, 10), false);
+        frame
+            .write_queue_dock(4..5, &one, false, &Glyphs::UNICODE)
+            .unwrap();
+        let row = String::from_utf8(frame.lines[4].clone()).unwrap();
+        assert!(row.contains("▌"), "{row:?}");
+        assert!(row.contains("Queue 1"), "{row:?}");
+        assert!(row.contains("Use vitest instead of jest"), "{row:?}");
+        assert!(row.contains("/queue"), "{row:?}");
+
+        q.push(crate::images::PromptInput::text_only("Update README too"));
+        let two = q.snapshot();
+        let mut frame2 = Frame::new((90, 10), false);
+        frame2
+            .write_queue_dock(3..6, &two, true, &Glyphs::UNICODE)
+            .unwrap();
+        let header = String::from_utf8(frame2.lines[3].clone()).unwrap();
+        let first = String::from_utf8(frame2.lines[4].clone()).unwrap();
+        let second = String::from_utf8(frame2.lines[5].clone()).unwrap();
+        assert!(
+            header.contains("Queue 2") && header.contains("paused"),
+            "{header:?}"
+        );
+        assert!(
+            first.contains("1. ") && first.contains("Use vitest"),
+            "{first:?}"
+        );
+        assert!(
+            second.contains("2. ") && second.contains("Update README"),
+            "{second:?}"
+        );
     }
 
     #[test]

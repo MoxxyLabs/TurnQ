@@ -389,6 +389,8 @@ pub(crate) struct Chat {
     prewarm_last: Option<String>,
     tasks: Option<Arc<crate::bg_tasks::TaskManager>>,
     todo: Option<Arc<crate::todo::TodoStore>>,
+    queue: Option<Arc<crate::queue::MessageQueue>>,
+    queue_paused: bool,
 }
 
 impl Chat {
@@ -427,6 +429,8 @@ impl Chat {
             prewarm_last: None,
             tasks: None,
             todo: None,
+            queue: None,
+            queue_paused: false,
         })
     }
 
@@ -463,10 +467,29 @@ impl Chat {
     pub(crate) fn set_todo(&mut self, todo: Arc<crate::todo::TodoStore>) {
         self.todo = Some(todo);
     }
+    pub(crate) fn set_queue(&mut self, queue: Arc<crate::queue::MessageQueue>) {
+        self.queue = Some(queue);
+    }
+    pub(crate) fn set_queue_paused(&mut self, paused: bool) {
+        self.queue_paused = paused;
+    }
+    pub(crate) fn is_queue_paused(&self) -> bool {
+        self.queue_paused
+    }
+    pub(crate) fn set_draft(&mut self, prompt: PromptInput) {
+        self.editor.replace_prompt(prompt);
+        self.refresh_palette();
+    }
     pub(super) fn todo_items(&self) -> Vec<crate::todo::TodoItem> {
         self.todo
             .as_ref()
             .map(|store| store.items())
+            .unwrap_or_default()
+    }
+    pub(super) fn queue_items(&self) -> Vec<crate::queue::QueuedMessage> {
+        self.queue
+            .as_ref()
+            .map(|q| q.snapshot())
             .unwrap_or_default()
     }
     pub(super) fn running_bg_count(&self) -> usize {
@@ -482,6 +505,12 @@ impl Chat {
     pub(crate) fn user(&mut self, text: &str) {
         self.push(Role::User, text);
     }
+    pub(crate) fn injected_user(&mut self, text: &str) {
+        let mut msg = Message::new(Role::User, text);
+        msg.injected = true;
+        self.push_message(msg);
+        self.scroll = 0;
+    }
 
     pub(crate) fn clear(&mut self) {
         self.clear_view();
@@ -490,6 +519,7 @@ impl Chat {
         self.failed_input = None;
         self.saved_draft = None;
         self.pending_input = None;
+        self.queue_paused = false;
     }
 
     pub(crate) fn clear_view(&mut self) {
@@ -579,6 +609,11 @@ impl Chat {
             if self.modal.is_none() {
                 if let Some(line) = self.pending_input.take() {
                     return Ok(Some(line));
+                }
+                if !self.queue_paused {
+                    if let Some(next) = self.queue.as_ref().and_then(|q| q.pop_front()) {
+                        return Ok(Some(next.input));
+                    }
                 }
             }
             if let Some(slot) = &self.prewarm {
@@ -852,6 +887,15 @@ impl Chat {
                                     {
                                         self.editor.replace_prompt(line);
                                         self.refresh_palette();
+                                    } else if let Some(queue) = &self.queue {
+                                        if queue.len() == 1 && self.editor.text().is_empty() {
+                                            if let Some(item) = queue.pop_back() {
+                                                self.editor.replace_prompt(item.input);
+                                                self.refresh_palette();
+                                            }
+                                        } else if !queue.is_empty() {
+                                            self.queue_paused = true;
+                                        }
                                     }
                                 } else {
                                     self.key(key, true);
@@ -1143,6 +1187,24 @@ impl Chat {
     fn delta(&mut self, chunk: TurnChunk) {
         let message = self.messages.back_mut();
         let (phase, force_phase) = match (chunk, message) {
+            (TurnChunk::UserInjected(texts), _) => {
+                let had_empty_tail = self
+                    .messages
+                    .back()
+                    .is_some_and(|m| m.role == Role::Assistant && m.is_empty());
+                if had_empty_tail {
+                    self.messages.pop_back();
+                }
+                for text in texts {
+                    self.injected_user(&text);
+                }
+                self.push(Role::Assistant, "");
+                self.status_detail = Some("Applying your queued message".to_owned());
+                if self.phase != Phase::Cancelling {
+                    self.phase = Phase::Thinking;
+                }
+                return;
+            }
             (TurnChunk::GoalUpdated(update), _) => {
                 let objective = update
                     .objective
@@ -1762,18 +1824,28 @@ impl Chat {
                     }
                     return KeyResult::Redraw;
                 }
-                if self.phase != Phase::Working || self.pending_input.is_some() {
+                if self.phase == Phase::Cancelling {
                     return KeyResult::Ignore;
                 }
                 return match self.submit_input() {
                     KeyResult::Submit(line) => {
-                        self.pending_input = Some(line);
+                        if let Some(queue) = &self.queue {
+                            queue.push(line);
+                            self.queue_paused = false;
+                        } else if self.phase == Phase::Working && self.pending_input.is_none() {
+                            self.pending_input = Some(line);
+                        } else {
+                            return KeyResult::Ignore;
+                        }
                         KeyResult::Redraw
                     }
                     result => result,
                 };
             }
-            KeyCode::Enter if !shifted => return self.submit_input(),
+            KeyCode::Enter if !shifted => {
+                self.queue_paused = false;
+                return self.submit_input();
+            }
             KeyCode::Tab if self.selected_choice().is_some() => {
                 let choice = self.selected_choice().expect("choice exists");
                 self.editor.replace(choice.value);
@@ -1968,6 +2040,7 @@ struct GoalUpdateChunk {
 enum TurnChunk {
     /// The worker waits for the decision on the sender.
     Approval(ApprovalRequest, mpsc::Sender<Decision>),
+    UserInjected(Vec<String>),
     GoalUpdated(GoalUpdateChunk),
     Status(String),
     Text(String),
@@ -2004,6 +2077,24 @@ fn read_tool_payload(value: Option<&serde_json::Value>) -> Option<String> {
 
 impl TurnChunk {
     fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
+        if kind == "user.injected" {
+            let texts: Vec<String> = fields
+                .get("texts")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if texts.is_empty() {
+                return None;
+            }
+            return Some(Self::UserInjected(texts));
+        }
         if kind == "goal.updated" {
             let done = fields
                 .get("done")
@@ -2180,7 +2271,10 @@ fn turns_to_messages(history: &[Vec<serde_json::Value>]) -> Vec<Message> {
                             out.push(reply);
                             reply = Message::new(Role::Assistant, "");
                         }
-                        out.push(Message::new(Role::User, &content));
+                        let (display, injected) = crate::queue::strip_steer_prefix(&content);
+                        let mut user_msg = Message::new(Role::User, display);
+                        user_msg.injected = injected;
+                        out.push(user_msg);
                     }
                 }
                 Some("assistant") => {
@@ -2275,6 +2369,8 @@ mod tests {
             history_pager: None,
             tasks: None,
             todo: None,
+            queue: None,
+            queue_paused: false,
         }
     }
 
@@ -3022,5 +3118,49 @@ mod tests {
         }));
         let body_done = render::body(&chat).expect("body with done plan");
         assert_eq!(body_done.rows.end, body_idle.rows.end - 1);
+    }
+
+    #[test]
+    fn busy_enter_queues_messages_and_user_injected_renders_inline() {
+        let mut chat = test_chat();
+        let queue = Arc::new(crate::queue::MessageQueue::default());
+        chat.set_queue(Arc::clone(&queue));
+        chat.user("Start refactor");
+        chat.push(Role::Assistant, "");
+        chat.phase = Phase::Streaming;
+
+        let body_idle = render::body(&chat).expect("body before queue");
+        chat.editor.replace("Use vitest instead".into());
+        chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true);
+        assert_eq!(chat.editor.text(), "");
+        assert_eq!(queue.len(), 1);
+
+        let body_one = render::body(&chat).expect("body with 1 queued");
+        assert_eq!(body_one.rows.end, body_idle.rows.end - 2);
+
+        chat.editor.replace("Also update README".into());
+        chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true);
+        assert_eq!(queue.len(), 2);
+
+        // Simulate in-turn injection event from worker.
+        let drained = queue.drain_all();
+        let texts: Vec<String> = drained.into_iter().map(|m| m.input.text).collect();
+        chat.delta(
+            TurnChunk::read(
+                "user.injected",
+                &serde_json::json!({ "texts": texts, "count": 2 }),
+            )
+            .unwrap(),
+        );
+        assert!(queue.is_empty());
+        // Last message is a fresh live Assistant message, preceded by the two injected User messages.
+        let len = chat.messages.len();
+        assert_eq!(chat.messages[len - 1].role, Role::Assistant);
+        assert_eq!(chat.messages[len - 2].role, Role::User);
+        assert!(chat.messages[len - 2].injected);
+        assert_eq!(chat.messages[len - 3].role, Role::User);
+        assert!(chat.messages[len - 3].injected);
+        let rendered_lines = chat.messages[len - 3].lines(60);
+        assert_eq!(rendered_lines[0].right.as_deref(), Some("in-turn"));
     }
 }

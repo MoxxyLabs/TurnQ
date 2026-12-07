@@ -21,6 +21,7 @@ mod memory;
 mod models;
 mod portal;
 mod provider;
+mod queue;
 mod repl;
 mod reply_links;
 mod routing;
