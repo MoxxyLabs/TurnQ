@@ -245,8 +245,8 @@ pub(crate) struct Header {
     pub(crate) thinking: Thinking,
     pub(crate) vision: bool,
     pub(crate) computer_control: bool,
+    pub(crate) goal: Option<String>,
     pub(crate) speed: Option<f64>,
-    pub(crate) timings: Option<crate::provider::Timings>,
     pub(crate) instructions: Option<String>,
 }
 
@@ -260,8 +260,8 @@ impl Header {
             thinking: self.thinking,
             vision: self.vision,
             computer_control: self.computer_control,
+            goal: self.goal.map(|s| display_line(&s)),
             speed: self.speed,
-            timings: self.timings,
             instructions: self.instructions.map(|s| display_line(&s)),
         }
     }
@@ -332,6 +332,10 @@ pub(crate) struct Chat {
     selection: Option<Selection>,
     /// Where the button went down, while it is held.
     drag: Option<Spot>,
+    /// Where a left-button drag started inside the input composer.
+    input_drag: Option<usize>,
+    /// True right after copying an input selection so the footer confirms it.
+    input_copied: bool,
     /// Whether the pointer moved while the button was held.
     dragged: bool,
     phase: Phase,
@@ -365,6 +369,8 @@ impl Chat {
             scroll: 0,
             selection: None,
             drag: None,
+            input_drag: None,
+            input_copied: false,
             dragged: false,
             phase: Phase::Ready,
             turn_started: None,
@@ -812,6 +818,8 @@ impl Chat {
     fn deselect(&mut self) {
         self.selection = None;
         self.drag = None;
+        self.input_drag = None;
+        self.input_copied = false;
         self.dragged = false;
     }
 
@@ -823,10 +831,42 @@ impl Chat {
             MouseEventKind::ScrollDown => self.scroll_rows(false, WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
+                self.drag = None;
+                self.input_drag = None;
+                self.input_copied = false;
                 self.dragged = false;
+                if let Some(area) = render::composer_area(self) {
+                    if area.rows.contains(&row) {
+                        if let Some(pos) = render::composer_byte_at(self, mouse.column, mouse.row) {
+                            let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                            self.editor.set_cursor(pos, extend);
+                            self.input_drag = Some(self.editor.anchor_or_cursor());
+                        }
+                        return Ok(true);
+                    }
+                }
+                self.editor.clear_selection();
                 self.drag = render::body(self)
                     .filter(|body| body.rows.contains(&row))
                     .and_then(|_| self.spot(mouse.column, mouse.row));
+                return Ok(true);
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.input_drag.is_some() => {
+                self.dragged = true;
+                if let Some(pos) = render::composer_byte_at(self, mouse.column, mouse.row) {
+                    self.editor.set_cursor(pos, true);
+                }
+                return Ok(true);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.input_drag.is_some() => {
+                self.input_drag = None;
+                let was_drag = std::mem::take(&mut self.dragged);
+                if was_drag {
+                    if let Some(text) = self.editor.selected_text() {
+                        clipboard::copy(text)?;
+                        self.input_copied = true;
+                    }
+                }
                 return Ok(true);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
@@ -1008,6 +1048,10 @@ impl Chat {
     fn delta(&mut self, chunk: TurnChunk) {
         let message = self.messages.back_mut();
         let (phase, force_phase) = match (chunk, message) {
+            (TurnChunk::GoalBadge(badge), _) => {
+                self.header.goal = Some(display_line(&badge));
+                return;
+            }
             (TurnChunk::Status(text), _) => {
                 let clean = display_line(&text);
                 let is_tool_prep = clean.starts_with("Calling ");
@@ -1374,6 +1418,7 @@ impl Chat {
     }
 
     fn key(&mut self, key: KeyEvent, busy: bool) -> KeyResult {
+        self.input_copied = false;
         if !busy
             && key.code == KeyCode::Up
             && key.modifiers.is_empty()
@@ -1388,11 +1433,29 @@ impl Chat {
         }
         let control = control(key);
         let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let shifted = key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('v' | 'V') if super_key || control => self.paste_from_clipboard(),
+            KeyCode::Char('c' | 'C') if super_key || (control && shift) => {
+                if let Some(text) = self.editor.selected_text() {
+                    let _ = clipboard::copy(text);
+                    self.input_copied = true;
+                } else {
+                    return KeyResult::Ignore;
+                }
+            }
+            KeyCode::Char('x' | 'X') if super_key || (control && shift) => {
+                if let Some(text) = self.editor.cut_selection() {
+                    let _ = clipboard::copy(&text);
+                    self.input_copied = true;
+                    self.refresh_palette();
+                } else {
+                    return KeyResult::Ignore;
+                }
+            }
             KeyCode::Char('r') if control && !busy => return KeyResult::Reasoning,
             KeyCode::Char('o') if control && !busy => return KeyResult::Activity,
             KeyCode::Char('o') if control && busy => self.toggle_live_activity(),
@@ -1403,12 +1466,18 @@ impl Chat {
                 return KeyResult::Exit
             }
             KeyCode::Char('c') if control => {
-                if self.editor.text().is_empty() {
-                    self.notice("Use /exit or Ctrl+D to leave TurnQ.");
+                if let Some(text) = self.editor.selected_text() {
+                    let _ = clipboard::copy(text);
+                    self.editor.clear_selection();
+                    self.input_copied = true;
+                } else {
+                    if self.editor.text().is_empty() {
+                        self.notice("Use /exit or Ctrl+D to leave TurnQ.");
+                    }
+                    self.editor.take_prompt(false);
+                    self.saved_draft = None;
+                    self.refresh_palette();
                 }
-                self.editor.take_prompt(false);
-                self.saved_draft = None;
-                self.refresh_palette();
             }
             KeyCode::Char('l') if control => render::invalidate(),
             KeyCode::Char('p') if control => {
@@ -1419,10 +1488,14 @@ impl Chat {
                 self.refresh_palette();
             }
             KeyCode::Esc => {
-                if let Some(draft) = self.saved_draft.take() {
-                    self.editor.replace_prompt(draft);
+                if self.editor.selection().is_some() {
+                    self.editor.clear_selection();
+                } else {
+                    if let Some(draft) = self.saved_draft.take() {
+                        self.editor.replace_prompt(draft);
+                    }
+                    self.dismissed = true;
                 }
-                self.dismissed = true;
             }
             KeyCode::PageUp => {
                 self.scroll_rows(true, self.dimensions.1.saturating_sub(10).max(3));
@@ -1624,6 +1697,7 @@ impl Chat {
 enum TurnChunk {
     /// The worker waits for the decision on the sender.
     Approval(ApprovalRequest, mpsc::Sender<Decision>),
+    GoalBadge(String),
     Status(String),
     Text(String),
     Reasoning(String),
@@ -1659,6 +1733,13 @@ fn read_tool_payload(value: Option<&serde_json::Value>) -> Option<String> {
 
 impl TurnChunk {
     fn read(kind: &str, fields: &serde_json::Value) -> Option<Self> {
+        if kind == "goal.updated" {
+            let badge = fields.get("badge")?.as_str()?.trim();
+            if !badge.is_empty() {
+                return Some(Self::GoalBadge(badge.to_owned()));
+            }
+            return None;
+        }
         if kind == "tool.started" {
             let name = fields.get("name")?.as_str()?.trim();
             if name.is_empty() {
@@ -1863,8 +1944,8 @@ mod tests {
                 thinking: Thinking::Off,
                 vision: true,
                 computer_control: false,
+                goal: None,
                 speed: None,
-                timings: None,
                 instructions: None,
             },
             messages: VecDeque::new(),
@@ -1879,6 +1960,8 @@ mod tests {
             scroll: 0,
             selection: None,
             drag: None,
+            input_drag: None,
+            input_copied: false,
             dragged: false,
             phase: Phase::Ready,
             turn_started: None,
@@ -2433,5 +2516,48 @@ mod tests {
             .contains("Visual recognition is turned off"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_drag_and_keyboard_selection_work_in_input_composer() {
+        let mut chat = test_chat();
+        chat.paste("hello world");
+        let area = render::composer_area(&chat).expect("composer area exists");
+        let row = area.rows.start as u16;
+        let start_col = (0..chat.dimensions.0 as u16)
+            .find(|&col| render::composer_byte_at(&chat, col, row) == Some(1))
+            .expect("column for second char")
+            .saturating_sub(1);
+
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(chat.mouse(down).unwrap());
+        assert_eq!(chat.editor.cursor(), 0);
+
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: start_col + 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(chat.mouse(drag).unwrap());
+        assert_eq!(chat.editor.selected_text(), Some("hello"));
+
+        chat.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), false);
+        assert_eq!(chat.editor.text(), " world");
+        assert_eq!(chat.editor.selection(), None);
+
+        chat.key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER),
+            false,
+        );
+        assert_eq!(chat.editor.selected_text(), Some(" world"));
+        chat.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false);
+        assert_eq!(chat.editor.selection(), None);
+        assert_eq!(chat.editor.text(), " world");
     }
 }

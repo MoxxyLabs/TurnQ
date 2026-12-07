@@ -19,6 +19,8 @@ enum Host {
     Builtin(BuiltinTool),
     Computer(ComputerTool),
     Foundry,
+    GoalUpdate,
+    GoalFinish,
     Adapter,
     Mcp(mcp::Tool),
     McpLoad,
@@ -112,6 +114,7 @@ pub(crate) fn discover(
     profile: &Profile,
     computer_control: bool,
     foundry_indexes: &[String],
+    goal_active: bool,
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
@@ -120,6 +123,7 @@ pub(crate) fn discover(
         &profile.adapters,
         computer_control,
         foundry_indexes,
+        goal_active,
         servers,
         wait,
     )
@@ -130,6 +134,7 @@ pub(crate) fn discover_with_adapters(
     enabled_adapters: &[String],
     computer_control: bool,
     foundry_indexes: &[String],
+    goal_active: bool,
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
@@ -162,6 +167,22 @@ pub(crate) fn discover_with_adapters(
             RegisteredTool {
                 definition: crate::foundry::tool_definition(foundry_indexes),
                 host: Host::Foundry,
+            },
+        );
+    }
+    if goal_active {
+        tools.insert(
+            crate::goal::TOOL_UPDATE.to_owned(),
+            RegisteredTool {
+                definition: crate::goal::update_tool_definition(),
+                host: Host::GoalUpdate,
+            },
+        );
+        tools.insert(
+            crate::goal::TOOL_FINISH.to_owned(),
+            RegisteredTool {
+                definition: crate::goal::finish_tool_definition(),
+                host: Host::GoalFinish,
             },
         );
     }
@@ -216,6 +237,7 @@ impl Session {
             selection.profile,
             selection.computer_control_enabled(),
             &foundry_indexes,
+            self.is_goal_running(),
             &self.mcp,
             None,
         )
@@ -514,6 +536,45 @@ impl Session {
                     Err(message) => (json!({"error": message}), Vec::new()),
                 }
             }
+            Host::GoalUpdate => {
+                let workspace = self.workspace_dir().map_err(|error| {
+                    Failure::new("configuration", format!("Workspace unavailable: {error}."))
+                })?;
+                match self.goal.as_mut() {
+                    Some(active) => {
+                        match crate::goal::apply_update_tool(active, &workspace, &arguments, out) {
+                            Ok((payload, _)) => (payload, Vec::new()),
+                            Err(message) => (json!({"error": message}), Vec::new()),
+                        }
+                    }
+                    None => (
+                        json!({"error": "No active goal in this session."}),
+                        Vec::new(),
+                    ),
+                }
+            }
+            Host::GoalFinish => {
+                let workspace = self.workspace_dir().map_err(|error| {
+                    Failure::new("configuration", format!("Workspace unavailable: {error}."))
+                })?;
+                match self.goal.as_mut() {
+                    Some(active) => {
+                        match crate::goal::apply_finish_tool(
+                            active, &workspace, &arguments, cancel, out,
+                        ) {
+                            Ok((payload, _)) => (payload, Vec::new()),
+                            Err(message) if message.contains("Cancelled") => {
+                                return Err(Failure::cancelled());
+                            }
+                            Err(message) => (json!({"error": message}), Vec::new()),
+                        }
+                    }
+                    None => (
+                        json!({"error": "No active goal in this session."}),
+                        Vec::new(),
+                    ),
+                }
+            }
             Host::Adapter => (
                 routing
                     .expect("routing availability checked")
@@ -680,6 +741,14 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 None => query.to_owned(),
             }
         }
+        crate::goal::TOOL_UPDATE => pick("summary")?.to_owned(),
+        crate::goal::TOOL_FINISH => {
+            let status = pick("status").unwrap_or("done");
+            match pick("summary") {
+                Some(sum) => format!("{status}: {sum}"),
+                None => status.to_owned(),
+            }
+        }
         mcp::LOAD_TOOL_NAME => {
             let server = pick("server")?;
             match pick("query") {
@@ -748,6 +817,32 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
 fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
     if let Some(err) = result.get("error").and_then(Value::as_str) {
         return (false, Some(clip_one_line(err, 56)));
+    }
+    if name == crate::goal::TOOL_UPDATE {
+        if let (Some(done), Some(total)) = (
+            result.get("done").and_then(Value::as_u64),
+            result.get("total").and_then(Value::as_u64),
+        ) {
+            return (true, Some(format!("{done}/{total} done")));
+        }
+    }
+    if name == crate::goal::TOOL_FINISH {
+        let accepted = result
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if accepted {
+            let st = result
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            return (true, Some(format!("accepted ({st})")));
+        }
+        let reason = result
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("rejected");
+        return (false, Some(reason.replace('_', " ")));
     }
     if name == "run_command" {
         if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {

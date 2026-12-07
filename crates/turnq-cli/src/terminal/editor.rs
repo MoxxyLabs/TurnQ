@@ -17,6 +17,7 @@ struct Chip {
 pub(super) struct Editor {
     text: String,
     cursor: usize,
+    anchor: Option<usize>,
     chips: Vec<Chip>,
     images: BTreeMap<u32, ImageAttachment>,
     next_image_id: u32,
@@ -30,6 +31,7 @@ impl Default for Editor {
         Self {
             text: String::new(),
             cursor: 0,
+            anchor: None,
             chips: Vec::new(),
             images: BTreeMap::new(),
             next_image_id: 1,
@@ -46,6 +48,97 @@ impl Editor {
     }
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?.min(self.text.len());
+        let cursor = self.cursor.min(self.text.len());
+        (anchor != cursor).then(|| anchor.min(cursor)..anchor.max(cursor))
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let range = self.selection()?;
+        self.text.get(range)
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn anchor_or_cursor(&self) -> usize {
+        self.anchor.unwrap_or(self.cursor)
+    }
+
+    pub fn set_cursor(&mut self, pos: usize, extend: bool) {
+        let target = self.clamp_boundary(pos);
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+            self.cursor = target;
+            if self.anchor == Some(self.cursor) {
+                self.anchor = None;
+            }
+        } else {
+            self.anchor = None;
+            self.cursor = target;
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        if self.text.is_empty() {
+            self.anchor = None;
+            self.cursor = 0;
+        } else {
+            self.anchor = Some(0);
+            self.cursor = self.text.len();
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            return false;
+        };
+        self.change(range, "");
+        true
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let range = self.selection()?;
+        let cut = self.text.get(range.clone())?.to_owned();
+        self.change(range, "");
+        Some(cut)
+    }
+
+    fn clamp_boundary(&self, pos: usize) -> usize {
+        let mut pos = pos.min(self.text.len());
+        while pos > 0 && !self.text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        // Snap onto a grapheme boundary.
+        let mut snapped = 0;
+        for (idx, _) in self.text.grapheme_indices(true) {
+            if idx <= pos {
+                snapped = idx;
+            } else {
+                break;
+            }
+        }
+        if pos == self.text.len() {
+            snapped = self.text.len();
+        }
+        // Never land inside an atomic image chip.
+        if let Some(chip) = self
+            .chips
+            .iter()
+            .find(|chip| snapped > chip.start && snapped < chip.end)
+        {
+            if snapped - chip.start < chip.end - snapped {
+                return chip.start;
+            }
+            return chip.end;
+        }
+        snapped
     }
 
     pub fn chip_ranges(&self) -> Vec<Range<usize>> {
@@ -65,6 +158,7 @@ impl Editor {
     pub fn replace(&mut self, text: String) {
         self.text = text;
         self.cursor = self.text.len();
+        self.anchor = None;
         self.chips.clear();
         self.images.clear();
         self.next_image_id = 1;
@@ -74,6 +168,7 @@ impl Editor {
     pub fn replace_prompt(&mut self, prompt: PromptInput) {
         self.text = prompt.text;
         self.cursor = self.text.len();
+        self.anchor = None;
         self.chips.clear();
         self.images.clear();
         let mut max_id = 0_u32;
@@ -102,6 +197,7 @@ impl Editor {
         let chips = std::mem::take(&mut self.chips);
         let mut image_map = std::mem::take(&mut self.images);
         self.cursor = 0;
+        self.anchor = None;
         self.next_image_id = 1;
         self.history_index = None;
         self.draft = None;
@@ -132,14 +228,25 @@ impl Editor {
 
     /// Insert a single image attachment as an atomic `[Image#N]` chip at the cursor.
     pub fn insert_image(&mut self, image: ImageAttachment) -> Option<u32> {
-        self.snap_cursor_out();
+        let replace_range = self.selection();
+        if replace_range.is_none() {
+            self.snap_cursor_out();
+        }
         let id = self.next_image_id;
         let label = images::chip_label(id);
-        if self.text.len().saturating_add(label.len()) > MAX_INPUT_BYTES {
+        let replaced_len = replace_range.as_ref().map_or(0, |r| r.end - r.start);
+        if self
+            .text
+            .len()
+            .saturating_sub(replaced_len)
+            .saturating_add(label.len())
+            > MAX_INPUT_BYTES
+        {
             return None;
         }
-        let start = self.cursor;
-        self.change(start..start, &label);
+        let range = replace_range.unwrap_or(self.cursor..self.cursor);
+        let start = range.start;
+        self.change(range, &label);
         let end = start + label.len();
         self.chips.push(Chip { id, start, end });
         self.chips.sort_by_key(|chip| chip.start);
@@ -163,14 +270,20 @@ impl Editor {
     }
 
     pub fn insert(&mut self, text: &str) {
-        self.snap_cursor_out();
-        let available = MAX_INPUT_BYTES.saturating_sub(self.text.len());
+        let range = match self.selection() {
+            Some(sel) => sel,
+            None => {
+                self.snap_cursor_out();
+                self.cursor..self.cursor
+            }
+        };
+        let effective_len = self.text.len().saturating_sub(range.end - range.start);
+        let available = MAX_INPUT_BYTES.saturating_sub(effective_len);
         let mut size = text.len().min(available);
         while !text.is_char_boundary(size) {
             size -= 1;
         }
-        let start = self.cursor;
-        self.change(start..start, &text[..size]);
+        self.change(range, &text[..size]);
         // A combining character at the original cursor can join the inserted text.
         self.cursor = self
             .text
@@ -218,6 +331,7 @@ impl Editor {
         }
 
         self.cursor = edit.start + added_len;
+        self.anchor = None;
         self.text.replace_range(edit, replacement);
         self.history_index = None;
 
@@ -230,44 +344,90 @@ impl Editor {
     pub fn edit(&mut self, key: KeyEvent, allow_history: bool) -> bool {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let super_key = key.modifiers.contains(KeyModifiers::SUPER);
         match key.code {
-            KeyCode::Left => self.cursor = self.previous(),
-            KeyCode::Right => self.cursor = self.next(),
-            KeyCode::Home | KeyCode::Char('a') if control => self.cursor = 0,
-            KeyCode::End | KeyCode::Char('e') if control => self.cursor = self.text.len(),
+            KeyCode::Char('a' | 'A') if super_key || (control && shift) => self.select_all(),
+            KeyCode::Left if shift && (alt || control) => {
+                let target = self.word_start();
+                self.set_cursor(target, true);
+            }
+            KeyCode::Right if shift && (alt || control) => {
+                let target = self.word_end();
+                self.set_cursor(target, true);
+            }
+            KeyCode::Left if shift => {
+                let target = self.previous();
+                self.set_cursor(target, true);
+            }
+            KeyCode::Right if shift => {
+                let target = self.next();
+                self.set_cursor(target, true);
+            }
+            KeyCode::Left if alt || control => {
+                let target = self.word_start();
+                self.set_cursor(target, false);
+            }
+            KeyCode::Right if alt || control => {
+                let target = self.word_end();
+                self.set_cursor(target, false);
+            }
+            KeyCode::Left => {
+                if let Some(sel) = self.selection() {
+                    self.set_cursor(sel.start, false);
+                } else {
+                    let target = self.previous();
+                    self.set_cursor(target, false);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(sel) = self.selection() {
+                    self.set_cursor(sel.end, false);
+                } else {
+                    let target = self.next();
+                    self.set_cursor(target, false);
+                }
+            }
+            KeyCode::Home if control || super_key => self.set_cursor(0, shift),
+            KeyCode::End if control || super_key => self.set_cursor(self.text.len(), shift),
+            KeyCode::Char('a') if control => self.set_cursor(0, false),
+            KeyCode::Char('e') if control => self.set_cursor(self.text.len(), false),
             KeyCode::Home => {
-                self.cursor = self.text[..self.cursor]
+                let target = self.text[..self.cursor]
                     .rfind('\n')
-                    .map_or(0, |pos| pos + 1)
+                    .map_or(0, |pos| pos + 1);
+                self.set_cursor(target, shift);
             }
             KeyCode::End => {
-                self.cursor = self.text[self.cursor..]
+                let target = self.text[self.cursor..]
                     .find('\n')
-                    .map_or(self.text.len(), |pos| self.cursor + pos)
+                    .map_or(self.text.len(), |pos| self.cursor + pos);
+                self.set_cursor(target, shift);
             }
+            KeyCode::Backspace if self.delete_selection() => {}
             KeyCode::Backspace if alt || control => {
                 let begin = self.word_start();
                 self.change(begin..self.cursor, "");
             }
             // iTerm2's Natural Text Editing preset sends Ctrl+W for Option+Backspace.
             KeyCode::Char('w') if control => {
-                let begin = self.word_start();
-                self.change(begin..self.cursor, "");
+                if !self.delete_selection() {
+                    let begin = self.word_start();
+                    self.change(begin..self.cursor, "");
+                }
             }
             KeyCode::Backspace => {
                 let begin = self.previous();
                 self.change(begin..self.cursor, "");
             }
+            KeyCode::Delete if self.delete_selection() => {}
             KeyCode::Delete => {
                 let end = self.next();
                 self.change(self.cursor..end, "");
             }
-            KeyCode::Up if allow_history => self.recall(true),
-            KeyCode::Down if allow_history => self.recall(false),
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.insert("\n")
-            }
+            KeyCode::Up if allow_history && !shift => self.recall(true),
+            KeyCode::Down if allow_history && !shift => self.recall(false),
+            KeyCode::Enter if alt || shift => self.insert("\n"),
             KeyCode::Char(ch) if !control && !alt && !super_key && !ch.is_control() => {
                 self.insert(ch.encode_utf8(&mut [0; 4]))
             }
@@ -356,6 +516,46 @@ impl Editor {
             start = index;
         }
         start
+    }
+
+    fn word_end(&self) -> usize {
+        let word =
+            |grapheme: &str| grapheme.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_');
+        let mut pos = self.cursor;
+        for (offset, grapheme) in self.text[pos..].grapheme_indices(true) {
+            if grapheme.trim().is_empty() {
+                pos = self.cursor + offset + grapheme.len();
+            } else {
+                break;
+            }
+        }
+        if let Some(chip) = self.chip_starting_at(pos) {
+            return chip.end;
+        }
+        let mut end = pos;
+        let mut kind = None;
+        for (offset, grapheme) in self.text[pos..].grapheme_indices(true) {
+            let index = pos + offset;
+            if let Some(chip) = self
+                .chips
+                .iter()
+                .find(|chip| index >= chip.start && index < chip.end)
+            {
+                if kind.is_none() {
+                    return chip.end;
+                }
+                break;
+            }
+            let blank = grapheme.trim().is_empty();
+            match kind {
+                None if blank => {}
+                None => kind = Some(word(grapheme)),
+                Some(kind) if blank || word(grapheme) != kind => break,
+                Some(_) => {}
+            }
+            end = index + grapheme.len();
+        }
+        end
     }
 
     fn recall(&mut self, older: bool) {
@@ -521,6 +721,48 @@ mod tests {
     fn super_modified_keys_do_not_type_characters() {
         let mut editor = Editor::default();
         assert!(!editor.edit(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER), true));
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn keyboard_selection_selects_replaces_cuts_and_collapses() {
+        let mut editor = Editor::default();
+        editor.insert("hello world");
+        // Shift+Alt+Left selects "world"
+        assert!(editor.edit(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT | KeyModifiers::ALT),
+            true
+        ));
+        assert_eq!(editor.selected_text(), Some("world"));
+        assert_eq!(editor.selection(), Some(6..11));
+
+        // Typing replaces selection
+        editor.insert("turnq");
+        assert_eq!(editor.text(), "hello turnq");
+        assert_eq!(editor.selection(), None);
+
+        // Cmd+A selects all
+        assert!(editor.edit(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER), true));
+        assert_eq!(editor.selected_text(), Some("hello turnq"));
+
+        // Unshifted Left collapses to start of selection
+        assert!(editor.edit(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), true));
+        assert_eq!(editor.selection(), None);
+        assert_eq!(editor.cursor(), 0);
+
+        // Shift+Right x5 selects "hello"
+        for _ in 0..5 {
+            assert!(editor.edit(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), true));
+        }
+        assert_eq!(editor.selected_text(), Some("hello"));
+        assert_eq!(editor.cut_selection().as_deref(), Some("hello"));
+        assert_eq!(editor.text(), " turnq");
+        assert_eq!(editor.selection(), None);
+
+        // Shift+End selects rest and Backspace deletes it
+        assert!(editor.edit(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT), true));
+        assert_eq!(editor.selected_text(), Some(" turnq"));
+        assert!(editor.edit(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), true));
         assert_eq!(editor.text(), "");
     }
 }

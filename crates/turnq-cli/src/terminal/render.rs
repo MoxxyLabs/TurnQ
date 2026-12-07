@@ -444,6 +444,31 @@ impl Layout {
 struct ComposerRow {
     text: String,
     marks: Vec<(Range<usize>, Mark)>,
+    /// `(cell_end, source_byte_start)` for each grapheme placed on this row.
+    cells: Vec<(usize, usize)>,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+impl ComposerRow {
+    fn new(start_byte: usize) -> Self {
+        Self {
+            text: String::new(),
+            marks: Vec::new(),
+            cells: Vec::new(),
+            start_byte,
+            end_byte: start_byte,
+        }
+    }
+
+    fn byte_at_column(&self, col: usize) -> usize {
+        for &(cell_end, byte_start) in &self.cells {
+            if col < cell_end {
+                return byte_start;
+            }
+        }
+        self.end_byte
+    }
 }
 
 /// Where the parts of the chat screen go.
@@ -486,10 +511,12 @@ fn arrange(chat: &Chat, width: usize) -> Arrangement<'_> {
         .saturating_sub(composer_x + 1 + usize::from(boxed))
         .max(1);
     let chips = chat.editor.chip_ranges();
+    let selection = chat.editor.selection();
     let (draft, caret_row, caret_col) = composer_with_chips(
         chat.editor.text(),
         chat.editor.cursor(),
         &chips,
+        selection,
         composer_width,
     );
     let max_draft = if rows >= 14 { 3 } else { 1 };
@@ -553,6 +580,57 @@ pub(super) fn body(chat: &Chat) -> Option<Body> {
         width: frame.width,
         rows,
     })
+}
+
+/// Where the input composer sits on the screen.
+pub(super) struct ComposerArea {
+    pub rows: Range<usize>,
+}
+
+pub(super) fn composer_area(chat: &Chat) -> Option<ComposerArea> {
+    let (cols, rows) = chat.dimensions;
+    if rows < 3 || cols < 8 {
+        return None;
+    }
+    let frame = Frame::new(chat.dimensions, false);
+    let arr = arrange(chat, frame.width);
+    let start = arr.layout.input;
+    let end = start + arr.visible_draft.max(1);
+    Some(ComposerArea { rows: start..end })
+}
+
+/// Maps a screen position to a byte offset in the composer text.
+pub(super) fn composer_byte_at(chat: &Chat, column: u16, row: u16) -> Option<usize> {
+    let (cols, rows) = chat.dimensions;
+    if rows < 3 || cols < 8 {
+        return None;
+    }
+    let frame = Frame::new(chat.dimensions, false);
+    let arr = arrange(chat, frame.width);
+    let area_left = frame.left + arr.composer_x;
+    let start_row = arr.layout.input;
+    let end_row = start_row + arr.visible_draft.max(1);
+    let screen_row = usize::from(row);
+    let screen_col = usize::from(column);
+    if arr.draft.is_empty() {
+        return Some(0);
+    }
+    let draft_index = if screen_row < start_row {
+        arr.draft_start.saturating_sub(1)
+    } else if screen_row >= end_row {
+        (arr.draft_start + arr.visible_draft).min(arr.draft.len() - 1)
+    } else {
+        (arr.draft_start + (screen_row - start_row)).min(arr.draft.len() - 1)
+    };
+    let line = &arr.draft[draft_index];
+    if screen_row < start_row {
+        return Some(line.start_byte);
+    }
+    if screen_row >= end_row {
+        return Some(line.end_byte);
+    }
+    let col = screen_col.saturating_sub(area_left);
+    Some(line.byte_at_column(col))
 }
 
 pub(super) fn draw(chat: &Chat) -> io::Result<()> {
@@ -773,19 +851,6 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         value(&mut text, &speed, Tone::Gold);
         text.push_str(" tok/s");
     }
-    if let Some(ttft) = header
-        .timings
-        .and_then(|t| t.format_compact().map(|s| (s, t)))
-    {
-        let (summary, timings) = ttft;
-        let tone = if timings.cache_n == Some(0) && timings.prompt_ms.unwrap_or(0.0) >= 3000.0 {
-            Tone::Bad
-        } else {
-            Tone::Soft
-        };
-        text.push_str(" · ");
-        value(&mut text, &summary, tone);
-    }
     if header.adapter != "off" {
         text.push_str(" · LoRA ");
         value(&mut text, &header.adapter, Tone::Soft);
@@ -794,12 +859,22 @@ fn status_fields(header: &Header) -> (String, Vec<(Range<usize>, Mark)>) {
         text.push_str(" · Computer ");
         value(&mut text, "on", Tone::Good);
     }
+    if let Some(goal) = &header.goal {
+        text.push_str(" · Goal ");
+        value(&mut text, goal, Tone::Accent);
+    }
     (text, marks)
 }
 
 fn keybindings(chat: &Chat, width: usize) -> &'static str {
-    if chat.selection.is_some() && chat.drag.is_none() {
+    if chat.input_copied || (chat.selection.is_some() && chat.drag.is_none()) {
         "Copied to clipboard"
+    } else if chat.editor.selection().is_some() && chat.input_drag.is_none() {
+        if width >= 44 {
+            "Ctrl+C copy · Backspace delete · Esc clear"
+        } else {
+            "Ctrl+C copy · Del"
+        }
     } else if chat.phase != Phase::Ready {
         if width < 16 {
             "^C cancel"
@@ -1212,7 +1287,7 @@ pub(super) fn wrapped_rows(line: &str, limit: usize) -> Vec<std::ops::Range<usiz
 }
 
 pub(super) fn composer(text: &str, cursor: usize, limit: usize) -> (Vec<String>, usize, usize) {
-    let (rows, row, col) = composer_with_chips(text, cursor, &[], limit);
+    let (rows, row, col) = composer_with_chips(text, cursor, &[], None, limit);
     (rows.into_iter().map(|r| r.text).collect(), row, col)
 }
 
@@ -1220,35 +1295,38 @@ fn composer_with_chips(
     text: &str,
     cursor: usize,
     chips: &[Range<usize>],
+    selection: Option<Range<usize>>,
     limit: usize,
 ) -> (Vec<ComposerRow>, usize, usize) {
     let limit = limit.max(1);
-    let mut lines = vec![ComposerRow {
-        text: String::new(),
-        marks: Vec::new(),
-    }];
+    let mut lines = vec![ComposerRow::new(0)];
     let mut column = 0;
     let mut caret = (0, 0);
     let in_chip = |index: usize| chips.iter().any(|range| range.contains(&index));
+    let in_selection = |index: usize| {
+        selection
+            .as_ref()
+            .is_some_and(|range| index >= range.start && index < range.end)
+    };
     for (index, raw) in text.grapheme_indices(true) {
         if raw == "\n" {
             if index == cursor {
                 caret = (lines.len() - 1, column);
             }
-            lines.push(ComposerRow {
-                text: String::new(),
-                marks: Vec::new(),
-            });
+            if let Some(last) = lines.last_mut() {
+                last.end_byte = index;
+            }
+            lines.push(ComposerRow::new(index + raw.len()));
             column = 0;
             continue;
         }
         let grapheme = if raw == "\t" { "    " } else { raw };
         let cells = width(grapheme);
         if column > 0 && column + cells > limit {
-            lines.push(ComposerRow {
-                text: String::new(),
-                marks: Vec::new(),
-            });
+            if let Some(last) = lines.last_mut() {
+                last.end_byte = index;
+            }
+            lines.push(ComposerRow::new(index));
             column = 0;
         }
         if index == cursor {
@@ -1261,19 +1339,31 @@ fn composer_with_chips(
         if in_chip(index) {
             extend_chip_marks(&mut row.marks, start..end);
         }
+        if in_selection(index) {
+            extend_mark(&mut row.marks, start..end, Mark::Selected);
+        }
         column += cells;
+        row.cells.push((column, index));
+        row.end_byte = index + raw.len();
     }
     if cursor == text.len() {
         if column >= limit {
-            lines.push(ComposerRow {
-                text: String::new(),
-                marks: Vec::new(),
-            });
+            lines.push(ComposerRow::new(text.len()));
             column = 0;
         }
         caret = (lines.len() - 1, column);
     }
     (lines, caret.0, caret.1)
+}
+
+fn extend_mark(marks: &mut Vec<(Range<usize>, Mark)>, span: Range<usize>, kind: Mark) {
+    if let Some((range, mark)) = marks.last_mut() {
+        if *mark == kind && range.end == span.start {
+            range.end = span.end;
+            return;
+        }
+    }
+    marks.push((span, kind));
 }
 
 fn extend_chip_marks(marks: &mut Vec<(Range<usize>, Mark)>, span: Range<usize>) {
@@ -1511,8 +1601,8 @@ mod tests {
             thinking: Thinking::Off,
             vision: true,
             computer_control: false,
+            goal: None,
             speed: None,
-            timings: None,
             instructions: None,
         }
     }
@@ -1571,24 +1661,18 @@ mod tests {
         let (text, marks) = status_fields(&header);
         assert_eq!(text, "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1");
 
-        header.timings = Some(crate::provider::Timings {
-            cache_n: Some(9_600),
-            prompt_n: Some(400),
-            prompt_ms: Some(1_200.0),
-            predicted_n: Some(250),
-            predicted_per_second: Some(41.6),
-        });
-        assert_eq!(
-            status_fields(&header).0,
-            "Thinking low · 42 tok/s · TTFT 1.2s (96% cache) · LoRA auto · nextjs16 @ 1"
-        );
         header.computer_control = true;
         assert_eq!(
             status_fields(&header).0,
-            "Thinking low · 42 tok/s · TTFT 1.2s (96% cache) · LoRA auto · nextjs16 @ 1 · Computer on"
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on"
+        );
+        header.goal = Some("3/5 · iter 2/100".into());
+        assert_eq!(
+            status_fields(&header).0,
+            "Thinking low · 42 tok/s · LoRA auto · nextjs16 @ 1 · Computer on · Goal 3/5 · iter 2/100"
         );
         header.computer_control = false;
-        header.timings = None;
+        header.goal = None;
         let values: Vec<_> = marks
             .iter()
             .map(|(bytes, _)| &text[bytes.clone()])

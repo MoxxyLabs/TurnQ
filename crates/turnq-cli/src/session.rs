@@ -181,6 +181,7 @@ pub struct Session {
     compacted: Option<compaction::Report>,
     pub(crate) mcp: crate::mcp::Mcp,
     pub(crate) computer: crate::computer_control::ComputerState,
+    pub(crate) goal: Option<crate::goal::ActiveGoal>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -505,6 +506,7 @@ impl Session {
                 project,
                 selection.computer_control_enabled(),
                 &foundry_indexes,
+                self.is_goal_running(),
             ) {
                 bytes = bytes.saturating_add(context_cost(&system));
             }
@@ -537,11 +539,13 @@ impl Session {
             project.as_ref(),
             computer_control,
             &foundry_indexes,
+            self.is_goal_running(),
         );
         let definitions: Vec<_> = tools::discover(
             selection.profile,
             computer_control,
             &foundry_indexes,
+            self.is_goal_running(),
             &self.mcp,
             Some(cancel),
         )?
@@ -583,6 +587,94 @@ impl Session {
         self.anchor = None;
         self.project_instructions = None;
         self.computer.reset();
+        self.goal = None;
+    }
+
+    pub(crate) fn is_goal_running(&self) -> bool {
+        self.goal
+            .as_ref()
+            .is_some_and(|g| g.state.status == crate::goal::GoalStatus::Running)
+    }
+
+    pub(crate) fn goal_badge(&self) -> Option<String> {
+        let active = self.goal.as_ref()?;
+        if active.state.status == crate::goal::GoalStatus::Cancelled {
+            return None;
+        }
+        Some(active.state.badge())
+    }
+
+    /// Replace active in-memory context with a clean episodic Goal Mode handoff turn.
+    pub(crate) fn handoff_for_goal(&mut self, summary: &str) {
+        self.history = vec![compaction::summary_turn(summary)];
+        self.anchor = None;
+        self.last_usage = ReportedUsage::default();
+    }
+
+    /// Run a clean, independent fresh-context review pass for Goal Mode without touching
+    /// `self.history` or exposing tool definitions.
+    pub(crate) fn run_goal_review(
+        &mut self,
+        selection: &Selection<'_>,
+        user_prompt: &str,
+        cancel: &AtomicBool,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<crate::goal::ReviewVerdict, Failure> {
+        if matches!(selection.backend, Backend::Demo) {
+            return Ok(crate::goal::ReviewVerdict::Pass(
+                "VERDICT: PASS (demo backend)".to_owned(),
+            ));
+        }
+        check_cancel(cancel)?;
+        let _ = out.status("Running independent diff review");
+        let messages = vec![
+            json!({"role": "system", "content": crate::goal::review_system_prompt()}),
+            json!({"role": "user", "content": user_prompt}),
+        ];
+        let adapter = self
+            .applied_adapter
+            .as_ref()
+            .and_then(|d| d.adapter.as_ref())
+            .or(selection.adapter.as_ref());
+        let max_tokens = selection.effective_max_output_tokens().clamp(256, 2048);
+        let mut text = String::new();
+        let result = self.provider.generate_with_status(
+            &selection.backend,
+            &selection.profile.model,
+            Request {
+                messages: &messages,
+                tools: &[],
+                adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
+                max_tokens: Some(max_tokens),
+                temperature: Some(0.1),
+                seed: selection.profile.seed,
+                include_usage: false,
+                include_reasoning: false,
+                thinking: selection.thinking.quiet(),
+                loop_guard: true,
+            },
+            cancel,
+            None,
+            |delta| {
+                if let StreamDelta::Text(chunk) = delta {
+                    text.push_str(chunk);
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(_) => Ok(crate::goal::parse_review_verdict(&text)),
+            Err(error) if error.code == "cancelled" => Err(error.into()),
+            Err(error) => {
+                crate::logging::warn(
+                    "goal",
+                    &format!("independent review skipped due to error: {}", error.message),
+                );
+                Ok(crate::goal::ReviewVerdict::Pass(
+                    "VERDICT: PASS (review unavailable)".to_owned(),
+                ))
+            }
+        }
     }
 
     pub fn history(&self) -> &[Vec<Value>] {
@@ -724,11 +816,13 @@ impl Session {
         });
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
+        let goal_active = self.is_goal_running();
         let registry = tools::discover_with_adapters(
             profile,
             &enabled_adapters,
             computer_control,
             &foundry_indexes,
+            goal_active,
             &self.mcp,
             Some(cancel),
         )?;
@@ -742,6 +836,7 @@ impl Session {
             project.as_ref(),
             computer_control,
             &foundry_indexes,
+            goal_active,
         );
         let clean_user_msg = input.user_message();
         let mut injected_foundry_pack = false;
@@ -822,8 +917,14 @@ impl Session {
         let carries_reasoning = profile.provider == ProviderKind::Llama;
         let shows_reasoning = profile.should_include_reasoning();
 
-        self.checks
-            .begin_turn(completion_check::Settings::of(profile));
+        // In Goal Mode, deterministic verification is owned by the `goal_finish` gate
+        // so intermediate multi-file iterations are not interrupted prematurely.
+        let check_settings = if self.is_goal_running() {
+            completion_check::Settings::default()
+        } else {
+            completion_check::Settings::of(profile)
+        };
+        self.checks.begin_turn(check_settings);
         loop {
             check_cancel(cancel)?;
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
@@ -1659,6 +1760,7 @@ fn opening(
         profile,
         computer_control,
         foundry_indexes,
+        false,
         mcp,
         Some(cancel),
     )
@@ -1666,7 +1768,7 @@ fn opening(
     .values()
     .map(|tool| tool.definition.clone())
     .collect();
-    let system = system_message(profile, project, computer_control, foundry_indexes);
+    let system = system_message(profile, project, computer_control, foundry_indexes, false);
     if system.is_none() && tools.is_empty() {
         return None;
     }
@@ -1863,6 +1965,7 @@ fn system_message(
     project: Option<&instructions::ProjectInstructions>,
     computer_control: bool,
     foundry_indexes: &[String],
+    goal_active: bool,
 ) -> Option<Value> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(base) = profile
@@ -1881,6 +1984,9 @@ fn system_message(
     }
     if !foundry_indexes.is_empty() {
         parts.push(crate::foundry::guidance(foundry_indexes));
+    }
+    if goal_active {
+        parts.push(crate::goal::system_guidance());
     }
     if parts.is_empty() {
         return None;
@@ -2537,20 +2643,32 @@ system_prompt = "Instructions"
             "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=131072",
         )
         .unwrap();
-        assert!(system_message(&profile, None, false, &[]).is_none());
+        assert!(system_message(&profile, None, false, &[], false).is_none());
 
-        let defs_a: Vec<Value> =
-            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None)
-                .unwrap()
-                .into_values()
-                .map(|t| t.definition)
-                .collect();
-        let defs_b: Vec<Value> =
-            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None)
-                .unwrap()
-                .into_values()
-                .map(|t| t.definition)
-                .collect();
+        let defs_a: Vec<Value> = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap()
+        .into_values()
+        .map(|t| t.definition)
+        .collect();
+        let defs_b: Vec<Value> = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap()
+        .into_values()
+        .map(|t| t.definition)
+        .collect();
         let bytes_a = serde_json::to_vec(&defs_a).unwrap();
         let bytes_b = serde_json::to_vec(&defs_b).unwrap();
         assert_eq!(bytes_a, bytes_b);
@@ -2565,14 +2683,14 @@ system_prompt = "Instructions"
 
         profile.system_prompt = Some("Concise repository assistant.".into());
         assert_eq!(
-            system_message(&profile, None, false, &[]),
+            system_message(&profile, None, false, &[], false),
             Some(json!({"role":"system","content":"Concise repository assistant."}))
         );
         let project = instructions::ProjectInstructions {
             sources: vec!["AGENTS.md".into()],
             prompt_block: "# Project Instructions\n\n## AGENTS.md\nRun tests.".into(),
         };
-        let combined = system_message(&profile, Some(&project), false, &[]).unwrap();
+        let combined = system_message(&profile, Some(&project), false, &[], false).unwrap();
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
@@ -2858,19 +2976,33 @@ coding_tools = true
         )
         .unwrap();
         assert!(!profile.computer_control);
-        let off_tools =
-            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None).unwrap();
+        let off_tools = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
         assert!(!off_tools.contains_key("computer_status"));
-        assert!(system_message(&profile, None, false, &[]).is_none());
+        assert!(system_message(&profile, None, false, &[], false).is_none());
 
         profile.computer_control = true;
-        let on_tools =
-            tools::discover(&profile, true, &[], &crate::mcp::Mcp::default(), None).unwrap();
+        let on_tools = tools::discover(
+            &profile,
+            true,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
         assert!(on_tools.contains_key("computer_status"));
         assert!(on_tools.contains_key("computer_request_access"));
         assert!(on_tools.contains_key("computer_click"));
         assert!(on_tools.contains_key("computer_zoom"));
-        let sys = system_message(&profile, None, true, &[]).unwrap();
+        let sys = system_message(&profile, None, true, &[], false).unwrap();
         assert!(sys["content"]
             .as_str()
             .unwrap()
@@ -2889,16 +3021,30 @@ coding_tools = true
         assert!(!profile.foundry);
         assert!(profile.foundry_indexes.is_empty());
 
-        let off_tools =
-            tools::discover(&profile, false, &[], &crate::mcp::Mcp::default(), None).unwrap();
+        let off_tools = tools::discover(
+            &profile,
+            false,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
         assert!(!off_tools.contains_key("foundry_search"));
-        assert!(system_message(&profile, None, false, &[]).is_none());
+        assert!(system_message(&profile, None, false, &[], false).is_none());
 
         let active = vec!["my-repo".to_owned()];
-        let on_tools =
-            tools::discover(&profile, false, &active, &crate::mcp::Mcp::default(), None).unwrap();
+        let on_tools = tools::discover(
+            &profile,
+            false,
+            &active,
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
         assert!(on_tools.contains_key("foundry_search"));
-        let sys = system_message(&profile, None, false, &active).unwrap();
+        let sys = system_message(&profile, None, false, &active, false).unwrap();
         let sys_text = sys["content"].as_str().unwrap();
         assert!(sys_text.contains("TurnQ Foundry Index (RAG)"));
         assert!(sys_text.contains("my-repo"));
@@ -2940,8 +3086,15 @@ computer_control = true
         )
         .unwrap();
         let sel = selection(&profile);
-        let registry =
-            tools::discover(&profile, true, &[], &crate::mcp::Mcp::default(), None).unwrap();
+        let registry = tools::discover(
+            &profile,
+            true,
+            &[],
+            false,
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
 

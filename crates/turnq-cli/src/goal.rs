@@ -1,0 +1,2142 @@
+//! Autonomous long-horizon Goal Mode (`/goal` and `turnq run --goal`).
+//!
+//! A goal wraps TurnQ's normal tool-calling loop with an externalized state
+//! machine persisted alongside the session (`~/.turnq/sessions/<id>.goal.json`):
+//! - Objective & structured checklist survive context compaction and restarts.
+//! - Dedicated `goal_update` and `goal_finish` tools are exposed only while a
+//!   goal is active (zero token overhead in regular chat).
+//! - Deterministic verification gate (explicit `--verify` commands plus
+//!   auto-detected project checks) runs before `goal_finish(status="done")` is
+//!   accepted.
+//! - Fresh-context self-review (critic pass) inspects `git diff` + objective +
+//!   criteria + verification results without noisy tool-call history.
+//! - Episodic context handoff resets bloated context between iterations so
+//!   multi-hour autonomous runs keep fast prefill and sharp focus.
+//! - Macro stall detector, iteration/time budgets, and clean `Ctrl+C` pause
+//!   prevent runaway loops while supporting multi-hour unattended work.
+
+use crate::events::TurnOutput;
+use crate::session_store;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const TOOL_UPDATE: &str = "goal_update";
+pub const TOOL_FINISH: &str = "goal_finish";
+
+pub const DEFAULT_MAX_ITERATIONS: usize = 100;
+pub const DEFAULT_MAX_MINUTES: u64 = 240;
+pub const DEFAULT_MAX_STALLED: usize = 4;
+pub const DEFAULT_MAX_REVIEW_ROUNDS: usize = 2;
+pub const DEFAULT_HANDOFF_PERCENT: usize = 68;
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+const MAX_PROGRESS_LOG: usize = 40;
+const MAX_VERIFY_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_DIFF_CHARS_FOR_REVIEW: usize = 20_000;
+const MAX_GIT_STATUS_CHARS: usize = 4_000;
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    Running,
+    Paused,
+    Done,
+    Blocked,
+    Stalled,
+    BudgetExceeded,
+    Cancelled,
+}
+
+impl GoalStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Stalled => "stalled",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_resumable(self) -> bool {
+        matches!(
+            self,
+            Self::Paused | Self::Blocked | Self::Stalled | Self::BudgetExceeded
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionStatus {
+    Pending,
+    InProgress,
+    Done,
+    Blocked,
+}
+
+impl CriterionStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" | "open" => Some(Self::Pending),
+            "in_progress" | "in-progress" | "active" | "working" => Some(Self::InProgress),
+            "done" | "complete" | "completed" | "passed" => Some(Self::Done),
+            "blocked" | "failed" | "skipped" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Done => "✓",
+            Self::InProgress => "▸",
+            Self::Pending => "○",
+            Self::Blocked => "✗",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCriterion {
+    pub id: String,
+    pub title: String,
+    pub status: CriterionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub passed: bool,
+    pub duration_ms: u64,
+    pub output_excerpt: String,
+    #[serde(default)]
+    pub auto_detected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEntry {
+    pub iteration: usize,
+    pub timestamp_ms: u64,
+    pub summary: String,
+    pub files_changed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_passed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalConfig {
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+    pub max_iterations: usize,
+    /// Wall-clock limit in minutes; `0` disables the time cap.
+    pub max_minutes: u64,
+    pub max_stalled: usize,
+    pub self_review: bool,
+    pub max_review_rounds: usize,
+    pub auto_detect_checks: bool,
+    pub handoff_percent: usize,
+    pub verify_timeout_secs: u64,
+}
+
+impl Default for GoalConfig {
+    fn default() -> Self {
+        Self {
+            verify_commands: Vec::new(),
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            max_minutes: DEFAULT_MAX_MINUTES,
+            max_stalled: DEFAULT_MAX_STALLED,
+            self_review: true,
+            max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+            auto_detect_checks: true,
+            handoff_percent: DEFAULT_HANDOFF_PERCENT,
+            verify_timeout_secs: DEFAULT_VERIFY_TIMEOUT_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalState {
+    pub version: u32,
+    pub session_id: String,
+    pub objective: String,
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_git_head: Option<String>,
+    pub status: GoalStatus,
+    pub config: GoalConfig,
+    #[serde(default)]
+    pub criteria: Vec<GoalCriterion>,
+    #[serde(default)]
+    pub progress: Vec<ProgressEntry>,
+    pub iteration: usize,
+    pub elapsed_ms: u64,
+    pub stalled_streak: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stall_fingerprint: Option<String>,
+    pub review_rounds: usize,
+    pub handoffs: usize,
+    #[serde(default)]
+    pub last_verify: Vec<VerifyResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Finish claim recorded by the `goal_finish` tool during an active turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishClaim {
+    Done {
+        summary: String,
+        evidence: Option<String>,
+    },
+    Blocked {
+        summary: String,
+        evidence: Option<String>,
+    },
+}
+
+/// Live goal runtime attached to a `Session` while executing goal turns.
+pub struct ActiveGoal {
+    pub state: GoalState,
+    pub finish_claim: Option<FinishClaim>,
+    pub updated_this_turn: bool,
+    pub persist: bool,
+}
+
+impl ActiveGoal {
+    pub fn new(state: GoalState, persist: bool) -> Self {
+        Self {
+            state,
+            finish_claim: None,
+            updated_this_turn: false,
+            persist,
+        }
+    }
+
+    pub fn save_if_enabled(&self) {
+        if self.persist {
+            if let Err(err) = save(&self.state) {
+                crate::logging::warn("goal", &format!("failed to persist goal state: {err}"));
+            }
+        }
+    }
+}
+
+impl GoalState {
+    pub fn new(
+        session_id: String,
+        objective: String,
+        workspace: &Path,
+        config: GoalConfig,
+    ) -> Self {
+        let now = session_store::now_ms();
+        Self {
+            version: SCHEMA_VERSION,
+            session_id,
+            objective,
+            workspace: workspace.display().to_string(),
+            start_git_head: git_head(workspace),
+            status: GoalStatus::Running,
+            config,
+            criteria: Vec::new(),
+            progress: Vec::new(),
+            iteration: 0,
+            elapsed_ms: 0,
+            stalled_streak: 0,
+            last_stall_fingerprint: None,
+            review_rounds: 0,
+            handoffs: 0,
+            last_verify: Vec::new(),
+            final_summary: None,
+            final_evidence: None,
+            blocked_reason: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let done = self
+            .criteria
+            .iter()
+            .filter(|c| c.status == CriterionStatus::Done)
+            .count();
+        (done, self.criteria.len())
+    }
+
+    pub fn open_criteria(&self) -> Vec<&GoalCriterion> {
+        self.criteria
+            .iter()
+            .filter(|c| !matches!(c.status, CriterionStatus::Done))
+            .collect()
+    }
+
+    pub fn badge(&self) -> String {
+        let (done, total) = self.counts();
+        let mins = self.elapsed_ms / 60_000;
+        let state_tag = match self.status {
+            GoalStatus::Running => "",
+            GoalStatus::Paused => " paused",
+            GoalStatus::Done => " done",
+            GoalStatus::Blocked => " blocked",
+            GoalStatus::Stalled => " stalled",
+            GoalStatus::BudgetExceeded => " budget",
+            GoalStatus::Cancelled => " cancelled",
+        };
+        let progress = if total > 0 {
+            format!("{done}/{total} · ")
+        } else {
+            String::new()
+        };
+        if mins > 0 {
+            format!(
+                "{progress}iter {}/{} · {}m{state_tag}",
+                self.iteration, self.config.max_iterations, mins
+            )
+        } else {
+            format!(
+                "{progress}iter {}/{}{state_tag}",
+                self.iteration, self.config.max_iterations
+            )
+        }
+    }
+
+    pub fn is_time_exceeded(&self) -> bool {
+        self.config.max_minutes > 0
+            && self.elapsed_ms >= self.config.max_minutes.saturating_mul(60_000)
+    }
+
+    pub fn is_iter_exceeded(&self) -> bool {
+        self.iteration >= self.config.max_iterations
+    }
+
+    pub fn record_progress(
+        &mut self,
+        summary: String,
+        files_changed: usize,
+        verify_passed: Option<bool>,
+    ) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.progress.push(ProgressEntry {
+            iteration: self.iteration,
+            timestamp_ms: session_store::now_ms(),
+            summary: clip_chars(trimmed, 240),
+            files_changed,
+            verify_passed,
+        });
+        if self.progress.len() > MAX_PROGRESS_LOG {
+            let drain = self.progress.len() - MAX_PROGRESS_LOG;
+            self.progress.drain(..drain);
+        }
+        self.updated_at_ms = session_store::now_ms();
+    }
+
+    pub fn format_status(&self) -> String {
+        let (done, total) = self.counts();
+        let mins = self.elapsed_ms / 60_000;
+        let secs = (self.elapsed_ms / 1_000) % 60;
+        let time_cap = if self.config.max_minutes == 0 {
+            "unlimited".to_owned()
+        } else {
+            format!("{}m", self.config.max_minutes)
+        };
+        let mut out = format!(
+            "Goal ({})\n  Objective  {}\n  Progress   iter {}/{} · {}m {:02}s / {} · handoffs {}",
+            self.status.label(),
+            clip_chars(&self.objective, 160),
+            self.iteration,
+            self.config.max_iterations,
+            mins,
+            secs,
+            time_cap,
+            self.handoffs,
+        );
+        if total > 0 {
+            out.push_str(&format!("\n  Checklist  {done}/{total} done"));
+            for item in &self.criteria {
+                out.push_str(&format!(
+                    "\n    {} [{}] {}",
+                    item.status.icon(),
+                    item.id,
+                    item.title
+                ));
+                if let Some(note) = &item.note {
+                    if !note.trim().is_empty() {
+                        out.push_str(&format!(" — {}", clip_chars(note.trim(), 90)));
+                    }
+                }
+            }
+        }
+        if !self.config.verify_commands.is_empty() {
+            out.push_str(&format!(
+                "\n  Verify     {}",
+                self.config.verify_commands.join(" && ")
+            ));
+        }
+        if !self.last_verify.is_empty() {
+            out.push_str("\n  Last check");
+            for v in &self.last_verify {
+                let icon = if v.passed { "✓" } else { "✗" };
+                let code = match (v.timed_out, v.exit_code) {
+                    (true, _) => "timeout".to_owned(),
+                    (false, Some(c)) => format!("exit {c}"),
+                    (false, None) => "error".to_owned(),
+                };
+                out.push_str(&format!(
+                    "\n    {icon} {} ({code}, {:.1}s)",
+                    v.command,
+                    v.duration_ms as f64 / 1000.0
+                ));
+            }
+        }
+        if let Some(summary) = &self.final_summary {
+            out.push_str(&format!("\n  Summary    {}", clip_chars(summary, 280)));
+        }
+        if let Some(reason) = &self.blocked_reason {
+            out.push_str(&format!("\n  Blocker    {}", clip_chars(reason, 280)));
+        }
+        out
+    }
+
+    /// Compact ledger injected at iteration boundaries or episodic handoffs.
+    pub fn render_ledger(&self, workspace: &Path) -> String {
+        let (done, total) = self.counts();
+        let mut s = String::new();
+        s.push_str("[GOAL STATE]\n");
+        s.push_str(&format!("Objective: {}\n", self.objective));
+        s.push_str(&format!(
+            "Iteration: {}/{} | Checklist: {done}/{total} done\n",
+            self.iteration, self.config.max_iterations
+        ));
+        if !self.criteria.is_empty() {
+            s.push_str("Checklist:\n");
+            for item in &self.criteria {
+                s.push_str(&format!(
+                    "- {} [{}] {} ({})",
+                    item.status.icon(),
+                    item.id,
+                    item.title,
+                    item.status.label()
+                ));
+                if let Some(note) = &item.note {
+                    if !note.trim().is_empty() {
+                        s.push_str(&format!(": {}", clip_chars(note.trim(), 120)));
+                    }
+                }
+                s.push('\n');
+            }
+        }
+        if !self.config.verify_commands.is_empty() {
+            s.push_str(&format!(
+                "Required verify commands: {}\n",
+                self.config.verify_commands.join(" ; ")
+            ));
+        }
+        if !self.progress.is_empty() {
+            s.push_str("Recent progress:\n");
+            for entry in self.progress.iter().rev().take(8).rev() {
+                s.push_str(&format!("- iter {}: {}\n", entry.iteration, entry.summary));
+            }
+        }
+        if let Some(diff_stat) = git_diff_stat(workspace, self.start_git_head.as_deref()) {
+            if !diff_stat.is_empty() {
+                s.push_str("Workspace changes so far:\n");
+                s.push_str(&diff_stat);
+                s.push('\n');
+            }
+        }
+        if !self.last_verify.is_empty() {
+            let failing: Vec<_> = self.last_verify.iter().filter(|v| !v.passed).collect();
+            if !failing.is_empty() {
+                s.push_str("Last failing verification checks:\n");
+                for v in failing {
+                    s.push_str(&format!(
+                        "- `{}` (exit {:?}): {}\n",
+                        v.command,
+                        v.exit_code,
+                        clip_chars(&v.output_excerpt, 400)
+                    ));
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Static system prompt block appended ONLY while Goal Mode is active.
+/// Keeping this string constant preserves `llama.cpp` KV prefix caching across steps.
+pub fn system_guidance() -> String {
+    "\
+GOAL MODE (Autonomous Long-Horizon Execution):
+You are operating in autonomous Goal Mode. Work continuously until the entire objective is fully completed and verified, without stopping early to ask the user for confirmation or handing off remaining steps.
+Rules:
+1. On your first step, inspect the workspace as needed and call `goal_update` to establish a concrete, numbered checklist of acceptance criteria covering every part of the objective.
+2. Execute the work methodically using your tools. Keep `goal_update` current as you finish items, discover new requirements, or pivot strategy.
+3. Never leave TODOs, placeholder stubs, commented-out code, or unverified edits. Run tests, builds, linters, or checks directly to verify your changes.
+4. Do NOT stop with a partial progress message. If you end a turn without calling `goal_finish`, TurnQ will automatically continue the loop.
+5. Call `goal_finish(status=\"done\", summary=..., evidence=...)` ONLY after every checklist item is `done` and verified. TurnQ will automatically run deterministic verification checks and an independent diff review before accepting completion; if anything fails, fix it and call `goal_finish` again.
+6. Call `goal_finish(status=\"blocked\", summary=...)` ONLY for genuine external blockers you cannot resolve (missing credentials, unreachable service, ambiguous destructive requirement, or tool approval denied)."
+        .to_owned()
+}
+
+pub fn update_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": TOOL_UPDATE,
+            "description": "Record progress and update the persistent Goal Mode checklist. Call this on step 1 to create your checklist and after completing milestones so progress survives context handoffs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise summary of what you just completed or learned."
+                    },
+                    "criteria": {
+                        "type": "array",
+                        "description": "Checklist items to create or update (matched by id or title).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Short item identifier like '1', '2', 'tests'." },
+                                "title": { "type": "string", "description": "Concrete acceptance criterion." },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "blocked"]
+                                },
+                                "note": { "type": "string", "description": "Optional brief evidence or note." }
+                            },
+                            "required": ["title", "status"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "replace_criteria": {
+                        "type": "boolean",
+                        "description": "If true, replace the entire checklist with `criteria` instead of merging."
+                    },
+                    "next_step": {
+                        "type": "string",
+                        "description": "Brief description of the immediate next step."
+                    }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub fn finish_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": TOOL_FINISH,
+            "description": "Declare the autonomous goal finished (`done`) or genuinely blocked (`blocked`). When status is `done`, TurnQ runs deterministic verification checks and rejects completion if any check fails or any checklist item remains open.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["done", "blocked"],
+                        "description": "Whether the goal is fully complete and verified (`done`) or blocked by an external obstacle (`blocked`)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Final summary of all work completed (or the exact blocker)."
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "Concrete verification commands, test results, or modified files proving completion."
+                    }
+                },
+                "required": ["status", "summary"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// Apply a `goal_update` tool call to `ActiveGoal`.
+pub fn apply_update_tool(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    arguments: &Value,
+    out: &mut TurnOutput<'_>,
+) -> Result<(Value, bool), String> {
+    let summary = arguments["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "goal_update requires a non-empty `summary` string.".to_owned())?;
+
+    let replace = arguments["replace_criteria"].as_bool().unwrap_or(false);
+    if let Some(items) = arguments.get("criteria").and_then(Value::as_array) {
+        let mut parsed = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let title = item["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Each criterion must have a non-empty `title`.".to_owned())?
+                .to_owned();
+            let status_raw = item["status"]
+                .as_str()
+                .ok_or_else(|| "Each criterion must have a `status`.".to_owned())?;
+            let status = CriterionStatus::parse(status_raw).ok_or_else(|| {
+                format!("Invalid criterion status {status_raw:?}. Use pending, in_progress, done, or blocked.")
+            })?;
+            let id = item["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| (idx + 1).to_string());
+            let note = item["note"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            parsed.push(GoalCriterion {
+                id,
+                title,
+                status,
+                note,
+            });
+        }
+        if replace || active.state.criteria.is_empty() {
+            active.state.criteria = parsed;
+        } else {
+            for incoming in parsed {
+                if let Some(existing) =
+                    active.state.criteria.iter_mut().find(|c| {
+                        c.id == incoming.id || c.title.eq_ignore_ascii_case(&incoming.title)
+                    })
+                {
+                    existing.title = incoming.title;
+                    existing.status = incoming.status;
+                    if incoming.note.is_some() {
+                        existing.note = incoming.note;
+                    }
+                } else {
+                    active.state.criteria.push(incoming);
+                }
+            }
+        }
+    }
+
+    let files_changed = git_changed_file_count(workspace);
+    active
+        .state
+        .record_progress(summary.to_owned(), files_changed, None);
+    active.updated_this_turn = true;
+    active.save_if_enabled();
+
+    let (done, total) = active.state.counts();
+    let _ = out.event(
+        "goal.updated",
+        json!({
+            "iteration": active.state.iteration,
+            "done": done,
+            "total": total,
+            "summary": summary,
+            "badge": active.state.badge(),
+        }),
+    );
+
+    Ok((
+        json!({
+            "ok": true,
+            "done": done,
+            "total": total,
+            "iteration": active.state.iteration,
+            "max_iterations": active.state.config.max_iterations,
+            "open_criteria": active
+                .state
+                .open_criteria()
+                .iter()
+                .map(|c| json!({"id": c.id, "title": c.title, "status": c.status.label()}))
+                .collect::<Vec<_>>(),
+        }),
+        true,
+    ))
+}
+
+/// Apply a `goal_finish` tool call, running deterministic verification on `done`.
+pub fn apply_finish_tool(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    arguments: &Value,
+    cancel: &AtomicBool,
+    out: &mut TurnOutput<'_>,
+) -> Result<(Value, bool), String> {
+    let status = arguments["status"]
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| "goal_finish requires `status` ('done' or 'blocked').".to_owned())?;
+    let summary = arguments["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "goal_finish requires a non-empty `summary`.".to_owned())?
+        .to_owned();
+    let evidence = arguments["evidence"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    match status {
+        "blocked" => {
+            active.finish_claim = Some(FinishClaim::Blocked {
+                summary: summary.clone(),
+                evidence,
+            });
+            active.state.blocked_reason = Some(summary.clone());
+            active.updated_this_turn = true;
+            active.save_if_enabled();
+            Ok((
+                json!({
+                    "accepted": true,
+                    "status": "blocked",
+                    "message": "Blocker recorded. Provide a concise final report to the user explaining what was completed and what is blocked."
+                }),
+                true,
+            ))
+        }
+        "done" => {
+            // 1. Refuse completion while checklist items are still open.
+            let open: Vec<String> = active
+                .state
+                .open_criteria()
+                .iter()
+                .map(|c| format!("[{}] {} ({})", c.id, c.title, c.status.label()))
+                .collect();
+            if !open.is_empty() {
+                return Ok((
+                    json!({
+                        "accepted": false,
+                        "reason": "open_criteria",
+                        "open_criteria": open,
+                        "message": "Cannot finish yet: some checklist items are not marked done. Finish them and update the checklist via goal_update before calling goal_finish."
+                    }),
+                    false,
+                ));
+            }
+
+            // 2. Run deterministic verification gate (explicit --verify + auto-detected project checks).
+            let _ = out.status("Verifying goal completion");
+            let results = run_verification(workspace, &active.state, cancel, out)?;
+            let all_passed = results.iter().all(|r| r.passed);
+            let files_changed = git_changed_file_count(workspace);
+            active.state.last_verify = results.clone();
+            active.state.record_progress(
+                if all_passed {
+                    format!("Verification passed ({} check(s))", results.len())
+                } else {
+                    "Verification failed on goal_finish".to_owned()
+                },
+                files_changed,
+                Some(all_passed),
+            );
+            active.updated_this_turn = true;
+
+            if !all_passed {
+                active.finish_claim = None;
+                active.save_if_enabled();
+                let failures: Vec<Value> = results
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| {
+                        json!({
+                            "command": r.command,
+                            "exit_code": r.exit_code,
+                            "timed_out": r.timed_out,
+                            "output": r.output_excerpt,
+                        })
+                    })
+                    .collect();
+                return Ok((
+                    json!({
+                        "accepted": false,
+                        "reason": "verification_failed",
+                        "failures": failures,
+                        "message": "Verification failed. Fix every failing check above and call goal_finish again once everything passes."
+                    }),
+                    false,
+                ));
+            }
+
+            active.finish_claim = Some(FinishClaim::Done { summary, evidence });
+            active.save_if_enabled();
+            let pending_review = active.state.config.self_review
+                && active.state.review_rounds < active.state.config.max_review_rounds;
+            Ok((
+                json!({
+                    "accepted": true,
+                    "status": "done",
+                    "checks_passed": results.len(),
+                    "pending_independent_review": pending_review,
+                    "message": "Deterministic verification passed. Write your concise final summary now."
+                }),
+                true,
+            ))
+        }
+        other => Err(format!(
+            "Invalid goal_finish status {other:?}. Expected 'done' or 'blocked'."
+        )),
+    }
+}
+
+/// Run explicit `--verify` commands and (when enabled & code changed) auto-detected project checks.
+pub fn run_verification(
+    workspace: &Path,
+    state: &GoalState,
+    cancel: &AtomicBool,
+    out: &mut TurnOutput<'_>,
+) -> Result<Vec<VerifyResult>, String> {
+    let mut plan: Vec<(String, bool)> = state
+        .config
+        .verify_commands
+        .iter()
+        .map(|cmd| (cmd.clone(), false))
+        .collect();
+
+    if plan.is_empty() && state.config.auto_detect_checks {
+        for cmd in detect_workspace_checks(workspace, state.start_git_head.as_deref()) {
+            plan.push((cmd, true));
+        }
+    }
+
+    let timeout = Duration::from_secs(state.config.verify_timeout_secs.max(10));
+    let mut results = Vec::with_capacity(plan.len());
+    for (command, auto_detected) in plan {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled during verification.".to_owned());
+        }
+        let _ = out.status(&format!("Verifying: {}", clip_chars(&command, 48)));
+        let _ = out.event(
+            "goal.verify.started",
+            json!({"command": command, "auto_detected": auto_detected}),
+        );
+        let result = run_shell_check(workspace, &command, timeout, auto_detected, cancel)?;
+        let _ = out.event(
+            "goal.verify.completed",
+            json!({
+                "command": result.command,
+                "passed": result.passed,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "duration_ms": result.duration_ms,
+                "auto_detected": result.auto_detected,
+            }),
+        );
+        results.push(result);
+    }
+    Ok(results)
+}
+
+fn run_shell_check(
+    workspace: &Path,
+    command: &str,
+    timeout: Duration,
+    auto_detected: bool,
+    cancel: &AtomicBool,
+) -> Result<VerifyResult, String> {
+    let started = Instant::now();
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-lc", command]);
+        c
+    };
+    cmd.current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start verification command `{command}`: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let spawn_reader = |stream: Option<Box<dyn Read + Send>>, sink: Arc<Mutex<Vec<u8>>>| {
+        thread::spawn(move || {
+            let Some(mut reader) = stream else { return };
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = sink.lock() {
+                            if guard.len() < 512 * 1024 {
+                                guard.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let t_out = spawn_reader(
+        stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        Arc::clone(&buf),
+    );
+    let t_err = spawn_reader(
+        stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        Arc::clone(&buf),
+    );
+
+    let mut exit_code = None;
+    let mut timed_out = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Err("Cancelled during verification.".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = t_out.join();
+    let _ = t_err.join();
+
+    let raw = buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+    let excerpt = head_tail_truncate(&raw, MAX_VERIFY_OUTPUT_BYTES);
+    let passed = !timed_out && exit_code == Some(0);
+    Ok(VerifyResult {
+        command: command.to_owned(),
+        exit_code,
+        timed_out,
+        passed,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_excerpt: excerpt,
+        auto_detected,
+    })
+}
+
+/// Auto-detect sensible project verification commands only for languages touched by workspace edits.
+fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
+    let changed = git_changed_files(workspace, start_head);
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let has_ext = |exts: &[&str]| {
+        changed.iter().any(|path| {
+            Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.iter().any(|want| want.eq_ignore_ascii_case(e)))
+        })
+    };
+
+    let mut checks = Vec::new();
+    if workspace.join("Cargo.toml").is_file() && has_ext(&["rs", "toml"]) && binary_exists("cargo")
+    {
+        checks.push("cargo test".to_owned());
+    }
+    if workspace.join("package.json").is_file()
+        && has_ext(&["ts", "tsx", "js", "jsx", "mjs", "cjs"])
+    {
+        if let Ok(raw) = fs::read_to_string(workspace.join("package.json")) {
+            if let Ok(pkg) = serde_json::from_str::<Value>(&raw) {
+                if let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) {
+                    let runner =
+                        if workspace.join("pnpm-lock.yaml").is_file() && binary_exists("pnpm") {
+                            "pnpm run"
+                        } else if workspace.join("bun.lockb").is_file()
+                            || workspace.join("bun.lock").is_file()
+                        {
+                            if binary_exists("bun") {
+                                "bun run"
+                            } else {
+                                "npm run"
+                            }
+                        } else if workspace.join("yarn.lock").is_file() && binary_exists("yarn") {
+                            "yarn"
+                        } else {
+                            "npm run"
+                        };
+                    if binary_exists(runner.split_whitespace().next().unwrap_or("npm")) {
+                        for key in ["typecheck", "type-check", "check-types"] {
+                            if scripts.contains_key(key) {
+                                checks.push(format!("{runner} {key}"));
+                                break;
+                            }
+                        }
+                        if scripts.contains_key("test") {
+                            let test_script = scripts["test"].as_str().unwrap_or("");
+                            if !test_script.contains("no test specified") {
+                                checks.push(format!("{runner} test"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (workspace.join("pyproject.toml").is_file() || workspace.join("pytest.ini").is_file())
+        && has_ext(&["py"])
+        && binary_exists("pytest")
+    {
+        checks.push("pytest".to_owned());
+    }
+    if workspace.join("go.mod").is_file() && has_ext(&["go"]) && binary_exists("go") {
+        checks.push("go test ./...".to_owned());
+    }
+    checks
+}
+
+fn binary_exists(name: &str) -> bool {
+    Command::new(if cfg!(windows) { "where" } else { "which" })
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Build the initial user prompt for iteration 1 of a goal.
+pub fn initial_prompt(state: &GoalState) -> String {
+    let verify_line = if state.config.verify_commands.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nRequired verification commands that must exit 0 before completion:\n- {}\n",
+            state.config.verify_commands.join("\n- ")
+        )
+    };
+    format!(
+        "AUTONOMOUS GOAL MODE ACTIVE.\n\nObjective:\n{}\n{verify_line}\n\
+         Start immediately:\n\
+         1. Inspect the workspace as needed and call `goal_update` with your concrete checklist.\n\
+         2. Implement and verify every requirement end-to-end.\n\
+         3. Call `goal_finish(status=\"done\", summary=..., evidence=...)` only when every criterion is complete and verified.",
+        state.objective
+    )
+}
+
+/// Build a focused continuation prompt when the model stops without calling `goal_finish`.
+pub fn continuation_prompt(
+    state: &GoalState,
+    workspace: &Path,
+    recovered_error: Option<&str>,
+) -> String {
+    let mut prompt = String::new();
+    if let Some(err) = recovered_error {
+        prompt.push_str(&format!(
+            "The previous attempt hit an issue: {err}\nDo NOT repeat the same failing loop. Change your strategy, inspect the root cause, and continue toward the goal.\n\n"
+        ));
+    } else {
+        prompt.push_str(
+            "You ended the previous turn without calling `goal_finish`. Continue working autonomously on the remaining objective. Do not ask for confirmation.\n\n",
+        );
+    }
+    prompt.push_str(&state.render_ledger(workspace));
+    if state.criteria.is_empty() {
+        prompt.push_str("\nFirst call `goal_update` to establish your concrete checklist, then execute the next step.");
+    } else {
+        let open = state.open_criteria();
+        if open.is_empty() {
+            prompt.push_str("\nAll checklist items are marked done. Run any remaining verification and call `goal_finish(status=\"done\", ...)` with concrete evidence.");
+        } else {
+            prompt.push_str("\nFocus on completing the remaining unchecked items above, update progress with `goal_update`, and call `goal_finish` once everything is verified.");
+        }
+    }
+    prompt
+}
+
+/// Build the compact handoff summary when resetting a full context window between iterations.
+pub fn handoff_summary(state: &GoalState, workspace: &Path) -> String {
+    format!(
+        "Autonomous Goal Mode episodic context handoff (completed {} iteration(s), handoff #{}).\n\n{}\n\
+         Resume cleanly from the current files on disk. Inspect modified files with `read_file` if you need exact lines.",
+        state.iteration,
+        state.handoffs + 1,
+        state.render_ledger(workspace)
+    )
+}
+
+/// Independent, fresh-context critic prompt (Stage 2).
+pub fn review_system_prompt() -> &'static str {
+    "You are a strict, independent technical reviewer verifying whether an autonomous agent genuinely completed a user's goal. \
+     Check for missing requirements, subtle bugs, stub/placeholder code, TODOs, skipped tests, or unverified claims. \
+     Do NOT nitpick formatting or style if all requirements are met. \
+     Start your reply with EXACTLY one line: either `VERDICT: PASS` or `VERDICT: NEEDS_WORK`. \
+     If `VERDICT: NEEDS_WORK`, list only concrete, actionable gaps that must be fixed."
+}
+
+pub fn review_user_prompt(
+    state: &GoalState,
+    summary: &str,
+    evidence: Option<&str>,
+    workspace: &Path,
+) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("Original Objective:\n{}\n\n", state.objective));
+    if !state.criteria.is_empty() {
+        s.push_str("Checklist:\n");
+        for item in &state.criteria {
+            s.push_str(&format!(
+                "- {} [{}] {}",
+                item.status.icon(),
+                item.id,
+                item.title
+            ));
+            if let Some(note) = &item.note {
+                s.push_str(&format!(" ({note})"));
+            }
+            s.push('\n');
+        }
+        s.push('\n');
+    }
+    s.push_str(&format!("Agent's Final Summary:\n{summary}\n\n"));
+    if let Some(ev) = evidence {
+        s.push_str(&format!("Agent's Evidence:\n{ev}\n\n"));
+    }
+    if !state.last_verify.is_empty() {
+        s.push_str("Deterministic Verification Results:\n");
+        for v in &state.last_verify {
+            s.push_str(&format!(
+                "- `{}` -> passed={} exit={:?} ({:.1}s)\n",
+                v.command,
+                v.passed,
+                v.exit_code,
+                v.duration_ms as f64 / 1000.0
+            ));
+        }
+        s.push('\n');
+    }
+    if let Some(status) = git_status_short(workspace) {
+        if !status.is_empty() {
+            s.push_str(&format!(
+                "Workspace `git status --short`:\n{}\n\n",
+                head_tail_truncate(&status, MAX_GIT_STATUS_CHARS)
+            ));
+        }
+    }
+    if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref()) {
+        if !diff.is_empty() {
+            s.push_str(&format!(
+                "Workspace Diff:\n```diff\n{}\n```\n\n",
+                head_tail_truncate(&diff, MAX_DIFF_CHARS_FOR_REVIEW)
+            ));
+        }
+    }
+    s.push_str("Evaluate strictly against the Original Objective and Checklist. Begin with `VERDICT: PASS` or `VERDICT: NEEDS_WORK`.");
+    s
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Pass(String),
+    NeedsWork(String),
+}
+
+pub fn parse_review_verdict(reply: &str) -> ReviewVerdict {
+    let trimmed = reply.trim();
+    for line in trimmed.lines().take(5) {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper.contains("VERDICT: NEEDS_WORK") || upper.contains("VERDICT: FAIL") {
+            return ReviewVerdict::NeedsWork(trimmed.to_owned());
+        }
+        if upper.contains("VERDICT: PASS") {
+            return ReviewVerdict::Pass(trimmed.to_owned());
+        }
+    }
+    // Fail-open on ambiguous review reply so a quirky phrasing never traps the loop.
+    ReviewVerdict::Pass(trimmed.to_owned())
+}
+
+/// Compute a macro-stall fingerprint across git diff, checklist, and verification failures.
+pub fn compute_stall_fingerprint(state: &GoalState, workspace: &Path) -> String {
+    let mut hasher = Sha256::new();
+    if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref()) {
+        hasher.update(diff.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(status) = git_status_short(workspace) {
+        hasher.update(status.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Ok(criteria_json) = serde_json::to_string(&state.criteria) {
+        hasher.update(criteria_json.as_bytes());
+    }
+    hasher.update(b"\0");
+    for v in &state.last_verify {
+        hasher.update(v.command.as_bytes());
+        hasher.update([u8::from(v.passed)]);
+        hasher.update(v.output_excerpt.as_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    crate::hex::encode(&digest)
+}
+
+/// Parsed `/goal ...` slash command invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalCommand {
+    Help,
+    Status,
+    Pause,
+    Resume,
+    Stop,
+    Start {
+        objective: String,
+        config: GoalConfig,
+        plan_first: bool,
+    },
+}
+
+/// Parse arguments after `/goal`. Supports shell-style quoted `--verify "cargo test"` flags.
+pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return Ok(GoalCommand::Help);
+    }
+    let tokens = split_shell_words(trimmed)?;
+    if tokens.is_empty() {
+        return Ok(GoalCommand::Help);
+    }
+    if tokens.len() == 1 {
+        match tokens[0].to_ascii_lowercase().as_str() {
+            "status" => return Ok(GoalCommand::Status),
+            "pause" => return Ok(GoalCommand::Pause),
+            "resume" | "continue" => return Ok(GoalCommand::Resume),
+            "stop" | "cancel" | "clear" => return Ok(GoalCommand::Stop),
+            "help" | "-h" | "--help" => return Ok(GoalCommand::Help),
+            _ => {}
+        }
+    }
+
+    let mut config = GoalConfig::default();
+    let mut plan_first = false;
+    let mut objective_parts = Vec::new();
+    let mut i = 0;
+    let mut flags_open = true;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if flags_open && tok == "--" {
+            flags_open = false;
+            i += 1;
+            continue;
+        }
+        if flags_open && tok.starts_with("--") {
+            match tok.as_str() {
+                "--verify" => {
+                    i += 1;
+                    let cmd = tokens.get(i).ok_or_else(|| {
+                        "--verify requires a shell command (e.g. --verify \"cargo test\")."
+                            .to_owned()
+                    })?;
+                    config.verify_commands.push(cmd.clone());
+                    i += 1;
+                    continue;
+                }
+                "--max-iters" | "--max-iterations" => {
+                    i += 1;
+                    let raw = tokens
+                        .get(i)
+                        .ok_or_else(|| "--max-iters requires a positive integer.".to_owned())?;
+                    let val = raw
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=1000).contains(&n))
+                        .ok_or_else(|| {
+                            "--max-iters must be an integer from 1 to 1000.".to_owned()
+                        })?;
+                    config.max_iterations = val;
+                    i += 1;
+                    continue;
+                }
+                "--max-mins" | "--max-minutes" => {
+                    i += 1;
+                    let raw = tokens.get(i).ok_or_else(|| {
+                        "--max-mins requires a non-negative integer (0 = unlimited).".to_owned()
+                    })?;
+                    let val = raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= 2880)
+                        .ok_or_else(|| {
+                            "--max-mins must be between 0 (unlimited) and 2880.".to_owned()
+                        })?;
+                    config.max_minutes = val;
+                    i += 1;
+                    continue;
+                }
+                "--max-stalled" => {
+                    i += 1;
+                    let raw = tokens
+                        .get(i)
+                        .ok_or_else(|| "--max-stalled requires a positive integer.".to_owned())?;
+                    let val = raw
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=20).contains(&n))
+                        .ok_or_else(|| "--max-stalled must be between 1 and 20.".to_owned())?;
+                    config.max_stalled = val;
+                    i += 1;
+                    continue;
+                }
+                "--no-review" => {
+                    config.self_review = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-auto-check" => {
+                    config.auto_detect_checks = false;
+                    i += 1;
+                    continue;
+                }
+                "--plan" => {
+                    plan_first = true;
+                    i += 1;
+                    continue;
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown /goal option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --no-review."
+                    ));
+                }
+            }
+        }
+        flags_open = false;
+        objective_parts.push(tok.clone());
+        i += 1;
+    }
+
+    let objective = objective_parts.join(" ").trim().to_owned();
+    if objective.is_empty() {
+        return Err(
+            "Provide a goal description, e.g. /goal Implement feature X and add full tests."
+                .to_owned(),
+        );
+    }
+    Ok(GoalCommand::Start {
+        objective,
+        config,
+        plan_first,
+    })
+}
+
+pub fn help_text() -> &'static str {
+    "Goal Mode — autonomous long-horizon execution\n\
+     \n\
+       /goal <objective>                  Start immediately and work autonomously until verified\n\
+       /goal --verify \"CMD\" <objective>   Require CMD (repeatable) to exit 0 before finishing\n\
+       /goal --plan <objective>           Draft and confirm checklist before autonomous execution\n\
+       /goal --max-iters N --max-mins M   Override budgets (defaults: 100 iters, 240 mins; 0 = unlimited)\n\
+       /goal --no-review <objective>      Skip the independent fresh-context diff review pass\n\
+       /goal status                       Show checklist, progress, elapsed time, and last checks\n\
+       /goal resume                       Continue a paused, stalled, or saved goal\n\
+       /goal stop                         Cancel and clear the current goal\n\
+     \n\
+     Press Ctrl+C while a goal is running to pause safely without losing progress."
+}
+
+fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    let mut in_word = false;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(ch);
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_word = true;
+                } else if ch == '\\' {
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    in_word = true;
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in /goal command.".to_owned());
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+// ---------- Persistence (~/.turnq/sessions/<id>.goal.json) ----------
+
+fn goal_path(session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return None;
+    }
+    session_store::sessions_dir().map(|dir| dir.join(format!("{session_id}.goal.json")))
+}
+
+pub fn save(state: &GoalState) -> Result<(), String> {
+    let path = goal_path(&state.session_id)
+        .ok_or_else(|| "Could not resolve goal state path.".to_owned())?;
+    save_to_path(&path, state)
+}
+
+fn save_to_path(path: &Path, state: &GoalState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create goal directory {}: {e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("Cannot serialize goal state: {e}"))?;
+    let tmp = path.with_extension("goal.json.tmp");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Cannot flush {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| format!("Cannot commit {}: {e}", path.display()))
+}
+
+pub fn load(session_id: &str) -> Option<GoalState> {
+    let path = goal_path(session_id)?;
+    load_from_path(&path)
+}
+
+fn load_from_path(path: &Path) -> Option<GoalState> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn delete(session_id: &str) {
+    if let Some(path) = goal_path(session_id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// ---------- Git Workspace Helpers ----------
+
+fn run_git(workspace: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned(),
+    )
+}
+
+pub fn git_head(workspace: &Path) -> Option<String> {
+    run_git(workspace, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty())
+}
+
+pub fn git_status_short(workspace: &Path) -> Option<String> {
+    run_git(workspace, &["status", "--short"])
+}
+
+pub fn git_changed_file_count(workspace: &Path) -> usize {
+    git_status_short(workspace)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+fn git_changed_files(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Some(status) = git_status_short(workspace) {
+        for line in status.lines() {
+            let trimmed = line.get(3..).unwrap_or(line).trim();
+            if !trimmed.is_empty() {
+                let path = trimmed.split(" -> ").last().unwrap_or(trimmed).trim();
+                files.push(path.to_owned());
+            }
+        }
+    }
+    if let Some(head) = start_head {
+        if let Some(committed) = run_git(workspace, &["diff", "--name-only", head]) {
+            for line in committed.lines() {
+                let p = line.trim();
+                if !p.is_empty() && !files.iter().any(|existing| existing == p) {
+                    files.push(p.to_owned());
+                }
+            }
+        }
+    }
+    files
+}
+
+pub fn git_diff_stat(workspace: &Path, start_head: Option<&str>) -> Option<String> {
+    let diff = match start_head {
+        Some(head) => run_git(workspace, &["diff", "--stat", head]),
+        None => run_git(workspace, &["diff", "--stat"]),
+    };
+    let status = git_status_short(workspace).unwrap_or_default();
+    let untracked: Vec<_> = status
+        .lines()
+        .filter(|l| l.starts_with("?? "))
+        .map(|l| l.trim_start_matches("?? ").trim())
+        .collect();
+    let mut combined = diff.unwrap_or_default();
+    if !untracked.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&format!("Untracked files: {}", untracked.join(", ")));
+    }
+    (!combined.is_empty()).then_some(combined)
+}
+
+pub fn git_diff_full(workspace: &Path, start_head: Option<&str>) -> Option<String> {
+    match start_head {
+        Some(head) => run_git(workspace, &["diff", head]),
+        None => run_git(workspace, &["diff"]),
+    }
+}
+
+fn head_tail_truncate(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let half = max_bytes / 2;
+    let mut head_end = half;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(half);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n... [{} bytes omitted] ...\n{}",
+        &text[..head_end],
+        omitted,
+        &text[tail_start..]
+    )
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", trimmed.trim_end())
+    } else {
+        head
+    }
+}
+
+/// Decision before starting the next autonomous iteration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IterationPlan {
+    Run {
+        iteration: usize,
+        prompt: String,
+        handoff_summary: Option<String>,
+        handoff_notice: Option<String>,
+    },
+    Stop {
+        status: GoalStatus,
+        notice: String,
+    },
+}
+
+/// Decision immediately after one iteration completes (or errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IterationOutcome {
+    /// Continue with the next autonomous iteration using this follow-up prompt.
+    Continue {
+        next_prompt: String,
+        notice: Option<String>,
+        force_handoff: bool,
+    },
+    /// Deterministic verification passed; run the independent fresh-context review pass.
+    RunReview {
+        review_prompt: String,
+        summary: String,
+        evidence: Option<String>,
+        round: usize,
+    },
+    /// Goal reached a stop state (done, paused, blocked, stalled, or budget exceeded).
+    Finished { status: GoalStatus, notice: String },
+}
+
+/// Decision after the independent fresh-context review pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewOutcome {
+    Accepted { notice: String },
+    NeedsWork { next_prompt: String, notice: String },
+}
+
+/// Prepare the next iteration: enforce budgets, trigger episodic handoff if context is high,
+/// increment the iteration counter, and persist state.
+pub fn prepare_iteration(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    pending_prompt: Option<String>,
+    context_percent: usize,
+    has_history: bool,
+    force_handoff: bool,
+) -> IterationPlan {
+    if active.state.is_iter_exceeded() {
+        active.state.status = GoalStatus::BudgetExceeded;
+        active.save_if_enabled();
+        return IterationPlan::Stop {
+            status: GoalStatus::BudgetExceeded,
+            notice: format!(
+                "Goal paused at iteration limit ({}/{}). Use /goal resume to extend the budget and continue, or /goal status to inspect progress.",
+                active.state.iteration, active.state.config.max_iterations
+            ),
+        };
+    }
+    if active.state.is_time_exceeded() {
+        active.state.status = GoalStatus::BudgetExceeded;
+        active.save_if_enabled();
+        return IterationPlan::Stop {
+            status: GoalStatus::BudgetExceeded,
+            notice: format!(
+                "Goal paused at time limit ({} min). Use /goal resume to extend the budget and continue.",
+                active.state.config.max_minutes
+            ),
+        };
+    }
+
+    let should_handoff = has_history
+        && (force_handoff
+            || (active.state.iteration > 0
+                && context_percent >= active.state.config.handoff_percent));
+    let (handoff_text, handoff_notice) = if should_handoff {
+        let text = handoff_summary(&active.state, workspace);
+        active.state.handoffs += 1;
+        let reason = if force_handoff {
+            "recovering with fresh context".to_owned()
+        } else {
+            format!("context at {context_percent}%")
+        };
+        let notice = format!(
+            "Goal handoff #{} ({reason}) — continuing with clean context and full checklist.",
+            active.state.handoffs
+        );
+        (Some(text), Some(notice))
+    } else {
+        (None, None)
+    };
+
+    active.state.status = GoalStatus::Running;
+    active.state.iteration += 1;
+    active.state.updated_at_ms = session_store::now_ms();
+    active.finish_claim = None;
+    active.updated_this_turn = false;
+    active.save_if_enabled();
+
+    let prompt = match pending_prompt {
+        Some(p) => p,
+        None if active.state.iteration == 1 => initial_prompt(&active.state),
+        None => continuation_prompt(&active.state, workspace, None),
+    };
+
+    IterationPlan::Run {
+        iteration: active.state.iteration,
+        prompt,
+        handoff_summary: handoff_text,
+        handoff_notice,
+    }
+}
+
+/// Evaluate the result of a single goal iteration and decide whether to continue,
+/// run independent self-review, or stop.
+pub fn evaluate_iteration(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    turn_error: Option<(&str, &str)>,
+    iter_elapsed_ms: u64,
+) -> IterationOutcome {
+    active.state.elapsed_ms = active.state.elapsed_ms.saturating_add(iter_elapsed_ms);
+    active.state.updated_at_ms = session_store::now_ms();
+
+    // 1. Check cancellation first so Ctrl+C always pauses cleanly without losing progress.
+    if let Some((code, msg)) = turn_error {
+        if code == "cancelled" {
+            active.state.status = GoalStatus::Paused;
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Paused,
+                notice: format!(
+                    "Goal paused at iteration {} ({}). Progress saved — use /goal resume to continue.",
+                    active.state.iteration,
+                    active.state.badge()
+                ),
+            };
+        }
+        // Recoverable errors in long autonomous runs: steer/handoff and retry up to max_stalled.
+        let recoverable = matches!(code, "tool_loop" | "loop_detected" | "context_limit");
+        if !recoverable {
+            active.state.status = GoalStatus::Paused;
+            active.state.blocked_reason = Some(format!("{msg} ({code})"));
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Paused,
+                notice: format!(
+                    "Goal paused on error ({code}): {msg}. Fix the issue and use /goal resume to continue."
+                ),
+            };
+        }
+        active.state.stalled_streak += 1;
+        if active.state.stalled_streak >= active.state.config.max_stalled {
+            active.state.status = GoalStatus::Stalled;
+            active.state.blocked_reason = Some(format!("Repeated {code}: {msg}"));
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Stalled,
+                notice: format!(
+                    "Goal stopped after {} consecutive stalled iterations (last: {code} — {msg}). Use /goal status to inspect or /goal resume to retry.",
+                    active.state.stalled_streak
+                ),
+            };
+        }
+        active.state.record_progress(
+            format!("Recovering from {code}: {}", clip_chars(msg, 120)),
+            git_changed_file_count(workspace),
+            None,
+        );
+        active.save_if_enabled();
+        let next_prompt = continuation_prompt(&active.state, workspace, Some(msg));
+        return IterationOutcome::Continue {
+            next_prompt,
+            notice: Some(format!(
+                "Goal iteration {} hit {code} (attempt {}/{}) — pivoting strategy and continuing.",
+                active.state.iteration,
+                active.state.stalled_streak,
+                active.state.config.max_stalled
+            )),
+            force_handoff: matches!(code, "context_limit" | "tool_loop"),
+        };
+    }
+
+    // 2. Check whether the model recorded a valid `goal_finish` claim during this iteration.
+    match active.finish_claim.take() {
+        Some(FinishClaim::Blocked { summary, evidence }) => {
+            active.state.status = GoalStatus::Blocked;
+            active.state.blocked_reason = Some(summary.clone());
+            active.state.final_evidence = evidence;
+            active.state.record_progress(
+                format!("Blocked: {}", clip_chars(&summary, 160)),
+                git_changed_file_count(workspace),
+                None,
+            );
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Blocked,
+                notice: format!("Goal blocked: {summary}"),
+            };
+        }
+        Some(FinishClaim::Done { summary, evidence }) => {
+            active.state.stalled_streak = 0;
+            if active.state.config.self_review
+                && active.state.review_rounds < active.state.config.max_review_rounds
+            {
+                let round = active.state.review_rounds + 1;
+                let review_prompt =
+                    review_user_prompt(&active.state, &summary, evidence.as_deref(), workspace);
+                active.save_if_enabled();
+                return IterationOutcome::RunReview {
+                    review_prompt,
+                    summary,
+                    evidence,
+                    round,
+                };
+            }
+            active.state.status = GoalStatus::Done;
+            active.state.final_summary = Some(summary);
+            active.state.final_evidence = evidence;
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Done,
+                notice: format!("Goal completed! ({})", active.state.badge()),
+            };
+        }
+        None => {}
+    }
+
+    // 3. Turn ended without `goal_finish`: update macro-stall detector and keep going.
+    let fp = compute_stall_fingerprint(&active.state, workspace);
+    let unchanged = active
+        .state
+        .last_stall_fingerprint
+        .as_deref()
+        .is_some_and(|prev| prev == fp);
+    if unchanged && !active.updated_this_turn {
+        active.state.stalled_streak += 1;
+    } else {
+        active.state.stalled_streak = 0;
+        active.state.last_stall_fingerprint = Some(fp);
+    }
+
+    if active.state.stalled_streak >= active.state.config.max_stalled {
+        active.state.status = GoalStatus::Stalled;
+        active.state.blocked_reason = Some(
+            "No workspace or checklist progress across multiple consecutive iterations.".to_owned(),
+        );
+        active.save_if_enabled();
+        return IterationOutcome::Finished {
+            status: GoalStatus::Stalled,
+            notice: format!(
+                "Goal stopped: no workspace or checklist progress for {} consecutive iterations. Use /goal status to review or /goal resume to continue.",
+                active.state.stalled_streak
+            ),
+        };
+    }
+
+    active.save_if_enabled();
+    let next_prompt = continuation_prompt(&active.state, workspace, None);
+    IterationOutcome::Continue {
+        next_prompt,
+        notice: None,
+        force_handoff: false,
+    }
+}
+
+/// Process the verdict from the independent fresh-context review pass.
+pub fn evaluate_review(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    verdict: ReviewVerdict,
+    summary: String,
+    evidence: Option<String>,
+) -> ReviewOutcome {
+    match verdict {
+        ReviewVerdict::Pass(_) => {
+            active.state.status = GoalStatus::Done;
+            active.state.final_summary = Some(summary);
+            active.state.final_evidence = evidence;
+            active.state.record_progress(
+                "Independent diff review passed".to_owned(),
+                git_changed_file_count(workspace),
+                Some(true),
+            );
+            active.save_if_enabled();
+            ReviewOutcome::Accepted {
+                notice: format!(
+                    "Goal completed and passed independent review! ({})",
+                    active.state.badge()
+                ),
+            }
+        }
+        ReviewVerdict::NeedsWork(feedback) => {
+            active.state.review_rounds += 1;
+            active.state.record_progress(
+                format!(
+                    "Independent review round {} found gaps",
+                    active.state.review_rounds
+                ),
+                git_changed_file_count(workspace),
+                Some(false),
+            );
+            active.save_if_enabled();
+            let next_prompt = format!(
+                "An independent fresh-context review of your diff and verification results found gaps before completion can be accepted:\n\n\
+                 {feedback}\n\n\
+                 Fix every concrete issue listed above, update the checklist with `goal_update` if needed, re-verify, and call `goal_finish(status=\"done\", ...)` again."
+            );
+            ReviewOutcome::NeedsWork {
+                next_prompt,
+                notice: format!(
+                    "Independent review (round {}/{}) found gaps — sending back for repair.",
+                    active.state.review_rounds, active.state.config.max_review_rounds
+                ),
+            }
+        }
+    }
+}
+
+/// Extend budgets when resuming a goal that previously hit a budget or stall cap.
+pub fn prepare_resume(state: &mut GoalState) {
+    if state.is_iter_exceeded() {
+        state.config.max_iterations = state.iteration.saturating_add(50);
+    }
+    if state.is_time_exceeded() && state.config.max_minutes > 0 {
+        let elapsed_mins = state.elapsed_ms / 60_000;
+        state.config.max_minutes = elapsed_mins.saturating_add(120);
+    }
+    state.stalled_streak = 0;
+    state.blocked_reason = None;
+    state.status = GoalStatus::Running;
+    state.updated_at_ms = session_store::now_ms();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_goal_slash_commands_and_flags() {
+        assert_eq!(parse_slash_command("").unwrap(), GoalCommand::Help);
+        assert_eq!(parse_slash_command("status").unwrap(), GoalCommand::Status);
+        assert_eq!(parse_slash_command("pause").unwrap(), GoalCommand::Pause);
+        assert_eq!(parse_slash_command("resume").unwrap(), GoalCommand::Resume);
+        assert_eq!(parse_slash_command("stop").unwrap(), GoalCommand::Stop);
+
+        let cmd = parse_slash_command(
+            "--verify \"cargo test --bins\" --max-iters 50 --max-mins 180 --no-review Implement /goal mode cleanly",
+        )
+        .unwrap();
+        match cmd {
+            GoalCommand::Start {
+                objective,
+                config,
+                plan_first,
+            } => {
+                assert_eq!(objective, "Implement /goal mode cleanly");
+                assert_eq!(config.verify_commands, vec!["cargo test --bins"]);
+                assert_eq!(config.max_iterations, 50);
+                assert_eq!(config.max_minutes, 180);
+                assert!(!config.self_review);
+                assert!(!plan_first);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let immediate = parse_slash_command("Refactor parser and add tests").unwrap();
+        match immediate {
+            GoalCommand::Start {
+                objective,
+                config,
+                plan_first,
+            } => {
+                assert_eq!(objective, "Refactor parser and add tests");
+                assert_eq!(config.max_iterations, DEFAULT_MAX_ITERATIONS);
+                assert_eq!(config.max_minutes, DEFAULT_MAX_MINUTES);
+                assert!(config.self_review);
+                assert!(!plan_first);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_review_verdicts() {
+        assert!(matches!(
+            parse_review_verdict("VERDICT: PASS\nEverything looks complete."),
+            ReviewVerdict::Pass(_)
+        ));
+        assert!(matches!(
+            parse_review_verdict("VERDICT: NEEDS_WORK\n- Missing test for edge case X"),
+            ReviewVerdict::NeedsWork(_)
+        ));
+    }
+
+    #[test]
+    fn persists_and_reloads_goal_state_atomically() {
+        let dir = std::env::temp_dir().join(format!("turnq-goal-test-{}", session_store::now_ms()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("test.goal.json");
+        let mut state = GoalState::new(
+            "sess-1".to_owned(),
+            "Build feature X".to_owned(),
+            &dir,
+            GoalConfig::default(),
+        );
+        state.criteria.push(GoalCriterion {
+            id: "1".to_owned(),
+            title: "Write code".to_owned(),
+            status: CriterionStatus::Done,
+            note: Some("done".to_owned()),
+        });
+        save_to_path(&path, &state).unwrap();
+        let loaded = load_from_path(&path).unwrap();
+        assert_eq!(loaded.objective, "Build feature X");
+        assert_eq!(loaded.criteria.len(), 1);
+        assert_eq!(loaded.counts(), (1, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_finish_rejects_open_criteria_and_failed_verify() {
+        let dir = std::env::temp_dir().join(format!("turnq-goal-gate-{}", session_store::now_ms()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = GoalConfig {
+            verify_commands: vec!["exit 1".to_owned()],
+            auto_detect_checks: false,
+            ..Default::default()
+        };
+        let state = GoalState::new("sess-2".to_owned(), "Fix bug".to_owned(), &dir, cfg);
+        let mut active = ActiveGoal::new(state, false);
+        let cancel = AtomicBool::new(false);
+        let mut sink = Vec::new();
+        let mut out = TurnOutput::new(&mut sink, crate::events::OutputMode::Plain, 1);
+
+        // Add one pending item via goal_update
+        let (res, ok) = apply_update_tool(
+            &mut active,
+            &dir,
+            &json!({
+                "summary": "Planned fix",
+                "criteria": [{"id": "1", "title": "Fix parser", "status": "pending"}]
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(res["total"], 1);
+
+        // Calling finish while criterion is pending must be rejected
+        let (res, ok) = apply_finish_tool(
+            &mut active,
+            &dir,
+            &json!({"status": "done", "summary": "All good"}),
+            &cancel,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(res["reason"], "open_criteria");
+
+        // Mark criterion done
+        let (_, ok) = apply_update_tool(
+            &mut active,
+            &dir,
+            &json!({
+                "summary": "Fixed parser",
+                "criteria": [{"id": "1", "title": "Fix parser", "status": "done"}]
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert!(ok);
+
+        // Verify command `exit 1` must reject finish
+        let (res, ok) = apply_finish_tool(
+            &mut active,
+            &dir,
+            &json!({"status": "done", "summary": "All good"}),
+            &cancel,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(res["reason"], "verification_failed");
+        assert!(active.finish_claim.is_none());
+
+        // Passing verify command accepts finish
+        active.state.config.verify_commands = vec!["echo ok".to_owned()];
+        let (res, ok) = apply_finish_tool(
+            &mut active,
+            &dir,
+            &json!({"status": "done", "summary": "All good", "evidence": "echo ok passed"}),
+            &cancel,
+            &mut out,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(res["accepted"], true);
+        assert!(matches!(
+            active.finish_claim,
+            Some(FinishClaim::Done { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -9,6 +9,7 @@ mod doctor;
 mod eval;
 mod events;
 mod foundry;
+mod goal;
 mod hardware;
 mod hex;
 mod images;
@@ -78,6 +79,12 @@ struct Args {
     max_trace_chars: Option<usize>,
     min_net: Option<i64>,
     no_regressions: bool,
+    goal: bool,
+    verify: Vec<String>,
+    max_iters: Option<usize>,
+    max_mins: Option<u64>,
+    no_review: bool,
+    no_auto_check: bool,
     positionals: Vec<String>,
 }
 
@@ -204,6 +211,10 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "run");
+    let is_goal = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "goal");
     let is_eval = args
         .positionals
         .first()
@@ -252,16 +263,36 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         )
     );
     if !is_run
+        && !is_goal
         && !is_eval
         && (args.jsonl || args.adapter.is_some() || args.scale.is_some() || args.think.is_some())
     {
         return Err(CliError::usage(
-            "--jsonl, --adapter, --scale and --think require turnq run or turnq eval.",
+            "--jsonl, --adapter, --scale and --think require turnq run, turnq goal, or turnq eval.",
         ));
     }
-    if args.context.is_some() && !args.positionals.is_empty() && !is_run && !is_eval && !is_resume {
+    if !is_run
+        && !is_goal
+        && (args.goal
+            || !args.verify.is_empty()
+            || args.max_iters.is_some()
+            || args.max_mins.is_some()
+            || args.no_review
+            || args.no_auto_check)
+    {
         return Err(CliError::usage(
-            "--context requires turnq, turnq resume, turnq run, or turnq eval.",
+            "--goal, --verify, --max-iters, --max-mins, --no-review and --no-auto-check require turnq run or turnq goal.",
+        ));
+    }
+    if args.context.is_some()
+        && !args.positionals.is_empty()
+        && !is_run
+        && !is_goal
+        && !is_eval
+        && !is_resume
+    {
+        return Err(CliError::usage(
+            "--context requires turnq, turnq resume, turnq run, turnq goal, or turnq eval.",
         ));
     }
     if args.continue_last && !args.positionals.is_empty() {
@@ -347,7 +378,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             setup_and_chat(path, args.profile.as_deref(), None)
         }
         [command, ..] if command == "install" => run_install(args),
-        [command, ..] if command == "run" => run_once(args),
+        [command, ..] if command == "run" || command == "goal" => run_once(args),
         [command, ..] if command == "eval" => run_eval(args),
         [command, ..] if command == "login" => run_login(args),
         [command, ..] if command == "logout" => run_logout(args),
@@ -652,6 +683,47 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.no_regressions = true;
                     continue;
                 }
+                Some("--goal") if !args.goal => {
+                    args.goal = true;
+                    continue;
+                }
+                Some("--verify") => {
+                    args.verify
+                        .push(utf8(value("--verify")?, "Verify command")?);
+                    continue;
+                }
+                Some("--max-iters" | "--max-iterations") if args.max_iters.is_none() => {
+                    let raw_i = utf8(value("--max-iters")?, "Max iterations")?;
+                    let parsed = raw_i
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=1000).contains(&n))
+                        .ok_or_else(|| {
+                            CliError::usage("--max-iters must be an integer from 1 to 1000.")
+                        })?;
+                    args.max_iters = Some(parsed);
+                    continue;
+                }
+                Some("--max-mins" | "--max-minutes") if args.max_mins.is_none() => {
+                    let raw_m = utf8(value("--max-mins")?, "Max minutes")?;
+                    let parsed = raw_m
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= 2880)
+                        .ok_or_else(|| {
+                            CliError::usage("--max-mins must be between 0 (unlimited) and 2880.")
+                        })?;
+                    args.max_mins = Some(parsed);
+                    continue;
+                }
+                Some("--no-review") if !args.no_review => {
+                    args.no_review = true;
+                    continue;
+                }
+                Some("--no-auto-check") if !args.no_auto_check => {
+                    args.no_auto_check = true;
+                    continue;
+                }
                 Some(flag) if flag.starts_with('-') && flag != "-" => {
                     return Err(CliError::usage(format!(
                         "Unexpected option {flag:?}. Use turnq --help."
@@ -681,10 +753,27 @@ fn cancel_token() -> Result<Arc<AtomicBool>, CliError> {
 }
 
 fn run_once(args: Args) -> Result<(), CliError> {
-    let [_, prompt] = args.positionals.as_slice() else {
-        return Err(CliError::usage(
-            "Use turnq run [--profile NAME] [--think on|off] [--jsonl] PROMPT.",
-        ));
+    let is_goal_cmd = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "goal");
+    let goal_mode = is_goal_cmd
+        || args.goal
+        || !args.verify.is_empty()
+        || args.max_iters.is_some()
+        || args.max_mins.is_some()
+        || args.no_review
+        || args.no_auto_check;
+    let prompt = match args.positionals.as_slice() {
+        [_, prompt] => prompt.clone(),
+        [_, rest @ ..] if goal_mode && !rest.is_empty() => rest.join(" "),
+        _ => {
+            return Err(CliError::usage(if is_goal_cmd {
+                "Use turnq goal [--verify CMD] [--max-iters N] [--max-mins M] [--jsonl] OBJECTIVE."
+            } else {
+                "Use turnq run [--profile NAME] [--think on|off] [--goal] [--jsonl] PROMPT."
+            }));
+        }
     };
     if args.scale.is_some() && args.adapter.is_none() {
         return Err(CliError::usage("--scale requires --adapter NAME."));
@@ -713,7 +802,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
         }
         String::from_utf8(bytes).map_err(|_| CliError::usage("The stdin prompt must be UTF-8."))?
     } else {
-        prompt.clone()
+        prompt
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
@@ -741,6 +830,32 @@ fn run_once(args: Args) -> Result<(), CliError> {
             eprintln!("turnq: {}", terminal_text(&failure));
         }
     }
+    if goal_mode {
+        let mut goal_cfg = goal::GoalConfig {
+            verify_commands: args.verify,
+            ..Default::default()
+        };
+        if let Some(iters) = args.max_iters {
+            goal_cfg.max_iterations = iters;
+        }
+        if let Some(mins) = args.max_mins {
+            goal_cfg.max_minutes = mins;
+        }
+        if args.no_review {
+            goal_cfg.self_review = false;
+        }
+        if args.no_auto_check {
+            goal_cfg.auto_detect_checks = false;
+        }
+        return run_goal_headless(
+            &mut session,
+            &selection,
+            &prompt,
+            goal_cfg,
+            args.jsonl,
+            &cancel,
+        );
+    }
     let stdout = io::stdout();
     let mode = if args.jsonl {
         OutputMode::Jsonl
@@ -764,6 +879,248 @@ fn run_once(args: Args) -> Result<(), CliError> {
         },
     })?;
     Ok(())
+}
+
+fn run_goal_headless(
+    session: &mut Session,
+    selection: &Selection<'_>,
+    objective: &str,
+    goal_cfg: goal::GoalConfig,
+    jsonl: bool,
+    cancel: &AtomicBool,
+) -> Result<(), CliError> {
+    let workspace = session
+        .workspace_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let session_id = session_store::generate_id();
+    let state = goal::GoalState::new(session_id, objective.to_owned(), &workspace, goal_cfg);
+    let active = goal::ActiveGoal::new(state, true);
+    active.save_if_enabled();
+    session.goal = Some(active);
+
+    let stdout = io::stdout();
+    let mode = if jsonl {
+        OutputMode::Jsonl
+    } else if stdout.is_terminal() {
+        OutputMode::Terminal
+    } else {
+        OutputMode::Plain
+    };
+    let mut out = stdout.lock();
+    if jsonl {
+        let mut header_out = TurnOutput::new(&mut out, OutputMode::Jsonl, 0);
+        let _ = header_out.event(
+            "goal.started",
+            serde_json::json!({
+                "objective": objective,
+                "max_iterations": session.goal.as_ref().map(|g| g.state.config.max_iterations),
+                "max_minutes": session.goal.as_ref().map(|g| g.state.config.max_minutes),
+            }),
+        );
+    }
+
+    let mut pending_prompt: Option<String> = None;
+    let mut next_force_handoff = false;
+    let final_status: goal::GoalStatus;
+
+    loop {
+        let ctx_percent = session.context_usage(selection, None).percent();
+        let has_history = !session.history().is_empty();
+        let plan = {
+            let active = session.goal.as_mut().expect("goal active");
+            goal::prepare_iteration(
+                active,
+                &workspace,
+                pending_prompt.take(),
+                ctx_percent,
+                has_history,
+                next_force_handoff,
+            )
+        };
+        next_force_handoff = false;
+
+        match plan {
+            goal::IterationPlan::Stop { status, notice } => {
+                if !jsonl {
+                    eprintln!("\n[goal] {notice}");
+                }
+                final_status = status;
+                break;
+            }
+            goal::IterationPlan::Run {
+                iteration,
+                prompt,
+                handoff_summary,
+                handoff_notice,
+            } => {
+                if let Some(summary) = handoff_summary {
+                    if let Some(notice) = handoff_notice {
+                        if !jsonl {
+                            eprintln!("\n[goal] {notice}");
+                        }
+                    }
+                    session.handoff_for_goal(&summary);
+                }
+                let turn_num = session.next_turn();
+                if jsonl {
+                    let mut ev = TurnOutput::new(&mut out, OutputMode::Jsonl, turn_num);
+                    let _ = ev.event(
+                        "goal.iteration",
+                        serde_json::json!({
+                            "iteration": iteration,
+                            "badge": session.goal_badge(),
+                        }),
+                    );
+                } else {
+                    eprintln!(
+                        "\n[goal] iteration {iteration} ({})",
+                        session.goal_badge().unwrap_or_default()
+                    );
+                }
+                let started = std::time::Instant::now();
+                let mut events = TurnOutput::new(&mut out, mode, turn_num);
+                let res = session.generate(selection, &prompt, cancel, &mut events);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if !jsonl {
+                    let _ = out.write_all(b"\n");
+                    let _ = out.flush();
+                }
+                for failure in session.mcp.take_failures() {
+                    eprintln!("turnq: {}", terminal_text(&failure));
+                }
+                let err_pair = res.as_ref().err().map(|e| (e.code, e.message.as_str()));
+                let outcome = {
+                    let active = session.goal.as_mut().expect("goal active");
+                    goal::evaluate_iteration(active, &workspace, err_pair, elapsed_ms)
+                };
+                match outcome {
+                    goal::IterationOutcome::Continue {
+                        next_prompt,
+                        notice,
+                        force_handoff,
+                    } => {
+                        if let Some(n) = notice {
+                            if !jsonl {
+                                eprintln!("[goal] {n}");
+                            }
+                        }
+                        pending_prompt = Some(next_prompt);
+                        next_force_handoff = force_handoff;
+                    }
+                    goal::IterationOutcome::RunReview {
+                        review_prompt,
+                        summary,
+                        evidence,
+                        round,
+                    } => {
+                        if !jsonl {
+                            eprintln!("[goal] running independent diff review (round {round})...");
+                        }
+                        let mut review_events =
+                            TurnOutput::new(&mut out, mode, session.next_turn());
+                        match session.run_goal_review(
+                            selection,
+                            &review_prompt,
+                            cancel,
+                            &mut review_events,
+                        ) {
+                            Ok(verdict) => {
+                                let decision = {
+                                    let active = session.goal.as_mut().expect("goal active");
+                                    goal::evaluate_review(
+                                        active, &workspace, verdict, summary, evidence,
+                                    )
+                                };
+                                match decision {
+                                    goal::ReviewOutcome::Accepted { notice } => {
+                                        if !jsonl {
+                                            eprintln!("[goal] {notice}");
+                                        }
+                                        final_status = goal::GoalStatus::Done;
+                                        break;
+                                    }
+                                    goal::ReviewOutcome::NeedsWork {
+                                        next_prompt,
+                                        notice,
+                                    } => {
+                                        if !jsonl {
+                                            eprintln!("[goal] {notice}");
+                                        }
+                                        pending_prompt = Some(next_prompt);
+                                    }
+                                }
+                            }
+                            Err(err) if err.code == "cancelled" => {
+                                if let Some(active) = session.goal.as_mut() {
+                                    active.state.status = goal::GoalStatus::Paused;
+                                    active.save_if_enabled();
+                                }
+                                final_status = goal::GoalStatus::Paused;
+                                break;
+                            }
+                            Err(_) => {
+                                if let Some(active) = session.goal.as_mut() {
+                                    active.state.status = goal::GoalStatus::Done;
+                                    active.state.final_summary = Some(summary);
+                                    active.state.final_evidence = evidence;
+                                    active.save_if_enabled();
+                                }
+                                final_status = goal::GoalStatus::Done;
+                                break;
+                            }
+                        }
+                    }
+                    goal::IterationOutcome::Finished { status, notice } => {
+                        if !jsonl {
+                            eprintln!("[goal] {notice}");
+                        }
+                        final_status = status;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let done_turn = session.next_turn();
+    if let Some(active) = &session.goal {
+        if jsonl {
+            let mut done_out = TurnOutput::new(&mut out, OutputMode::Jsonl, done_turn);
+            let _ = done_out.event(
+                "goal.completed",
+                serde_json::json!({
+                    "status": final_status.label(),
+                    "iterations": active.state.iteration,
+                    "elapsed_ms": active.state.elapsed_ms,
+                    "handoffs": active.state.handoffs,
+                    "summary": active.state.final_summary,
+                    "blocked_reason": active.state.blocked_reason,
+                }),
+            );
+        } else {
+            eprintln!("\n{}", active.state.format_status());
+        }
+    }
+
+    match final_status {
+        goal::GoalStatus::Done => Ok(()),
+        goal::GoalStatus::Paused | goal::GoalStatus::Cancelled => Err(CliError {
+            code: 130,
+            message: if jsonl {
+                String::new()
+            } else {
+                "Goal paused.".to_owned()
+            },
+        }),
+        other => Err(CliError {
+            code: 1,
+            message: if jsonl {
+                String::new()
+            } else {
+                format!("Goal stopped with status: {}.", other.label())
+            },
+        }),
+    }
 }
 
 fn run_eval(args: Args) -> Result<(), CliError> {

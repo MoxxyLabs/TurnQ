@@ -15,8 +15,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and keys"),
     ("/status", "Show the model, engine and context"),
     (
+        "/goal",
+        "Autonomous Goal Mode: /goal <objective>, status, resume, stop",
+    ),
+    (
         "/think",
-        "Set how much the model thinks: off, low, medium, high",
+        "Choose reasoning mode: off, low, medium, high, on, auto",
     ),
     ("/reasoning", "View or hide the reasoning behind a reply"),
     ("/activity", "Expand or inspect tool calls in a reply"),
@@ -290,8 +294,12 @@ fn handle_command<'a>(
             console.notice(&format!("{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."))?;
         }
         ("status", []) => console.notice(&status(current, session))?,
+        ("goal", _) => {
+            handle_goal(arguments, current, session, meta, console, cancel)?;
+            return Ok(CommandResult::Continue);
+        }
         ("update", []) => console.notice(&crate::update::check_for_repl())?,
-        ("think", []) => return set_thinking(config, current, session, console, None),
+        ("think", []) => return select_or_toggle_thinking(config, current, session, console),
         ("think", [choice]) if Thinking::parse(choice).is_some() => {
             return set_thinking(config, current, session, console, Thinking::parse(choice))
         }
@@ -786,6 +794,54 @@ fn mcp_login(
     }
 }
 
+const THINKING_MODES: &[(Thinking, &str)] = &[
+    (Thinking::Off, "Answer directly without reasoning"),
+    (Thinking::Low, "Brief reasoning before answering"),
+    (
+        Thinking::Medium,
+        "Balanced reasoning (keeps KV cache on KERN)",
+    ),
+    (Thinking::High, "Deep reasoning for hard tasks"),
+    (Thinking::On, "Enable reasoning with model default depth"),
+    (Thinking::Auto, "Let the model chat template decide"),
+];
+
+fn select_or_toggle_thinking(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<CommandResult> {
+    if !console.is_screen() {
+        return set_thinking(config, current, session, console, None);
+    }
+    let choices: Vec<_> = THINKING_MODES
+        .iter()
+        .map(|(mode, desc)| {
+            let detail = if current.thinking == *mode {
+                format!("● active · {desc}")
+            } else {
+                (*desc).to_owned()
+            };
+            Choice::new(mode.label(), detail)
+        })
+        .collect();
+    let initial = THINKING_MODES
+        .iter()
+        .position(|(mode, _)| *mode == current.thinking)
+        .unwrap_or(0);
+    let Some(index) = console.select("Thinking", &choices, initial)? else {
+        return Ok(CommandResult::Continue);
+    };
+    set_thinking(
+        config,
+        current,
+        session,
+        console,
+        Some(THINKING_MODES[index].0),
+    )
+}
+
 /// Switch thinking for the next turns and keep the choice in the profile.
 /// The engine keeps running: the switch travels with each request.
 fn set_thinking(
@@ -843,6 +899,345 @@ fn split_argument(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, tail)| (word, tail.trim_start()))
 }
 
+fn handle_goal(
+    arguments: &str,
+    current: &Selection<'_>,
+    session: &mut Session,
+    meta: &mut SessionMeta,
+    console: &mut Console,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let parsed = match crate::goal::parse_slash_command(arguments) {
+        Ok(cmd) => cmd,
+        Err(err) => return console.notice(&err),
+    };
+    match parsed {
+        crate::goal::GoalCommand::Help => {
+            if let Some(active) = &session.goal {
+                console.notice(&format!(
+                    "{}\n\nUse /goal resume, /goal pause, or /goal stop.",
+                    active.state.format_status()
+                ))
+            } else {
+                console.notice(crate::goal::help_text())
+            }
+        }
+        crate::goal::GoalCommand::Status => match &session.goal {
+            Some(active) => console.notice(&active.state.format_status()),
+            None => {
+                console.notice("No active goal in this session. Start one with /goal <objective>.")
+            }
+        },
+        crate::goal::GoalCommand::Pause => {
+            let badge = if let Some(active) = session.goal.as_mut() {
+                active.state.status = crate::goal::GoalStatus::Paused;
+                active.save_if_enabled();
+                Some(active.state.badge())
+            } else {
+                None
+            };
+            match badge {
+                Some(badge) => {
+                    console.update(current, session);
+                    console.notice(&format!(
+                        "Goal paused ({badge}). Use /goal resume to continue."
+                    ))
+                }
+                None => console.notice("No active goal to pause."),
+            }
+        }
+        crate::goal::GoalCommand::Stop => {
+            if let Some(mut active) = session.goal.take() {
+                active.state.status = crate::goal::GoalStatus::Cancelled;
+                crate::goal::delete(&meta.id);
+                console.update(current, session);
+                console.notice("Goal stopped and cleared.")
+            } else {
+                console.notice("No active goal to stop.")
+            }
+        }
+        crate::goal::GoalCommand::Resume => {
+            let badge = {
+                let Some(active) = session.goal.as_mut() else {
+                    return console.notice(
+                        "No saved or paused goal to resume. Start one with /goal <objective>.",
+                    );
+                };
+                if active.state.status == crate::goal::GoalStatus::Done {
+                    return console.notice(
+                        "This goal is already completed. Start a new one with /goal <objective>.",
+                    );
+                }
+                crate::goal::prepare_resume(&mut active.state);
+                active.save_if_enabled();
+                active.state.badge()
+            };
+            console.update(current, session);
+            console.notice(&format!(
+                "Resuming goal ({badge}) — press Ctrl+C anytime to pause."
+            ))?;
+            run_goal_loop_repl(current, session, meta, console, cancel)
+        }
+        crate::goal::GoalCommand::Start {
+            objective,
+            config,
+            plan_first,
+        } => {
+            let workspace = session
+                .workspace_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let state = crate::goal::GoalState::new(meta.id.clone(), objective, &workspace, config);
+            let active = crate::goal::ActiveGoal::new(state, true);
+            active.save_if_enabled();
+            session.goal = Some(active);
+            console.update(current, session);
+
+            if plan_first {
+                let plan_prompt = format!(
+                    "PLANNING STEP ONLY (do NOT edit files yet):\n\
+                     Inspect the workspace read-only as needed, call `goal_update` with a concrete numbered checklist of acceptance criteria for the objective below, and reply with your brief execution plan.\n\nObjective:\n{}",
+                    session.goal.as_ref().unwrap().state.objective
+                );
+                let before_turns = session.history().len();
+                let res = console.generate_inner(
+                    session,
+                    current,
+                    &PromptInput::text_only(plan_prompt),
+                    cancel,
+                    true,
+                )?;
+                persist_after_turn(meta, current, session, before_turns);
+                if res.is_err() {
+                    if let Some(active) = session.goal.as_mut() {
+                        active.state.status = crate::goal::GoalStatus::Paused;
+                        active.save_if_enabled();
+                    }
+                    console.update(current, session);
+                    return console.notice("Goal planning interrupted. Use /goal resume to continue or /goal stop to cancel.");
+                }
+                if let Some(active) = &session.goal {
+                    console.notice(&active.state.format_status())?;
+                }
+                if console.is_screen() {
+                    let choices = vec![
+                        Choice::new(
+                            "Start autonomous execution",
+                            "Run until verified completion",
+                        ),
+                        Choice::new("Cancel goal", "Discard this goal and return to chat"),
+                    ];
+                    match console.select("Start Goal Mode?", &choices, 0)? {
+                        Some(0) => {}
+                        _ => {
+                            session.goal = None;
+                            crate::goal::delete(&meta.id);
+                            console.update(current, session);
+                            return console.notice("Goal cancelled.");
+                        }
+                    }
+                }
+            }
+
+            let time_desc = match session.goal.as_ref().map(|g| g.state.config.max_minutes) {
+                Some(0) => "unlimited time".to_owned(),
+                Some(m) => format!("{m}m limit"),
+                None => String::new(),
+            };
+            let max_iters = session
+                .goal
+                .as_ref()
+                .map_or(crate::goal::DEFAULT_MAX_ITERATIONS, |g| {
+                    g.state.config.max_iterations
+                });
+            console.notice(&format!(
+                "Goal Mode started (max {max_iters} iters · {time_desc}) — press Ctrl+C anytime to pause."
+            ))?;
+            run_goal_loop_repl(current, session, meta, console, cancel)
+        }
+    }
+}
+
+fn run_goal_loop_repl(
+    current: &Selection<'_>,
+    session: &mut Session,
+    meta: &mut SessionMeta,
+    console: &mut Console,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let workspace = session
+        .workspace_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let mut pending_prompt: Option<String> = None;
+    let mut next_force_handoff = false;
+
+    loop {
+        cancel.store(false, Ordering::Relaxed);
+        let ctx_percent = session.context_usage(current, None).percent();
+        let has_history = !session.history().is_empty();
+        let plan = {
+            let Some(active) = session.goal.as_mut() else {
+                break;
+            };
+            crate::goal::prepare_iteration(
+                active,
+                &workspace,
+                pending_prompt.take(),
+                ctx_percent,
+                has_history,
+                next_force_handoff,
+            )
+        };
+        next_force_handoff = false;
+
+        match plan {
+            crate::goal::IterationPlan::Stop { notice, .. } => {
+                console.update(current, session);
+                console.notice(&notice)?;
+                if let Some(active) = &session.goal {
+                    console.notice(&active.state.format_status())?;
+                }
+                break;
+            }
+            crate::goal::IterationPlan::Run {
+                iteration,
+                prompt,
+                handoff_summary,
+                handoff_notice,
+            } => {
+                if let Some(summary) = handoff_summary {
+                    if let Some(notice) = handoff_notice {
+                        console.notice(&notice)?;
+                    }
+                    session.handoff_for_goal(&summary);
+                }
+                console.update(current, session);
+                if iteration > 1 {
+                    let badge = session.goal_badge().unwrap_or_default();
+                    console.notice(&format!("Goal · continuing ({badge})"))?;
+                }
+                let started = std::time::Instant::now();
+                let before_turns = session.history().len();
+                let turn_res = console.generate_inner(
+                    session,
+                    current,
+                    &PromptInput::text_only(prompt),
+                    cancel,
+                    true,
+                )?;
+                let iter_elapsed_ms = started.elapsed().as_millis() as u64;
+                persist_after_turn(meta, current, session, before_turns);
+                for failure in session.mcp.take_failures() {
+                    crate::logging::warn("mcp", &failure);
+                    console.notice(&failure)?;
+                }
+
+                let err_pair = turn_res
+                    .as_ref()
+                    .err()
+                    .map(|(code, msg)| (code.as_str(), msg.as_str()));
+                let outcome = {
+                    let Some(active) = session.goal.as_mut() else {
+                        break;
+                    };
+                    crate::goal::evaluate_iteration(active, &workspace, err_pair, iter_elapsed_ms)
+                };
+                console.update(current, session);
+
+                match outcome {
+                    crate::goal::IterationOutcome::Continue {
+                        next_prompt,
+                        notice,
+                        force_handoff,
+                    } => {
+                        if let Some(note) = notice {
+                            console.notice(&note)?;
+                        }
+                        pending_prompt = Some(next_prompt);
+                        next_force_handoff = force_handoff;
+                    }
+                    crate::goal::IterationOutcome::RunReview {
+                        review_prompt,
+                        summary,
+                        evidence,
+                        round,
+                    } => {
+                        console.notice(&format!(
+                            "Verification passed. Running independent fresh-context diff review (round {round})…"
+                        ))?;
+                        let review_turn = session.next_turn();
+                        let review_res = console.task(cancel, || {
+                            let mut sink = Vec::new();
+                            let mut out =
+                                TurnOutput::new(&mut sink, OutputMode::Plain, review_turn);
+                            session.run_goal_review(current, &review_prompt, cancel, &mut out)
+                        })?;
+                        match review_res {
+                            Ok(verdict) => {
+                                let decision = {
+                                    let Some(active) = session.goal.as_mut() else {
+                                        break;
+                                    };
+                                    crate::goal::evaluate_review(
+                                        active, &workspace, verdict, summary, evidence,
+                                    )
+                                };
+                                console.update(current, session);
+                                match decision {
+                                    crate::goal::ReviewOutcome::Accepted { notice } => {
+                                        console.notice(&notice)?;
+                                        if let Some(active) = &session.goal {
+                                            console.notice(&active.state.format_status())?;
+                                        }
+                                        break;
+                                    }
+                                    crate::goal::ReviewOutcome::NeedsWork {
+                                        next_prompt,
+                                        notice,
+                                    } => {
+                                        console.notice(&notice)?;
+                                        pending_prompt = Some(next_prompt);
+                                    }
+                                }
+                            }
+                            Err(err) if err.code == "cancelled" => {
+                                if let Some(active) = session.goal.as_mut() {
+                                    active.state.status = crate::goal::GoalStatus::Paused;
+                                    active.save_if_enabled();
+                                }
+                                console.update(current, session);
+                                console.notice("Goal paused during independent review. Use /goal resume to continue.")?;
+                                break;
+                            }
+                            Err(err) => {
+                                if let Some(active) = session.goal.as_mut() {
+                                    active.state.status = crate::goal::GoalStatus::Done;
+                                    active.state.final_summary = Some(summary);
+                                    active.state.final_evidence = evidence;
+                                    active.save_if_enabled();
+                                }
+                                console.update(current, session);
+                                console.notice(&format!(
+                                    "Goal completed (independent review skipped: {}).",
+                                    err.message
+                                ))?;
+                                break;
+                            }
+                        }
+                    }
+                    crate::goal::IterationOutcome::Finished { notice, .. } => {
+                        console.notice(&notice)?;
+                        if let Some(active) = &session.goal {
+                            console.notice(&active.state.format_status())?;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn show_logs(console: &mut Console, engine: bool) -> io::Result<()> {
     let path = if engine {
         crate::provider::daemon::engine_log_path()
@@ -884,6 +1279,25 @@ fn install_resumed(
     meta.total_messages = summary.messages;
 
     session.restore_history(resumed.model_turns);
+    let goal_hint = if let Some(mut goal_state) = crate::goal::load(&meta.id) {
+        if goal_state.status == crate::goal::GoalStatus::Running {
+            goal_state.status = crate::goal::GoalStatus::Paused;
+            let _ = crate::goal::save(&goal_state);
+        }
+        let hint = if goal_state.status.is_resumable() {
+            format!(
+                "\nSaved goal ({}) — run /goal resume to continue.",
+                goal_state.badge()
+            )
+        } else {
+            format!("\nSaved goal ({}).", goal_state.badge())
+        };
+        session.goal = Some(crate::goal::ActiveGoal::new(goal_state, true));
+        hint
+    } else {
+        session.goal = None;
+        String::new()
+    };
     let pager = resumed.ui_has_more.then(|| terminal::HistoryPager {
         session_id: summary.id,
         next_end_offset: resumed.ui_older_offset,
@@ -892,7 +1306,7 @@ fn install_resumed(
         banner_present: false,
     });
     let turn_word = if turns == 1 { "turn" } else { "turns" };
-    let notice = format!("Resumed session {id} ({turns} {turn_word}) · {title}");
+    let notice = format!("Resumed session {id} ({turns} {turn_word}) · {title}{goal_hint}");
     (notice, resumed.ui_turns, pager)
 }
 
@@ -1695,8 +2109,11 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let workspace = session.workspace_dir().ok();
     let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
     let foundry = crate::foundry::session_status_line(current.foundry_enabled(), &foundry_indexes);
+    let goal_line = session
+        .goal_badge()
+        .map_or_else(String::new, |badge| format!("\n  Goal     {badge}"));
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -1743,8 +2160,8 @@ fn header(current: &Selection<'_>, session: &Session, draft: Option<&PromptInput
         thinking: current.thinking,
         vision: current.supports_vision(),
         computer_control: current.computer_control_enabled(),
+        goal: session.goal_badge(),
         speed: session.last_usage.tokens_per_second,
-        timings: session.last_usage.timings,
         instructions: session.cached_project_instructions_summary(),
     }
 }
@@ -1802,6 +2219,10 @@ impl Console {
             ui,
             failed_input: None,
         })
+    }
+
+    fn is_screen(&self) -> bool {
+        matches!(self, Self::Screen(_))
     }
 
     fn tty(&self) -> bool {
@@ -1972,8 +2393,31 @@ impl Console {
             .iter()
             .map(|(command, hint)| Choice::new(*command, *hint))
             .collect();
-        choices.push(Choice::new("/think medium", "Reason before answering"));
-        choices.push(Choice::new("/think off", "Answer directly"));
+        choices.push(Choice::new(
+            "/goal status",
+            "Show Goal Mode checklist and progress",
+        ));
+        choices.push(Choice::new("/goal resume", "Resume a paused or saved goal"));
+        choices.push(Choice::new(
+            "/goal stop",
+            "Cancel and clear the active goal",
+        ));
+        choices.push(Choice::new(
+            "/goal --plan ",
+            "Draft and confirm checklist before autonomous execution",
+        ));
+        choices.push(Choice::new(
+            "/goal --verify \"\" ",
+            "Start Goal Mode with an explicit verification command",
+        ));
+        for (mode, desc) in THINKING_MODES {
+            let detail = if current.thinking == *mode {
+                format!("● active · {desc}")
+            } else {
+                (*desc).to_owned()
+            };
+            choices.push(Choice::new(format!("/think {}", mode.label()), detail));
+        }
         let bounds = context_bounds(current);
         for tokens in context_presets(current, &bounds) {
             let label = crate::config::format_context_tokens(tokens).to_ascii_lowercase();
@@ -2030,10 +2474,24 @@ impl Console {
         prompt: &PromptInput,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _ = self.generate_inner(session, current, prompt, cancel, false)?;
+        Ok(())
+    }
+
+    fn generate_inner(
+        &mut self,
+        session: &mut Session,
+        current: &Selection<'_>,
+        prompt: &PromptInput,
+        cancel: &AtomicBool,
+        in_goal_mode: bool,
+    ) -> io::Result<Result<(), (String, String)>> {
         let number = session.next_turn();
         let (result, tools_started) = match self {
             Self::Screen(chat) => {
-                chat.user(&prompt.text);
+                if !in_goal_mode {
+                    chat.user(&prompt.text);
+                }
                 chat.header(header(current, session, Some(prompt)));
                 let (elapsed, (result, started)) = chat.stream(number, cancel, |out| {
                     let result = session.generate_input(current, prompt, cancel, out);
@@ -2109,46 +2567,58 @@ impl Console {
                 (result, started)
             }
         };
-        *self.failed_input() = result.as_ref().err().map(|_| prompt.clone());
+        if !in_goal_mode {
+            *self.failed_input() = result.as_ref().err().map(|_| prompt.clone());
+        }
         self.update(current, session);
         match result {
             Ok(report) => {
                 if let Some(compaction) = &report.compaction {
                     self.notice(&compaction.notice(true))?;
                 }
-                if report.truncated {
+                if report.truncated && !in_goal_mode {
                     self.notice(&format!(
                         "The reply stopped at the output limit ({} tokens). Send \"continue\" to get the rest, or raise max_output_tokens in the profile.",
                         current.effective_max_output_tokens()
                     ))?;
                 }
+                Ok(Ok(()))
             }
             Err(error) => {
-                if error.code == "cancelled" {
-                    self.notice("Generation cancelled.")?;
-                } else {
-                    crate::logging::error(
-                        "turn",
-                        &format!("code={} {}", error.code, error.message),
-                    );
-                    self.notice(&failure_text(&error))?;
-                }
-                if let Some(compaction) = session.take_compaction() {
-                    self.notice(&compaction.notice(true))?;
-                }
-                if tools_started {
-                    self.notice("A tool already ran during this turn. The conversation keeps what it did, so the model can go on from there.")?;
-                }
-                let hint = match self {
-                    Self::Plain { tty, .. } if !*tty || !linear_key_input() => {
-                        "Enter a revised message, or /send to retry the failed message."
+                let outcome = (error.code.to_owned(), error.message.clone());
+                if !in_goal_mode {
+                    if error.code == "cancelled" {
+                        self.notice("Generation cancelled.")?;
+                    } else {
+                        crate::logging::error(
+                            "turn",
+                            &format!("code={} {}", error.code, error.message),
+                        );
+                        self.notice(&failure_text(&error))?;
                     }
-                    _ => "Press Up in an empty input to bring the message back.",
-                };
-                self.notice(hint)?;
+                    if let Some(compaction) = session.take_compaction() {
+                        self.notice(&compaction.notice(true))?;
+                    }
+                    if tools_started {
+                        self.notice("A tool already ran during this turn. The conversation keeps what it did, so the model can go on from there.")?;
+                    }
+                    let hint = match self {
+                        Self::Plain { tty, .. } if !*tty || !linear_key_input() => {
+                            "Enter a revised message, or /send to retry the failed message."
+                        }
+                        _ => "Press Up in an empty input to bring the message back.",
+                    };
+                    self.notice(hint)?;
+                } else {
+                    crate::logging::warn(
+                        "goal",
+                        &format!("iteration error code={} {}", error.code, error.message),
+                    );
+                    let _ = session.take_compaction();
+                }
+                Ok(Err(outcome))
             }
         }
-        Ok(())
     }
 }
 
