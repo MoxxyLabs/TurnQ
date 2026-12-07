@@ -88,6 +88,13 @@ pub(crate) enum Role {
 }
 
 #[derive(Clone, Debug)]
+enum Segment {
+    Reasoning(Text),
+    Tools { start: usize, end: usize },
+    Text(Text),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Message {
     pub role: Role,
     links: OnceCell<Vec<Link>>,
@@ -97,6 +104,7 @@ pub(crate) struct Message {
     activity: Vec<ActivityItem>,
     activity_pruned: usize,
     activity_pruned_failed: usize,
+    segments: Vec<Segment>,
     needs_paragraph_break: bool,
     pub expanded: bool,
     pub activity_expanded: bool,
@@ -132,6 +140,7 @@ impl Message {
             activity: Vec::new(),
             activity_pruned: 0,
             activity_pruned_failed: 0,
+            segments: Vec::new(),
             needs_paragraph_break: false,
             expanded: false,
             activity_expanded: false,
@@ -142,8 +151,11 @@ impl Message {
     }
 
     pub fn append(&mut self, content: &str) {
+        if content.is_empty() {
+            return;
+        }
         self.links.take();
-        if self.needs_paragraph_break && !content.is_empty() {
+        if self.needs_paragraph_break {
             if !self.text.value.is_empty()
                 && !self.text.value.ends_with('\n')
                 && !content.starts_with('\n')
@@ -153,15 +165,53 @@ impl Message {
             self.needs_paragraph_break = false;
         }
         self.text.append(content, MAX_DISPLAY_BYTES);
+        if self.role == Role::Assistant {
+            if let Some(Segment::Text(buf)) = self.segments.last_mut() {
+                buf.append(content, MAX_DISPLAY_BYTES);
+            } else if !content.trim().is_empty() {
+                let mut buf = Text::default();
+                let cleaned = content.trim_start_matches('\n');
+                buf.append(cleaned, MAX_DISPLAY_BYTES);
+                self.segments.push(Segment::Text(buf));
+            }
+        }
     }
 
     pub fn append_reasoning(&mut self, content: &str) {
+        if content.is_empty() {
+            return;
+        }
         self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len());
         self.reasoning.append(content, MAX_REASONING_BYTES);
+        if self.role == Role::Assistant {
+            if let Some(Segment::Reasoning(buf)) = self.segments.last_mut() {
+                buf.append(content, MAX_REASONING_BYTES);
+            } else if !content.trim().is_empty() {
+                let mut buf = Text::default();
+                buf.append(content, MAX_REASONING_BYTES);
+                self.segments.push(Segment::Reasoning(buf));
+            }
+        }
     }
 
     pub fn reasoning_bytes(&self) -> usize {
         self.reasoning_bytes
+    }
+
+    fn record_tool_segment(&mut self, idx: usize) {
+        if self.role != Role::Assistant {
+            return;
+        }
+        if let Some(Segment::Tools { end, .. }) = self.segments.last_mut() {
+            if *end == idx {
+                *end = idx + 1;
+                return;
+            }
+        }
+        self.segments.push(Segment::Tools {
+            start: idx,
+            end: idx + 1,
+        });
     }
 
     pub fn start_tool(&mut self, name: &str, detail: Option<&str>, arguments: Option<&str>) {
@@ -169,6 +219,7 @@ impl Message {
             self.needs_paragraph_break = true;
         }
         self.evict_oldest_activity_if_full();
+        let idx = self.activity.len();
         self.activity.push(ActivityItem {
             name: sanitize_inline(name),
             detail: detail.map(sanitize_inline).filter(|s| !s.is_empty()),
@@ -180,6 +231,7 @@ impl Message {
             duration_ms: None,
             expanded: false,
         });
+        self.record_tool_segment(idx);
     }
 
     pub fn complete_tool(
@@ -217,6 +269,7 @@ impl Message {
             return;
         }
         self.evict_oldest_activity_if_full();
+        let idx = self.activity.len();
         self.activity.push(ActivityItem {
             name: clean_name,
             detail: clean_detail,
@@ -228,6 +281,7 @@ impl Message {
             duration_ms,
             expanded: false,
         });
+        self.record_tool_segment(idx);
     }
 
     fn evict_oldest_activity_if_full(&mut self) {
@@ -237,6 +291,14 @@ impl Message {
             if removed.done && !removed.ok {
                 self.activity_pruned_failed = self.activity_pruned_failed.saturating_add(1);
             }
+            for seg in &mut self.segments {
+                if let Segment::Tools { start, end } = seg {
+                    *start = start.saturating_sub(1);
+                    *end = end.saturating_sub(1);
+                }
+            }
+            self.segments
+                .retain(|seg| !matches!(seg, Segment::Tools { start, end } if start >= end));
         }
     }
 
@@ -249,6 +311,7 @@ impl Message {
     pub fn activity_count(&self) -> usize {
         self.activity_pruned.saturating_add(self.activity.len())
     }
+    #[cfg(test)]
     pub fn activity_failed_count(&self) -> usize {
         self.activity_pruned_failed.saturating_add(
             self.activity
@@ -256,9 +319,6 @@ impl Message {
                 .filter(|item| item.done && !item.ok)
                 .count(),
         )
-    }
-    pub fn activity_running_count(&self) -> usize {
-        self.activity.iter().filter(|item| !item.done).count()
     }
     pub fn activity_items(&self) -> &[ActivityItem] {
         &self.activity
@@ -396,164 +456,287 @@ impl Message {
                 action: None,
             });
         }
-        if self.has_reasoning() {
-            let thought = |text: String, italic: bool| {
-                let mut line = self.line(text, true);
-                line.marks
-                    .push((0..line.left.len(), Mark::Tint(Tone::Think)));
-                if italic {
-                    line.marks.push((0..line.left.len(), Mark::Italic));
+        let show_reasoning = self.expanded || streaming;
+        enum VisibleSegment<'a> {
+            Reasoning(&'a str),
+            Tools(Range<usize>),
+            Text(&'a str),
+        }
+        let mut visible: Vec<VisibleSegment<'_>> = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            match seg {
+                Segment::Reasoning(buf) if show_reasoning && !buf.value.trim().is_empty() => {
+                    visible.push(VisibleSegment::Reasoning(buf.value.trim()));
                 }
-                line
-            };
-            let aside = glyphs.aside;
-            if self.expanded || streaming {
-                let title = if self.expanded {
-                    "Reasoning"
-                } else {
-                    "Thinking"
-                };
-                lines.push(thought(format!("  {title}"), false));
-                let wrapped =
-                    render::wrap(self.reasoning.value.trim(), inner.saturating_sub(2).max(1));
-                let skip = if self.expanded {
-                    0
-                } else {
-                    wrapped.len().saturating_sub(LIVE_THINKING_TAIL_LINES)
-                };
-                if skip > 0 {
-                    lines.push(thought(format!("  {aside} …"), true));
+                Segment::Reasoning(_) => {}
+                Segment::Tools { start, end } if start < end => {
+                    let range = *start..(*end).min(self.activity.len());
+                    if range.is_empty() {
+                        continue;
+                    }
+                    // When reasoning blocks between consecutive tool groups are collapsed,
+                    // merge directly adjacent tool ranges so they stay one clean row.
+                    if let Some(VisibleSegment::Tools(prev)) = visible.last_mut() {
+                        if prev.end == range.start {
+                            prev.end = range.end;
+                            continue;
+                        }
+                    }
+                    visible.push(VisibleSegment::Tools(range));
                 }
-                for row in wrapped.into_iter().skip(skip) {
-                    lines.push(thought(format!("  {aside} {row}"), true));
+                Segment::Tools { .. } => {}
+                Segment::Text(buf) if !buf.value.is_empty() => {
+                    visible.push(VisibleSegment::Text(&buf.value));
                 }
+                Segment::Text(_) => {}
             }
         }
-        if !self.activity.is_empty() {
-            self.render_activity(&mut lines, width, inner, glyphs);
-        }
-        if !self.text.value.is_empty() {
-            let text = &self.text.value;
-            let links = self.links.get_or_init(|| links::find(text));
-            let mut offset = 0;
-            let mut fence = None;
-            // An empty row is owed after the reasoning and tool rows and after a
-            // code panel. A blank line of the reply pays it.
-            let mut gap_due = lines.iter().any(|line| !line.heading && !line.is_blank());
-            for source in text.split('\n') {
-                let end = offset + source.len();
-                let first = links.partition_point(|link| link.bytes.end <= offset);
-                // Links of this source line, as byte ranges inside it.
-                let found = links[first..]
-                    .iter()
-                    .take_while(|link| link.bytes.start < end)
-                    .map(|link| {
-                        let bytes =
-                            link.bytes.start.max(offset) - offset..link.bytes.end.min(end) - offset;
-                        (bytes, &link.target)
-                    });
-                match markdown::row(source, &mut fence) {
-                    Row::FenceClose => {
-                        let mut line = self.line(CODE_INDENT.to_owned(), true);
-                        line.code = true;
-                        lines.push(line);
-                        gap_due = true;
+        let last_reasoning_idx = visible
+            .iter()
+            .rposition(|seg| matches!(seg, VisibleSegment::Reasoning(_)));
+        let mut rendered_first_tool_group = false;
+
+        for (seg_idx, seg) in visible.into_iter().enumerate() {
+            match seg {
+                VisibleSegment::Reasoning(text) => {
+                    if lines
+                        .last()
+                        .is_some_and(|last| !last.heading && !last.is_blank())
+                    {
+                        lines.push(self.line(String::new(), false));
                     }
-                    Row::FenceOpen(language) => {
-                        if lines
-                            .last()
-                            .is_some_and(|last| !last.heading && !last.is_blank())
-                        {
-                            lines.push(self.line(String::new(), false));
-                        }
-                        gap_due = false;
-                        // Without a language this row is the panel's top padding.
-                        let mut line = self.line(format!("{CODE_INDENT}{language}"), true);
-                        line.code = true;
-                        lines.push(line);
-                    }
-                    Row::Code(code) => {
-                        let indent = source.len() - code.len();
-                        let found: Vec<_> = found
-                            .map(|(bytes, target)| {
-                                let start = bytes.start.saturating_sub(indent);
-                                (start..bytes.end.saturating_sub(indent).max(start), target)
-                            })
-                            .collect();
-                        let room = inner.saturating_sub(CODE_INDENT.len()).max(1);
-                        for row in render::wrapped_rows(code, room) {
-                            let mut line =
-                                self.line(format!("{CODE_INDENT}{}", &code[row.clone()]), false);
-                            line.code = true;
-                            line.links = clip_links(&found, &row, CODE_INDENT.len());
-                            lines.push(line);
-                        }
-                    }
-                    Row::Prose(prose) => {
-                        if std::mem::take(&mut gap_due) && !prose.text.trim().is_empty() {
-                            lines.push(self.line(String::new(), false));
-                        }
-                        let found: Vec<_> = found
-                            .map(|(bytes, target)| (prose.display_range(bytes), target))
-                            .collect();
-                        // A list item wraps under its own text, not under its marker.
-                        let hang = render::width(&prose.text[..prose.lead]);
-                        let lead = if hang + 8 > inner { 0 } else { prose.lead };
-                        let marker = match prose.bullet {
-                            true if lead > 0 => {
-                                format!("{}{} ", &prose.text[..lead - 2], glyphs.bullet)
-                            }
-                            _ => prose.text[..lead].to_owned(),
-                        };
-                        let body = &prose.text[lead..];
-                        let room = inner.saturating_sub(render::width(&marker)).max(1);
-                        for (index, row) in render::wrapped_rows(body, room).into_iter().enumerate()
-                        {
-                            let row = row.start + lead..row.end + lead;
-                            let mut left = " ".repeat(GUTTER);
-                            if index == 0 {
-                                left.push_str(&marker);
-                            } else {
-                                left.push_str(&" ".repeat(render::width(&marker)));
-                            }
-                            let shift = left.len();
-                            left.push_str(&prose.text[row.clone()]);
-                            let mut line = self.line(left, false);
-                            line.links = clip_links(&found, &row, shift);
-                            if index == 0 && prose.bullet && lead > 0 {
-                                line.marks.push((GUTTER..shift, Mark::Tint(Tone::Accent)));
-                            }
-                            if prose.heading {
-                                line.marks.push((shift..line.left.len(), Mark::Strong));
-                                line.marks
-                                    .push((shift..line.left.len(), Mark::Tint(Tone::Gold)));
-                            }
-                            line.marks
-                                .extend(prose.marks.iter().filter_map(|(mark, emphasis)| {
-                                    let start = mark.start.max(row.start);
-                                    let end = mark.end.min(row.end);
-                                    let style = match emphasis {
-                                        Emphasis::Strong => Mark::Strong,
-                                        Emphasis::Code => Mark::Tint(Tone::Gold),
-                                    };
-                                    (start < end).then(|| {
-                                        (start - row.start + shift..end - row.start + shift, style)
-                                    })
-                                }));
-                            lines.push(line);
-                        }
-                    }
+                    let is_latest = Some(seg_idx) == last_reasoning_idx;
+                    self.render_reasoning_block(
+                        &mut lines,
+                        text,
+                        inner,
+                        glyphs,
+                        self.expanded,
+                        is_latest,
+                    );
                 }
-                offset = end + 1;
+                VisibleSegment::Tools(range) => {
+                    if lines
+                        .last()
+                        .is_some_and(|last| !last.heading && !last.is_blank())
+                        && matches!(lines.last().and_then(|l| l.action), None)
+                    {
+                        // Keep tool groups visually separated from preceding prose blocks
+                        // while staying tucked directly beneath their triggering reasoning block.
+                        let prev_is_thought = lines.last().is_some_and(|l| {
+                            l.marks
+                                .iter()
+                                .any(|(_, m)| matches!(m, Mark::Tint(Tone::Think)))
+                        });
+                        if !prev_is_thought {
+                            lines.push(self.line(String::new(), false));
+                        }
+                    }
+                    let include_pruned = !rendered_first_tool_group;
+                    rendered_first_tool_group = true;
+                    self.render_activity_range(
+                        &mut lines,
+                        range,
+                        include_pruned,
+                        width,
+                        inner,
+                        glyphs,
+                    );
+                }
+                VisibleSegment::Text(text) => {
+                    self.render_text_block(&mut lines, text, inner, glyphs);
+                }
             }
         }
         lines
     }
 
-    fn render_activity(&self, lines: &mut Vec<Line>, width: usize, inner: usize, glyphs: &Glyphs) {
-        let total = self.activity_count();
-        let failed = self.activity_failed_count();
-        let running = self.activity_running_count();
+    fn render_reasoning_block(
+        &self,
+        lines: &mut Vec<Line>,
+        text: &str,
+        inner: usize,
+        glyphs: &Glyphs,
+        expanded: bool,
+        is_latest: bool,
+    ) {
+        let thought = |row_text: String, italic: bool| {
+            let mut line = self.line(row_text, true);
+            line.marks
+                .push((0..line.left.len(), Mark::Tint(Tone::Think)));
+            if italic {
+                line.marks.push((0..line.left.len(), Mark::Italic));
+            }
+            line
+        };
+        let aside = glyphs.aside;
+        if !expanded && !is_latest {
+            // Earlier reasoning turns during live streaming fold to a single quiet line
+            // so tool groups stay anchored in place without flooding the viewport.
+            let first = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            let avail = inner.saturating_sub(11).max(1);
+            let snippet = render::clip(first, avail, glyphs);
+            lines.push(thought(format!("  Thinking · {snippet}"), true));
+            return;
+        }
+        let title = if expanded { "Reasoning" } else { "Thinking" };
+        lines.push(thought(format!("  {title}"), false));
+        let wrapped = render::wrap(text, inner.saturating_sub(2).max(1));
+        let skip = if expanded {
+            0
+        } else {
+            wrapped.len().saturating_sub(LIVE_THINKING_TAIL_LINES)
+        };
+        if skip > 0 {
+            lines.push(thought(format!("  {aside} …"), true));
+        }
+        for row in wrapped.into_iter().skip(skip) {
+            lines.push(thought(format!("  {aside} {row}"), true));
+        }
+    }
+
+    fn render_text_block(&self, lines: &mut Vec<Line>, text: &str, inner: usize, glyphs: &Glyphs) {
+        let links = links::find(text);
+        let mut offset = 0;
+        let mut fence = None;
+        // An empty row is owed after the reasoning and tool rows and after a
+        // code panel. A blank line of the reply pays it.
+        let mut gap_due = lines.iter().any(|line| !line.heading && !line.is_blank());
+        for source in text.split('\n') {
+            let end = offset + source.len();
+            let first = links.partition_point(|link| link.bytes.end <= offset);
+            // Links of this source line, as byte ranges inside it.
+            let found = links[first..]
+                .iter()
+                .take_while(|link| link.bytes.start < end)
+                .map(|link| {
+                    let bytes =
+                        link.bytes.start.max(offset) - offset..link.bytes.end.min(end) - offset;
+                    (bytes, &link.target)
+                });
+            match markdown::row(source, &mut fence) {
+                Row::FenceClose => {
+                    let mut line = self.line(CODE_INDENT.to_owned(), true);
+                    line.code = true;
+                    lines.push(line);
+                    gap_due = true;
+                }
+                Row::FenceOpen(language) => {
+                    if lines
+                        .last()
+                        .is_some_and(|last| !last.heading && !last.is_blank())
+                    {
+                        lines.push(self.line(String::new(), false));
+                    }
+                    gap_due = false;
+                    // Without a language this row is the panel's top padding.
+                    let mut line = self.line(format!("{CODE_INDENT}{language}"), true);
+                    line.code = true;
+                    lines.push(line);
+                }
+                Row::Code(code) => {
+                    let indent = source.len() - code.len();
+                    let found: Vec<_> = found
+                        .map(|(bytes, target)| {
+                            let start = bytes.start.saturating_sub(indent);
+                            (start..bytes.end.saturating_sub(indent).max(start), target)
+                        })
+                        .collect();
+                    let room = inner.saturating_sub(CODE_INDENT.len()).max(1);
+                    for row in render::wrapped_rows(code, room) {
+                        let mut line =
+                            self.line(format!("{CODE_INDENT}{}", &code[row.clone()]), false);
+                        line.code = true;
+                        line.links = clip_links(&found, &row, CODE_INDENT.len());
+                        lines.push(line);
+                    }
+                }
+                Row::Prose(prose) => {
+                    if std::mem::take(&mut gap_due) && !prose.text.trim().is_empty() {
+                        lines.push(self.line(String::new(), false));
+                    }
+                    let found: Vec<_> = found
+                        .map(|(bytes, target)| (prose.display_range(bytes), target))
+                        .collect();
+                    // A list item wraps under its own text, not under its marker.
+                    let hang = render::width(&prose.text[..prose.lead]);
+                    let lead = if hang + 8 > inner { 0 } else { prose.lead };
+                    let marker = match prose.bullet {
+                        true if lead > 0 => {
+                            format!("{}{} ", &prose.text[..lead - 2], glyphs.bullet)
+                        }
+                        _ => prose.text[..lead].to_owned(),
+                    };
+                    let body = &prose.text[lead..];
+                    let room = inner.saturating_sub(render::width(&marker)).max(1);
+                    for (index, row) in render::wrapped_rows(body, room).into_iter().enumerate() {
+                        let row = row.start + lead..row.end + lead;
+                        let mut left = " ".repeat(GUTTER);
+                        if index == 0 {
+                            left.push_str(&marker);
+                        } else {
+                            left.push_str(&" ".repeat(render::width(&marker)));
+                        }
+                        let shift = left.len();
+                        left.push_str(&prose.text[row.clone()]);
+                        let mut line = self.line(left, false);
+                        line.links = clip_links(&found, &row, shift);
+                        if index == 0 && prose.bullet && lead > 0 {
+                            line.marks.push((GUTTER..shift, Mark::Tint(Tone::Accent)));
+                        }
+                        if prose.heading {
+                            line.marks.push((shift..line.left.len(), Mark::Strong));
+                            line.marks
+                                .push((shift..line.left.len(), Mark::Tint(Tone::Gold)));
+                        }
+                        line.marks
+                            .extend(prose.marks.iter().filter_map(|(mark, emphasis)| {
+                                let start = mark.start.max(row.start);
+                                let end = mark.end.min(row.end);
+                                let style = match emphasis {
+                                    Emphasis::Strong => Mark::Strong,
+                                    Emphasis::Code => Mark::Tint(Tone::Gold),
+                                };
+                                (start < end).then(|| {
+                                    (start - row.start + shift..end - row.start + shift, style)
+                                })
+                            }));
+                        lines.push(line);
+                    }
+                }
+            }
+            offset = end + 1;
+        }
+    }
+
+    fn render_activity_range(
+        &self,
+        lines: &mut Vec<Line>,
+        range: Range<usize>,
+        include_pruned: bool,
+        width: usize,
+        inner: usize,
+        glyphs: &Glyphs,
+    ) {
+        let slice = &self.activity[range.clone()];
+        let pruned = if include_pruned {
+            self.activity_pruned
+        } else {
+            0
+        };
+        let pruned_failed = if include_pruned {
+            self.activity_pruned_failed
+        } else {
+            0
+        };
+        let total = pruned.saturating_add(slice.len());
+        let failed =
+            pruned_failed.saturating_add(slice.iter().filter(|item| item.done && !item.ok).count());
+        let running = slice.iter().filter(|item| !item.done).count();
         let noun = if total == 1 { "tool" } else { "tools" };
         let group_tone = if running > 0 {
             Tone::Accent
@@ -572,12 +755,11 @@ impl Message {
             } else {
                 Tone::Good
             };
-            let current = self
-                .activity
+            let current = slice
                 .iter()
                 .rev()
                 .find(|item| !item.done)
-                .or_else(|| self.activity.iter().rev().find(|item| item.ok));
+                .or_else(|| slice.iter().rev().find(|item| item.ok));
             let mut row = String::new();
             let mut marks = Vec::new();
             let fold = glyphs.fold_closed;
@@ -653,16 +835,12 @@ impl Message {
         if failed > 0 {
             summary_parts.push((format!("{failed} failed"), Some(Tone::Bad)));
         }
-        let total_ms: u64 = self
-            .activity
-            .iter()
-            .filter_map(|item| item.duration_ms)
-            .sum();
+        let total_ms: u64 = slice.iter().filter_map(|item| item.duration_ms).sum();
         if total_ms > 0 {
             summary_parts.push((format_duration(Duration::from_millis(total_ms)), None));
         }
-        if self.activity_pruned > 0 {
-            summary_parts.push((format!("last {}", self.activity.len()), None));
+        if pruned > 0 {
+            summary_parts.push((format!("last {}", slice.len()), None));
         }
         if !summary_parts.is_empty() {
             header.push_str(" (");
@@ -701,7 +879,8 @@ impl Message {
 
         let aside = glyphs.aside;
         let item_room = inner.saturating_sub(4).max(1);
-        for (item_idx, item) in self.activity.iter().enumerate() {
+        for (offset_idx, item) in slice.iter().enumerate() {
+            let item_idx = range.start + offset_idx;
             let icon = item.status_icon(glyphs);
             let mut row = format!("{icon} {}", item.name);
             let named = row.len();
@@ -1232,5 +1411,67 @@ mod tests {
         assert!(wide.iter().any(|l| l.left.contains("Żółć i gęśla jaźń.")));
         assert!(wide.iter().any(|l| l.left.contains("ż = 1;")));
         assert!(wide.iter().any(|l| l.left.contains("— koniec")));
+    }
+
+    #[test]
+    fn interleaves_tool_groups_between_reasoning_and_prose_blocks() {
+        let mut msg = Message::new(Role::Assistant, "");
+        msg.append_reasoning("Step 1: inspect files.");
+        msg.start_tool("read_file", Some("a.rs"), None);
+        msg.complete_tool("read_file", Some("a.rs"), true, Some(5), None, None);
+        msg.start_tool("read_file", Some("b.rs"), None);
+        msg.complete_tool("read_file", Some("b.rs"), true, Some(6), None, None);
+        msg.append("Sprawdziłem pliki, teraz edytuję.");
+        msg.append_reasoning("Step 2: patch and test.");
+        msg.start_tool("edit_file", Some("a.rs"), None);
+        msg.complete_tool("edit_file", Some("a.rs"), true, Some(8), None, None);
+        msg.append("Gotowe.");
+
+        // With reasoning collapsed, prose still splits the two tool groups cleanly.
+        let collapsed: Vec<String> = msg.lines(80).into_iter().map(|l| l.left).collect();
+        let g1 = collapsed
+            .iter()
+            .position(|l| l.contains("▸ 2 tools") && l.contains("b.rs"))
+            .expect("first 2-tool group");
+        let p1 = collapsed
+            .iter()
+            .position(|l| l.contains("Sprawdziłem pliki"))
+            .expect("interim narration");
+        let g2 = collapsed
+            .iter()
+            .position(|l| l.contains("▸ 1 tool") && l.contains("edit_file"))
+            .expect("second 1-tool group");
+        let p2 = collapsed
+            .iter()
+            .position(|l| l.contains("Gotowe."))
+            .expect("final reply");
+        assert!(
+            g1 < p1 && p1 < g2 && g2 < p2,
+            "collapsed order: {collapsed:#?}"
+        );
+
+        // With Ctrl+R expanded, each reasoning block sits directly above its own tool group.
+        msg.expanded = true;
+        let expanded: Vec<String> = msg.lines(80).into_iter().map(|l| l.left).collect();
+        let r1 = expanded
+            .iter()
+            .position(|l| l.contains("Step 1: inspect files."))
+            .expect("reasoning 1");
+        let eg1 = expanded
+            .iter()
+            .position(|l| l.contains("▸ 2 tools"))
+            .expect("expanded group 1");
+        let r2 = expanded
+            .iter()
+            .position(|l| l.contains("Step 2: patch and test."))
+            .expect("reasoning 2");
+        let eg2 = expanded
+            .iter()
+            .position(|l| l.contains("▸ 1 tool") && l.contains("edit_file"))
+            .expect("expanded group 2");
+        assert!(
+            r1 < eg1 && eg1 < r2 && r2 < eg2,
+            "expanded order: {expanded:#?}"
+        );
     }
 }

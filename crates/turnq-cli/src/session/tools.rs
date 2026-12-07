@@ -578,10 +578,12 @@ impl Session {
                 let pending = pending_computer_access.expect("prepared and approved above");
                 (self.computer.commit_access_request(pending), Vec::new())
             }
-            Host::Computer(computer_tool) => {
-                self.computer
-                    .execute(*computer_tool, &arguments, selection.supports_vision())
-            }
+            Host::Computer(computer_tool) => self.computer.execute(
+                *computer_tool,
+                &arguments,
+                selection.supports_vision(),
+                cancel,
+            ),
             Host::Screenshot => {
                 let workspace = self.workspace_dir().ok();
                 computer_control::execute_screenshot(
@@ -903,6 +905,15 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
                 None => app.to_owned(),
             }
         }
+        "computer_batch" => {
+            let app = pick("app")?;
+            let count = obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let noun = if count == 1 { "step" } else { "steps" };
+            format!("{app} ({count} {noun})")
+        }
         "computer_perform_secondary_action" => {
             format!(
                 "{} {}",
@@ -1088,6 +1099,29 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
                 return (true, Some(format!("{w}x{h} · {kb} KB")));
             }
             return (true, Some(format!("{w}x{h}")));
+        }
+    }
+    if name == "computer_batch" {
+        if let Some(batch) = result.get("batch").and_then(Value::as_object) {
+            let done = batch.get("completed").and_then(Value::as_u64).unwrap_or(0);
+            let total = batch.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let failed = batch.get("failed_step").is_some();
+            let checkpoints = batch
+                .get("checkpoints")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let shot = result
+                .get("screenshot")
+                .and_then(Value::as_object)
+                .and_then(|s| Some((s.get("width")?.as_u64()?, s.get("height")?.as_u64()?)));
+            let total_shots = checkpoints + usize::from(shot.is_some());
+            let label = match (shot, total_shots) {
+                (Some((w, h)), n) if n > 1 => format!("{done}/{total} steps · {n} shots ({w}x{h})"),
+                (Some((w, h)), _) => format!("{done}/{total} steps · {w}x{h}"),
+                (None, n) if n > 0 => format!("{done}/{total} steps · {n} shots"),
+                _ => format!("{done}/{total} steps"),
+            };
+            return (!failed, Some(label));
         }
     }
     if name.starts_with("computer_") {

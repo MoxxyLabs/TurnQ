@@ -1576,6 +1576,107 @@ pub(crate) fn capture_screenshot(
     Ok((captured, raw, target))
 }
 
+/// Capture a 64x64 grayscale thumbnail of a running app's window for fast visual-stability
+/// comparison (`computer_batch` `wait` with `until_stable: true`). Skips PNG/JPEG encoding.
+pub(crate) fn sample_window_luma_thumb(app_id: &str) -> Option<Vec<u8>> {
+    const DIM: usize = 64;
+    let pid = find_running_pid(app_id)?;
+    let (wid, bounds) = match_window_id(pid, None, None)?;
+    let frontmost = unsafe {
+        CfRef::from_owned(AXUIElementCreateApplication(pid))
+            .is_some_and(|el| is_app_frontmost(el.as_ptr()))
+    };
+    let mut raw_bytes = None;
+    if frontmost && bounds.width >= 20.0 && bounds.height >= 20.0 {
+        let region = format!(
+            "{},{},{},{}",
+            bounds.x.round() as i64,
+            bounds.y.round() as i64,
+            bounds.width.round() as i64,
+            bounds.height.round() as i64
+        );
+        let args = vec![
+            "-x".to_owned(),
+            "-R".to_owned(),
+            region,
+            "-t".to_owned(),
+            "png".to_owned(),
+        ];
+        if let Ok(bytes) = run_screencapture(&args) {
+            raw_bytes = Some(bytes);
+        }
+    }
+    if raw_bytes.is_none() {
+        let args = vec![
+            "-x".to_owned(),
+            "-o".to_owned(),
+            "-l".to_owned(),
+            wid.to_string(),
+            "-t".to_owned(),
+            "png".to_owned(),
+        ];
+        raw_bytes = run_screencapture(&args).ok();
+    }
+    let raw_bytes = raw_bytes?;
+    unsafe {
+        let img = decode_cg_image(&raw_bytes)?;
+        let space = CfRef::from_owned(CGColorSpaceCreateDeviceRGB())?;
+        let mut rgba = vec![0u8; DIM * DIM * 4];
+        let ctx = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            DIM,
+            DIM,
+            8,
+            DIM * 4,
+            space.as_ptr(),
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        );
+        if ctx.is_null() {
+            return None;
+        }
+        let ctx_guard = CfRef::from_owned(ctx.cast())?;
+        CGContextSetInterpolationQuality(ctx_guard.as_ptr().cast_mut(), K_CG_INTERPOLATION_HIGH);
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: DIM as f64,
+                height: DIM as f64,
+            },
+        };
+        CGContextDrawImage(ctx_guard.as_ptr().cast_mut(), rect, img.as_ptr());
+        let mut luma = Vec::with_capacity(DIM * DIM);
+        for px in rgba.chunks_exact(4) {
+            let y = ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8)
+                as u8;
+            luma.push(y);
+        }
+        Some(luma)
+    }
+}
+
+/// Capture a crisp mid-batch checkpoint screenshot of a running app window without walking AX.
+pub(crate) fn capture_app_checkpoint(app_id: &str) -> Result<CapturedImage, ComputerError> {
+    let Some(pid) = find_running_pid(app_id) else {
+        return Err(ComputerError::new(
+            "app_not_running",
+            "Target application is not running.",
+        ));
+    };
+    let Some((wid, bounds)) = match_window_id(pid, None, None) else {
+        return Err(ComputerError::new(
+            "no_window",
+            "Could not match an on-screen window for checkpoint screenshot.",
+        ));
+    };
+    let frontmost = unsafe {
+        CfRef::from_owned(AXUIElementCreateApplication(pid))
+            .is_some_and(|el| is_app_frontmost(el.as_ptr()))
+    };
+    let (captured, _, _) = capture_window_image(wid, bounds, frontmost)
+        .map_err(|msg| ComputerError::new("screenshot_failed", msg))?;
+    Ok(captured)
+}
+
 pub(crate) fn zoom_region(
     previous: &Observation,
     region: [u32; 4],

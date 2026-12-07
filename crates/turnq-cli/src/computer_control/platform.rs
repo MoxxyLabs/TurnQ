@@ -437,6 +437,33 @@ pub(crate) fn capture_screenshot(
     }
 }
 
+pub(crate) fn sample_window_luma_thumb(app_id: &str) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::sample_window_luma_thumb(app_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_id;
+        None
+    }
+}
+
+pub(crate) fn capture_app_checkpoint(app_id: &str) -> Result<CapturedImage, ComputerError> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::capture_app_checkpoint(app_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_id;
+        Err(ComputerError::new(
+            "platform_unsupported",
+            "Native screenshots are currently implemented for macOS only.",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
