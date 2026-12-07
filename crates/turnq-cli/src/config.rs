@@ -2,6 +2,11 @@ use crate::hardware::ModelFamily;
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 
 pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
+/// Gentle anti-repetition defaults for Qwen4 / `kern@35B` at low temperature.
+pub(crate) const KERN_QWEN4_DEFAULT_PRESENCE_PENALTY: f64 = 0.4;
+pub(crate) const KERN_QWEN4_DEFAULT_DRY_MULTIPLIER: f64 = 0.5;
+pub(crate) const KERN_QWEN4_DEFAULT_DRY_BASE: f64 = 1.75;
+pub(crate) const KERN_QWEN4_DEFAULT_DRY_ALLOWED_LENGTH: u32 = 4;
 /// Hard per-request ceiling so a misconfigured profile cannot emit a 32K+ token runaway.
 pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 8_192;
 pub(crate) const MIN_CONTEXT_TOKENS: u32 = 128;
@@ -208,6 +213,8 @@ pub struct Profile {
     pub system_prompt: Option<String>,
     pub seed: Option<u64>,
     pub temperature: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub dry_multiplier: Option<f64>,
     #[serde(default)]
     pub include_usage: bool,
     #[serde(default)]
@@ -528,6 +535,18 @@ impl Profile {
         {
             return Err("Set temperature between 0 and 2.".into());
         }
+        if self
+            .presence_penalty
+            .is_some_and(|value| !value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err("Set presence_penalty between -2 and 2.".into());
+        }
+        if self
+            .dry_multiplier
+            .is_some_and(|value| !value.is_finite() || !(0.0..=4.0).contains(&value))
+        {
+            return Err("Set dry_multiplier between 0 and 4.".into());
+        }
         if self.provider == ProviderKind::Llama && self.api_key_env.is_some() {
             return Err("api_key_env is available on OpenAI-compatible profiles.".into());
         }
@@ -674,6 +693,15 @@ impl Profile {
         self.max_output_tokens().min(HARD_MAX_STEP_OUTPUT_TOKENS)
     }
 
+    fn is_kern_qwen4(&self, profile_name: &str, model_file: Option<&Path>) -> bool {
+        ModelFamily::from_hint(&self.model, None) == ModelFamily::KernQwen4
+            || ModelFamily::from_hint(profile_name, None) == ModelFamily::KernQwen4
+            || model_file
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| ModelFamily::from_hint(name, None) == ModelFamily::KernQwen4)
+    }
+
     /// Default low temperature (`0.2`) for Qwen4 / `kern@35B` profiles while
     /// allowing any explicit `temperature` in `config.toml` to override it.
     pub fn effective_temperature_for(
@@ -684,13 +712,36 @@ impl Profile {
         if let Some(temp) = self.temperature {
             return Some(temp);
         }
-        let is_qwen4 = ModelFamily::from_hint(&self.model, None) == ModelFamily::KernQwen4
-            || ModelFamily::from_hint(profile_name, None) == ModelFamily::KernQwen4
-            || model_file
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| ModelFamily::from_hint(name, None) == ModelFamily::KernQwen4);
-        is_qwen4.then_some(KERN_QWEN4_DEFAULT_TEMPERATURE)
+        self.is_kern_qwen4(profile_name, model_file)
+            .then_some(KERN_QWEN4_DEFAULT_TEMPERATURE)
+    }
+
+    /// Gentle default `presence_penalty` (`0.4`) for Qwen4 / `kern@35B` profiles
+    /// to prevent repetitive loops at low temperature; overridable in `config.toml`.
+    pub fn effective_presence_penalty_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Option<f64> {
+        if let Some(pp) = self.presence_penalty {
+            return Some(pp);
+        }
+        self.is_kern_qwen4(profile_name, model_file)
+            .then_some(KERN_QWEN4_DEFAULT_PRESENCE_PENALTY)
+    }
+
+    /// Default DRY repetition-breaker (`0.5`) for managed `llama-server` Qwen4 / `kern@35B`
+    /// profiles (`dry_allowed_length = 4` preserves code identifiers and JSON syntax).
+    pub fn effective_dry_multiplier_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Option<f64> {
+        if let Some(dry) = self.dry_multiplier {
+            return (dry > 0.0).then_some(dry);
+        }
+        (self.provider == ProviderKind::Llama && self.is_kern_qwen4(profile_name, model_file))
+            .then_some(KERN_QWEN4_DEFAULT_DRY_MULTIPLIER)
     }
 
     /// The thinking level this profile starts with.
@@ -803,12 +854,36 @@ mod tests {
         assert_eq!(by_name.effective_max_output_tokens(), 4_096);
 
         let overridden: Profile = toml::from_str(
-            "provider='demo'\nmodel='kern-qwen4'\ntemperature=0.6\ncontext_tokens=32768",
+            "provider='demo'\nmodel='kern-qwen4'\ntemperature=0.6\npresence_penalty=0.0\ndry_multiplier=0.0\ncontext_tokens=32768",
         )
         .unwrap();
         assert_eq!(
             overridden.effective_temperature_for("kern-qwen4", None),
             Some(0.6)
+        );
+        assert_eq!(
+            overridden.effective_presence_penalty_for("kern-qwen4", None),
+            Some(0.0)
+        );
+        assert_eq!(
+            overridden.effective_dry_multiplier_for("kern-qwen4", None),
+            None
+        );
+        assert_eq!(
+            qwen4.effective_presence_penalty_for("kern-qwen4", None),
+            Some(KERN_QWEN4_DEFAULT_PRESENCE_PENALTY)
+        );
+        assert_eq!(
+            by_name.effective_presence_penalty_for("kern-27b", None),
+            None
+        );
+
+        let llama_qwen4: Profile =
+            toml::from_str("provider='llama.cpp'\nmodel='kern-qwen4'\ncontext_tokens=32768")
+                .unwrap();
+        assert_eq!(
+            llama_qwen4.effective_dry_multiplier_for("kern@35B", None),
+            Some(KERN_QWEN4_DEFAULT_DRY_MULTIPLIER)
         );
     }
 

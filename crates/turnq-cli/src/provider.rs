@@ -124,6 +124,8 @@ pub struct Request<'a> {
     pub adapter: Option<(&'a str, f64)>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub dry_multiplier: Option<f64>,
     pub seed: Option<u64>,
     pub include_usage: bool,
     pub include_reasoning: bool,
@@ -152,6 +154,8 @@ impl Opening {
             // The engine reads the whole prompt before it writes a token.
             max_tokens: Some(1),
             temperature: None,
+            presence_penalty: None,
+            dry_multiplier: None,
             seed: None,
             include_usage: false,
             include_reasoning: false,
@@ -905,6 +909,14 @@ fn chat_body(model: &str, request: &Request<'_>) -> Value {
     }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
+    }
+    if let Some(presence_penalty) = request.presence_penalty {
+        body["presence_penalty"] = json!(presence_penalty);
+    }
+    if let Some(dry_multiplier) = request.dry_multiplier.filter(|&v| v > 0.0) {
+        body["dry_multiplier"] = json!(dry_multiplier);
+        body["dry_base"] = json!(crate::config::KERN_QWEN4_DEFAULT_DRY_BASE);
+        body["dry_allowed_length"] = json!(crate::config::KERN_QWEN4_DEFAULT_DRY_ALLOWED_LENGTH);
     }
     if let Some(seed) = request.seed {
         body["seed"] = json!(seed);

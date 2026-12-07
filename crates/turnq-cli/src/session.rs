@@ -160,6 +160,24 @@ impl<'a> Selection<'a> {
         self.profile
             .effective_temperature_for(self.name, model_file)
     }
+
+    pub(crate) fn effective_presence_penalty(&self) -> Option<f64> {
+        let model_file = match &self.backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        self.profile
+            .effective_presence_penalty_for(self.name, model_file)
+    }
+
+    pub(crate) fn effective_dry_multiplier(&self) -> Option<f64> {
+        let model_file = match &self.backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        self.profile
+            .effective_dry_multiplier_for(self.name, model_file)
+    }
 }
 
 #[derive(Default)]
@@ -647,6 +665,8 @@ impl Session {
                 adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
                 max_tokens: Some(max_tokens),
                 temperature: Some(0.1),
+                presence_penalty: None,
+                dry_multiplier: None,
                 seed: selection.profile.seed,
                 include_usage: false,
                 include_reasoning: false,
@@ -966,6 +986,8 @@ impl Session {
                         adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
                         max_tokens: Some(step_max_tokens),
                         temperature: selection.effective_temperature(),
+                        presence_penalty: selection.effective_presence_penalty(),
+                        dry_multiplier: selection.effective_dry_multiplier(),
                         seed: profile.seed,
                         include_usage,
                         include_reasoning: carries_reasoning || shows_reasoning,
@@ -1483,6 +1505,8 @@ impl Session {
                     adapter: None,
                     max_tokens: Some(selection.effective_max_output_tokens()),
                     temperature: selection.effective_temperature(),
+                    presence_penalty: None,
+                    dry_multiplier: None,
                     seed: profile.seed,
                     include_usage: false,
                     include_reasoning: false,
@@ -1698,6 +1722,8 @@ impl Session {
                 adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
                 max_tokens: Some(max_tokens),
                 temperature: selection.effective_temperature(),
+                presence_penalty: None,
+                dry_multiplier: None,
                 seed: profile.seed,
                 include_usage: false,
                 include_reasoning: false,

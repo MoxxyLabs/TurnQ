@@ -9,8 +9,8 @@
 use super::keys::{KeyCombo, Modifier};
 use super::platform::{
     ActionOutcome, AppRecord, CapturedImage, ComputerAction, ComputerError, CoordinateFrame,
-    ImageBudget, MouseButton, Observation, PermissionsStatus, ScrollDirection, StatusReport,
-    Target,
+    ImageBudget, MouseButton, Observation, PermissionsStatus, RawCapture, ScrollDirection,
+    StatusReport, Target,
 };
 use super::tree::{build_tree, match_action_name, IndexRegistry, NodeSnapshot, Rect};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,7 +84,9 @@ const K_AX_VALUE_TYPE_CG_SIZE: u32 = 2;
 const K_AX_VALUE_TYPE_AX_ERROR: u32 = 5;
 
 const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const MAX_LOSSLESS_PNG_BYTES: usize = 850 * 1024;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -1028,20 +1030,57 @@ impl AxReader {
 }
 
 unsafe fn target_window(app: AXUIElementRef) -> Option<CfRef> {
-    if let Some(focused) = ax_copy_attr(app, "AXFocusedWindow") {
-        return Some(focused);
+    let focused = ax_copy_attr(app, "AXFocusedWindow");
+    let main = ax_copy_attr(app, "AXMainWindow");
+    if let Some(foc) = focused {
+        // Avoid locking onto tiny transient popovers/tooltips when a real main window exists.
+        let foc_tiny = ax_frame(foc.as_ptr()).is_some_and(|r| r.width < 160.0 || r.height < 100.0);
+        if foc_tiny {
+            if let Some(m) = main {
+                if ax_frame(m.as_ptr()).is_some_and(|r| r.width >= 160.0 && r.height >= 100.0) {
+                    return Some(m);
+                }
+            }
+        }
+        return Some(foc);
     }
-    if let Some(main) = ax_copy_attr(app, "AXMainWindow") {
+    if let Some(main) = main {
         return Some(main);
     }
     let windows = ax_copy_attr(app, "AXWindows")?;
     if CFGetTypeID(windows.as_ptr()) != CFArrayGetTypeID() {
         return None;
     }
-    if CFArrayGetCount(windows.as_ptr()) == 0 {
+    let count = CFArrayGetCount(windows.as_ptr());
+    if count == 0 {
         return None;
     }
-    CfRef::from_borrowed(CFArrayGetValueAtIndex(windows.as_ptr(), 0))
+    // Prefer the largest window when neither AXFocusedWindow nor AXMainWindow is reported.
+    let mut best: Option<(f64, CfRef)> = None;
+    for i in 0..count {
+        if let Some(win) = CfRef::from_borrowed(CFArrayGetValueAtIndex(windows.as_ptr(), i)) {
+            let area = ax_frame(win.as_ptr()).map_or(0.0, |r| r.width * r.height);
+            if best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+                best = Some((area, win));
+            }
+        }
+    }
+    best.map(|(_, win)| win)
+}
+
+unsafe fn enable_enhanced_accessibility(app: AXUIElementRef) {
+    // Chrome/Chromium read AXEnhancedUserInterface; Electron apps read AXManualAccessibility.
+    // Best-effort: native Cocoa apps ignore these attributes harmlessly.
+    for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+        let key = cf_string(attr);
+        let _ = AXUIElementSetAttributeValue(app, key.as_ptr(), kCFBooleanTrue);
+    }
+}
+
+unsafe fn is_app_frontmost(app: AXUIElementRef) -> bool {
+    ax_copy_attr(app, "AXFrontmost")
+        .and_then(|v| cf_to_bool(v.as_ptr()))
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -1056,12 +1095,14 @@ struct CgWindowInfo {
     title: Option<String>,
 }
 
-fn list_cg_windows() -> Vec<CgWindowInfo> {
+fn list_cg_windows(on_screen_only: bool) -> Vec<CgWindowInfo> {
     unsafe {
-        let raw = CGWindowListCopyWindowInfo(
-            K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-            0,
-        );
+        let opts = if on_screen_only {
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+        } else {
+            K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+        };
+        let raw = CGWindowListCopyWindowInfo(opts, 0);
         let Some(arr) = CfRef::from_owned(raw) else {
             return Vec::new();
         };
@@ -1121,37 +1162,84 @@ fn list_cg_windows() -> Vec<CgWindowInfo> {
 }
 
 fn match_window_id(pid: i32, frame: Option<Rect>, title: Option<&str>) -> Option<(u32, Rect)> {
-    let windows = list_cg_windows();
+    let min_dim = frame
+        .map(|f| f.width.min(f.height).clamp(20.0, 80.0))
+        .unwrap_or(80.0);
+    let mut windows = list_cg_windows(true);
+    let mut has_pid = windows
+        .iter()
+        .any(|w| w.pid == pid && w.bounds.width >= min_dim && w.bounds.height >= min_dim);
+    if !has_pid {
+        windows = list_cg_windows(false);
+        has_pid = windows
+            .iter()
+            .any(|w| w.pid == pid && w.bounds.width >= 20.0 && w.bounds.height >= 20.0);
+    }
+    if !has_pid {
+        return None;
+    }
     let mut matching: Vec<&CgWindowInfo> = windows
         .iter()
-        .filter(|w| w.pid == pid && w.bounds.width >= 20.0 && w.bounds.height >= 20.0)
+        .filter(|w| w.pid == pid && w.bounds.width >= min_dim && w.bounds.height >= min_dim)
         .collect();
+    if matching.is_empty() {
+        matching = windows
+            .iter()
+            .filter(|w| w.pid == pid && w.bounds.width >= 20.0 && w.bounds.height >= 20.0)
+            .collect();
+    }
     if matching.is_empty() {
         return None;
     }
     if let Some(target) = frame {
-        let close: Vec<&CgWindowInfo> = matching
+        let mut close: Vec<(&CgWindowInfo, f64)> = matching
             .iter()
             .copied()
-            .filter(|w| {
-                (w.bounds.x - target.x).abs() <= 4.0
-                    && (w.bounds.y - target.y).abs() <= 4.0
-                    && (w.bounds.width - target.width).abs() <= 4.0
-                    && (w.bounds.height - target.height).abs() <= 4.0
+            .filter_map(|w| {
+                let dx = (w.bounds.x - target.x).abs();
+                let dy = (w.bounds.y - target.y).abs();
+                let dw = (w.bounds.width - target.width).abs();
+                let dh = (w.bounds.height - target.height).abs();
+                (dx <= 24.0 && dy <= 24.0 && dw <= 24.0 && dh <= 24.0)
+                    .then_some((w, dx + dy + dw + dh))
             })
             .collect();
         if !close.is_empty() {
-            matching = close;
+            close.sort_by(|(wa, da), (wb, db)| {
+                (wa.layer != 0)
+                    .cmp(&(wb.layer != 0))
+                    .then_with(|| da.total_cmp(db))
+            });
+            if let Some(t) = title {
+                if let Some((exact, _)) = close.iter().find(|(w, _)| w.title.as_deref() == Some(t))
+                {
+                    return Some((exact.id, exact.bounds));
+                }
+            }
+            return Some((close[0].0.id, close[0].0.bounds));
         }
     }
+    let area = |w: &CgWindowInfo| w.bounds.width * w.bounds.height;
     if let Some(t) = title {
-        if let Some(exact) = matching.iter().find(|w| w.title.as_deref() == Some(t)) {
-            return Some((exact.id, exact.bounds));
+        let mut titled: Vec<&CgWindowInfo> = matching
+            .iter()
+            .copied()
+            .filter(|w| w.title.as_deref() == Some(t))
+            .collect();
+        titled.sort_by(|a, b| {
+            (a.layer != 0)
+                .cmp(&(b.layer != 0))
+                .then_with(|| area(b).total_cmp(&area(a)))
+        });
+        if let Some(best) = titled.first() {
+            return Some((best.id, best.bounds));
         }
     }
-    if let Some(normal) = matching.iter().find(|w| w.layer == 0) {
-        return Some((normal.id, normal.bounds));
-    }
+    matching.sort_by(|a, b| {
+        (a.layer != 0)
+            .cmp(&(b.layer != 0))
+            .then_with(|| area(b).total_cmp(&area(a)))
+    });
     matching.first().map(|w| (w.id, w.bounds))
 }
 
@@ -1233,10 +1321,41 @@ unsafe fn encode_jpeg(image: CGImageRef, quality: f64) -> Option<Vec<u8>> {
     Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
 }
 
-fn capture_window_jpeg(
+unsafe fn encode_png(image: CGImageRef) -> Option<Vec<u8>> {
+    let data = CfRef::from_owned(CFDataCreateMutable(ptr::null(), 0).cast())?;
+    let uti = cf_string("public.png");
+    let dest = CfRef::from_owned(
+        CGImageDestinationCreateWithData(data.as_ptr().cast_mut(), uti.as_ptr(), 1, ptr::null())
+            .cast(),
+    )?;
+    CGImageDestinationAddImage(dest.as_ptr().cast_mut(), image, ptr::null());
+    if !CGImageDestinationFinalize(dest.as_ptr().cast_mut()) {
+        return None;
+    }
+    let len = CFDataGetLength(data.as_ptr());
+    if len <= 0 {
+        return None;
+    }
+    let ptr = CFDataGetBytePtr(data.as_ptr());
+    Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+}
+
+/// Prefer lossless PNG for crisp small UI text when compact; fall back to high-quality JPEG
+/// on photographic/video-heavy windows so payload size stays fast.
+unsafe fn encode_crisp(image: CGImageRef, jpeg_quality: f64) -> Option<(&'static str, Vec<u8>)> {
+    if let Some(png) = encode_png(image) {
+        if png.len() <= MAX_LOSSLESS_PNG_BYTES {
+            return Some(("image/png", png));
+        }
+    }
+    encode_jpeg(image, jpeg_quality).map(|bytes| ("image/jpeg", bytes))
+}
+
+fn capture_window_image(
     window_id: u32,
     window_bounds: Rect,
-) -> Result<(CapturedImage, CoordinateFrame), String> {
+    frontmost: bool,
+) -> Result<(CapturedImage, RawCapture, CoordinateFrame), String> {
     if unsafe { CGPreflightScreenCaptureAccess() == 0 } {
         return Err(
             "Screen Recording permission is missing; grant it in System Settings -> Privacy & Security -> Screen & System Audio Recording."
@@ -1250,17 +1369,40 @@ fn capture_window_jpeg(
         std::process::id(),
         crate::hex::encode(&rand)
     ));
-    let status = Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-l", &window_id.to_string(), "-t", "png"])
-        .arg(&tmp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let raw_bytes = match status {
-        Ok(s) if s.success() => fs::read(&tmp).ok(),
-        _ => None,
-    };
+    // When the target app is frontmost, capturing its screen rectangle includes
+    // open menus, dropdowns, popovers, sheets, and Electron tooltips that `-l` hides.
+    let mut raw_bytes = None;
+    if frontmost && window_bounds.width >= 20.0 && window_bounds.height >= 20.0 {
+        let region = format!(
+            "{},{},{},{}",
+            window_bounds.x.round() as i64,
+            window_bounds.y.round() as i64,
+            window_bounds.width.round() as i64,
+            window_bounds.height.round() as i64
+        );
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-R", &region, "-t", "png"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            raw_bytes = fs::read(&tmp).ok().filter(|b| !b.is_empty());
+        }
+    }
+    if raw_bytes.is_none() {
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-o", "-l", &window_id.to_string(), "-t", "png"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            raw_bytes = fs::read(&tmp).ok().filter(|b| !b.is_empty());
+        }
+    }
     let _ = fs::remove_file(&tmp);
     let raw_bytes = raw_bytes.ok_or_else(|| "Window screenshot capture failed.".to_owned())?;
 
@@ -1273,25 +1415,36 @@ fn capture_window_jpeg(
             return Err("Captured window image is empty.".to_owned());
         }
         let (fit_w, fit_h) = ImageBudget::fit(orig_w, orig_h);
-        let scaled = if fit_w != orig_w || fit_h != orig_h {
-            resize_cg_image(img.as_ptr(), fit_w, fit_h).unwrap_or(img)
-        } else {
-            img
-        };
-        let jpeg = encode_jpeg(scaled.as_ptr(), 0.8)
-            .ok_or_else(|| "Failed to encode window screenshot as JPEG.".to_owned())?;
+        let (media_type, bytes) =
+            if fit_w == orig_w && fit_h == orig_h && raw_bytes.len() <= MAX_LOSSLESS_PNG_BYTES {
+                ("image/png", raw_bytes.clone())
+            } else {
+                let scaled = if fit_w != orig_w || fit_h != orig_h {
+                    resize_cg_image(img.as_ptr(), fit_w, fit_h).unwrap_or(img)
+                } else {
+                    img
+                };
+                encode_crisp(scaled.as_ptr(), 0.92)
+                    .ok_or_else(|| "Failed to encode window screenshot.".to_owned())?
+            };
         let frame = CoordinateFrame {
             window: window_bounds,
             image_width: fit_w,
             image_height: fit_h,
         };
+        let raw_capture = RawCapture {
+            png_bytes: raw_bytes,
+            width: orig_w,
+            height: orig_h,
+        };
         Ok((
             CapturedImage {
-                media_type: "image/jpeg",
-                bytes: jpeg,
+                media_type,
+                bytes,
                 width: fit_w,
                 height: fit_h,
             },
+            raw_capture,
             frame,
         ))
     }
@@ -1318,17 +1471,40 @@ pub(crate) fn zoom_region(
         ));
     }
     unsafe {
-        let img = decode_cg_image(&shot.bytes).ok_or_else(|| {
+        // Prefer cropping directly from the native Retina PNG capture so zoomed text is sharp.
+        let (source_bytes, sx, sy, sw, sh) = if let Some(raw) = &previous.raw_capture {
+            let scale_x = f64::from(raw.width) / f64::from(shot.width.max(1));
+            let scale_y = f64::from(raw.height) / f64::from(shot.height.max(1));
+            let rx0 = (f64::from(x0) * scale_x)
+                .floor()
+                .clamp(0.0, f64::from(raw.width - 1));
+            let ry0 = (f64::from(y0) * scale_y)
+                .floor()
+                .clamp(0.0, f64::from(raw.height - 1));
+            let rx1 = (f64::from(x1) * scale_x)
+                .ceil()
+                .clamp(rx0 + 1.0, f64::from(raw.width));
+            let ry1 = (f64::from(y1) * scale_y)
+                .ceil()
+                .clamp(ry0 + 1.0, f64::from(raw.height));
+            (&raw.png_bytes[..], rx0, ry0, rx1 - rx0, ry1 - ry0)
+        } else {
+            (
+                &shot.bytes[..],
+                f64::from(x0),
+                f64::from(y0),
+                f64::from(x1 - x0),
+                f64::from(y1 - y0),
+            )
+        };
+        let img = decode_cg_image(source_bytes).ok_or_else(|| {
             ComputerError::new("zoom_failed", "Failed to decode cached screenshot.")
         })?;
         let crop_rect = CGRect {
-            origin: CGPoint {
-                x: f64::from(x0),
-                y: f64::from(y0),
-            },
+            origin: CGPoint { x: sx, y: sy },
             size: CGSize {
-                width: f64::from(x1 - x0),
-                height: f64::from(y1 - y0),
+                width: sw,
+                height: sh,
             },
         };
         let cropped = CfRef::from_owned(CGImageCreateWithImageInRect(img.as_ptr(), crop_rect))
@@ -1337,13 +1513,19 @@ pub(crate) fn zoom_region(
             })?;
         let cw = CGImageGetWidth(cropped.as_ptr()) as u32;
         let ch = CGImageGetHeight(cropped.as_ptr()) as u32;
-        // Scale small crops up 2x (clamped to the vision budget) so small labels are crisp.
-        let (out_w, out_h) = ImageBudget::fit(cw.saturating_mul(2), ch.saturating_mul(2));
-        let resized = resize_cg_image(cropped.as_ptr(), out_w, out_h).unwrap_or(cropped);
-        let bytes = encode_jpeg(resized.as_ptr(), 0.85)
-            .ok_or_else(|| ComputerError::new("zoom_failed", "Failed to encode zoomed JPEG."))?;
+        let target_w = if cw < 800 { cw.saturating_mul(2) } else { cw };
+        let target_h = if cw < 800 { ch.saturating_mul(2) } else { ch };
+        let (out_w, out_h) = ImageBudget::fit(target_w, target_h);
+        let resized = if out_w != cw || out_h != ch {
+            resize_cg_image(cropped.as_ptr(), out_w, out_h).unwrap_or(cropped)
+        } else {
+            cropped
+        };
+        let (media_type, bytes) = encode_crisp(resized.as_ptr(), 0.94).ok_or_else(|| {
+            ComputerError::new("zoom_failed", "Failed to encode zoomed screenshot.")
+        })?;
         Ok(CapturedImage {
-            media_type: "image/jpeg",
+            media_type,
             bytes,
             width: out_w,
             height: out_h,
@@ -1375,6 +1557,7 @@ pub(crate) fn observe(
     };
     unsafe {
         AXUIElementSetMessagingTimeout(app_el.as_ptr(), 1.0);
+        enable_enhanced_accessibility(app_el.as_ptr());
     }
 
     let window_opt = unsafe { target_window(app_el.as_ptr()) };
@@ -1411,6 +1594,7 @@ pub(crate) fn observe(
         return Ok(Observation {
             tree,
             screenshot: None,
+            raw_capture: None,
             screenshot_unavailable: Some("Application has no open window.".to_owned()),
             frame: None,
             file_panel: false,
@@ -1452,15 +1636,17 @@ pub(crate) fn observe(
         registry,
     );
 
-    let (screenshot, screenshot_unavailable, coord_frame) = if !capture_screenshot {
-        (None, None, None)
+    let frontmost = unsafe { is_app_frontmost(app_el.as_ptr()) };
+    let (screenshot, raw_capture, screenshot_unavailable, coord_frame) = if !capture_screenshot {
+        (None, None, None, None)
     } else if let Some((wid, bounds)) = matched {
-        match capture_window_jpeg(wid, bounds) {
-            Ok((img, frame)) => (Some(img), None, Some(frame)),
-            Err(reason) => (None, Some(reason), None),
+        match capture_window_image(wid, bounds, frontmost) {
+            Ok((img, raw, frame)) => (Some(img), Some(raw), None, Some(frame)),
+            Err(reason) => (None, None, Some(reason), None),
         }
     } else {
         (
+            None,
             None,
             Some("Could not match an on-screen window for screenshot capture.".to_owned()),
             None,
@@ -1470,6 +1656,7 @@ pub(crate) fn observe(
     Ok(Observation {
         tree,
         screenshot,
+        raw_capture,
         screenshot_unavailable,
         frame: coord_frame,
         file_panel,

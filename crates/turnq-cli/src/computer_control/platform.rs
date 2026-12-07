@@ -103,13 +103,14 @@ pub(crate) struct StatusReport {
     pub(crate) settings_opened: Option<bool>,
 }
 
-/// Vision token/resolution budget matching Moxxy & Qwen4 vision tiles (28px tiles, max 1568px / 1568 tiles).
+/// Vision token/resolution budget sized for Qwen4 / KERN-35B vision tiles
+/// (28px tiles, up to 2048px edge / 2400 tiles so Retina UI text stays crisp).
 pub(crate) struct ImageBudget;
 
 impl ImageBudget {
     const PX_PER_TILE: u32 = 28;
-    const MAX_EDGE: u32 = 1568;
-    const MAX_TILES: u32 = 1568;
+    const MAX_EDGE: u32 = 2048;
+    const MAX_TILES: u32 = 2400;
 
     fn tiles(width: u32, height: u32) -> u32 {
         let tx = width.div_ceil(Self::PX_PER_TILE);
@@ -176,6 +177,15 @@ impl CoordinateFrame {
 pub(crate) struct CapturedImage {
     pub(crate) media_type: &'static str,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Full-resolution native capture kept in memory so `computer_zoom` crops
+/// crisp Retina pixels instead of upscaling a downscaled/compressed image.
+#[derive(Clone, Debug)]
+pub(crate) struct RawCapture {
+    pub(crate) png_bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
@@ -272,6 +282,7 @@ pub(crate) struct LiveHandles;
 pub(crate) struct Observation {
     pub(crate) tree: AppTree,
     pub(crate) screenshot: Option<CapturedImage>,
+    pub(crate) raw_capture: Option<RawCapture>,
     pub(crate) screenshot_unavailable: Option<String>,
     pub(crate) frame: Option<CoordinateFrame>,
     pub(crate) file_panel: bool,
@@ -414,8 +425,12 @@ mod tests {
     #[test]
     fn image_budget_fits_large_retina_window_preserving_aspect() {
         let (w, h) = ImageBudget::fit(3024, 1964);
-        assert!(w <= 1568 && h <= 1568);
-        assert!(ImageBudget::tiles(w, h) <= 1568);
+        assert!(w <= 2048 && h <= 2048);
+        assert!(ImageBudget::tiles(w, h) <= 2400);
+        assert!(
+            w >= 1650,
+            "Retina window should keep readable UI resolution: {w}x{h}"
+        );
         let orig = 3024.0 / 1964.0;
         let fitted = f64::from(w) / f64::from(h);
         assert!((orig - fitted).abs() < 0.02);

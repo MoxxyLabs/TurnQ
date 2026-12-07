@@ -114,6 +114,8 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         adapter: None,
         max_tokens: None,
         temperature: None,
+        presence_penalty: None,
+        dry_multiplier: None,
         seed: None,
         include_usage: false,
         include_reasoning: false,
