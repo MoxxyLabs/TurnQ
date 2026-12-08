@@ -3085,6 +3085,39 @@ system_prompt = "Instructions"
     }
 
     #[test]
+    fn xhigh_reaches_its_full_budget_under_an_8k_output_profile() {
+        let profile: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='fixture'\ncontext_tokens=131072\nmax_output_tokens=8192\nbase_url='http://127.0.0.1:8080/v1'",
+        )
+        .unwrap();
+        let mut sel = Selection {
+            backend: Backend::Llama {
+                engine: PathBuf::from("llama-server"),
+                model_file: PathBuf::from("fixture.gguf"),
+                model_digest: None,
+                context_tokens: 131072,
+                adapters: Vec::new(),
+                options: provider::LlamaOptions::default(),
+            },
+            ..selection(&profile)
+        };
+        for (thinking, budget) in [
+            (Thinking::Low, 1024),
+            (Thinking::Medium, 2048),
+            (Thinking::High, 4096),
+            (Thinking::XHigh, 8192),
+        ] {
+            sel.thinking = thinking;
+            let max_out = sel.effective_max_output_tokens();
+            assert_eq!(
+                thinking.reasoning_budget_tokens(Some(max_out), true),
+                Some(budget),
+                "{thinking:?}"
+            );
+        }
+    }
+
+    #[test]
     fn context_override_updates_limit_backend_and_clamps_output_tokens() {
         let profile: Profile = toml::from_str(
             "provider='llama.cpp'\nmodel='fixture'\ncontext_tokens=16384\nmax_output_tokens=4096\nbase_url='http://127.0.0.1:8080/v1'",

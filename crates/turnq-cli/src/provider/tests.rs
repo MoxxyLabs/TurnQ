@@ -393,13 +393,13 @@ fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_r
             Thinking::Low,
             true,
             json!({"enable_thinking": true, "reasoning_effort": "low"}),
-            json!(384),
+            json!(1024),
         ),
         (
             Thinking::Medium,
             true,
             json!({"enable_thinking": true, "reasoning_effort": "medium"}),
-            json!(1024),
+            json!(2048),
         ),
         (
             Thinking::High,

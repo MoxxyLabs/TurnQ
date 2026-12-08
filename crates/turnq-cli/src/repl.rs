@@ -1931,9 +1931,9 @@ const THINKING_MODES: &[(Thinking, &str)] = &[
     (Thinking::Off, "Answer directly without reasoning (0 tok)"),
     (
         Thinking::Low,
-        "Brief reasoning before answering (up to 384 tok)",
+        "Brief reasoning before answering (up to 1024 tok)",
     ),
-    (Thinking::Medium, "Balanced reasoning (up to 1024 tok)"),
+    (Thinking::Medium, "Balanced reasoning (up to 2048 tok)"),
     (
         Thinking::High,
         "Deep reasoning for hard tasks (up to 4096 tok)",
