@@ -184,6 +184,106 @@ fn list_marker(text: &str) -> Option<(usize, bool)> {
     (rest.starts_with(' ') && !rest.trim().is_empty()).then_some((marker + 1, bullet))
 }
 
+/// A parsed Markdown table: a header row and zero or more body rows.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Table {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// A run of source lines that is either a table block or plain prose.
+pub(super) enum Block {
+    Table(Table),
+    Prose(String),
+}
+
+/// Splits a reply into table blocks and prose runs. A table block is a header
+/// line, a separator line (`| --- | --- |`), and any number of body lines, all
+/// containing `|`. Anything else stays prose.
+pub(super) fn blocks(text: &str) -> Vec<Block> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if let Some((table, consumed)) = parse_table(&lines[index..]) {
+            out.push(Block::Table(table));
+            index += consumed;
+        } else {
+            // Collect a run of non-table lines as one prose block.
+            let start = index;
+            while index < lines.len() && parse_table(&lines[index..]).is_none() {
+                index += 1;
+            }
+            out.push(Block::Prose(lines[start..index].join("\n")));
+        }
+    }
+    out
+}
+
+/// Parses a table starting at the first line of `lines`, if one is there.
+/// Returns the table and how many source lines it consumed.
+fn parse_table(lines: &[&str]) -> Option<(Table, usize)> {
+    let header = table_cells(lines.first()?)?;
+    let separator = table_separator(lines.get(1)?)?;
+    if header.len() != separator.len() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut consumed = 2;
+    while consumed < lines.len() {
+        let Some(cells) = table_cells(lines[consumed]) else {
+            break;
+        };
+        rows.push(cells);
+        consumed += 1;
+    }
+    Some((Table { header, rows }, consumed))
+}
+
+/// The cells of a table row, or `None` if the line is not a table row.
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let cells: Vec<String> = trimmed
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    // A row with a single cell and no pipes is not a table row.
+    if cells.len() == 1 && !trimmed.contains('|') {
+        return None;
+    }
+    Some(cells)
+}
+
+/// The cells of a separator line (`| --- | :---: |`), or `None` if not a separator.
+fn table_separator(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') && !trimmed.contains('-') {
+        return None;
+    }
+    let cells: Vec<String> = trimmed
+        .trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    for cell in &cells {
+        let stripped = cell.replace(':', "").replace('-', "");
+        if !stripped.is_empty() || cell.is_empty() {
+            return None;
+        }
+    }
+    Some(cells)
+}
+
 /// The end of the code span that opens at `start`, if it closes on this line.
 fn code_span(bytes: &[u8], start: usize) -> Option<usize> {
     let ticks = bytes[start..]
@@ -341,6 +441,38 @@ mod tests {
         ));
         // Three backticks around text on one line are a code span.
         assert!(matches!(row("```inline```", &mut None), Row::Prose(_)));
+    }
+
+    #[test]
+    fn tables_are_parsed_into_header_and_rows() {
+        let text = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+        let blocks = blocks(text);
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            Block::Table(table) => {
+                assert_eq!(table.header, ["A", "B"]);
+                assert_eq!(table.rows, [["1", "2"], ["3", "4"]]);
+            }
+            _ => panic!("expected a table"),
+        }
+    }
+
+    #[test]
+    fn a_table_block_is_separated_from_prose() {
+        let text = "Before\n| A | B |\n| --- | --- |\n| 1 | 2 |\nAfter";
+        let blocks = blocks(text);
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], Block::Prose(s) if s == "Before"));
+        assert!(matches!(&blocks[1], Block::Table(_)));
+        assert!(matches!(&blocks[2], Block::Prose(s) if s == "After"));
+    }
+
+    #[test]
+    fn a_line_with_a_single_pipe_is_not_a_table() {
+        let text = "a | b";
+        let blocks = blocks(text);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(&blocks[0], Block::Prose(_)));
     }
 
     #[test]
