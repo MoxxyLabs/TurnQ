@@ -83,6 +83,10 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       commit: ${{ needs.select.outputs.commit }}
+      # macOS arm64 runners are often unavailable, and the aarch64-apple-darwin build job below
+      # already runs cargo test and the packaged binary on macos-15. Full macOS checks still run
+      # on every push and pull request, and the release commit must be on main.
+      os: '["ubuntu-24.04", "windows-2025"]'
 
   build:
     needs: select
