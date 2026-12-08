@@ -757,12 +757,7 @@ impl Message {
 
     /// Renders a Markdown table as a grid of columns. Column widths are
     /// proportional to the widest cell, clamped so the table fits `inner`.
-    fn render_table(
-        &self,
-        lines: &mut Vec<Line>,
-        table: &markdown::Table,
-        inner: usize,
-    ) {
+    fn render_table(&self, lines: &mut Vec<Line>, table: &markdown::Table, inner: usize) {
         let cols = table.header.len();
         if cols == 0 {
             return;
@@ -822,8 +817,7 @@ impl Message {
                 }
                 let mut line = self.line(left, false);
                 if header {
-                    line.marks
-                        .push((GUTTER..line.left.len(), Mark::Strong));
+                    line.marks.push((GUTTER..line.left.len(), Mark::Strong));
                     line.marks
                         .push((GUTTER..line.left.len(), Mark::Tint(Tone::Gold)));
                 }
@@ -832,9 +826,17 @@ impl Message {
         };
         draw_row(&table.header, true, lines);
         // A rule under the header.
-        let rule_width: usize = widths.iter().map(|w| w + 1).sum::<usize>().saturating_sub(1);
-        let mut rule = self.line(format!("{}{}", " ".repeat(GUTTER), "─".repeat(rule_width)), true);
-        rule.marks.push((GUTTER..rule.left.len(), Mark::Tint(Tone::Rule)));
+        let rule_width: usize = widths
+            .iter()
+            .map(|w| w + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
+        let mut rule = self.line(
+            format!("{}{}", " ".repeat(GUTTER), "─".repeat(rule_width)),
+            true,
+        );
+        rule.marks
+            .push((GUTTER..rule.left.len(), Mark::Tint(Tone::Rule)));
         lines.push(rule);
         for row in &table.rows {
             draw_row(row, false, lines);
