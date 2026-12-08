@@ -417,7 +417,7 @@ fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_r
             Thinking::On,
             true,
             json!({"enable_thinking": true}),
-            json!(-1),
+            json!(4096),
         ),
         (
             Thinking::Off,
@@ -662,4 +662,40 @@ fn managed_jobs_share_one_process_and_can_cancel_while_queued() {
     );
     drop(sibling);
     assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(250)).is_err());
+}
+
+#[test]
+fn thinking_on_picks_the_budget_by_task_type() {
+    assert_eq!(Thinking::On.reasoning_budget_tokens(None, true), Some(1024));
+    assert_eq!(
+        Thinking::On.reasoning_budget_tokens(None, false),
+        Some(4096)
+    );
+    // A short step keeps a quarter of its output for the reply or tool call.
+    assert_eq!(
+        Thinking::On.reasoning_budget_tokens(Some(768), false),
+        Some(576)
+    );
+    assert_eq!(
+        Thinking::On.reasoning_budget_tokens(Some(8192), true),
+        Some(1024)
+    );
+    for has_tools in [true, false] {
+        assert_eq!(
+            Thinking::Auto.reasoning_budget_tokens(None, has_tools),
+            None
+        );
+        assert_eq!(
+            Thinking::Off.reasoning_budget_tokens(None, has_tools),
+            Some(0)
+        );
+        assert_eq!(
+            Thinking::High.reasoning_budget_tokens(None, has_tools),
+            Some(4096)
+        );
+        assert_eq!(
+            Thinking::XHigh.reasoning_budget_tokens(None, has_tools),
+            Some(8192)
+        );
+    }
 }
