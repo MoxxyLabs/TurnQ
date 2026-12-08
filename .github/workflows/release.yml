@@ -7,8 +7,14 @@ on:
     paths: ['.github/release-version']
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'Bump the Cargo version, commit it to main, and release it (none = release the tag below or the current version)'
+        required: false
+        default: alpha
+        type: choice
+        options: [alpha, patch, minor, major, none]
       tag:
-        description: 'Existing or new v-prefixed Cargo version (defaults to the current Cargo version)'
+        description: 'Only with bump=none: existing or new v-prefixed Cargo version (defaults to the current Cargo version)'
         required: false
         type: string
 
@@ -24,21 +30,51 @@ jobs:
     if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: write  # Only the bump steps push; they run only for a dispatch with bump != none.
+    concurrency:
+      group: turnq-release-select
+      cancel-in-progress: false
+    env:
+      BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.bump != 'none' && inputs.bump || '' }}
     outputs:
       tag: ${{ steps.select.outputs.tag }}
       commit: ${{ steps.select.outputs.commit }}
       create_tag: ${{ steps.select.outputs.create_tag }}
     steps:
+      - name: Reject a tag together with a bump
+        if: env.BUMP != '' && inputs.tag != ''
+        run: |
+          echo "::error::Set either bump or tag. A tag only works with bump=none."
+          exit 1
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.BUMP != '' && 'main' || github.sha }}
           fetch-depth: 0
           submodules: false
-          persist-credentials: false
+          persist-credentials: ${{ env.BUMP != '' }}
+      - name: Bump Cargo.toml and Cargo.lock
+        id: bump
+        if: env.BUMP != ''
+        run: python3 .github/scripts/release.py bump "$BUMP"
+      - name: Commit the bumped version to main
+        if: env.BUMP != ''
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          cargo fetch --locked
+          if git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release $TAG"
+          git push origin HEAD:main
       - name: Select and validate release commit
         id: select
         env:
-          REQUESTED_TAG: ${{ inputs.tag }}
+          REQUESTED_TAG: ${{ env.BUMP == '' && inputs.tag || '' }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: python3 .github/scripts/release.py select
 

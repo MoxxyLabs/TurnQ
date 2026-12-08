@@ -60,6 +60,72 @@ def cargo_tag(commit):
     return f"v{manifest['workspace']['package']['version']}"
 
 
+BUMP_KINDS = ("alpha", "patch", "minor", "major")
+VERSION_LINE = re.compile(r'(?m)^(\[workspace\.package\]\n(?:(?!\[)[^\n]*\n)*?version = ")([^"]+)(")')
+
+
+def next_version(current, kind):
+    """Return the version that follows ``current`` for a bump of the given kind.
+
+    ``alpha`` advances ``X.Y.Z-alpha.N`` to ``alpha.N+1`` and starts ``alpha.1`` on the next patch
+    after a stable version. ``patch`` turns a prerelease into its stable version, otherwise it
+    increments Z. ``minor`` and ``major`` reset the lower fields and drop any prerelease.
+    """
+    require(kind in BUMP_KINDS, f"Unknown bump kind {kind!r}")
+    match = re.fullmatch(rf"({NUMBER})\.({NUMBER})\.({NUMBER})(?:-(.+))?", current)
+    require(match, f"Cargo version {current!r} is not plain SemVer")
+    major, minor, patch = (int(part) for part in match.group(1, 2, 3))
+    pre = match.group(4)
+    if kind == "alpha":
+        if pre is None:
+            return f"{major}.{minor}.{patch + 1}-alpha.1"
+        alpha = re.fullmatch(rf"alpha\.({NUMBER})", pre)
+        require(alpha, f"Cannot advance prerelease {pre!r} as alpha")
+        return f"{major}.{minor}.{patch}-alpha.{int(alpha.group(1)) + 1}"
+    if kind == "patch":
+        return f"{major}.{minor}.{patch if pre else patch + 1}"
+    if kind == "minor":
+        return f"{major}.{minor + 1}.0"
+    return f"{major + 1}.0.0"
+
+
+def bump_manifests(root, kind):
+    """Write the next workspace version into Cargo.toml and the local Cargo.lock entries."""
+    cargo_toml = root / "Cargo.toml"
+    cargo_lock = root / "Cargo.lock"
+    manifest = cargo_toml.read_text(encoding="utf-8")
+    current = tomllib.loads(manifest)["workspace"]["package"]["version"]
+    new = next_version(current, kind)
+    manifest, count = VERSION_LINE.subn(lambda m: f"{m.group(1)}{new}{m.group(3)}", manifest, count=1)
+    require(count == 1, "Could not find version under [workspace.package] in Cargo.toml")
+    require(tomllib.loads(manifest)["workspace"]["package"]["version"] == new, "Cargo.toml bump failed")
+
+    # Local workspace packages are the lock entries without a `source`; bump those that
+    # carried the old workspace version and leave registry dependencies alone.
+    blocks = cargo_lock.read_text(encoding="utf-8").split("\n[[package]]\n")
+    bumped = 0
+    for index, block in enumerate(blocks):
+        if index == 0 or "\nsource = " in block:
+            continue
+        old_line = f'\nversion = "{current}"\n'
+        if old_line in block:
+            blocks[index] = block.replace(old_line, f'\nversion = "{new}"\n', 1)
+            bumped += 1
+    require(bumped > 0, f"No local Cargo.lock package carries version {current}")
+    cargo_toml.write_text(manifest, encoding="utf-8")
+    cargo_lock.write_text("\n[[package]]\n".join(blocks), encoding="utf-8")
+    return current, new
+
+
+def bump(kind):
+    current, new = bump_manifests(Path.cwd(), kind)
+    print(f"Bumped v{current} -> v{new}")
+    outputs = os.environ.get("GITHUB_OUTPUT")
+    if outputs:
+        with open(outputs, "a", encoding="utf-8") as handle:
+            print(f"tag=v{new}", file=handle)
+
+
 def local_tag_commit(ref):
     result = subprocess.run(["git", "show-ref", "--verify", "--quiet", ref])
     if result.returncode == 1:
@@ -352,6 +418,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("select")
+    commands.add_parser("bump").add_argument("kind", choices=BUMP_KINDS)
     package_parser = commands.add_parser("package")
     package_parser.add_argument("tag")
     package_parser.add_argument("target", choices=TARGETS)
@@ -363,6 +430,9 @@ def main():
     args = parser.parse_args()
     if args.command == "select":
         select_release()
+        return
+    if args.command == "bump":
+        bump(args.kind)
         return
     parse_tag(args.tag)
     if args.command == "package":
