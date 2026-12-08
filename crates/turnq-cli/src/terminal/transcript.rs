@@ -618,12 +618,36 @@ impl Message {
     }
 
     fn render_text_block(&self, lines: &mut Vec<Line>, text: &str, inner: usize, glyphs: &Glyphs) {
-        let links = links::find(text);
-        let mut offset = 0;
-        let mut fence = None;
         // An empty row is owed after the reasoning and tool rows and after a
         // code panel. A blank line of the reply pays it.
         let mut gap_due = lines.iter().any(|line| !line.heading && !line.is_blank());
+        for block in markdown::blocks(text) {
+            match block {
+                markdown::Block::Table(table) => {
+                    if std::mem::take(&mut gap_due) {
+                        lines.push(self.line(String::new(), false));
+                    }
+                    self.render_table(lines, &table, inner);
+                    gap_due = true;
+                }
+                markdown::Block::Prose(prose_text) => {
+                    self.render_prose_block(lines, &prose_text, inner, glyphs, &mut gap_due);
+                }
+            }
+        }
+    }
+
+    fn render_prose_block(
+        &self,
+        lines: &mut Vec<Line>,
+        text: &str,
+        inner: usize,
+        glyphs: &Glyphs,
+        gap_due: &mut bool,
+    ) {
+        let links = links::find(text);
+        let mut offset = 0;
+        let mut fence = None;
         for source in text.split('\n') {
             let end = offset + source.len();
             let first = links.partition_point(|link| link.bytes.end <= offset);
@@ -641,7 +665,7 @@ impl Message {
                     let mut line = self.line(CODE_INDENT.to_owned(), true);
                     line.code = true;
                     lines.push(line);
-                    gap_due = true;
+                    *gap_due = true;
                 }
                 Row::FenceOpen(language) => {
                     if lines
@@ -650,7 +674,7 @@ impl Message {
                     {
                         lines.push(self.line(String::new(), false));
                     }
-                    gap_due = false;
+                    *gap_due = false;
                     // Without a language this row is the panel's top padding.
                     let mut line = self.line(format!("{CODE_INDENT}{language}"), true);
                     line.code = true;
@@ -674,7 +698,7 @@ impl Message {
                     }
                 }
                 Row::Prose(prose) => {
-                    if std::mem::take(&mut gap_due) && !prose.text.trim().is_empty() {
+                    if std::mem::take(gap_due) && !prose.text.trim().is_empty() {
                         lines.push(self.line(String::new(), false));
                     }
                     let found: Vec<_> = found
@@ -728,6 +752,94 @@ impl Message {
                 }
             }
             offset = end + 1;
+        }
+    }
+
+    /// Renders a Markdown table as a grid of columns. Column widths are
+    /// proportional to the widest cell, clamped so the table fits `inner`.
+    fn render_table(&self, lines: &mut Vec<Line>, table: &markdown::Table, inner: usize) {
+        let cols = table.header.len();
+        if cols == 0 {
+            return;
+        }
+        // Widest cell per column (header + body), in terminal cells.
+        let mut widths: Vec<usize> = vec![0; cols];
+        for row in std::iter::once(&table.header).chain(table.rows.iter()) {
+            for (index, cell) in row.iter().enumerate().take(cols) {
+                widths[index] = widths[index].max(render::width(cell));
+            }
+        }
+        // One cell of padding on each side of a column.
+        let pad = 2;
+        let total: usize = widths.iter().map(|w| w + pad).sum();
+        // Shrink columns proportionally until the table fits.
+        if total > inner {
+            let overflow = total - inner;
+            let usable: usize = widths.iter().map(|w| w + pad).sum::<usize>() - cols * pad;
+            let mut shrunk = 0;
+            while shrunk < overflow && usable > 0 {
+                // Shrink the widest column by one cell.
+                let widest = widths
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, w)| *w)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if widths[widest] > 4 {
+                    widths[widest] -= 1;
+                    shrunk += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        // Wrap each cell to its column width and draw the rows.
+        let draw_row = |cells: &[String], header: bool, lines: &mut Vec<Line>| {
+            let wrapped: Vec<Vec<String>> = cells
+                .iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    let room = widths.get(index).copied().unwrap_or(4).max(1);
+                    render::wrap(cell, room)
+                })
+                .collect();
+            let height = wrapped.iter().map(|w| w.len()).max().unwrap_or(1);
+            for line_index in 0..height {
+                let mut left = " ".repeat(GUTTER);
+                for (index, column) in wrapped.iter().enumerate() {
+                    let text = column.get(line_index).cloned().unwrap_or_default();
+                    let cell_width = widths.get(index).copied().unwrap_or(0);
+                    let padded = format!("{:<width$}", text, width = cell_width);
+                    left.push_str(&padded);
+                    if index + 1 < cols {
+                        left.push(' ');
+                    }
+                }
+                let mut line = self.line(left, false);
+                if header {
+                    line.marks.push((GUTTER..line.left.len(), Mark::Strong));
+                    line.marks
+                        .push((GUTTER..line.left.len(), Mark::Tint(Tone::Gold)));
+                }
+                lines.push(line);
+            }
+        };
+        draw_row(&table.header, true, lines);
+        // A rule under the header.
+        let rule_width: usize = widths
+            .iter()
+            .map(|w| w + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
+        let mut rule = self.line(
+            format!("{}{}", " ".repeat(GUTTER), "─".repeat(rule_width)),
+            true,
+        );
+        rule.marks
+            .push((GUTTER..rule.left.len(), Mark::Tint(Tone::Rule)));
+        lines.push(rule);
+        for row in &table.rows {
+            draw_row(row, false, lines);
         }
     }
 
