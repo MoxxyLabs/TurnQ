@@ -32,7 +32,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/think",
-        "Choose reasoning mode: off, low, medium, high, xhigh, on, auto",
+        "Choose reasoning mode: off, low, medium, high, xhigh, on, auto (xhigh thinks up to 8,192 tokens, about 4 minutes on an M1 Max)",
     ),
     ("/reasoning", "View or hide the reasoning behind a reply"),
     ("/activity", "Expand or inspect tool calls in a reply"),

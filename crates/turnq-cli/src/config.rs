@@ -170,11 +170,20 @@ impl Thinking {
     /// sampler. Overrides any server-level `--reasoning-budget` (such as Qwen4's
     /// default 1024) so `low`, `medium`, `high`, `xhigh`, and `on` actually change depth
     /// even when a model's chat template only checks `enable_thinking`.
-    pub fn reasoning_budget_tokens(self, max_output_tokens: Option<u32>) -> Option<i64> {
+    ///
+    /// `on` picks by task type: a turn that can call tools gets 1,024, the budget
+    /// every published KERN agent number was measured at; a plain question gets
+    /// 4,096, where LiveCodeBench v6 medium stopped improving.
+    pub fn reasoning_budget_tokens(
+        self,
+        max_output_tokens: Option<u32>,
+        has_tools: bool,
+    ) -> Option<i64> {
         let budget = match self {
             Self::Auto => return None,
             Self::Off => return Some(0),
-            Self::On => return Some(-1),
+            Self::On if has_tools => 1_024_i64,
+            Self::On => 4_096_i64,
             Self::Low => 384_i64,
             Self::Medium => 1_024_i64,
             Self::High => 4_096_i64,
