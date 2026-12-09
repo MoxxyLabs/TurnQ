@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub(crate) const TOOL_NAME: &str = "select_adapter";
 const OFF: &str = "off";
@@ -32,6 +33,8 @@ struct Rule {
     contains: Vec<String>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    packages: Vec<String>,
     adapter: String,
     scale: Option<f64>,
 }
@@ -80,7 +83,7 @@ impl Routing {
             return Err("A profile may configure at most 64 LoRA routing rules.".into());
         }
         for rule in &self.rules {
-            if (rule.contains.is_empty() && rule.files.is_empty())
+            if (rule.contains.is_empty() && rule.files.is_empty() && rule.packages.is_empty())
                 || rule.contains.len() > 16
                 || rule
                     .contains
@@ -94,9 +97,15 @@ impl Routing {
                         || pattern.starts_with('\\')
                         || pattern.split(['/', '\\']).any(|seg| seg == "..")
                 })
+                || rule.packages.len() > 16
+                || rule.packages.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() > 214
+                        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
             {
                 return Err(
-                    "A LoRA routing rule needs up to 16 nonempty contains phrases or up to 16 workspace-relative files patterns."
+                    "A LoRA routing rule needs up to 16 nonempty contains phrases, workspace-relative files patterns or npm package names."
                         .into(),
                 );
             }
@@ -125,13 +134,14 @@ impl Routing {
         } else {
             prompt.to_lowercase()
         };
+        let projects = self.projects(workspace);
         let decision = if manual {
             Decision {
                 adapter: manual_adapter.cloned(),
                 reason: "manual",
             }
         } else {
-            let matched = self.matching_rule(&prompt, workspace, aliases);
+            let matched = self.matching_rule(&prompt, workspace, &projects, aliases);
             let (alias, scale, reason) = matched.map_or_else(
                 || {
                     (
@@ -141,7 +151,7 @@ impl Routing {
                     )
                 },
                 |rule| {
-                    let reason = if !rule.files.is_empty() && rule.contains.is_empty() {
+                    let reason = if rule.contains.is_empty() {
                         "workspace"
                     } else {
                         "rule"
@@ -153,12 +163,46 @@ impl Routing {
             let adapter = target(alias, scale, aliases).unwrap_or(None);
             Decision { adapter, reason }
         };
+        let selectable: Vec<String> = aliases
+            .iter()
+            .filter(|alias| self.fits(alias, workspace, &projects) != Some(false))
+            .cloned()
+            .collect();
         Turn {
-            aliases: aliases.to_vec(),
+            model_allowed: self.model_select && !manual && !selectable.is_empty(),
+            aliases: selectable,
             decision,
             pending: true,
-            model_allowed: self.model_select && !manual && !aliases.is_empty(),
             selection_call: None,
+        }
+    }
+
+    /// Whether `alias` suits `workspace`, judged by the rules that look at the workspace.
+    /// `None` when no such rule names the adapter.
+    pub(crate) fn fits_workspace(&self, alias: &str, workspace: Option<&Path>) -> Option<bool> {
+        self.fits(alias, workspace, &self.projects(workspace))
+    }
+
+    fn fits(&self, alias: &str, workspace: Option<&Path>, projects: &[PathBuf]) -> Option<bool> {
+        let mut rules = self
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.adapter == alias
+                    && rule.contains.is_empty()
+                    && (!rule.files.is_empty() || !rule.packages.is_empty())
+            })
+            .peekable();
+        rules.peek()?;
+        Some(rules.any(|rule| workspace_matches(rule, workspace, projects)))
+    }
+
+    /// The folders holding a package.json, read only when a rule names packages.
+    fn projects(&self, workspace: Option<&Path>) -> Vec<PathBuf> {
+        if self.rules.iter().any(|rule| !rule.packages.is_empty()) {
+            workspace.map(project_dirs).unwrap_or_default()
+        } else {
+            Vec::new()
         }
     }
 
@@ -166,6 +210,7 @@ impl Routing {
         &self,
         prompt: &str,
         workspace: Option<&Path>,
+        projects: &[PathBuf],
         enabled_aliases: &[String],
     ) -> Option<&Rule> {
         self.rules.iter().find(|rule| {
@@ -175,12 +220,7 @@ impl Routing {
                         .contains
                         .iter()
                         .any(|phrase| prompt.contains(&phrase.to_lowercase())))
-                && (rule.files.is_empty()
-                    || workspace.is_some_and(|dir| {
-                        rule.files
-                            .iter()
-                            .any(|pattern| workspace_matches_pattern(dir, pattern))
-                    }))
+                && workspace_matches(rule, workspace, projects)
         })
     }
 
@@ -222,6 +262,11 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    /// The adapters the model may pick in this turn.
+    pub(crate) fn selectable(&self) -> &[String] {
+        &self.aliases
+    }
+
     pub(crate) fn adapter(&self) -> Option<&AdapterSelection> {
         self.decision.adapter.as_ref()
     }
@@ -322,6 +367,78 @@ fn target(
     }))
 }
 
+fn workspace_matches(rule: &Rule, workspace: Option<&Path>, projects: &[PathBuf]) -> bool {
+    (rule.files.is_empty()
+        || workspace.is_some_and(|dir| {
+            rule.files
+                .iter()
+                .any(|pattern| workspace_matches_pattern(dir, pattern))
+        }))
+        && (rule.packages.is_empty()
+            || projects
+                .iter()
+                .any(|project| uses_package(project, &rule.packages)))
+}
+
+const PROJECT_DEPTH: usize = 2;
+const PROJECT_DIRS: usize = 200;
+const SKIPPED_DIRS: [&str; 6] = ["node_modules", "target", "dist", "build", "vendor", "out"];
+
+/// The workspace and the folders up to two levels below it that hold a package.json,
+/// so a monorepo's apps/web counts. The walk stops after 200 folders.
+fn project_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut level = vec![workspace.to_path_buf()];
+    let mut visited = 0;
+    for depth in 0..=PROJECT_DEPTH {
+        let mut next = Vec::new();
+        for dir in level {
+            visited += 1;
+            if visited > PROJECT_DIRS {
+                return found;
+            }
+            if dir.join("package.json").is_file() {
+                found.push(dir.clone());
+            }
+            if depth == PROJECT_DEPTH {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok).take(512) {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        level = next;
+    }
+    found
+}
+
+fn uses_package(project: &Path, names: &[String]) -> bool {
+    let Ok(file) = fs::File::open(project.join("package.json")) else {
+        return false;
+    };
+    let mut text = String::new();
+    if file.take(1 << 20).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    let Ok(manifest) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .iter()
+        .filter_map(|field| manifest.get(field).and_then(Value::as_object))
+        .any(|deps| names.iter().any(|name| deps.contains_key(name)))
+}
+
 fn workspace_matches_pattern(workspace: &Path, pattern: &str) -> bool {
     let normalized = pattern.replace('\\', "/");
     if !normalized.contains('*') && !normalized.contains('?') {
@@ -375,6 +492,148 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("turnq-routing-{name}-{}", u64::from_ne_bytes(rand)));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(dir: &Path, path: &str, text: &str) {
+        let file = dir.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn next_routing() -> Routing {
+        toml::from_str(
+            r#"
+            default = "off"
+            model_select = true
+            [[rules]]
+            packages = ["next"]
+            adapter = "nextjs16"
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_next_dependency_in_the_workspace_or_a_monorepo_app_turns_the_adapter_on() {
+        let routing = next_routing();
+        let aliases = vec!["nextjs16".to_owned()];
+
+        let app = temp_workspace("next-app");
+        write(
+            &app,
+            "package.json",
+            r#"{"dependencies":{"next":"16.0.0","react":"19.1.0"}}"#,
+        );
+        let turn = routing.start(&aliases, "make a game", Some(&app), false, None);
+        assert_eq!(turn.decision.reason, "workspace");
+        assert_eq!(turn.adapter().map(|a| a.alias.as_str()), Some("nextjs16"));
+
+        let mono = temp_workspace("monorepo");
+        write(
+            &mono,
+            "package.json",
+            r#"{"private":true,"workspaces":["apps/*"]}"#,
+        );
+        write(
+            &mono,
+            "apps/web/package.json",
+            r#"{"devDependencies":{"next":"16.0.0"}}"#,
+        );
+        let turn = routing.start(&aliases, "fix the header", Some(&mono), false, None);
+        assert_eq!(turn.adapter().map(|a| a.alias.as_str()), Some("nextjs16"));
+
+        for dir in [app, mono] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn other_projects_and_installed_packages_keep_the_base_model() {
+        let routing = next_routing();
+        let aliases = vec!["nextjs16".to_owned()];
+
+        let game = temp_workspace("threejs");
+        write(
+            &game,
+            "package.json",
+            r#"{"dependencies":{"three":"0.160.0"}}"#,
+        );
+        write(
+            &game,
+            "node_modules/some-lib/package.json",
+            r#"{"dependencies":{"next":"16.0.0"}}"#,
+        );
+        write(&game, "broken/package.json", "{ not json");
+        let turn = routing.start(&aliases, "make a three.js game", Some(&game), false, None);
+        assert_eq!(turn.decision.reason, "default");
+        assert!(turn.adapter().is_none());
+
+        let empty = temp_workspace("empty");
+        assert!(routing
+            .start(&aliases, "write a script", Some(&empty), false, None)
+            .adapter()
+            .is_none());
+
+        for dir in [game, empty] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn the_model_may_pick_only_adapters_that_fit_the_workspace() {
+        let routing: Routing = toml::from_str(
+            r#"
+            default = "off"
+            model_select = true
+            [[rules]]
+            packages = ["next"]
+            adapter = "nextjs16"
+            [[rules]]
+            contains = ["changelog"]
+            adapter = "docs"
+            "#,
+        )
+        .unwrap();
+        let aliases = vec!["nextjs16".to_owned(), "docs".to_owned()];
+        let game = temp_workspace("pick-game");
+        write(
+            &game,
+            "package.json",
+            r#"{"dependencies":{"three":"0.160.0"}}"#,
+        );
+        let app = temp_workspace("pick-app");
+        write(
+            &app,
+            "package.json",
+            r#"{"dependencies":{"next":"16.0.0"}}"#,
+        );
+
+        assert_eq!(routing.fits_workspace("nextjs16", Some(&game)), Some(false));
+        assert_eq!(routing.fits_workspace("nextjs16", Some(&app)), Some(true));
+        assert_eq!(routing.fits_workspace("docs", Some(&game)), None);
+
+        let mut turn = routing.start(&aliases, "make a game", Some(&game), false, None);
+        assert_eq!(turn.selectable(), ["docs"]);
+        assert!(turn
+            .select("call-1", &json!({"adapter": "nextjs16"}))
+            .is_err());
+        assert!(turn.select("call-2", &json!({"adapter": "docs"})).is_ok());
+
+        let turn = routing.start(&aliases, "add a page", Some(&app), false, None);
+        assert_eq!(turn.selectable(), ["nextjs16", "docs"]);
+
+        for dir in [game, app] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

@@ -213,7 +213,7 @@ url = "https://mcp.example.com/mcp"
 
 `turnq install kern@27B:nextjs16` downloads a VELM adapter and attaches it to the model's profile. The engine keeps the adapters loaded and applies them per request, so switching takes no reload.
 
-`/adapter nextjs16 0.8` pins an adapter and scale for the session. `/adapter off` uses the base weights. `/adapter auto` returns to [automatic routing](lora.md), which can choose an adapter from the files in the working directory or the words in the prompt.
+`/adapter nextjs16 0.8` pins an adapter and scale for the session. `/adapter off` uses the base weights. `/adapter auto` returns to [automatic routing](lora.md), which can choose an adapter from the files in the working directory, the npm packages the project depends on, or the words in the prompt. A Next.js adapter installed this way turns on only in projects that depend on `next`.
 
 ## Scripts
 

@@ -29,6 +29,10 @@ scale = 0.8
 files = ["next.config.*", "app/layout.tsx"]
 adapter = "frontend"
 scale = 1.0
+
+[[profiles.local.lora_routing.rules]]
+packages = ["next"]
+adapter = "frontend"
 ```
 
 [Complete configuration example](../examples/lora-routing.toml)
@@ -38,14 +42,16 @@ scale = 1.0
 | Priority | Selection |
 | --- | --- |
 | Manual | `/adapter NAME [SCALE]` pins an adapter for the profile in the current session. `/adapter off` pins the base model. Use `/adapter auto` to return to automatic routing. For one scripted turn, use `--adapter NAME --scale 0.8` or `--adapter off`. |
-| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). A rule needs at least one of the two. |
+| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). A rule's `packages` list matches when a `package.json` in the workspace, or in a folder up to two levels below it such as a monorepo's `apps/web`, depends on one of the npm packages (`dependencies`, `devDependencies` or `peerDependencies`; `node_modules` is not searched). A rule needs at least one of the three, and every list it has must match. |
 | Default | The value of `default` applies when no rule matches. Omit it or use `"off"` for the base model. Set `default_scale` for an adapter default. |
 
 Adapter scales are finite numbers from 0 to 2. A named adapter defaults to scale 1. The base selection uses scale 0. Rules and defaults may refer only to adapters enabled for the profile and registered against its base model.
 
 ## Model-assisted selection
 
-Set `model_select = true` together with `tools = true` to offer a tool-capable model the built-in `select_adapter` tool. The tool receives the enabled aliases, `off`, and any configured descriptions. Provide concise, task-oriented descriptions so the model can choose when an adapter fits. The model may keep the configured selection by answering directly.
+Set `model_select = true` together with `tools = true` to offer a tool-capable model the built-in `select_adapter` tool. The tool receives the enabled aliases, `off`, and any configured descriptions. Provide concise, task-oriented descriptions so the model can choose when an adapter fits. The model may keep the configured selection by answering directly. An adapter that has rules with `files` or `packages` and no `contains` is meant for a kind of project, so the model can pick it only in a workspace where one of those rules matches. Adapters without such rules can always be picked.
+
+`/adapter NAME` still pins any adapter. When the pinned adapter is meant for another kind of project than the workspace, TurnQ says so: a domain adapter can make unrelated work worse.
 
 A valid call has the shape `{"adapter":"frontend","scale":0.8}`. The model can make one adapter decision per automatic turn. Its choice applies to the very next model request and later requests in that turn, using the same managed process. The next user turn evaluates the rules again. A manual pin takes precedence and removes the selector from the model's available tools. TurnQ removes the adapter control call and its result before retaining the completed conversation turn.
 

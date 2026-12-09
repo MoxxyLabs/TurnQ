@@ -3264,7 +3264,19 @@ fn set_adapter(
             current.manual_adapter = true;
             session.clear_applied_adapter();
             console.update(current, session);
-            console.notice(&format!("Selected adapter {name} at scale {scale}."))
+            console.notice(&format!("Selected adapter {name} at scale {scale}."))?;
+            let workspace = session.workspace_dir().ok();
+            let fits = current
+                .profile
+                .lora_routing
+                .as_ref()
+                .and_then(|routing| routing.fits_workspace(name, workspace.as_deref()));
+            if fits == Some(false) {
+                console.notice(&format!(
+                    "{name} is meant for a different kind of project than this workspace and can make other work worse. /adapter auto turns it on only where it fits."
+                ))?;
+            }
+            Ok(())
         }
         Err(error) => console.notice(&error),
     }
