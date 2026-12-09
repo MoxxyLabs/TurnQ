@@ -1676,7 +1676,11 @@ impl Session {
         // If a single long coding turn fills context on its own (no multi-turn history
         // left to reduce), compact its oldest steps while preserving the user goal
         // and the last 2-3 raw assistant+tool steps so <think> mode stays intact.
-        if over(self, now, current) {
+        // Past halfway to the limit, masking alone would come back every few
+        // steps and free less each time, so the turn is summarized then too
+        // when that brings it back to the target.
+        let urgent = over(self, now, current);
+        if urgent || now > (window.limit + window.target) / 2 {
             if let Some((split_idx, summary)) = self.reduce_current(
                 selection,
                 system,
@@ -1685,6 +1689,7 @@ impl Session {
                 current,
                 window,
                 exact,
+                !urgent,
                 cancel,
                 out,
             )? {
@@ -1833,6 +1838,7 @@ impl Session {
         current: &[Value],
         window: Window,
         exact: bool,
+        early: bool,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Option<(usize, String)>, Failure> {
@@ -1844,7 +1850,12 @@ impl Session {
         let overhead = self.estimated_tokens(compaction::summary_overhead());
         let mut chosen_split = None;
         let mut tail_kept = 0usize;
-        for keep in [KEEP_RECENT_STEPS, 2] {
+        let keeps: &[usize] = if early {
+            &[KEEP_RECENT_STEPS]
+        } else {
+            &[KEEP_RECENT_STEPS, 2]
+        };
+        for &keep in keeps {
             if starts.len() <= keep {
                 continue;
             }
@@ -1869,7 +1880,9 @@ impl Session {
                 None
             }
             .unwrap_or_else(|| self.estimate(None, UNREAD_RATIO, fixed, &[], &tail_preview));
-            let fit_target = if keep == KEEP_RECENT_STEPS {
+            let fit_target = if early {
+                window.target
+            } else if keep == KEEP_RECENT_STEPS {
                 (window.limit + window.target) / 2
             } else {
                 window.limit
@@ -2653,6 +2666,48 @@ system_prompt = "Instructions"
         let again = session.fit(&selection, None, &[], None, &mut current, &cancel, &mut out);
         assert!(again.unwrap().is_none());
         assert_eq!(current, settled);
+    }
+
+    #[test]
+    fn a_running_turn_that_masking_leaves_past_halfway_is_summarized() {
+        let profile: Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=4000\nmax_output_tokens=1000",
+        )
+        .unwrap();
+        let selection = selection(&profile);
+        let window = Window::of(&selection);
+        let mut session = Session::new();
+        let mut current = vec![json!({"role":"user","content":"Fix the build."})];
+        for n in 0..6 {
+            let id = format!("s{n}");
+            let [mut call, mut result] = step(&id, "ok");
+            let plan = if n < 3 { 2000 } else { 20 };
+            call["content"] = json!(format!("plan {n} {}", "p".repeat(plan)));
+            if n == 0 {
+                result["content"] = json!("r".repeat(3000));
+            }
+            current.extend([call, result]);
+        }
+        let cancel = AtomicBool::new(false);
+        let mut log = Vec::new();
+        let mut out = TurnOutput::new(&mut log, OutputMode::Jsonl, 1);
+        let steps = step_starts(&current).len();
+        let report = session
+            .fit(&selection, None, &[], None, &mut current, &cancel, &mut out)
+            .unwrap();
+        assert!(report.is_some());
+        assert_eq!(session.history.len(), 1);
+        assert!(session.history[0][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Earlier conversation:\n"));
+        assert_eq!(current[0]["content"], "Fix the build.");
+        assert_eq!(step_starts(&current).len(), KEEP_RECENT_STEPS);
+        assert!(step_starts(&current).len() < steps);
+        assert!(
+            session.prompt_tokens(8, &session.history, &current)
+                <= (window.limit + window.target) / 2
+        );
     }
 
     #[test]
