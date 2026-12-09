@@ -184,8 +184,8 @@ impl Thinking {
             Self::Off => return Some(0),
             Self::On if has_tools => 1_024_i64,
             Self::On => 4_096_i64,
-            Self::Low => 384_i64,
-            Self::Medium => 1_024_i64,
+            Self::Low => 1_024_i64,
+            Self::Medium => 2_048_i64,
             Self::High => 4_096_i64,
             Self::XHigh => 8_192_i64,
         };
