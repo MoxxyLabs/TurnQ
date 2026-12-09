@@ -992,9 +992,12 @@ impl Session {
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
         let goal_active = self.is_goal_running();
         let workspace_indexed = profile.coding_tools && self.workspace_index.is_active();
+        let selectable_adapters = routing
+            .as_ref()
+            .map_or(enabled_adapters.as_slice(), routing::Turn::selectable);
         let mut registry = tools::discover_with_adapters(
             profile,
-            &enabled_adapters,
+            selectable_adapters,
             computer_control,
             &foundry_indexes,
             goal_active,

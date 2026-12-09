@@ -69,6 +69,8 @@ pub enum ResolvedSpec {
         filename: String,
         registry_slugs: Vec<String>,
         workspace_files: Vec<String>,
+        /// npm packages whose presence in a workspace package.json turns the adapter on.
+        workspace_packages: Vec<String>,
     },
 }
 
@@ -282,7 +284,8 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             repo: "MoxxyLabsAI/KERN-Qwen4-VELM-Modules".into(),
             filename: "Qwen4-35B-A3B-mod-nextjs16-jsts-v2-r64-F16.gguf".into(),
             registry_slugs: vec!["mod-nextjs16-jsts-qwen4".into()],
-            workspace_files: vec!["next.config.*".into()],
+            workspace_files: Vec::new(),
+            workspace_packages: vec!["next".into()],
         }),
         "kern@27b" | "kern-27b" | "kern@27b-q4" | "kern@27b-q3" | "kern@27b-q6" => {
             let inferred = if normalized.ends_with("-q3") {
@@ -370,7 +373,8 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 "mod-nextjs16-v2".into(),
                 "mod-nextjs16".into(),
             ],
-            workspace_files: vec!["next.config.*".into()],
+            workspace_files: Vec::new(),
+            workspace_packages: vec!["next".into()],
         }),
         "kern@27b:polyglot-py" | "kern-27b:polyglot-py" | "kern@27b:python" => {
             Ok(ResolvedSpec::Adapter {
@@ -385,6 +389,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                     "mod-polyglot-py".into(),
                 ],
                 workspace_files: vec!["pyproject.toml".into(), "setup.py".into()],
+                workspace_packages: Vec::new(),
             })
         }
         "kern@14b:nextjs16" | "kern-14b:nextjs16" => Ok(ResolvedSpec::Adapter {
@@ -394,7 +399,8 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             repo: "MoxxyLabsAI/KERN-14B-VELM-Modules".into(),
             filename: "KERN-14B-mod-nextjs16-F16.gguf".into(),
             registry_slugs: vec!["mod-nextjs16-14b".into(), "mod-nextjs16".into()],
-            workspace_files: vec!["next.config.*".into()],
+            workspace_files: Vec::new(),
+            workspace_packages: vec!["next".into()],
         }),
         _ => Err(format!(
             "Unknown model spec {spec:?}. Run `turnq install --list` to see supported KERN models and adapters, or pass `hf:<org>/<repo>:<file.gguf>`."
@@ -787,15 +793,17 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
     } else {
         "kern-27b"
     };
-    let (mut alias, workspace_files) = if lower.contains("nextjs") {
+    let (mut alias, workspace_files, workspace_packages) = if lower.contains("nextjs") {
         (
             if is_14b { "nextjs16-14b" } else { "nextjs16" }.to_owned(),
-            vec!["next.config.*".to_owned()],
+            Vec::new(),
+            vec!["next".to_owned()],
         )
     } else if lower.contains("python") || lower.contains("polyglot-py") {
         (
             "polyglot-py".to_owned(),
             vec!["pyproject.toml".to_owned(), "setup.py".to_owned()],
+            Vec::new(),
         )
     } else {
         (
@@ -811,6 +819,7 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
                 })
                 .collect(),
             Vec::new(),
+            Vec::new(),
         )
     };
     // Aliases are shared by every profile, so a Qwen4 adapter keeps its own.
@@ -825,6 +834,7 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
         filename: filename.to_owned(),
         registry_slugs: Vec::new(),
         workspace_files,
+        workspace_packages,
     }
 }
 
@@ -1454,6 +1464,7 @@ fn register_in_config(
                 base_model,
                 base_profile,
                 workspace_files,
+                workspace_packages,
                 ..
             } => {
                 let profile_key = profile_override.unwrap_or(base_profile.as_str()).to_owned();
@@ -1505,7 +1516,7 @@ fn register_in_config(
                 }
                 prof_tbl["adapters"] = value(list);
 
-                if !workspace_files.is_empty() {
+                if !workspace_files.is_empty() || !workspace_packages.is_empty() {
                     if !prof_tbl.contains_key("lora_routing") {
                         let mut routing = Table::new();
                         routing["default"] = value("off");
@@ -1525,11 +1536,20 @@ fn register_in_config(
                             });
                             if !already {
                                 let mut rule = Table::new();
-                                let mut files_arr = Array::new();
-                                for pat in workspace_files {
-                                    files_arr.push(pat.as_str());
+                                if !workspace_files.is_empty() {
+                                    let mut files_arr = Array::new();
+                                    for pat in workspace_files {
+                                        files_arr.push(pat.as_str());
+                                    }
+                                    rule["files"] = value(files_arr);
                                 }
-                                rule["files"] = value(files_arr);
+                                if !workspace_packages.is_empty() {
+                                    let mut packages = Array::new();
+                                    for name in workspace_packages {
+                                        packages.push(name.as_str());
+                                    }
+                                    rule["packages"] = value(packages);
+                                }
                                 rule["adapter"] = value(alias.as_str());
                                 rule["scale"] = value(1.0);
                                 aot.push(rule);
@@ -1646,11 +1666,13 @@ mod tests {
                 alias,
                 base_model,
                 workspace_files,
+                workspace_packages,
                 ..
             } => {
                 assert_eq!(alias, "nextjs16");
                 assert_eq!(base_model, "kern-27b");
-                assert_eq!(workspace_files, vec!["next.config.*"]);
+                assert!(workspace_files.is_empty());
+                assert_eq!(workspace_packages, vec!["next"]);
             }
             _ => panic!("expected adapter"),
         }
@@ -1756,6 +1778,9 @@ mod tests {
         assert!(prof.lora_routing.is_some());
         // Full backend + routing validation must succeed cleanly.
         loaded.backend(prof).unwrap();
+        assert!(fs::read_to_string(root.join("config.toml"))
+            .unwrap()
+            .contains("packages = [\"next\"]"));
 
         // Also verify turnq pull auto-registration wires base + adapter into config.toml
         let cfg_pull = root.join("config_pull.toml");

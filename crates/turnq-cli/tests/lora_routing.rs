@@ -211,6 +211,126 @@ fn routes_rules_defaults_and_manual_pins_into_real_request_scales() {
 }
 
 #[test]
+fn a_package_rule_follows_the_workspace_and_limits_what_the_model_can_pick() {
+    let fixture = Fixture::new(
+        r#"
+[profiles.local.lora_routing]
+default = "off"
+model_select = true
+
+[[profiles.local.lora_routing.rules]]
+packages = ["next"]
+adapter = "frontend"
+"#,
+        "base",
+    );
+    let app = fixture.0.join("app");
+    fs::create_dir_all(app.join("apps/web")).unwrap();
+    fs::write(
+        app.join("apps/web/package.json"),
+        r#"{"dependencies":{"next":"16.0.0"}}"#,
+    )
+    .unwrap();
+    let game = fixture.0.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(
+        game.join("package.json"),
+        r#"{"dependencies":{"three":"0.160.0"}}"#,
+    )
+    .unwrap();
+    let run_in = |dir: &Path| {
+        fixture
+            .command()
+            .current_dir(dir)
+            .args(["run", "--profile", "local", "--jsonl", "Make a game"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        selected(&run_in(&app)),
+        [json!({"alias":"frontend", "scale":1.0, "reason":"workspace"})],
+    );
+    assert_eq!(
+        selected(&run_in(&game)),
+        [json!({"alias":null, "scale":0.0, "reason":"default"})],
+    );
+    let choices = |request: &Value| -> Vec<Value> {
+        request["body"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "select_adapter")
+            .map(|tool| {
+                tool["function"]["parameters"]["properties"]["adapter"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .unwrap()
+    };
+    let requests = fixture.requests();
+    assert_eq!(
+        choices(&requests[0]),
+        [json!("off"), json!("frontend"), json!("documentation")]
+    );
+    assert_eq!(
+        choices(&requests[1]),
+        [json!("off"), json!("documentation")]
+    );
+}
+
+#[test]
+fn pinning_an_adapter_meant_for_another_kind_of_project_warns() {
+    let fixture = Fixture::new(
+        r#"
+[profiles.local.lora_routing]
+default = "off"
+
+[[profiles.local.lora_routing.rules]]
+packages = ["next"]
+adapter = "frontend"
+"#,
+        "base",
+    );
+    let app = fixture.0.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{"dependencies":{"next":"16.0.0"}}"#,
+    )
+    .unwrap();
+    let game = fixture.0.join("game");
+    fs::create_dir_all(&game).unwrap();
+    let pin_in = |dir: &Path| {
+        let mut child = fixture
+            .command()
+            .current_dir(dir)
+            .args(["--profile", "local"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/adapter frontend\n/exit\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let warning = "meant for a different kind of project";
+    let stderr = pin_in(&game);
+    assert!(stderr.contains("Selected adapter frontend"), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+    let stderr = pin_in(&app);
+    assert!(stderr.contains("Selected adapter frontend"), "{stderr}");
+    assert!(!stderr.contains(warning), "{stderr}");
+}
+
+#[test]
 fn model_selection_changes_the_next_request_on_the_same_warm_process() {
     let fixture = Fixture::new(SETTINGS, "base");
     let output = fixture.run(&["Decide with model"]);
