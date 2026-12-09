@@ -116,6 +116,16 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
     }
 }
 
+/// Server slots when a profile does not set `parallel_sessions`. Every slot keeps a
+/// whole context of KV. Qwen4-35B-A3B has 10 attention layers, so a second slot adds
+/// about 0.33 GiB at 32K. Dense models would double their KV.
+pub(crate) fn default_parallel_sessions(family: ModelFamily) -> u32 {
+    match family {
+        ModelFamily::KernQwen4 => 2,
+        ModelFamily::Kern27B | ModelFamily::Kern14B | ModelFamily::Other => 1,
+    }
+}
+
 /// Explicit `--cache-ram` cap in MiB for Qwen4-35B-A3B so llama-server's 8 GiB default
 /// cannot silently push 24-32 GB Macs into swap alongside CPU-mapped Engram pages.
 pub(crate) fn qwen4_cache_ram_mib(ram_bytes: Option<u64>) -> u32 {
@@ -276,6 +286,18 @@ pub(crate) fn default_spec_for_artifact(path: &Path) -> (&'static str, Option<u3
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_qwen4_shares_its_engine_between_sessions_by_default() {
+        assert_eq!(default_parallel_sessions(ModelFamily::KernQwen4), 2);
+        for family in [
+            ModelFamily::Kern27B,
+            ModelFamily::Kern14B,
+            ModelFamily::Other,
+        ] {
+            assert_eq!(default_parallel_sessions(family), 1);
+        }
+    }
 
     #[test]
     fn enforces_model_aware_ram_and_native_context_matrix() {

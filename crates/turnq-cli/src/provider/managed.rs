@@ -417,6 +417,13 @@ impl Managed {
             Some(artifacts[0].stamp.size),
             model,
         );
+        effective_options.parallel_sessions =
+            Some(options.parallel_sessions.unwrap_or_else(|| {
+                crate::hardware::default_parallel_sessions(crate::hardware::ModelFamily::from_hint(
+                    model,
+                    Some(artifacts[0].stamp.size),
+                ))
+            }));
         let persist = daemon::should_persist_engine(engine);
         let fingerprint = daemon::compute_fingerprint(
             engine,
@@ -708,7 +715,6 @@ impl Managed {
                 started_at_unix: now,
                 last_used_unix: now,
                 idle_timeout_secs: idle_secs,
-                last_lora: None,
                 resident: daemon::keeps_engine_resident(),
             };
             if daemon::write_record(&record).is_ok() {
@@ -1040,15 +1046,14 @@ impl Managed {
 
     /// Marks the engine as used and says whether its prompt cache may serve this request.
     pub(super) fn begin_request(&mut self, scales: &Option<Value>) -> bool {
-        // A daemon may have served another TurnQ process since this one last asked.
-        let previous = self
-            .process
-            .is_detached()
-            .then(|| daemon::begin_request(self.process.pid(), scales))
-            .flatten()
-            .or_else(|| self.last_lora_state.take());
+        if self.process.is_detached() {
+            daemon::touch_heartbeat(self.process.pid());
+        }
         self.last_lora_state = Some(scales.clone());
-        self.cache_prompt && previous.is_some_and(|previous| previous == *scales)
+        // llama-server stores the LoRA scales with each slot's cache and clears that
+        // cache for a request with other scales. A check here across all processes
+        // would flush every session's slot whenever two sessions use different adapters.
+        self.cache_prompt
     }
 
     /// Tokens of a chat request as the engine reads it, by its own chat template
@@ -1146,6 +1151,9 @@ fn build_llama_args(
     adapter_files: &BTreeMap<String, PathBuf>,
     options: &LlamaOptions,
 ) -> Vec<OsString> {
+    // Each TurnQ process sharing the engine gets its own slot. Without a unified KV
+    // cache llama-server splits --ctx-size evenly, so every slot keeps the full context.
+    let slots = options.parallel_sessions.unwrap_or(1).max(1);
     let mut args = vec![
         OsString::from("--host"),
         OsString::from("127.0.0.1"),
@@ -1156,9 +1164,9 @@ fn build_llama_args(
         OsString::from("--alias"),
         OsString::from(model_alias),
         OsString::from("--ctx-size"),
-        OsString::from(context_tokens.to_string()),
+        OsString::from((u64::from(context_tokens) * u64::from(slots)).to_string()),
         OsString::from("--parallel"),
-        OsString::from("1"),
+        OsString::from(slots.to_string()),
         OsString::from("--offline"),
         OsString::from("--no-webui"),
     ];
@@ -1904,12 +1912,15 @@ mod tests {
                 spec_draft_model: None,
                 spec_draft_sha256: None,
                 spec_draft_n_max: Some(16),
+                parallel_sessions: None,
                 extra_args: vec![],
             },
         )
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+        assert!(args.windows(2).any(|w| w == ["--ctx-size", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(!args.iter().any(|arg| arg == "--no-cache-prompt"));
         assert!(args.iter().any(|arg| arg == "--no-warmup"));
         assert!(args.windows(2).any(|w| w == ["--n-gpu-layers", "99"]));
@@ -1957,6 +1968,7 @@ mod tests {
                 spec_draft_model: Some(draft),
                 spec_draft_sha256: None,
                 spec_draft_n_max: None,
+                parallel_sessions: None,
                 extra_args: vec![],
             },
         )
@@ -1972,5 +1984,24 @@ mod tests {
         assert!(dflash_args
             .windows(2)
             .any(|w| w == ["--spec-draft-n-max", "7"]));
+
+        // Every slot keeps the whole context, so --ctx-size grows with the slots.
+        let shared_args: Vec<String> = build_llama_args(
+            8192,
+            &model,
+            "kern-35b",
+            32_768,
+            &BTreeMap::new(),
+            &LlamaOptions {
+                parallel_sessions: Some(3),
+                ..LlamaOptions::default()
+            },
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(shared_args.windows(2).any(|w| w == ["--ctx-size", "98304"]));
+        assert!(shared_args.windows(2).any(|w| w == ["--parallel", "3"]));
+        assert!(!shared_args.iter().any(|arg| arg.contains("kv-unified")));
     }
 }

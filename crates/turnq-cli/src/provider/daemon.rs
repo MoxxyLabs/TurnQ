@@ -30,10 +30,6 @@ pub(crate) struct DaemonRecord {
     pub started_at_unix: u64,
     pub last_used_unix: u64,
     pub idle_timeout_secs: u64,
-    // LoRA scales of the last request this engine served. Its prompt cache is only
-    // valid for a request with the same scales, also from another TurnQ process.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_lora: Option<Value>,
     // Stays loaded after the last TurnQ using it is gone, until it has been idle.
     #[serde(default)]
     pub resident: bool,
@@ -364,6 +360,13 @@ pub(crate) fn compute_fingerprint(
             .spec_draft_n_max
             .map_or_else(String::new, |n| n.to_string()),
     );
+    update(
+        &mut hasher,
+        "parallel_sessions",
+        &options
+            .parallel_sessions
+            .map_or_else(String::new, |n| n.to_string()),
+    );
     for arg in &options.extra_args {
         update(&mut hasher, "extra", arg);
     }
@@ -442,27 +445,6 @@ pub(crate) fn touch_heartbeat(pid: u32) {
     }
     record.last_used_unix = now;
     let _ = write_record_at(&path, &record);
-}
-
-/// Notes a request about to reach the daemon and returns the LoRA scales of the
-/// request before it. `None` means the record is gone or describes another engine.
-pub(crate) fn begin_request(pid: u32, lora: &Option<Value>) -> Option<Option<Value>> {
-    begin_request_at(&daemon_file_path()?, pid, lora)
-}
-
-fn begin_request_at(path: &Path, pid: u32, lora: &Option<Value>) -> Option<Option<Value>> {
-    let mut record = read_record_at(path)?;
-    if record.pid != pid {
-        return None;
-    }
-    let previous = record.last_lora.take();
-    let now = now_unix();
-    if previous != *lora || now.saturating_sub(record.last_used_unix) >= 10 {
-        record.last_used_unix = now;
-        record.last_lora.clone_from(lora);
-        let _ = write_record_at(path, &record);
-    }
-    Some(previous)
 }
 
 fn clients_dir() -> Option<PathBuf> {
@@ -673,13 +655,15 @@ pub fn run_watchdog(pid: u32, port: u16, idle_secs: u64) {
         }
         // Verify the engine is not actively generating a long response before reaping.
         if let (Some(rt), Some(http)) = (rt.as_ref(), client.as_ref()) {
-            let url = format!("http://127.0.0.1:{port}/slots?fail_on_no_slot=1");
+            // With several slots a free one does not mean that none is generating.
+            let url = format!("http://127.0.0.1:{port}/slots");
             let busy = rt.block_on(async {
-                http.get(&url)
-                    .bearer_auth(&record.key)
-                    .send()
+                let Ok(resp) = http.get(&url).bearer_auth(&record.key).send().await else {
+                    return false;
+                };
+                resp.json::<Value>()
                     .await
-                    .is_ok_and(|resp| resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                    .is_ok_and(|slots| any_slot_processing(&slots))
             });
             if busy {
                 touch_heartbeat(pid);
@@ -690,6 +674,12 @@ pub fn run_watchdog(pid: u32, port: u16, idle_secs: u64) {
         remove_if_pid(pid);
         return;
     }
+}
+
+fn any_slot_processing(slots: &Value) -> bool {
+    slots
+        .as_array()
+        .is_some_and(|slots| slots.iter().any(|slot| slot["is_processing"] == true))
 }
 
 pub fn status() -> DaemonStatus {
@@ -904,22 +894,10 @@ mod tests {
             started_at_unix: 1000,
             last_used_unix: 1050,
             idle_timeout_secs: 1800,
-            last_lora: None,
             resident: false,
         };
         write_record_at(&path, &rec).unwrap();
         assert_eq!(read_record_at(&path).as_ref(), Some(&rec));
-
-        // Each request learns the adapter state the one before it left behind.
-        let scales = Some(serde_json::json!([{"id": 0, "scale": 0.5}]));
-        assert_eq!(begin_request_at(&path, 99999, &None), Some(None));
-        assert_eq!(begin_request_at(&path, 99999, &scales), Some(None));
-        assert_eq!(
-            begin_request_at(&path, 99999, &scales),
-            Some(scales.clone())
-        );
-        assert_eq!(begin_request_at(&path, 99999, &None), Some(scales));
-        assert_eq!(begin_request_at(&path, 1, &None), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -957,5 +935,15 @@ mod tests {
         assert!(!has_clients_at(&dir, 4242));
         assert!(has_clients_at(&dir, 4243));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_engine_is_busy_while_any_slot_processes() {
+        use serde_json::json;
+        let idle = json!({"id": 0, "is_processing": false});
+        let working = json!({"id": 1, "is_processing": true});
+        assert!(!any_slot_processing(&json!([idle.clone(), idle.clone()])));
+        assert!(any_slot_processing(&json!([idle, working])));
+        assert!(!any_slot_processing(&json!({"error": "unauthorized"})));
     }
 }

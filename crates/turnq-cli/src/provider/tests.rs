@@ -698,12 +698,10 @@ fn managed_jobs_share_one_process_and_can_cancel_while_queued() {
         .collect();
     assert_eq!(requests.len(), 3); // The cancelled waiter never sent a request.
     assert!(requests.iter().all(|row| row["pid"] == requests[0]["pid"]));
-    // Request 0: startup with style=0.6 -> flush KV (cache_prompt=false).
-    // Request 1: adapter switched to off (scale=0.0) -> flush KV (cache_prompt=false).
-    // Request 2: same adapter state (off) -> reuse KV prefix (cache_prompt=true).
-    assert_eq!(requests[0]["body"]["cache_prompt"], false);
-    assert_eq!(requests[1]["body"]["cache_prompt"], false);
-    assert_eq!(requests[2]["body"]["cache_prompt"], true);
+    // llama-server drops a slot's cache itself when the LoRA scales change.
+    assert!(requests
+        .iter()
+        .all(|row| row["body"]["cache_prompt"] == true));
     assert_eq!(requests[0]["body"]["lora"][0]["scale"], 0.6);
     assert_eq!(requests[1]["body"]["lora"][0]["scale"], 0.0);
     assert_eq!(

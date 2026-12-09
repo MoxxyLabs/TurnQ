@@ -46,6 +46,7 @@ pub struct LlamaOptions {
     pub spec_draft_model: Option<PathBuf>,
     pub spec_draft_sha256: Option<String>,
     pub spec_draft_n_max: Option<u32>,
+    pub parallel_sessions: Option<u32>,
     pub extra_args: Vec<String>,
 }
 
@@ -58,6 +59,7 @@ impl Default for LlamaOptions {
             spec_draft_model: None,
             spec_draft_sha256: None,
             spec_draft_n_max: None,
+            parallel_sessions: None,
             extra_args: Vec::new(),
         }
     }
@@ -700,9 +702,6 @@ impl Connection {
             }
         }
         if let Some(engine) = self.managed.as_mut() {
-            // Reuse the KV prefix cache while the active LoRA adapter and scale are
-            // unchanged. Flush on any adapter switch so stale adapter activations
-            // never contaminate another request.
             let cache_prompt = engine.begin_request(&scales);
             body["cache_prompt"] = json!(cache_prompt);
             if let Some(scales) = scales {

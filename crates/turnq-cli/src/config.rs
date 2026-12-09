@@ -275,6 +275,7 @@ pub struct Profile {
     pub spec_draft_model: Option<PathBuf>,
     pub spec_draft_sha256: Option<String>,
     pub spec_draft_n_max: Option<u32>,
+    pub parallel_sessions: Option<u32>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
@@ -537,6 +538,7 @@ impl Config {
                 spec_draft_model: profile.spec_draft_model.clone(),
                 spec_draft_sha256: profile.spec_draft_sha256.clone(),
                 spec_draft_n_max: profile.spec_draft_n_max,
+                parallel_sessions: profile.parallel_sessions,
                 extra_args: profile.extra_args.clone(),
             },
         })
@@ -617,9 +619,16 @@ impl Profile {
             || self.spec_draft_model.is_some()
             || self.spec_draft_sha256.is_some()
             || self.spec_draft_n_max.is_some()
+            || self.parallel_sessions.is_some()
             || !self.extra_args.is_empty();
         if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
-            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, extra_args) require a managed llama.cpp profile with engine.".into());
+            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, parallel_sessions, extra_args) require a managed llama.cpp profile with engine.".into());
+        }
+        if self
+            .parallel_sessions
+            .is_some_and(|sessions| !(1..=8).contains(&sessions))
+        {
+            return Err("parallel_sessions must be between 1 and 8.".into());
         }
         if let Some(kv) = self.kv_cache_type.as_deref() {
             if !matches!(
@@ -892,6 +901,32 @@ mod tests {
                 "{provider}"
             );
         }
+    }
+
+    #[test]
+    fn parallel_sessions_needs_a_managed_engine_and_stays_in_range() {
+        let profile = |extra: &str| -> Profile {
+            toml::from_str(&format!("provider='llama.cpp'\nmodel='m'\n{extra}")).unwrap()
+        };
+        assert!(profile("engine='llama-server'\nparallel_sessions=4")
+            .validate()
+            .is_ok());
+        for sessions in [0, 9] {
+            assert_eq!(
+                profile(&format!(
+                    "engine='llama-server'\nparallel_sessions={sessions}"
+                ))
+                .validate()
+                .unwrap_err(),
+                "parallel_sessions must be between 1 and 8."
+            );
+        }
+        assert!(
+            profile("base_url='http://127.0.0.1:8080/v1'\nparallel_sessions=2")
+                .validate()
+                .unwrap_err()
+                .contains("parallel_sessions")
+        );
     }
 
     #[test]

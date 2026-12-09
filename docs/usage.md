@@ -301,6 +301,7 @@ coding_tools = true
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |
+| `parallel_sessions` | How many TurnQ sessions the shared `llama-server` serves at once, 1 to 8. Each one keeps the full `context_tokens` and its own KV cache. Defaults to 2 for KERN-35B and 1 for other models. A session over the limit waits for a free one. |
 | `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
 | `extra_args` | More arguments for `llama-server`. |
 
