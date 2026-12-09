@@ -8,8 +8,8 @@ pub(crate) const KERN_QWEN4_DEFAULT_DRY_MULTIPLIER: f64 = 0.5;
 pub(crate) const KERN_QWEN4_DEFAULT_DRY_BASE: f64 = 1.75;
 pub(crate) const KERN_QWEN4_DEFAULT_DRY_ALLOWED_LENGTH: u32 = 4;
 /// Hard per-request ceiling so a misconfigured profile cannot emit a 32K+ token runaway.
-pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 8_192;
-pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS_XHIGH: u32 = 12_288;
+pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS: u32 = 16_384;
+pub(crate) const HARD_MAX_STEP_OUTPUT_TOKENS_XHIGH: u32 = 16_384;
 pub(crate) const MIN_CONTEXT_TOKENS: u32 = 128;
 
 /// Parse a user-supplied context window size such as `32768` or `32k`.
@@ -945,7 +945,7 @@ mod tests {
             qwen4.effective_temperature_for("kern-qwen4", None),
             Some(0.2)
         );
-        assert_eq!(qwen4.effective_max_output_tokens(), 8_192);
+        assert_eq!(qwen4.effective_max_output_tokens(), 16_384);
 
         let by_name: Profile = toml::from_str(
             "provider='demo'\nmodel='local-model'\ncontext_tokens=32768\nmax_output_tokens=4096",
