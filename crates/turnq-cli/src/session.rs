@@ -1677,8 +1677,10 @@ impl Session {
         // left to reduce), compact its oldest steps while preserving the user goal
         // and the last 2-3 raw assistant+tool steps so <think> mode stays intact.
         // Past halfway to the limit, masking alone would come back every few
-        // steps and free less each time, so the turn is summarized then too.
-        if over(self, now, current) || now > (window.limit + window.target) / 2 {
+        // steps and free less each time, so the turn is summarized then too
+        // when that brings it back to the target.
+        let urgent = over(self, now, current);
+        if urgent || now > (window.limit + window.target) / 2 {
             if let Some((split_idx, summary)) = self.reduce_current(
                 selection,
                 system,
@@ -1687,6 +1689,7 @@ impl Session {
                 current,
                 window,
                 exact,
+                !urgent,
                 cancel,
                 out,
             )? {
@@ -1835,6 +1838,7 @@ impl Session {
         current: &[Value],
         window: Window,
         exact: bool,
+        early: bool,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<Option<(usize, String)>, Failure> {
@@ -1846,7 +1850,12 @@ impl Session {
         let overhead = self.estimated_tokens(compaction::summary_overhead());
         let mut chosen_split = None;
         let mut tail_kept = 0usize;
-        for keep in [KEEP_RECENT_STEPS, 2] {
+        let keeps: &[usize] = if early {
+            &[KEEP_RECENT_STEPS]
+        } else {
+            &[KEEP_RECENT_STEPS, 2]
+        };
+        for &keep in keeps {
             if starts.len() <= keep {
                 continue;
             }
@@ -1871,7 +1880,9 @@ impl Session {
                 None
             }
             .unwrap_or_else(|| self.estimate(None, UNREAD_RATIO, fixed, &[], &tail_preview));
-            let fit_target = if keep == KEEP_RECENT_STEPS {
+            let fit_target = if early {
+                window.target
+            } else if keep == KEEP_RECENT_STEPS {
                 (window.limit + window.target) / 2
             } else {
                 window.limit
@@ -2667,10 +2678,11 @@ system_prompt = "Instructions"
         let window = Window::of(&selection);
         let mut session = Session::new();
         let mut current = vec![json!({"role":"user","content":"Fix the build."})];
-        for n in 0..5 {
+        for n in 0..6 {
             let id = format!("s{n}");
             let [mut call, mut result] = step(&id, "ok");
-            call["content"] = json!(format!("plan {n} {}", "p".repeat(1200)));
+            let plan = if n < 3 { 2000 } else { 20 };
+            call["content"] = json!(format!("plan {n} {}", "p".repeat(plan)));
             if n == 0 {
                 result["content"] = json!("r".repeat(3000));
             }
