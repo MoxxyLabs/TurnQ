@@ -269,6 +269,7 @@ pub struct Profile {
     #[serde(default)]
     pub include_reasoning: Option<bool>,
     pub cache_prompt: Option<bool>,
+    pub vision: Option<bool>,
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
     pub spec_type: Option<String>,
@@ -426,6 +427,7 @@ impl Config {
                     base_url: base_url.clone(),
                     api_key_env: None,
                     reasoning_effort: false,
+                    vision: profile.vision,
                 },
                 (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
@@ -438,6 +440,7 @@ impl Config {
                     base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
                     api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: profile.provider == ProviderKind::OpenAi,
+                    vision: profile.vision,
                 }
             }
             ProviderKind::Demo => {
@@ -623,6 +626,9 @@ impl Profile {
             || !self.extra_args.is_empty();
         if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
             return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, parallel_sessions, extra_args) require a managed llama.cpp profile with engine.".into());
+        }
+        if self.vision.is_some() && self.base_url.is_none() {
+            return Err("vision applies to profiles with base_url. A managed llama.cpp profile takes images when extra_args has --mmproj.".into());
         }
         if self
             .parallel_sessions

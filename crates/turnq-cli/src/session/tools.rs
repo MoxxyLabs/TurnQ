@@ -824,7 +824,7 @@ impl Session {
             images.clear();
             match &tool.host {
                 Host::Builtin(BuiltinTool::ReadFile) => {
-                    result = json!({"error": crate::images::VISION_DISABLED_TOOL_ERROR});
+                    result["note"] = json!(crate::images::VISION_DISABLED_TOOL_ERROR);
                 }
                 Host::Mcp(_) | Host::McpCall => {
                     if let Some(output) = result.get("output").and_then(Value::as_str) {

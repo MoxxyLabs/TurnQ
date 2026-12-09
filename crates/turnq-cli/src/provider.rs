@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{json, Value};
@@ -29,6 +30,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 // minutes on a laptop. Ctrl+C and a dead engine both end the wait sooner.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+const PROPS_TIMEOUT: Duration = Duration::from_secs(2);
+const PROPS_MAX_BYTES: u64 = 1 << 20;
+const PROPS_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalAdapter {
@@ -74,6 +78,8 @@ pub enum Backend {
         /// Send the thinking level as `reasoning_effort`. Cloud APIs only: KERN's chat
         /// template behind a local server rejects efforts other than low, medium and xhigh.
         reasoning_effort: bool,
+        /// Profile override for image input. `None` asks llama-server's `/props`.
+        vision: Option<bool>,
     },
     Llama {
         engine: PathBuf,
@@ -89,13 +95,87 @@ impl Backend {
     /// Whether this backend can accept multimodal `image_url` inputs.
     ///
     /// Managed `llama-server` profiles need `--mmproj` (or `-mm`) to enable visual
-    /// recognition; external loopback endpoints manage their own server flags.
+    /// recognition. External endpoints use the profile's `vision` setting, else what
+    /// llama-server reports in `/props`, else assume images are accepted.
     pub fn supports_vision(&self) -> bool {
         match self {
             Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
-            Self::Demo | Self::LocalEndpoint { .. } => true,
+            Self::LocalEndpoint {
+                base_url,
+                api_key_env,
+                vision,
+                ..
+            } => vision.unwrap_or_else(|| {
+                endpoint_vision(base_url, api_key_env.as_deref(), PROPS_MAX_AGE).unwrap_or(true)
+            }),
+            Self::Demo => true,
         }
     }
+}
+
+/// `modalities.vision` from llama-server's `GET /props`. An answer, or the lack of
+/// one, is reused for `max_age`, so a server started or restarted later is asked again.
+fn endpoint_vision(base_url: &str, api_key_env: Option<&str>, max_age: Duration) -> Option<bool> {
+    static PROBED: OnceLock<Mutex<HashMap<String, (Instant, Option<bool>)>>> = OnceLock::new();
+    let probed = PROBED.get_or_init(Default::default);
+    if let Some((_, known)) = probed
+        .lock()
+        .ok()
+        .and_then(|map| map.get(base_url).copied())
+        .filter(|(asked, _)| asked.elapsed() < max_age)
+    {
+        return known;
+    }
+    let api_key = api_key_env.and_then(|name| api_key_from_env(name).ok());
+    let found = probe_props(base_url, api_key.as_deref());
+    if let Ok(mut map) = probed.lock() {
+        map.insert(base_url.to_owned(), (Instant::now(), found));
+    }
+    found
+}
+
+fn probe_props(base_url: &str, api_key: Option<&str>) -> Option<bool> {
+    let url = Url::parse(base_url).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    let path = url.path().trim_end_matches('/');
+    let root = path.strip_suffix("/v1").unwrap_or(path);
+    // localhost resolves to ::1 first on macOS, while llama-server listens on 127.0.0.1.
+    let mut stream = (host.trim_matches(['[', ']']), port)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|address| TcpStream::connect_timeout(&address, PROPS_TIMEOUT).ok())?;
+    stream.set_read_timeout(Some(PROPS_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(PROPS_TIMEOUT)).ok()?;
+    let auth = api_key
+        .map(|key| format!("Authorization: Bearer {key}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET {root}/props HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Accept: application/json\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = Vec::new();
+    let _ = stream.take(PROPS_MAX_BYTES).read_to_end(&mut response);
+    vision_from_props(&response)
+}
+
+fn vision_from_props(response: &[u8]) -> Option<bool> {
+    let head_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let status = response[..head_end].split(|&b| b == b'\n').next()?;
+    if status.split(|&b| b == b' ').nth(1) != Some(b"200".as_slice()) {
+        return None;
+    }
+    let body = &response[head_end + 4..];
+    let start = body.iter().position(|&b| b == b'{')?;
+    let props = serde_json::Deserializer::from_slice(&body[start..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    props.get("modalities")?.get("vision")?.as_bool()
 }
 
 fn has_mmproj_flag(extra_args: &[String]) -> bool {

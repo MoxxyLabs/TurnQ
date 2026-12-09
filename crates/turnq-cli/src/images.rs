@@ -17,10 +17,10 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const IMAGE_CONTEXT_COST_BYTES: usize = 4096;
 
 pub(crate) const VISION_DISABLED_NOTICE: &str =
-    "Visual recognition is turned off for this profile. Add --mmproj <path-to-mmproj.gguf> to extra_args in config.toml to enable image input.";
+    "Visual recognition is turned off for this profile. Add --mmproj <path-to-mmproj.gguf> to extra_args in config.toml, or start your llama-server with --mmproj, to enable image input.";
 
 pub(crate) const VISION_DISABLED_TOOL_ERROR: &str =
-    "Visual recognition is turned off for this profile (no --mmproj configured in extra_args), so images cannot be inspected visually.";
+    "The model server takes text only (no --mmproj, or vision = false in the profile), so the image was not attached and cannot be inspected visually.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageAttachment {
