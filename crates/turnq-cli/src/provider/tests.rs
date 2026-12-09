@@ -105,6 +105,7 @@ fn local(base_url: String) -> Backend {
         base_url,
         api_key_env: None,
         reasoning_effort: false,
+        vision: None,
     }
 }
 
@@ -416,6 +417,7 @@ fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
             base_url: url,
             api_key_env: None,
             reasoning_effort: cloud,
+            vision: None,
         };
         let messages = [json!({"role": "user", "content": "hello"})];
         let request = Request {
@@ -746,4 +748,69 @@ fn thinking_on_picks_the_budget_by_task_type() {
             Some(8192)
         );
     }
+}
+
+#[test]
+fn vision_from_props_reads_llama_server_modalities() {
+    let reply = |status: &str, body: &str| {
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}").into_bytes()
+    };
+    let off = r#"{"modalities":{"vision":false}}"#;
+    assert_eq!(vision_from_props(&reply("200 OK", off)), Some(false));
+    assert_eq!(
+        vision_from_props(&reply("200 OK", r#"{"modalities":{"vision":true}}"#)),
+        Some(true)
+    );
+    let chunked = format!("1f\r\n{off}\r\n0\r\n\r\n");
+    assert_eq!(vision_from_props(&reply("200 OK", &chunked)), Some(false));
+    assert_eq!(vision_from_props(&reply("404 Not Found", off)), None);
+    assert_eq!(
+        vision_from_props(&reply("200 OK", r#"{"model":"x"}"#)),
+        None
+    );
+}
+
+#[test]
+fn endpoint_without_vision_setting_asks_props_once() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"modalities":{"vision":false}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request_line
+    });
+    let backend = local(base_url.clone());
+    assert!(!backend.supports_vision());
+    assert_eq!(server.join().unwrap(), "GET /props HTTP/1.1\r\n");
+    assert!(!backend.supports_vision(), "the answer is cached");
+    let overridden = Backend::LocalEndpoint {
+        base_url,
+        api_key_env: None,
+        reasoning_effort: false,
+        vision: Some(true),
+    };
+    assert!(overridden.supports_vision());
+}
+
+#[test]
+fn endpoint_that_does_not_answer_props_keeps_images_on() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    assert!(local(base_url).supports_vision());
 }

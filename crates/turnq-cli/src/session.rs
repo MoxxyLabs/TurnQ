@@ -2527,6 +2527,7 @@ system_prompt = "Instructions"
                 base_url: "http://127.0.0.1:8080/v1".into(),
                 api_key_env: None,
                 reasoning_effort: false,
+                vision: None,
             },
             ..selection(&profile)
         };
@@ -3000,6 +3001,7 @@ system_prompt = "Instructions"
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
                 reasoning_effort: false,
+                vision: None,
             },
             adapter: None,
             manual_adapter: false,
@@ -3213,13 +3215,13 @@ system_prompt = "Instructions"
         );
     }
 
-    #[test]
-    fn read_file_image_tool_call_attaches_multimodal_followup_over_http() {
+    fn read_file_image_turn(vision: bool) -> (Vec<Value>, Session) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
 
-        let dir = std::env::temp_dir().join(format!("turnq-sess-img-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("turnq-sess-img-{}-{vision}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
@@ -3308,6 +3310,7 @@ system_prompt = "Instructions"
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
                 reasoning_effort: false,
+                vision: Some(vision),
             },
             adapter: None,
             manual_adapter: false,
@@ -3327,8 +3330,14 @@ system_prompt = "Instructions"
             .generate(&sel, "Inspect preview.png", &cancel, &mut out)
             .unwrap();
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let requests = captured.lock().unwrap().clone();
+        (requests, session)
+    }
 
-        let requests = captured.lock().unwrap();
+    #[test]
+    fn read_file_image_tool_call_attaches_multimodal_followup_over_http() {
+        let (requests, session) = read_file_image_turn(true);
         assert_eq!(requests.len(), 2);
         let msgs = requests[1]["messages"].as_array().unwrap();
         // Sequence: [user, assistant(tool_calls), tool(metadata), user(multimodal image)]
@@ -3359,8 +3368,23 @@ system_prompt = "Instructions"
         assert!(session.history()[0]
             .iter()
             .any(crate::images::is_tool_image_message));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn read_file_image_without_vision_sends_a_note_and_no_image() {
+        let (requests, _) = read_file_image_turn(false);
+        assert_eq!(requests.len(), 2);
+        let msgs = requests[1]["messages"].as_array().unwrap();
+        let tool = msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_img_1")
+            .unwrap();
+        let content = tool["content"].as_str().unwrap();
+        assert!(content.contains("takes text only"));
+        assert!(!content.contains("\"error\""));
+        assert!(msgs
+            .iter()
+            .all(|m| crate::images::count_images(&m["content"]) == 0));
     }
 
     #[test]
@@ -3791,6 +3815,7 @@ computer_control = true
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
                 reasoning_effort: false,
+                vision: None,
             },
             adapter: None,
             manual_adapter: false,
