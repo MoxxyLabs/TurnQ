@@ -404,7 +404,13 @@ fn hash_calls(calls: &[Value]) -> Fingerprint {
         hash_str(&mut hasher, name);
         let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
         match serde_json::from_str::<Value>(raw_args) {
-            Ok(parsed) => {
+            Ok(mut parsed) => {
+                // The same scratch code saved under a new name is the same call.
+                if name == crate::scratch::TOOL_NAME && parsed.get("code").is_some() {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.remove("name");
+                    }
+                }
                 // serde_json::Value uses BTreeMap for objects, so keys are canonical.
                 let canonical = parsed.to_string();
                 hash_str(&mut hasher, &canonical);
@@ -1007,6 +1013,34 @@ mod tests {
         }
         assert!(matches!(guard.before_step(&a2), Action::Steer(_)));
         assert!(matches!(guard.before_step(&a1), Action::Stop(_)));
+    }
+
+    #[test]
+    fn same_scratch_code_under_new_names_counts_as_a_repeat() {
+        let mut guard = ToolLoopGuard::default();
+        let code = r#""runtime":"python3","code":"print(sum(range(10)))""#;
+        let named = |n: usize| {
+            [call(
+                "scratch_script",
+                &format!(r#"{{"name":"hunt{n}",{code}}}"#),
+            )]
+        };
+        for n in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&named(n)), Action::Run);
+            guard.after_step(&named(n), &[ok_outcome("45")]).unwrap();
+        }
+        assert!(matches!(guard.before_step(&named(98)), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&named(99)), Action::Stop(_)));
+
+        let mut rerun = ToolLoopGuard::default();
+        for n in 0..EXACT_CYCLE_REPEATS + 2 {
+            let c = [call(
+                "scratch_script",
+                &format!(r#"{{"name":"probe{n}","runtime":"python3"}}"#),
+            )];
+            assert_eq!(rerun.before_step(&c), Action::Run);
+            rerun.after_step(&c, &[ok_outcome("45")]).unwrap();
+        }
     }
 
     #[test]

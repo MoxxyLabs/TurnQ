@@ -188,10 +188,15 @@ impl Scratchpad {
                     code.len()
                 ));
             }
-            if !script_path.exists() && list_in(&dir).len() >= MAX_SCRIPTS_PER_CHAT {
-                return Err(format!(
-                    "Scratchpad limit reached ({MAX_SCRIPTS_PER_CHAT} scripts). Overwrite an existing script name or clear with /scratch clear."
-                ));
+            if !script_path.exists() {
+                let existing = list_in(&dir);
+                if existing.len() >= MAX_SCRIPTS_PER_CHAT {
+                    let names: Vec<&str> = existing.iter().map(|e| e.name.as_str()).collect();
+                    return Err(format!(
+                        "Scratchpad limit reached ({MAX_SCRIPTS_PER_CHAT} scripts). Save this code under one of the existing names to replace that script: {}.",
+                        names.join(", ")
+                    ));
+                }
             }
             write_private_script(&script_path, code)?;
             true
@@ -653,6 +658,49 @@ mod tests {
         pad.clear();
         assert_eq!(pad.count(), 0);
         assert!(pad.read_script(name).is_err());
+    }
+
+    #[test]
+    fn full_scratchpad_names_the_scripts_to_reuse() {
+        let workspace = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let mut pad = Scratchpad::default();
+        let (runtime, code, ext) = if cfg!(windows) {
+            ("cmd", "@echo x", ".cmd")
+        } else {
+            ("bash", "echo x", ".sh")
+        };
+        for n in 0..MAX_SCRIPTS_PER_CHAT {
+            pad.execute(
+                &workspace,
+                &json!({"name": format!("s{n}{ext}"), "runtime": runtime, "code": code}),
+                4096,
+                &cancel,
+            )
+            .expect("room left");
+        }
+        let err = pad
+            .execute(
+                &workspace,
+                &json!({"name": format!("one_more{ext}"), "runtime": runtime, "code": code}),
+                4096,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("s0{ext}, s1{ext}, s10{ext}")),
+            "{err}"
+        );
+        assert!(!err.contains("/scratch"), "{err}");
+        let reused = pad
+            .execute(
+                &workspace,
+                &json!({"name": format!("s0{ext}"), "runtime": runtime, "code": code}),
+                4096,
+                &cancel,
+            )
+            .expect("overwriting an existing name still works");
+        assert_eq!(reused["ok"], json!(true));
     }
 
     #[test]

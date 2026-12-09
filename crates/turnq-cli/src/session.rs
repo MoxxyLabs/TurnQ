@@ -1495,6 +1495,7 @@ impl Session {
         let window = Window::of(selection);
         let fixed = fixed_cost(system, definitions);
         let mut before = self.prompt_tokens(fixed, &self.history, current);
+        let mut summarized = false;
         // No text takes less than a byte a token, so what fits at that rate
         // needs no count. Anything else the engine counts when it can.
         if self.estimate(self.anchor, 1.0, fixed, &self.history, current) <= window.limit {
@@ -1651,6 +1652,7 @@ impl Session {
                     {
                         self.history = reduced;
                         self.anchor = None;
+                        summarized = true;
                         let counted = if exact {
                             self.engine_count(
                                 selection,
@@ -1696,6 +1698,7 @@ impl Session {
                 self.history = vec![compaction::summary_turn(&summary)];
                 current.drain(1..split_idx);
                 self.anchor = None;
+                summarized = true;
                 let counted = if exact {
                     self.engine_count(selection, system, definitions, true, current, cancel, out)?
                 } else {
@@ -1735,7 +1738,12 @@ impl Session {
             return Ok(None);
         }
         let report = compaction::Report::new(before, now);
-        out.event("context.compacted", json!(report))?;
+        let mut event = json!(report);
+        if summarized {
+            // Kept in the event log so a run can be checked for what a summary dropped.
+            event["summary"] = self.history[0][0]["content"].clone();
+        }
+        out.event("context.compacted", event)?;
         Ok(Some(report))
     }
 
@@ -2516,6 +2524,7 @@ mod tests {
             ["turn.started", "context.compacted", "text.delta"]
         );
         assert_eq!(events[1]["before_estimated_tokens"], before);
+        assert_eq!(events[1]["summary"], session.history[0][0]["content"]);
         let compacted = &session.history[..session.history.len() - 1];
         assert_eq!(
             events[1]["after_estimated_tokens"],
