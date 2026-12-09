@@ -166,6 +166,17 @@ impl Thinking {
         Some(kwargs)
     }
 
+    /// The level as an OpenAI-style `reasoning_effort`, for cloud APIs.
+    pub fn reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Auto | Self::Off | Self::On => None,
+        }
+    }
+
     /// Per-request token budget for `llama-server`'s `reasoning_budget_tokens`
     /// sampler. Overrides any server-level `--reasoning-budget` (such as Qwen4's
     /// default 1024) so `low`, `medium`, `high`, `xhigh`, and `on` actually change depth
@@ -413,6 +424,7 @@ impl Config {
                 (None, Some(base_url)) if profile.adapters.is_empty() => Backend::LocalEndpoint {
                     base_url: base_url.clone(),
                     api_key_env: None,
+                    reasoning_effort: false,
                 },
                 (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
@@ -424,6 +436,7 @@ impl Config {
                 Backend::LocalEndpoint {
                     base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
                     api_key_env: profile.api_key_env.clone(),
+                    reasoning_effort: profile.provider == ProviderKind::OpenAi,
                 }
             }
             ProviderKind::Demo => {
@@ -858,6 +871,26 @@ mod tests {
             if let Err(error) = Config::from_toml(PathBuf::from(name), content) {
                 panic!("{name}: {error}");
             }
+        }
+    }
+
+    #[test]
+    fn only_cloud_profiles_send_reasoning_effort() {
+        for (provider, expected) in [
+            ("openai-compatible", true),
+            ("local-openai-compatible", false),
+            ("llama.cpp", false),
+        ] {
+            let config = Config::from_toml(
+                PathBuf::from("config.toml"),
+                &format!("schema = 1\ndefault_profile = \"p\"\n\n[profiles.p]\nprovider = \"{provider}\"\nmodel = \"m\"\nbase_url = \"http://127.0.0.1:8080/v1\"\ncontext_tokens = 32768\n"),
+            )
+            .unwrap();
+            let backend = config.backend(&config.profiles["p"]).unwrap();
+            assert!(
+                matches!(backend, Backend::LocalEndpoint { reasoning_effort, .. } if reasoning_effort == expected),
+                "{provider}"
+            );
         }
     }
 

@@ -780,6 +780,7 @@ fn validate_url(value: &str) -> Result<String, String> {
     provider::validate_backend(&Backend::LocalEndpoint {
         base_url: value.to_owned(),
         api_key_env: None,
+        reasoning_effort: false,
     })
     .map_err(|error| error.message)?;
     Ok(value.to_owned())

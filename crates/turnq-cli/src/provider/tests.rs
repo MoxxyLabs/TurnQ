@@ -104,6 +104,7 @@ fn local(base_url: String) -> Backend {
     Backend::LocalEndpoint {
         base_url,
         api_key_env: None,
+        reasoning_effort: false,
     }
 }
 
@@ -383,6 +384,55 @@ fn urls_are_normalized_and_must_stay_on_this_machine() {
         "mailto:example@example.com",
     ] {
         assert!(Endpoint::new(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
+    for (cloud, thinking, expected) in [
+        (true, Thinking::Low, json!("low")),
+        (true, Thinking::Medium, json!("medium")),
+        (true, Thinking::High, json!("high")),
+        (true, Thinking::XHigh, json!("xhigh")),
+        (true, Thinking::On, Value::Null),
+        (true, Thinking::Off, Value::Null),
+        (true, Thinking::Auto, Value::Null),
+        (false, Thinking::High, Value::Null),
+    ] {
+        let (url, recorded, server) = server(|mut stream| {
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            reply(
+                &mut stream,
+                "200 OK",
+                "Content-Type: text/event-stream\r\n",
+                body.as_bytes(),
+            );
+        });
+        let backend = Backend::LocalEndpoint {
+            base_url: url,
+            api_key_env: None,
+            reasoning_effort: cloud,
+        };
+        let messages = [json!({"role": "user", "content": "hello"})];
+        let request = Request {
+            thinking,
+            ..test_request(&messages)
+        };
+        Provider::new()
+            .generate(&backend, "cloud", request, &AtomicBool::new(false), |_| {
+                Ok(())
+            })
+            .unwrap();
+        server.join().unwrap();
+        let sent = recorded.recv().unwrap();
+        assert_eq!(
+            sent.body["reasoning_effort"], expected,
+            "{cloud} {thinking:?}"
+        );
     }
 }
 
