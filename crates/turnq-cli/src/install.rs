@@ -1420,7 +1420,7 @@ fn register_in_config(
                 prof["engine"] = value(engine.to_owned());
                 prof["model"] = value(id.clone());
                 prof["context_tokens"] = value(safe_ctx as i64);
-                prof["max_output_tokens"] = value(*max_output_tokens as i64);
+                prof["max_output_tokens"] = value((*max_output_tokens).min(safe_ctx / 2) as i64);
                 prof["tools"] = value(true);
                 prof["coding_tools"] = value(true);
                 prof["max_tool_output_bytes"] = value(16_384_i64);
