@@ -293,7 +293,7 @@ coding_tools = true
 | `engine` | The `llama-server` command or path. A bare name is found on `PATH`. |
 | `base_url` | The loopback URL of a server that is already running. Use it in place of `engine`. |
 | `api_key_env` | The name of an environment variable that holds the server's key. |
-| `vision` | Profiles with `base_url`: `true` or `false` to say whether the server takes images. Unset, TurnQ asks a `llama-server` (`GET /props`) the first time an image would be sent, and assumes `true` if the server does not say. With `false`, `read_file` on an image tells the model the image was left out. |
+| `vision` | Profiles with `base_url`: `true` or `false` to say whether the server takes images. Unset, TurnQ asks a `llama-server` (`GET /props`, again once the answer is 10 seconds old) and assumes `true` if the server does not say. With `false`, `read_file` on an image tells the model the image was left out. |
 | `context_tokens`, `max_output_tokens` | Context window and the room kept for a reply. |
 | `reasoning` | `off`, `low`, `medium`, `high`, `on` or `auto`. See [Thinking](#thinking). |
 | `include_reasoning` | Set `false` to never show reasoning text. |

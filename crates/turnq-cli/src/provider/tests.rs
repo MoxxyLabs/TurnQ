@@ -807,6 +807,61 @@ fn endpoint_without_vision_setting_asks_props_once() {
     assert!(overridden.supports_vision());
 }
 
+/// Answers one `/props` request per reply, on 127.0.0.1 only, and returns the requests.
+fn props_server(replies: Vec<&'static str>) -> (u16, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        replies
+            .into_iter()
+            .map(|reply| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                stream.write_all(reply.as_bytes()).unwrap();
+                head
+            })
+            .collect()
+    });
+    (port, server)
+}
+
+const PROPS_NOT_FOUND: &str =
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const PROPS_TEXT_ONLY: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"modalities\":{\"vision\":false}}";
+
+#[test]
+fn endpoint_vision_asks_again_once_the_answer_is_old() {
+    let (port, server) = props_server(vec![PROPS_NOT_FOUND, PROPS_TEXT_ONLY]);
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    assert_eq!(endpoint_vision(&base_url, None, Duration::ZERO), None);
+    assert_eq!(
+        endpoint_vision(&base_url, None, Duration::ZERO),
+        Some(false)
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn endpoint_vision_sends_the_api_key_and_tries_every_localhost_address() {
+    std::env::set_var("TURNQ_TEST_PROPS_KEY", "props-secret");
+    let (port, server) = props_server(vec![PROPS_TEXT_ONLY]);
+    let base_url = format!("http://localhost:{port}/v1");
+    assert_eq!(
+        endpoint_vision(&base_url, Some("TURNQ_TEST_PROPS_KEY"), Duration::ZERO),
+        Some(false)
+    );
+    let requests = server.join().unwrap();
+    assert!(requests[0].contains("\r\nAuthorization: Bearer props-secret\r\n"));
+}
+
 #[test]
 fn endpoint_that_does_not_answer_props_keeps_images_on() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

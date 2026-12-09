@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{json, Value};
@@ -32,6 +32,7 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const PROPS_TIMEOUT: Duration = Duration::from_secs(2);
 const PROPS_MAX_BYTES: u64 = 1 << 20;
+const PROPS_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalAdapter {
@@ -100,32 +101,40 @@ impl Backend {
         match self {
             Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
             Self::LocalEndpoint {
-                base_url, vision, ..
-            } => vision.unwrap_or_else(|| endpoint_vision(base_url).unwrap_or(true)),
+                base_url,
+                api_key_env,
+                vision,
+                ..
+            } => vision.unwrap_or_else(|| {
+                endpoint_vision(base_url, api_key_env.as_deref(), PROPS_MAX_AGE).unwrap_or(true)
+            }),
             Self::Demo => true,
         }
     }
 }
 
-/// `modalities.vision` from llama-server's `GET /props`, probed once per base URL.
-fn endpoint_vision(base_url: &str) -> Option<bool> {
-    static PROBED: OnceLock<Mutex<HashMap<String, Option<bool>>>> = OnceLock::new();
+/// `modalities.vision` from llama-server's `GET /props`. An answer, or the lack of
+/// one, is reused for `max_age`, so a server started or restarted later is asked again.
+fn endpoint_vision(base_url: &str, api_key_env: Option<&str>, max_age: Duration) -> Option<bool> {
+    static PROBED: OnceLock<Mutex<HashMap<String, (Instant, Option<bool>)>>> = OnceLock::new();
     let probed = PROBED.get_or_init(Default::default);
-    if let Some(known) = probed
+    if let Some((_, known)) = probed
         .lock()
         .ok()
         .and_then(|map| map.get(base_url).copied())
+        .filter(|(asked, _)| asked.elapsed() < max_age)
     {
         return known;
     }
-    let found = probe_props(base_url);
+    let api_key = api_key_env.and_then(|name| api_key_from_env(name).ok());
+    let found = probe_props(base_url, api_key.as_deref());
     if let Ok(mut map) = probed.lock() {
-        map.insert(base_url.to_owned(), found);
+        map.insert(base_url.to_owned(), (Instant::now(), found));
     }
     found
 }
 
-fn probe_props(base_url: &str) -> Option<bool> {
+fn probe_props(base_url: &str, api_key: Option<&str>) -> Option<bool> {
     let url = Url::parse(base_url).ok()?;
     if url.scheme() != "http" {
         return None;
@@ -134,16 +143,19 @@ fn probe_props(base_url: &str) -> Option<bool> {
     let port = url.port_or_known_default()?;
     let path = url.path().trim_end_matches('/');
     let root = path.strip_suffix("/v1").unwrap_or(path);
-    let address = (host.trim_matches(['[', ']']), port)
+    // localhost resolves to ::1 first on macOS, while llama-server listens on 127.0.0.1.
+    let mut stream = (host.trim_matches(['[', ']']), port)
         .to_socket_addrs()
         .ok()?
-        .next()?;
-    let mut stream = TcpStream::connect_timeout(&address, PROPS_TIMEOUT).ok()?;
+        .find_map(|address| TcpStream::connect_timeout(&address, PROPS_TIMEOUT).ok())?;
     stream.set_read_timeout(Some(PROPS_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(PROPS_TIMEOUT)).ok()?;
+    let auth = api_key
+        .map(|key| format!("Authorization: Bearer {key}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "GET {root}/props HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {root}/props HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Accept: application/json\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
     let mut response = Vec::new();
