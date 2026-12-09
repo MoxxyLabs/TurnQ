@@ -69,6 +69,9 @@ pub enum Backend {
     LocalEndpoint {
         base_url: String,
         api_key_env: Option<String>,
+        /// Send the thinking level as `reasoning_effort`. Cloud APIs only: KERN's chat
+        /// template behind a local server rejects efforts other than low, medium and xhigh.
+        reasoning_effort: bool,
     },
     Llama {
         engine: PathBuf,
@@ -649,6 +652,7 @@ impl Connection {
             Backend::LocalEndpoint {
                 base_url,
                 api_key_env,
+                ..
             } => (
                 Endpoint::new(base_url)?,
                 api_key_env.as_deref().map(api_key_from_env).transpose()?,
@@ -686,6 +690,15 @@ impl Connection {
             }
         };
         let mut body = chat_body(model, &request);
+        if let Backend::LocalEndpoint {
+            reasoning_effort: true,
+            ..
+        } = backend
+        {
+            if let Some(effort) = request.thinking.reasoning_effort() {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
         if let Some(engine) = self.managed.as_mut() {
             // Reuse the KV prefix cache while the active LoRA adapter and scale are
             // unchanged. Flush on any adapter switch so stale adapter activations
@@ -759,6 +772,7 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
         Backend::LocalEndpoint {
             base_url,
             api_key_env,
+            ..
         } => {
             Endpoint::new(base_url)?;
             if api_key_env

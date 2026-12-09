@@ -2503,6 +2503,7 @@ system_prompt = "Instructions"
             backend: Backend::LocalEndpoint {
                 base_url: "http://127.0.0.1:8080/v1".into(),
                 api_key_env: None,
+                reasoning_effort: false,
             },
             ..selection(&profile)
         };
@@ -2975,6 +2976,7 @@ system_prompt = "Instructions"
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
+                reasoning_effort: false,
             },
             adapter: None,
             manual_adapter: false,
@@ -3282,6 +3284,7 @@ system_prompt = "Instructions"
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
+                reasoning_effort: false,
             },
             adapter: None,
             manual_adapter: false,
@@ -3764,6 +3767,7 @@ computer_control = true
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
+                reasoning_effort: false,
             },
             adapter: None,
             manual_adapter: false,
