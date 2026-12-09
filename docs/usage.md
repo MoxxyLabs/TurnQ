@@ -44,6 +44,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/tools` | List the tools the model can call. |
 | `/mcp [load NAME \| unload NAME \| login NAME \| reload]` | Show MCP servers, connect or disconnect one on demand, sign in, or reload after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
+| `/rewind [N] [both\|chat\|code]` | Go back to the state after an earlier turn. `chat` drops the last N turns from the conversation, also turns a compaction has summarized since, `code` puts back the files those turns changed with `edit_file` and `write_file`, `both` does both. Without a word TurnQ asks when the turns changed files. Changes made by `run_command` are not tracked. Snapshots are kept with the session, so a resumed session can rewind too. |
 | `/context [SIZE] [--session]` | View or resize the context window (for example `/context 32k`). Saves to the profile unless `--session` is passed. |
 | `/resume [ID\|last\|rm ID]` | Pick or resume a saved conversation session (alias `/sessions`). |
 | `/new` | Start an empty conversation. The model stays loaded and the previous session stays saved. |

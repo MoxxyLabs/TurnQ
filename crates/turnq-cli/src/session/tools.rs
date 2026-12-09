@@ -606,6 +606,16 @@ impl Session {
                         Err(message) => (json!({"error": message}), Vec::new()),
                     }
                 } else {
+                    if let (BuiltinTool::EditFile | BuiltinTool::WriteFile, Some(raw)) =
+                        (builtin, arguments.get("path").and_then(Value::as_str))
+                    {
+                        let must_exist = matches!(builtin, BuiltinTool::EditFile);
+                        if let Ok(path) =
+                            coding_tools::resolve_workspace_path(&workspace, raw, must_exist)
+                        {
+                            self.rewind.capture(&path);
+                        }
+                    }
                     match coding_tools::execute_with_images(
                         *builtin, &workspace, &arguments, max_bytes, cancel,
                     ) {

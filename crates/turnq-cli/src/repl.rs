@@ -7,7 +7,7 @@ use crate::setup;
 use crate::terminal::{self, Chat, Choice, Header};
 use crate::{adapter_scale, cancel_token, select_adapter, CliError};
 use std::io::{self, BufRead, IsTerminal, StderrLock, StdinLock, StdoutLock, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize earlier turns to free context"),
     (
         "/rewind",
-        "Undo the last N turns to remove bad context without resetting (/rewind, /rewind N)",
+        "Undo the last N turns, their file edits, or both (/rewind, /rewind N [both|chat|code])",
     ),
     (
         "/memory",
@@ -144,11 +144,13 @@ pub(crate) fn run(
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
             session.todo.bind_session(meta.id.clone());
+            session.rewind.bind_session(&meta.id);
         }
         StartupResume::Pick => {
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
             session.todo.bind_session(meta.id.clone());
+            session.rewind.bind_session(&meta.id);
             open_picker_on_start = true;
         }
         StartupResume::Loaded(summary) => {
@@ -374,6 +376,7 @@ fn handle_command<'a>(
             session.memory.bind_session(meta.id.clone());
             session.scratch.bind_session(meta.id.clone());
             session.todo.bind_session(meta.id.clone());
+            session.rewind.bind_session(&meta.id);
             console.clear()?;
             console.update(current, session);
             let running_procs = session.tasks.running_count();
@@ -1025,6 +1028,16 @@ fn turn_preview_line(turn: &[serde_json::Value]) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RewindScope {
+    Both,
+    Conversation,
+    Code,
+}
+
+const REWIND_USAGE: &str =
+    "Use /rewind, /rewind N, or /rewind N both|chat|code (for example /rewind 2 code).";
+
 fn handle_rewind(
     arguments: &str,
     current: &Selection<'_>,
@@ -1032,55 +1045,180 @@ fn handle_rewind(
     meta: &mut SessionMeta,
     console: &mut Console,
 ) -> io::Result<()> {
-    let total = session.history().len();
+    let total = session.rewind_turn_count();
     if total == 0 {
         return console.notice("Nothing to rewind — this conversation has no completed turns yet.");
     }
     let words: Vec<_> = arguments.split_whitespace().collect();
-    let count = match words.as_slice() {
-        [] if console.is_screen() => {
+    let (count_word, scope_word) = match words.as_slice() {
+        [] => (None, None),
+        [count] => (Some(*count), None),
+        [count, scope] => (Some(*count), Some(*scope)),
+        _ => return console.notice(REWIND_USAGE),
+    };
+    let scope = match scope_word {
+        None => None,
+        Some("both") => Some(RewindScope::Both),
+        Some("chat" | "conversation") => Some(RewindScope::Conversation),
+        Some("code") => Some(RewindScope::Code),
+        Some(_) => return console.notice(REWIND_USAGE),
+    };
+    let count = match count_word {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            _ => return console.notice(REWIND_USAGE),
+        },
+        None if console.is_screen() => {
             let mut choices = Vec::new();
-            let shown = total.min(10);
-            for drop_n in 1..=shown {
-                let turn_idx = total - drop_n;
-                let preview = turn_preview_line(&session.history()[turn_idx]);
+            for drop_n in 1..=total.min(50) {
+                let turn = session.rewind.turn(total - drop_n).unwrap_or_default();
+                let preview = turn_preview_line(&turn);
                 let label = if drop_n == 1 {
                     "Rewind 1 turn".to_owned()
                 } else {
                     format!("Rewind {drop_n} turns")
                 };
-                choices.push(Choice::new(label, format!("Drop from: {preview}")));
+                let detail = match session.files_changed_in_last(drop_n).len() {
+                    0 => format!("Drop from: {preview}"),
+                    files => format!("Drop from: {preview} · {}", file_count(files)),
+                };
+                choices.push(Choice::new(label, detail));
             }
             let Some(idx) = console.select("Rewind conversation context", &choices, 0)? else {
                 return Ok(());
             };
             idx + 1
         }
-        [] => 1,
-        [raw] => match raw.parse::<usize>() {
-            Ok(n) if n >= 1 => n,
-            _ => {
-                return console.notice(
-                    "Use /rewind to undo the last turn, or /rewind N (for example /rewind 2).",
-                );
-            }
-        },
-        _ => {
-            return console.notice(
-                "Use /rewind to undo the last turn, or /rewind N (for example /rewind 2).",
-            );
-        }
+        None => 1,
     };
 
-    let dropped = session.rewind_turns(count);
-    persist_rewrite(meta, current, session);
-    console.restore_history(session.history(), None);
+    let files = session.files_changed_in_last(count);
+    let scope = match scope {
+        Some(scope) => scope,
+        None if files.is_empty() => RewindScope::Conversation,
+        None if console.is_screen() => {
+            let changed = file_count(files.len());
+            let choices = [
+                Choice::new(
+                    "Restore code and conversation",
+                    format!("Drop the turns and put back {changed}"),
+                ),
+                Choice::new(
+                    "Restore conversation",
+                    "Drop the turns, leave the files as they are",
+                ),
+                Choice::new(
+                    "Restore code",
+                    format!("Put back {changed}, keep the conversation"),
+                ),
+            ];
+            let title = if count == 1 {
+                "Rewind 1 turn".to_owned()
+            } else {
+                format!("Rewind {count} turns")
+            };
+            match console.select(&title, &choices, 0)? {
+                Some(0) => RewindScope::Both,
+                Some(1) => RewindScope::Conversation,
+                Some(2) => RewindScope::Code,
+                _ => return Ok(()),
+            }
+        }
+        None => {
+            return console.notice(&format!(
+                "Those turns changed {}. Use /rewind {count} both, /rewind {count} chat or /rewind {count} code.",
+                file_count(files.len())
+            ));
+        }
+    };
+    if scope == RewindScope::Code && files.is_empty() {
+        return console.notice("Those turns changed no files with edit_file or write_file.");
+    }
+
+    let root = session
+        .workspace_dir()
+        .ok()
+        .and_then(|dir| dir.canonicalize().ok());
+    let mut parts = Vec::new();
+    if scope != RewindScope::Conversation && !files.is_empty() {
+        let restored = session.rewind_files(count);
+        parts.push(match restored.changed() {
+            0 if restored.failed.is_empty() => {
+                "The files already match the state before those turns.".to_owned()
+            }
+            0 => "No file was restored.".to_owned(),
+            changed => format!("Restored {}.", file_count(changed)),
+        });
+        for (path, reason) in &restored.failed {
+            parts.push(format!(
+                "Not restored: {} ({reason}).",
+                shown_path(root.as_deref(), path)
+            ));
+        }
+    }
+    if scope == RewindScope::Code {
+        parts.push("The conversation is unchanged.".to_owned());
+    } else {
+        let rewound = match session.rewind_turns(count) {
+            Ok(rewound) => rewound,
+            Err(error) => {
+                parts.push(error);
+                return console.notice(&parts.join(" "));
+            }
+        };
+        let dropped = rewound.dropped;
+        persist_rewrite(meta, current, session);
+        console.restore_history(&rewound.shown, None);
+        if let Some(prompt) = rewound
+            .first_dropped
+            .as_ref()
+            .and_then(|turn| turn.first())
+            .and_then(|message| crate::images::message_text(&message["content"]))
+        {
+            let (prompt, _) = crate::queue::strip_steer_prefix(&prompt);
+            console.set_draft(PromptInput::text_only(prompt));
+        }
+        let noun = if dropped == 1 { "turn" } else { "turns" };
+        parts.insert(
+            0,
+            format!(
+                "Rewound {dropped} {noun} ({} remaining).",
+                rewound.shown.len()
+            ),
+        );
+        if scope == RewindScope::Conversation && !files.is_empty() {
+            parts.push(format!(
+                "{} stay as they are.",
+                capitalized(&file_count(files.len()))
+            ));
+        }
+        parts.push("Memory graph and background processes kept intact.".to_owned());
+    }
     console.update(current, session);
-    let noun = if dropped == 1 { "turn" } else { "turns" };
-    console.notice(&format!(
-        "Rewound {dropped} {noun} ({} remaining). Memory graph and background processes kept intact.",
-        session.history().len()
-    ))
+    console.notice(&parts.join(" "))
+}
+
+fn file_count(files: usize) -> String {
+    if files == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{files} files")
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn shown_path(root: Option<&Path>, path: &Path) -> String {
+    root.and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 fn select_memory(
@@ -2665,6 +2803,7 @@ fn install_resumed(
     session.scratch.bind_session(meta.id.clone());
     session.todo.load_for_session(meta.id.clone());
     session.attach_resumed_memory_index();
+    session.load_rewind(&meta.id);
     let mem_hint = if mem_count > 0 {
         let noun = if mem_count == 1 { "note" } else { "notes" };
         format!(" · {mem_count} memory {noun}")

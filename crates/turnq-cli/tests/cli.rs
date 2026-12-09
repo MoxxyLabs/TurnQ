@@ -479,6 +479,69 @@ fn model_can_read_a_workspace_file_and_continue_its_turn() {
 }
 
 #[test]
+fn rewind_puts_back_what_the_rewound_turns_wrote() {
+    const REWRITE_NOTES: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"notes.txt\",\"content\":\"rewritten\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    const ADD_FILE: &str = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"src/added.txt\",\"content\":\"new\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let (url, server) = mocked_endpoint(
+        "200 OK",
+        vec![REWRITE_NOTES, STREAM, ADD_FILE, STREAM, STREAM],
+    );
+    let config = coding_config(&url);
+    let mut child = binary()
+        .current_dir(&config.root)
+        .env("TURNQ_STATE_DIR", config.root.join("state"))
+        .arg("--config")
+        .arg(config.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"rewrite the notes\nadd a file\n/rewind 1\n/rewind 1 code\n/rewind 2 both\nwhat now\n/exit\n",
+        )
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let shown = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        shown.contains(
+            "Those turns changed 1 file. Use /rewind 1 both, /rewind 1 chat or /rewind 1 code."
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Restored 1 file. The conversation is unchanged."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Rewound 2 turns (0 remaining). Restored 1 file."),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(config.root.join("notes.txt")).unwrap(),
+        NOTES
+    );
+    assert!(!config.root.join("src/added.txt").exists());
+    let requests = server.join().unwrap();
+    let last = requests[4]["messages"].to_string();
+    assert!(
+        last.contains("what now") && !last.contains("rewrite the notes"),
+        "{last}"
+    );
+}
+
+#[test]
 fn an_invented_tool_or_broken_arguments_are_reported_to_the_model_and_the_turn_goes_on() {
     const BAD_CALLS: &str = concat!(
         r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad1","type":"function","function":{"name":"search_web","arguments":"{}"}},{"index":1,"id":"bad2","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":"tool_calls"}]}"#,

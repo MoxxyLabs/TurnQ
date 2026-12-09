@@ -24,6 +24,7 @@ mod provider;
 mod queue;
 mod repl;
 mod reply_links;
+mod rewind;
 mod routing;
 mod scratch;
 mod session;

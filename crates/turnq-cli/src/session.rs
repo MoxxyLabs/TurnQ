@@ -217,6 +217,7 @@ pub struct Session {
     pub(crate) todo: std::sync::Arc<crate::todo::TodoStore>,
     pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
     pub(crate) workspace_index: std::sync::Arc<crate::workspace_index::WorkspaceIndexHandle>,
+    pub(crate) rewind: crate::rewind::Timeline,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -638,22 +639,42 @@ impl Session {
         self.scratch.clear();
         self.todo.clear();
         self.queue.clear();
+        self.rewind.clear();
     }
 
-    /// Undo the last `count` completed conversation turns without resetting memory,
-    /// workspace index, or running background processes. Useful when a single bad
-    /// turn or hallucination polluted the context window.
-    pub fn rewind_turns(&mut self, count: usize) -> usize {
-        if count == 0 || self.history.is_empty() {
-            return 0;
-        }
-        let drop_n = count.min(self.history.len());
-        let new_len = self.history.len() - drop_n;
-        self.history.truncate(new_len);
+    /// Returns to the state after the turn before the last `count` turns, also when
+    /// a compaction has summarised them since. Memory, the workspace index and
+    /// running background processes stay as they are.
+    pub(crate) fn rewind_turns(&mut self, count: usize) -> Result<crate::rewind::Rewound, String> {
+        self.rewind.adopt(&self.history);
+        let rewound = self.rewind.rewind(count)?;
+        self.history = rewound.context.clone();
         self.anchor = None;
         self.last_usage = ReportedUsage::default();
         self.compacted = None;
-        drop_n
+        Ok(rewound)
+    }
+
+    /// Completed turns `/rewind` can go back over.
+    pub(crate) fn rewind_turn_count(&mut self) -> usize {
+        self.rewind.adopt(&self.history);
+        self.rewind.turns()
+    }
+
+    /// Loads the snapshots of a resumed session after its history.
+    pub(crate) fn load_rewind(&mut self, session_id: &str) {
+        self.rewind.load_for_session(session_id, &self.history);
+    }
+
+    /// Files that `edit_file` and `write_file` changed in the last `count` turns.
+    pub(crate) fn files_changed_in_last(&self, count: usize) -> Vec<PathBuf> {
+        self.rewind.changed_in_last(count)
+    }
+
+    /// Puts the files the last `count` turns changed back the way they were before
+    /// those turns. The conversation stays as it is.
+    pub(crate) fn rewind_files(&self, count: usize) -> crate::rewind::Restored {
+        self.rewind.restore_files(count)
     }
 
     pub(crate) fn is_goal_running(&self) -> bool {
@@ -1044,6 +1065,7 @@ impl Session {
                     self.anchor = None;
                 }
                 self.history.push(current);
+                self.rewind.finish_turn(&self.history);
                 Ok(turn)
             }
             Err(error) => {
@@ -2035,6 +2057,7 @@ impl Session {
         }));
         strip_reasoning(&mut current);
         self.history.push(current);
+        self.rewind.finish_turn(&self.history);
         self.last_usage.total = None;
     }
 }
@@ -4134,12 +4157,12 @@ max_output_tokens = 1024
                 json!({"role": "assistant", "content": "bad follow-up"}),
             ],
         ];
-        assert_eq!(session.rewind_turns(2), 2);
+        assert_eq!(session.rewind_turns(2).unwrap().dropped, 2);
         assert_eq!(session.history().len(), 1);
         assert_eq!(session.history()[0][0]["content"], "turn 1");
         assert_eq!(session.memory.active_len(), 1);
-        assert_eq!(session.rewind_turns(5), 1);
+        assert_eq!(session.rewind_turns(5).unwrap().dropped, 1);
         assert!(session.history().is_empty());
-        assert_eq!(session.rewind_turns(1), 0);
+        assert_eq!(session.rewind_turns(1).unwrap().dropped, 0);
     }
 }
