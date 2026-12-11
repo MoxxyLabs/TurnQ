@@ -272,7 +272,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 filename: filename.into(),
                 registry_slugs,
                 context_tokens: ctx,
-                max_output_tokens: 8_192,
+                max_output_tokens: 16_384,
                 ram_note: ram_note.into(),
             })
         }
@@ -754,7 +754,7 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             registry_slugs: Vec::new(),
             // Hardware sizing clamps this to 32K on 24-32 GB Macs and keeps 64K on 36 GB+.
             context_tokens: 65_536,
-            max_output_tokens: 8_192,
+            max_output_tokens: 16_384,
             ram_note: "KERN Qwen4-35B-A3B".into(),
         }
     } else if hint.contains("14b") {
@@ -1420,7 +1420,7 @@ fn register_in_config(
                 prof["engine"] = value(engine.to_owned());
                 prof["model"] = value(id.clone());
                 prof["context_tokens"] = value(safe_ctx as i64);
-                prof["max_output_tokens"] = value(*max_output_tokens as i64);
+                prof["max_output_tokens"] = value((*max_output_tokens).min(safe_ctx / 2) as i64);
                 prof["tools"] = value(true);
                 prof["coding_tools"] = value(true);
                 prof["max_tool_output_bytes"] = value(16_384_i64);
