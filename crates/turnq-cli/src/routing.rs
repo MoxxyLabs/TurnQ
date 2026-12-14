@@ -57,10 +57,12 @@ impl Decision {
 
 impl Routing {
     pub(crate) fn validate(&self, profile: &Profile, backend: &Backend) -> Result<(), String> {
-        if !matches!(backend, Backend::Llama { .. }) {
-            return Err(
-                "Automatic LoRA routing requires a managed llama.cpp model profile.".into(),
-            );
+        let supports_lora = matches!(
+            backend,
+            Backend::Llama { .. } | Backend::LocalEndpoint { .. }
+        ) && profile.provider == crate::config::ProviderKind::Llama;
+        if !supports_lora {
+            return Err("Automatic LoRA routing requires a llama.cpp model profile.".into());
         }
         let aliases = &profile.adapters;
         if aliases

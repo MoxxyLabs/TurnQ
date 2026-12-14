@@ -80,9 +80,16 @@ struct Args {
     checks: Vec<String>,
     allow_test_edits: bool,
     check_timeout: Option<u64>,
+    max_steps: Option<usize>,
+    max_generated_tokens: Option<u64>,
+    paired: Option<String>,
+    order: Option<eval::PairedOrder>,
+    require_complete_pairs: bool,
     out: Option<PathBuf>,
+    attempts_out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     export_traces: Option<PathBuf>,
+    export_trajectories: Option<PathBuf>,
     max_trace_chars: Option<usize>,
     min_net: Option<i64>,
     no_regressions: bool,
@@ -325,9 +332,16 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || !args.checks.is_empty()
             || args.allow_test_edits
             || args.check_timeout.is_some()
+            || args.max_steps.is_some()
+            || args.max_generated_tokens.is_some()
+            || args.paired.is_some()
+            || args.order.is_some()
+            || args.require_complete_pairs
             || args.out.is_some()
+            || args.attempts_out.is_some()
             || args.baseline.is_some()
             || args.export_traces.is_some()
+            || args.export_trajectories.is_some()
             || args.max_trace_chars.is_some()
             || args.min_net.is_some()
             || args.no_regressions)
@@ -670,8 +684,55 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     })?);
                     continue;
                 }
+                Some("--max-steps") if args.max_steps.is_none() => {
+                    let raw_s = utf8(value("--max-steps")?, "Max steps")?;
+                    let parsed = raw_s
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=500).contains(&n))
+                        .ok_or_else(|| {
+                            CliError::usage("--max-steps must be an integer from 1 to 500.")
+                        })?;
+                    args.max_steps = Some(parsed);
+                    continue;
+                }
+                Some("--max-generated-tokens") if args.max_generated_tokens.is_none() => {
+                    let raw_t = utf8(value("--max-generated-tokens")?, "Max generated tokens")?;
+                    let parsed =
+                        raw_t
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                CliError::usage(
+                                    "--max-generated-tokens must be a positive integer.",
+                                )
+                            })?;
+                    args.max_generated_tokens = Some(parsed);
+                    continue;
+                }
+                Some("--paired") if args.paired.is_none() => {
+                    args.paired = Some(utf8(value("--paired")?, "Paired arms")?);
+                    continue;
+                }
+                Some("--order") if args.order.is_none() => {
+                    let raw_o = utf8(value("--order")?, "Paired order")?;
+                    args.order = Some(
+                        eval::PairedOrder::parse(&raw_o)
+                            .ok_or_else(|| CliError::usage("--order must be `abba` or `baab`."))?,
+                    );
+                    continue;
+                }
+                Some("--require-complete-pairs") if !args.require_complete_pairs => {
+                    args.require_complete_pairs = true;
+                    continue;
+                }
                 Some("--out") if args.out.is_none() => {
                     args.out = Some(value("--out")?.into());
+                    continue;
+                }
+                Some("--attempts-out") if args.attempts_out.is_none() => {
+                    args.attempts_out = Some(value("--attempts-out")?.into());
                     continue;
                 }
                 Some("--baseline") if args.baseline.is_none() => {
@@ -680,6 +741,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--export-traces") if args.export_traces.is_none() => {
                     args.export_traces = Some(value("--export-traces")?.into());
+                    continue;
+                }
+                Some("--export-trajectories") if args.export_trajectories.is_none() => {
+                    args.export_trajectories = Some(value("--export-trajectories")?.into());
                     continue;
                 }
                 Some("--max-trace-chars") if args.max_trace_chars.is_none() => {
@@ -1176,8 +1241,24 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             "Choose either --json or --jsonl for turnq eval, not both.",
         ));
     }
-    if args.scale.is_some() && args.adapter.is_none() {
-        return Err(CliError::usage("--scale requires --adapter NAME."));
+    if args.scale.is_some() && args.adapter.is_none() && args.paired.is_none() {
+        return Err(CliError::usage(
+            "--scale requires --adapter NAME or --paired ARM_A,ARM_B.",
+        ));
+    }
+    if args.adapter.is_some() && args.paired.is_some() {
+        return Err(CliError::usage(
+            "Use either --adapter or --paired, not both.",
+        ));
+    }
+    let paired = args
+        .paired
+        .as_deref()
+        .map(eval::PairedArms::parse)
+        .transpose()
+        .map_err(CliError::usage)?;
+    if args.order.is_some() && paired.is_none() {
+        return Err(CliError::usage("--order requires --paired ARM_A,ARM_B."));
     }
     let config = Config::load(args.config).map_err(CliError::usage)?;
     let name = config
@@ -1211,6 +1292,18 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             .map_err(CliError::usage)?;
         }
         selection.manual_adapter = true;
+    } else if paired.is_some() {
+        if let Some(scale) = args.scale {
+            if !scale.is_finite() || !(0.0..=2.0).contains(&scale) {
+                return Err(CliError::usage(
+                    "Adapter scale must be finite and between 0 and 2.",
+                ));
+            }
+            selection.adapter = Some(config::AdapterSelection {
+                alias: String::new(),
+                scale,
+            });
+        }
     }
 
     let options = eval::EvalOptions {
@@ -1222,10 +1315,17 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         check_timeout_secs: args
             .check_timeout
             .unwrap_or(eval::DEFAULT_CHECK_TIMEOUT_SECS),
+        max_steps: args.max_steps,
+        max_generated_tokens: args.max_generated_tokens,
+        paired,
+        order: args.order.unwrap_or_default(),
+        require_complete_pairs: args.require_complete_pairs,
         jsonl: args.jsonl,
         out_path: args.out,
+        attempts_out_path: args.attempts_out,
         baseline_path: args.baseline,
         export_traces_path: args.export_traces,
+        export_trajectories_path: args.export_trajectories,
         max_trace_chars: args
             .max_trace_chars
             .unwrap_or(eval::DEFAULT_MAX_TRACE_CHARS),
@@ -1242,8 +1342,13 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         print!("{}", eval::render_summary(&report));
     }
 
-    eval::check_gates(&report, options.min_net, options.no_regressions)
-        .map_err(CliError::runtime)?;
+    eval::check_gates_strict(
+        &report,
+        options.min_net,
+        options.no_regressions,
+        options.require_complete_pairs,
+    )
+    .map_err(CliError::runtime)?;
     Ok(())
 }
 
