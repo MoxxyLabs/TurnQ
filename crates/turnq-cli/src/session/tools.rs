@@ -295,7 +295,7 @@ impl Session {
     /// Names of the tools this profile offers to the model now.
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mut reg = discover(
             selection.profile,
             selection.computer_control_enabled(),
@@ -674,7 +674,7 @@ impl Session {
             }
             Host::Foundry => {
                 let workspace = self.workspace_dir().ok();
-                let active = selection.active_foundry_indexes(workspace.as_deref());
+                let active = selection.all_active_foundry_sources(workspace.as_deref());
                 match crate::foundry::execute_tool(&arguments, &active) {
                     Ok(payload) => (payload, Vec::new()),
                     Err(message) => (json!({"error": message}), Vec::new()),

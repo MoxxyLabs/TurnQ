@@ -287,6 +287,8 @@ pub struct Profile {
     pub foundry: bool,
     #[serde(default)]
     pub foundry_indexes: Vec<String>,
+    #[serde(default)]
+    pub doc_packs: Option<crate::foundry_packs::DocPacksMode>,
     pub max_tool_output_bytes: Option<usize>,
     /// Ignored. Kept so older config.toml files written by `turnq install` still load.
     #[allow(dead_code)]
@@ -850,6 +852,17 @@ impl Profile {
     }
 
     /// The thinking level this profile starts with.
+    pub fn effective_doc_packs(&self) -> crate::foundry_packs::DocPacksMode {
+        if let Some(mode) = &self.doc_packs {
+            return mode.clone();
+        }
+        if self.coding_tools {
+            crate::foundry_packs::DocPacksMode::Auto
+        } else {
+            crate::foundry_packs::DocPacksMode::Off
+        }
+    }
+
     pub fn thinking(&self) -> Thinking {
         self.reasoning
             .as_deref()

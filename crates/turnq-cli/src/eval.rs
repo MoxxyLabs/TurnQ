@@ -13,6 +13,7 @@
 use crate::coding_tools::truncate_output;
 use crate::config::AdapterSelection;
 use crate::events::{OutputMode, TurnOutput};
+use crate::foundry_packs::DocPacksMode;
 use crate::hex;
 use crate::provider::Timings;
 use crate::session::{AttemptBudget, Selection, Session};
@@ -117,6 +118,7 @@ pub struct EvalOptions {
     pub check_timeout_secs: u64,
     pub max_steps: Option<usize>,
     pub max_generated_tokens: Option<u64>,
+    pub doc_packs: Option<DocPacksMode>,
     pub paired: Option<PairedArms>,
     pub order: PairedOrder,
     pub require_complete_pairs: bool,
@@ -142,6 +144,7 @@ impl Default for EvalOptions {
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
             max_steps: None,
             max_generated_tokens: None,
+            doc_packs: None,
             paired: None,
             order: PairedOrder::Abba,
             require_complete_pairs: false,
@@ -818,23 +821,43 @@ pub fn is_test_path(path: &str) -> bool {
         || file.ends_with("_spec.rb")
 }
 
-fn arm_adapter_selection(
+#[derive(Clone, Debug)]
+struct ArmSpec {
+    adapter: Option<AdapterSelection>,
+    doc_packs: Option<DocPacksMode>,
+}
+
+fn parse_arm_spec(
     arm: &str,
     default_scale: f64,
     session: &Session,
     selection: &Selection<'_>,
-) -> Result<Option<AdapterSelection>, String> {
+) -> Result<ArmSpec, String> {
     if arm == "off" {
-        return Ok(None);
+        return Ok(ArmSpec {
+            adapter: None,
+            doc_packs: None,
+        });
+    }
+    if let Some(raw_packs) = arm.strip_prefix("docpacks:") {
+        let normalized = raw_packs.replace('+', ",");
+        let mode = DocPacksMode::parse_cli(&normalized)?;
+        return Ok(ArmSpec {
+            adapter: None,
+            doc_packs: Some(mode),
+        });
     }
     session
         .provider
         .validate_adapter(&selection.backend, arm)
         .map_err(|err| err.message)?;
-    Ok(Some(AdapterSelection {
-        alias: arm.to_owned(),
-        scale: default_scale,
-    }))
+    Ok(ArmSpec {
+        adapter: Some(AdapterSelection {
+            alias: arm.to_owned(),
+            scale: default_scale,
+        }),
+        doc_packs: None,
+    })
 }
 
 pub fn run(
@@ -852,11 +875,11 @@ pub fn run(
         None => None,
     };
 
-    // Validate paired arm adapters up front before touching repositories or model.
+    // Validate paired arm adapters / doc-pack specs up front before touching repositories or model.
     let paired_specs = if let Some(paired) = &options.paired {
         let scale = selection.adapter.as_ref().map_or(1.0, |a| a.scale);
-        let sel_a = arm_adapter_selection(&paired.arm_a, scale, session, selection)?;
-        let sel_b = arm_adapter_selection(&paired.arm_b, scale, session, selection)?;
+        let sel_a = parse_arm_spec(&paired.arm_a, scale, session, selection)?;
+        let sel_b = parse_arm_spec(&paired.arm_b, scale, session, selection)?;
         Some((paired.arm_a.clone(), sel_a, paired.arm_b.clone(), sel_b))
     } else {
         None
@@ -912,8 +935,9 @@ pub fn run(
             checks.extend(options.extra_checks.iter().cloned());
             let allow_test_edits = options.allow_test_edits || task.allow_test_edits;
 
+            let default_doc_packs = options.doc_packs.clone().unwrap_or(DocPacksMode::Off);
             let outcome =
-                if let Some((arm_a_name, arm_a_sel, arm_b_name, arm_b_sel)) = &paired_specs {
+                if let Some((arm_a_name, arm_a_spec, arm_b_name, arm_b_spec)) = &paired_specs {
                     let (out_a, out_b, task_attempts) = run_paired_task(
                         session,
                         selection,
@@ -924,9 +948,10 @@ pub fn run(
                         options.k,
                         options.order,
                         arm_a_name,
-                        arm_a_sel.as_ref(),
+                        arm_a_spec,
                         arm_b_name,
-                        arm_b_sel.as_ref(),
+                        arm_b_spec,
+                        &default_doc_packs,
                         attempt_budget,
                         &checks,
                         allow_test_edits,
@@ -951,6 +976,7 @@ pub fn run(
                         &head,
                         options.k,
                         arm_label,
+                        &default_doc_packs,
                         attempt_budget,
                         &checks,
                         allow_test_edits,
@@ -1172,6 +1198,7 @@ fn run_single_attempt(
     attempt_id: usize,
     arm_label: &str,
     adapter_override: Option<Option<AdapterSelection>>,
+    doc_packs: DocPacksMode,
     seed: Option<u64>,
     k_multi: bool,
     attempt_budget: Option<AttemptBudget>,
@@ -1239,6 +1266,7 @@ fn run_single_attempt(
         computer_control_override: Some(false),
         foundry_override: Some(false),
         foundry_indexes_override: None,
+        doc_packs_override: Some(doc_packs),
         attempt_budget,
     };
 
@@ -1395,6 +1423,7 @@ fn run_task(
     head: &str,
     k: usize,
     arm_label: &str,
+    doc_packs: &DocPacksMode,
     attempt_budget: Option<AttemptBudget>,
     checks: &[String],
     allow_test_edits: bool,
@@ -1423,6 +1452,7 @@ fn run_task(
             idx + 1,
             arm_label,
             None,
+            doc_packs.clone(),
             seed,
             k > 1,
             attempt_budget,
@@ -1457,9 +1487,10 @@ fn run_paired_task(
     k: usize,
     order: PairedOrder,
     arm_a_name: &str,
-    arm_a_sel: Option<&AdapterSelection>,
+    arm_a_spec: &ArmSpec,
     arm_b_name: &str,
-    arm_b_sel: Option<&AdapterSelection>,
+    arm_b_spec: &ArmSpec,
+    default_doc_packs: &DocPacksMode,
     attempt_budget: Option<AttemptBudget>,
     checks: &[String],
     allow_test_edits: bool,
@@ -1480,18 +1511,22 @@ fn run_paired_task(
         }
         let seed = Some(base_seed + rep as u64);
         let b_first = order.arm_b_first(task_idx, rep);
-        let schedule: [(bool, &str, Option<&AdapterSelection>); 2] = if b_first {
+        let schedule: [(bool, &str, &ArmSpec); 2] = if b_first {
             [
-                (true, arm_b_name, arm_b_sel),
-                (false, arm_a_name, arm_a_sel),
+                (true, arm_b_name, arm_b_spec),
+                (false, arm_a_name, arm_a_spec),
             ]
         } else {
             [
-                (false, arm_a_name, arm_a_sel),
-                (true, arm_b_name, arm_b_sel),
+                (false, arm_a_name, arm_a_spec),
+                (true, arm_b_name, arm_b_spec),
             ]
         };
-        for (is_b, arm_name, arm_sel) in schedule {
+        for (is_b, arm_name, arm_spec) in schedule {
+            let arm_doc_packs = arm_spec
+                .doc_packs
+                .clone()
+                .unwrap_or_else(|| default_doc_packs.clone());
             let (outcome, timings) = run_single_attempt(
                 session,
                 selection,
@@ -1500,7 +1535,8 @@ fn run_paired_task(
                 head,
                 rep + 1,
                 arm_name,
-                Some(arm_sel.cloned()),
+                Some(arm_spec.adapter.clone()),
+                arm_doc_packs,
                 seed,
                 k > 1,
                 attempt_budget,
@@ -2182,5 +2218,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn paired_docpacks_arm_spec_parses_off_auto_and_explicit_lists() {
+        let profile: crate::config::Profile = toml::from_str(
+            "provider='demo'\nmodel='fixture'\ncontext_tokens=4096\nmax_output_tokens=256",
+        )
+        .unwrap();
+        let selection = Selection {
+            name: "fixture",
+            profile: &profile,
+            backend: crate::provider::Backend::Demo,
+            adapter: None,
+            manual_adapter: false,
+            disabled_adapters: BTreeSet::new(),
+            thinking: crate::config::Thinking::Auto,
+            context_tokens_override: None,
+            computer_control_override: None,
+            foundry_override: None,
+            foundry_indexes_override: None,
+            doc_packs_override: None,
+            attempt_budget: None,
+        };
+        let session = Session::new();
+
+        let off = parse_arm_spec("docpacks:off", 1.0, &session, &selection).unwrap();
+        assert!(off.adapter.is_none());
+        assert_eq!(off.doc_packs, Some(DocPacksMode::Off));
+
+        let auto = parse_arm_spec("docpacks:auto", 1.0, &session, &selection).unwrap();
+        assert!(auto.adapter.is_none());
+        assert_eq!(auto.doc_packs, Some(DocPacksMode::Auto));
+
+        let explicit = parse_arm_spec("docpacks:vitest3+zod4", 1.0, &session, &selection).unwrap();
+        assert!(explicit.adapter.is_none());
+        assert_eq!(
+            explicit.doc_packs,
+            Some(DocPacksMode::Explicit(vec![
+                "vitest3".into(),
+                "zod4".into()
+            ]))
+        );
     }
 }

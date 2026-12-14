@@ -113,10 +113,10 @@ pub(crate) fn request(words: usize) -> Value {
     json!({"role": "user", "content": format!(
         "The conversation above is about to be removed from your context. Write the summary that \
          will replace it, for your own later use, in the language of the conversation and in at \
-         most {words} words. Keep the user's goals and instructions, the decisions made, the \
-         facts, names, numbers, file paths and code identifiers that later work depends on, what \
-         is done and what is still open. Include what an earlier summary at the start already \
-         holds. Reply with the summary only and do not call a tool."
+         most {words} words. Keep goals, modified/read file paths, commands run with pass/fail \
+         exit codes and key errors, decisions, what is done and the next open step. Include any \
+         earlier summary. Do not re-run unchanged failing commands later. Reply with the summary \
+         only and do not call a tool."
     )})
 }
 
@@ -165,9 +165,26 @@ fn excerpts(history: &[Vec<Value>]) -> Vec<Message> {
                 per_message,
             );
             let text = if let Some(calls) = msg["tool_calls"].as_array() {
-                let names: Vec<_> = calls
+                let names: Vec<String> = calls
                     .iter()
-                    .filter_map(|call| call["function"]["name"].as_str())
+                    .filter_map(|call| {
+                        let name = call["function"]["name"].as_str()?;
+                        let target = call["function"]["arguments"]
+                            .as_str()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .and_then(|args| {
+                                args.get("path")
+                                    .or_else(|| args.get("command"))
+                                    .or_else(|| args.get("pattern"))
+                                    .or_else(|| args.get("query"))
+                                    .and_then(Value::as_str)
+                                    .map(|s| clip(s.trim(), 48))
+                            });
+                        Some(match target {
+                            Some(t) if !t.is_empty() => format!("{name}({t})"),
+                            _ => name.to_owned(),
+                        })
+                    })
                     .collect();
                 clip(
                     &format!("{text} [called {}]", names.join(", ")),

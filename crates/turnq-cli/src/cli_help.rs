@@ -22,8 +22,8 @@ Models:
 Tools:
   turnq mcp add NAME -- COMMAND      Connect an MCP server (--url URL for a remote one)
   turnq mcp [list | get | login]     Check MCP servers or sign in to one
-  turnq foundry [status | install | index | search]
-                                     Account-gated local RAG indexer (0 GPU)
+  turnq foundry [status | packs | install | index | search]
+                                     Local BM25 RAG indexer & curated Doc Packs (0 GPU)
 
 Account:
   turnq login | logout | whoami      Sign in to the MoxxyLabs registry
@@ -74,7 +74,7 @@ Tools:
   turnq mcp get NAME [--config FILE] [--json]
   turnq mcp login | logout NAME [--config FILE]
   turnq mcp remove NAME [--config FILE]
-  turnq foundry status | install | uninstall [--purge] [--json]
+  turnq foundry status | packs [search <QUERY>] | install | uninstall [--purge] [--json]
   turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
   turnq foundry search <QUERY> [--index NAME] [--top-k N] [--json]
   turnq foundry list | remove NAME [--json]
@@ -191,6 +191,7 @@ Options:
                       profile for this run
   --adapter NAME      Activate a registered LoRA adapter for this turn
   --scale N           Adapter scale (0..2, default 1)
+  --doc-packs MODE    Foundry Doc Packs: auto, off, or comma-separated names (e.g. vitest3,zod4)
   --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
   --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
@@ -239,7 +240,8 @@ Options:
   --check-timeout SECS        Timeout per check command in seconds (default 180)
   --max-steps N               Cumulative model-step cap per attempt (1..500)
   --max-generated-tokens N    Cumulative generated-token cap per attempt
-  --paired ARM_A,ARM_B        Run counterbalanced paired ABBA evaluation on one warm server
+  --doc-packs MODE            Foundry Doc Packs: off (eval default), auto, or comma-separated names
+  --paired ARM_A,ARM_B        Run counterbalanced paired ABBA evaluation (LoRA aliases or docpacks:off,docpacks:auto)
   --order abba|baab           Interleaving schedule for --paired (default abba)
   --require-complete-pairs    Fail if task sets differ or any paired attempt hits an infra error
   --config FILE               Configuration file path
