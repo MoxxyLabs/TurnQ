@@ -10,6 +10,7 @@
 //! paired task-level bootstrap CIs, exact McNemar statistics, and exports full
 //! multi-turn tool trajectories for adapter training and contrastive analysis.
 
+use crate::code_nav::ReadPolicy;
 use crate::coding_tools::truncate_output;
 use crate::config::AdapterSelection;
 use crate::events::{OutputMode, TurnOutput};
@@ -119,6 +120,7 @@ pub struct EvalOptions {
     pub max_steps: Option<usize>,
     pub max_generated_tokens: Option<u64>,
     pub doc_packs: Option<DocPacksMode>,
+    pub nav_policy: Option<ReadPolicy>,
     pub paired: Option<PairedArms>,
     pub order: PairedOrder,
     pub require_complete_pairs: bool,
@@ -145,6 +147,7 @@ impl Default for EvalOptions {
             max_steps: None,
             max_generated_tokens: None,
             doc_packs: None,
+            nav_policy: None,
             paired: None,
             order: PairedOrder::Abba,
             require_complete_pairs: false,
@@ -210,6 +213,30 @@ pub struct AttemptOutcome {
     pub tool_calls: usize,
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub compaction_events: u32,
+    #[serde(default)]
+    pub mask_events: u32,
+    #[serde(default)]
+    pub summary_events: u32,
+    #[serde(default)]
+    pub overflow_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_prefill_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_ms: Option<f64>,
+    #[serde(default)]
+    pub outline_reads: u32,
+    #[serde(default)]
+    pub symbol_reads: u32,
+    #[serde(default)]
+    pub range_reads: u32,
+    #[serde(default)]
+    pub unresolved_symbols: u32,
+    #[serde(default)]
+    pub guard_steers: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
     pub changed_lines: usize,
@@ -825,6 +852,7 @@ pub fn is_test_path(path: &str) -> bool {
 struct ArmSpec {
     adapter: Option<AdapterSelection>,
     doc_packs: Option<DocPacksMode>,
+    read_policy: Option<ReadPolicy>,
 }
 
 fn parse_arm_spec(
@@ -837,6 +865,7 @@ fn parse_arm_spec(
         return Ok(ArmSpec {
             adapter: None,
             doc_packs: None,
+            read_policy: None,
         });
     }
     if let Some(raw_packs) = arm.strip_prefix("docpacks:") {
@@ -845,6 +874,17 @@ fn parse_arm_spec(
         return Ok(ArmSpec {
             adapter: None,
             doc_packs: Some(mode),
+            read_policy: None,
+        });
+    }
+    if let Some(raw_nav) = arm.strip_prefix("nav:") {
+        let policy = ReadPolicy::parse(raw_nav).ok_or_else(|| {
+            format!("Invalid navigation arm {arm:?}. Expected nav:legacy or nav:smart.")
+        })?;
+        return Ok(ArmSpec {
+            adapter: None,
+            doc_packs: None,
+            read_policy: Some(policy),
         });
     }
     session
@@ -857,6 +897,7 @@ fn parse_arm_spec(
             scale: default_scale,
         }),
         doc_packs: None,
+        read_policy: None,
     })
 }
 
@@ -936,6 +977,9 @@ pub fn run(
             let allow_test_edits = options.allow_test_edits || task.allow_test_edits;
 
             let default_doc_packs = options.doc_packs.clone().unwrap_or(DocPacksMode::Off);
+            let default_nav_policy = options
+                .nav_policy
+                .unwrap_or_else(|| selection.effective_nav_policy());
             let outcome =
                 if let Some((arm_a_name, arm_a_spec, arm_b_name, arm_b_spec)) = &paired_specs {
                     let (out_a, out_b, task_attempts) = run_paired_task(
@@ -952,6 +996,7 @@ pub fn run(
                         arm_b_name,
                         arm_b_spec,
                         &default_doc_packs,
+                        default_nav_policy,
                         attempt_budget,
                         &checks,
                         allow_test_edits,
@@ -977,6 +1022,7 @@ pub fn run(
                         options.k,
                         arm_label,
                         &default_doc_packs,
+                        default_nav_policy,
                         attempt_budget,
                         &checks,
                         allow_test_edits,
@@ -1199,6 +1245,7 @@ fn run_single_attempt(
     arm_label: &str,
     adapter_override: Option<Option<AdapterSelection>>,
     doc_packs: DocPacksMode,
+    nav_policy: ReadPolicy,
     seed: Option<u64>,
     k_multi: bool,
     attempt_budget: Option<AttemptBudget>,
@@ -1228,6 +1275,18 @@ fn run_single_attempt(
                     generated_tokens: 0,
                     tool_calls: 0,
                     elapsed_ms: att_started.elapsed().as_millis() as u64,
+                    compaction_events: 0,
+                    mask_events: 0,
+                    summary_events: 0,
+                    overflow_retries: 0,
+                    fresh_prefill_tokens: None,
+                    cached_tokens: None,
+                    prefill_ms: None,
+                    outline_reads: 0,
+                    symbol_reads: 0,
+                    range_reads: 0,
+                    unresolved_symbols: 0,
+                    guard_steers: 0,
                     changed_files: Vec::new(),
                     changed_lines: 0,
                     diff_sha256: String::new(),
@@ -1267,6 +1326,7 @@ fn run_single_attempt(
         foundry_override: Some(false),
         foundry_indexes_override: None,
         doc_packs_override: Some(doc_packs),
+        nav_policy_override: Some(nav_policy),
         attempt_budget,
     };
 
@@ -1285,6 +1345,13 @@ fn run_single_attempt(
         if err.code == "cancelled" {
             return Err("Evaluation cancelled.".into());
         }
+        // Behavioral terminations (tool_loop / loop_detected) are model failures,
+        // not infrastructure errors, so paired evaluation counts them honestly.
+        let status = if matches!(err.code, "tool_loop" | "loop_detected") {
+            AttemptStatus::Failed
+        } else {
+            AttemptStatus::InfraError
+        };
         return Ok((
             AttemptOutcome {
                 id: attempt_id,
@@ -1292,7 +1359,7 @@ fn run_single_attempt(
                 arm: Some(arm_label.to_owned()),
                 seed,
                 repo_commit: Some(head.to_owned()),
-                status: AttemptStatus::InfraError,
+                status,
                 verified: false,
                 passed_gate: false,
                 rejected_reason: Some(format!("generation_failed: {}", err.message)),
@@ -1304,6 +1371,18 @@ fn run_single_attempt(
                 generated_tokens: stats.generated_tokens,
                 tool_calls: stats.tool_calls,
                 elapsed_ms: att_started.elapsed().as_millis() as u64,
+                compaction_events: stats.compaction_events,
+                mask_events: stats.mask_events,
+                summary_events: stats.summary_events,
+                overflow_retries: stats.overflow_retries,
+                fresh_prefill_tokens: stats.fresh_prefill_tokens,
+                cached_tokens: stats.cached_tokens,
+                prefill_ms: stats.prefill_ms,
+                outline_reads: stats.outline_reads,
+                symbol_reads: stats.symbol_reads,
+                range_reads: stats.range_reads,
+                unresolved_symbols: stats.unresolved_symbols,
+                guard_steers: stats.guard_steers,
                 changed_files: Vec::new(),
                 changed_lines: 0,
                 diff_sha256: String::new(),
@@ -1334,6 +1413,18 @@ fn run_single_attempt(
     outcome.generated_tokens = stats.generated_tokens;
     outcome.tool_calls = stats.tool_calls;
     outcome.elapsed_ms = att_started.elapsed().as_millis() as u64;
+    outcome.compaction_events = stats.compaction_events;
+    outcome.mask_events = stats.mask_events;
+    outcome.summary_events = stats.summary_events;
+    outcome.overflow_retries = stats.overflow_retries;
+    outcome.fresh_prefill_tokens = stats.fresh_prefill_tokens;
+    outcome.cached_tokens = stats.cached_tokens;
+    outcome.prefill_ms = stats.prefill_ms;
+    outcome.outline_reads = stats.outline_reads;
+    outcome.symbol_reads = stats.symbol_reads;
+    outcome.range_reads = stats.range_reads;
+    outcome.unresolved_symbols = stats.unresolved_symbols;
+    outcome.guard_steers = stats.guard_steers;
     outcome.trajectory_messages = messages;
     Ok((outcome, timings))
 }
@@ -1424,6 +1515,7 @@ fn run_task(
     k: usize,
     arm_label: &str,
     doc_packs: &DocPacksMode,
+    nav_policy: ReadPolicy,
     attempt_budget: Option<AttemptBudget>,
     checks: &[String],
     allow_test_edits: bool,
@@ -1453,6 +1545,7 @@ fn run_task(
             arm_label,
             None,
             doc_packs.clone(),
+            nav_policy,
             seed,
             k > 1,
             attempt_budget,
@@ -1491,6 +1584,7 @@ fn run_paired_task(
     arm_b_name: &str,
     arm_b_spec: &ArmSpec,
     default_doc_packs: &DocPacksMode,
+    default_nav_policy: ReadPolicy,
     attempt_budget: Option<AttemptBudget>,
     checks: &[String],
     allow_test_edits: bool,
@@ -1527,6 +1621,7 @@ fn run_paired_task(
                 .doc_packs
                 .clone()
                 .unwrap_or_else(|| default_doc_packs.clone());
+            let arm_nav_policy = arm_spec.read_policy.unwrap_or(default_nav_policy);
             let (outcome, timings) = run_single_attempt(
                 session,
                 selection,
@@ -1537,6 +1632,7 @@ fn run_paired_task(
                 arm_name,
                 Some(arm_spec.adapter.clone()),
                 arm_doc_packs,
+                arm_nav_policy,
                 seed,
                 k > 1,
                 attempt_budget,
@@ -1613,6 +1709,18 @@ pub fn evaluate_worktree(
         generated_tokens: 0,
         tool_calls: 0,
         elapsed_ms: 0,
+        compaction_events: 0,
+        mask_events: 0,
+        summary_events: 0,
+        overflow_retries: 0,
+        fresh_prefill_tokens: None,
+        cached_tokens: None,
+        prefill_ms: None,
+        outline_reads: 0,
+        symbol_reads: 0,
+        range_reads: 0,
+        unresolved_symbols: 0,
+        guard_steers: 0,
         changed_files: changed_files.clone(),
         changed_lines,
         diff_sha256: diff_sha256.clone(),
@@ -2239,6 +2347,7 @@ mod tests {
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         };
         let session = Session::new();
@@ -2246,6 +2355,7 @@ mod tests {
         let off = parse_arm_spec("docpacks:off", 1.0, &session, &selection).unwrap();
         assert!(off.adapter.is_none());
         assert_eq!(off.doc_packs, Some(DocPacksMode::Off));
+        assert!(off.read_policy.is_none());
 
         let auto = parse_arm_spec("docpacks:auto", 1.0, &session, &selection).unwrap();
         assert!(auto.adapter.is_none());
@@ -2260,5 +2370,14 @@ mod tests {
                 "zod4".into()
             ]))
         );
+
+        let nav_legacy = parse_arm_spec("nav:legacy", 1.0, &session, &selection).unwrap();
+        assert!(nav_legacy.adapter.is_none());
+        assert_eq!(nav_legacy.read_policy, Some(ReadPolicy::Legacy));
+
+        let nav_smart = parse_arm_spec("nav:smart", 1.0, &session, &selection).unwrap();
+        assert!(nav_smart.adapter.is_none());
+        assert_eq!(nav_smart.read_policy, Some(ReadPolicy::SmartV1));
+        assert!(parse_arm_spec("nav:bogus", 1.0, &session, &selection).is_err());
     }
 }

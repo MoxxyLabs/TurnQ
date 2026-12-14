@@ -11,6 +11,17 @@ readme.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = ["smart-nav-treesitter"]
+smart-nav-treesitter = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-typescript",
+]
+
 [dependencies]
 base64 = "0.22"
 ctrlc = "3.4"
@@ -29,6 +40,12 @@ sha2 = "=0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 toml = "0.8"
 toml_edit = "0.22"
+tree-sitter = { version = "=0.24.7", optional = true }
+tree-sitter-go = { version = "=0.23.4", optional = true }
+tree-sitter-javascript = { version = "=0.23.1", optional = true }
+tree-sitter-python = { version = "=0.23.6", optional = true }
+tree-sitter-rust = { version = "=0.23.2", optional = true }
+tree-sitter-typescript = { version = "=0.23.2", optional = true }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }

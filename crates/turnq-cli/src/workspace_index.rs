@@ -82,6 +82,10 @@ pub struct WorkspaceIndex {
     pub commits_count: usize,
     #[serde(default)]
     pub file_mtimes: BTreeMap<String, (u64, u64)>,
+    #[serde(default)]
+    pub file_imports: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub imported_by: BTreeMap<String, Vec<String>>,
     pub chunks: Vec<WorkspaceChunk>,
 }
 
@@ -129,6 +133,20 @@ impl WorkspaceIndexHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         st.enabled || st.indexing || st.index.is_some()
+    }
+
+    /// Non-blocking reverse-import lookup used by smart code navigation.
+    /// Returns an empty list if the index is inactive, still locked, or lacks edges.
+    pub fn imported_by(&self, rel_path: &str) -> Vec<String> {
+        let Ok(st) = self.state.try_lock() else {
+            return Vec::new();
+        };
+        let Some(index) = st.index.as_ref() else {
+            return Vec::new();
+        };
+        let normalized = rel_path.replace('\\', "/");
+        let key = normalized.trim_start_matches("./");
+        index.imported_by.get(key).cloned().unwrap_or_default()
     }
 
     pub fn snapshot(&self) -> IndexStatusSnapshot {
@@ -625,6 +643,7 @@ fn build_or_refresh_index(
 
     let mut chunks = Vec::new();
     let mut file_mtimes = BTreeMap::new();
+    let mut file_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut files_count = 0usize;
 
     let mut walker = WalkBuilder::new(canonical);
@@ -695,6 +714,11 @@ fn build_or_refresh_index(
                 for c in reused {
                     chunks.push((*c).clone());
                 }
+                if let Some(prev_imp) = previous.and_then(|p| p.file_imports.get(&rel)) {
+                    if !prev_imp.is_empty() {
+                        file_imports.insert(rel.clone(), prev_imp.clone());
+                    }
+                }
                 continue;
             }
         }
@@ -703,7 +727,14 @@ fn build_or_refresh_index(
             continue;
         };
         match kind {
-            "code" => chunks.extend(chunk_code(&rel, &text)),
+            "code" => {
+                chunks.extend(chunk_code(&rel, &text));
+                let targets =
+                    crate::code_nav::extract_relative_import_targets(canonical, path, &text);
+                if !targets.is_empty() {
+                    file_imports.insert(rel.clone(), targets);
+                }
+            }
             "doc" => chunks.extend(chunk_markdown(&rel, &text)),
             _ => {
                 let lines: Vec<&str> = text.lines().collect();
@@ -717,6 +748,16 @@ fn build_or_refresh_index(
     let commits_count = git_chunks.len();
     chunks.extend(git_chunks);
 
+    let mut imported_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (source, targets) in &file_imports {
+        for target in targets {
+            let entry = imported_by.entry(target.clone()).or_default();
+            if !entry.iter().any(|existing| existing == source) {
+                entry.push(source.clone());
+            }
+        }
+    }
+
     let index = WorkspaceIndex {
         schema_version: SCHEMA_VERSION,
         workspace_path: canonical.display().to_string(),
@@ -724,6 +765,8 @@ fn build_or_refresh_index(
         files_count,
         commits_count,
         file_mtimes,
+        file_imports,
+        imported_by,
         chunks,
     };
     let dest = index_file_path(canonical)?;

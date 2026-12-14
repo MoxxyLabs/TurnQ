@@ -1,5 +1,6 @@
 mod bg_tasks;
 mod cli_help;
+mod code_nav;
 mod coding_tools;
 mod compaction;
 mod completion_check;
@@ -84,6 +85,7 @@ struct Args {
     max_steps: Option<usize>,
     max_generated_tokens: Option<u64>,
     doc_packs: Option<foundry_packs::DocPacksMode>,
+    nav_mode: Option<code_nav::ReadPolicy>,
     paired: Option<String>,
     order: Option<eval::PairedOrder>,
     require_complete_pairs: bool,
@@ -721,6 +723,14 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     );
                     continue;
                 }
+                Some("--nav-mode") if args.nav_mode.is_none() => {
+                    let raw_nav = utf8(value("--nav-mode")?, "Navigation mode")?;
+                    args.nav_mode =
+                        Some(code_nav::ReadPolicy::parse(&raw_nav).ok_or_else(|| {
+                            CliError::usage("--nav-mode must be `legacy` or `smart`.")
+                        })?);
+                    continue;
+                }
                 Some("--paired") if args.paired.is_none() => {
                     args.paired = Some(utf8(value("--paired")?, "Paired arms")?);
                     continue;
@@ -896,6 +906,9 @@ fn run_once(args: Args) -> Result<(), CliError> {
     }
     if let Some(doc_packs) = args.doc_packs {
         selection.doc_packs_override = Some(doc_packs);
+    }
+    if let Some(nav_mode) = args.nav_mode {
+        selection.nav_policy_override = Some(nav_mode);
     }
     let prompt = if prompt == "-" {
         let mut bytes = Vec::new();
@@ -1289,6 +1302,9 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     if let Some(doc_packs) = args.doc_packs {
         selection.doc_packs_override = Some(doc_packs);
     }
+    if let Some(nav_mode) = args.nav_mode {
+        selection.nav_policy_override = Some(nav_mode);
+    }
     let cancel = cancel_token()?;
     let mut session = Session::new();
     if let Some(adapter) = args.adapter {
@@ -1334,6 +1350,7 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         max_steps: args.max_steps,
         max_generated_tokens: args.max_generated_tokens,
         doc_packs: selection.doc_packs_override.clone(),
+        nav_policy: selection.nav_policy_override,
         paired,
         order: args.order.unwrap_or_default(),
         require_complete_pairs: args.require_complete_pairs,
@@ -1633,7 +1650,7 @@ fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
     }
     let (sub, rest) = match raw {
         [] => ("list", &[][..]),
-        [first, tail @ ..] if first.starts_with('-') => ("list", raw),
+        [first, ..] if first.starts_with('-') => ("list", raw),
         [first, tail @ ..] => (*first, tail),
     };
     let as_json = rest.iter().any(|a| *a == "--json");

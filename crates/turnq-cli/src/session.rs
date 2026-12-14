@@ -59,13 +59,31 @@ pub struct AttemptBudget {
     pub max_generated_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileReadState {
+    OutlineOnly,
+    SourceRead,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttemptStats {
     pub model_steps: usize,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub tool_calls: usize,
     pub termination_reason: Option<String>,
+    pub compaction_events: u32,
+    pub mask_events: u32,
+    pub summary_events: u32,
+    pub overflow_retries: u32,
+    pub fresh_prefill_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub prefill_ms: Option<f64>,
+    pub outline_reads: u32,
+    pub symbol_reads: u32,
+    pub range_reads: u32,
+    pub unresolved_symbols: u32,
+    pub guard_steers: u32,
 }
 
 pub struct Selection<'a> {
@@ -81,6 +99,7 @@ pub struct Selection<'a> {
     pub foundry_override: Option<bool>,
     pub foundry_indexes_override: Option<Vec<String>>,
     pub doc_packs_override: Option<crate::foundry_packs::DocPacksMode>,
+    pub nav_policy_override: Option<crate::code_nav::ReadPolicy>,
     pub attempt_budget: Option<AttemptBudget>,
 }
 
@@ -103,8 +122,14 @@ impl<'a> Selection<'a> {
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         })
+    }
+
+    pub(crate) fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
+        self.nav_policy_override
+            .unwrap_or_else(|| self.profile.effective_nav_policy())
     }
 
     pub(crate) fn computer_control_enabled(&self) -> bool {
@@ -269,6 +294,8 @@ pub struct Session {
     pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
     pub(crate) workspace_index: std::sync::Arc<crate::workspace_index::WorkspaceIndexHandle>,
     pub(crate) rewind: crate::rewind::Timeline,
+    pub(super) nav_cache: crate::code_nav::NavCache,
+    pub(super) nav_read_states: BTreeMap<PathBuf, FileReadState>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -691,6 +718,8 @@ impl Session {
         self.todo.clear();
         self.queue.clear();
         self.rewind.clear();
+        self.nav_cache.clear();
+        self.nav_read_states.clear();
     }
 
     /// Returns to the state after the turn before the last `count` turns, also when
@@ -1086,12 +1115,14 @@ impl Session {
         let selectable_adapters = routing
             .as_ref()
             .map_or(enabled_adapters.as_slice(), routing::Turn::selectable);
-        let mut registry = tools::discover_with_adapters(
+        let nav_policy = selection.effective_nav_policy();
+        let mut registry = tools::discover_with_adapters_and_nav(
             profile,
             selectable_adapters,
             computer_control,
             &foundry_sources,
             goal_active,
+            nav_policy,
             &self.mcp,
             Some(cancel),
         )?;
@@ -1122,31 +1153,31 @@ impl Session {
             self.memory.record_initial_context(&input.text);
         }
         let mut injected_foundry_pack = false;
-        let first_user_msg = if let Some(pack) =
+        let turn_system = if let Some(pack) =
             crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes, &active_doc_packs)
         {
             injected_foundry_pack = true;
-            attach_foundry_pack(&clean_user_msg, &pack)
+            Some(attach_foundry_pack_to_system(system, &pack))
         } else {
-            clean_user_msg.clone()
+            system
         };
         self.last_attempt_stats = AttemptStats::default();
         self.last_attempt_messages.clear();
-        let mut current = vec![first_user_msg];
+        self.nav_read_states.clear();
+        let mut current = vec![clean_user_msg];
         let outcome = self.steps(
             selection,
             &mut routing,
             &registry,
             definitions,
-            system.as_ref(),
+            turn_system.as_ref(),
             &active_doc_packs,
             &pack_recs.checks,
             &mut current,
             cancel,
             out,
         );
-        if injected_foundry_pack && !current.is_empty() {
-            current[0] = clean_user_msg;
+        if injected_foundry_pack {
             self.anchor = None;
         }
         if let Some(routing) = &routing {
@@ -1160,8 +1191,9 @@ impl Session {
         // Snapshot the full multi-turn trajectory (including system prompt,
         // reasoning_content, tool_calls, tool results, and completion-check repairs)
         // before reasoning is stripped for future turns.
-        let mut full_messages = Vec::with_capacity(current.len() + usize::from(system.is_some()));
-        if let Some(sys) = &system {
+        let mut full_messages =
+            Vec::with_capacity(current.len() + usize::from(turn_system.is_some()));
+        if let Some(sys) = &turn_system {
             full_messages.push(sys.clone());
         }
         full_messages.extend(current.iter().cloned());
@@ -1287,6 +1319,12 @@ impl Session {
             )?;
             let compacted = fit.map(|outcome| outcome.report);
             if let Some(outcome) = fit {
+                self.last_attempt_stats.compaction_events += 1;
+                if outcome.summarized {
+                    self.last_attempt_stats.summary_events += 1;
+                } else {
+                    self.last_attempt_stats.mask_events += 1;
+                }
                 tool_loop.on_compaction(outcome.summarized);
             }
             self.compacted = compacted.or(self.compacted);
@@ -1398,6 +1436,7 @@ impl Session {
                 // it turned down settles it. Without one, or when that was not
                 // enough, count every byte as a token.
                 Err(error) if error.code == "context_limit" && overflows < 2 && text.is_empty() => {
+                    self.last_attempt_stats.overflow_retries += 1;
                     let counted = error.prompt_tokens.filter(|_| overflows == 0);
                     overflows = if counted.is_some() { 1 } else { 2 };
                     match counted {
@@ -1472,6 +1511,20 @@ impl Session {
             {
                 self.last_attempt_stats.prompt_tokens =
                     self.last_attempt_stats.prompt_tokens.saturating_add(pt);
+            }
+            if let Some(t) = completion.timings {
+                if let Some(pn) = t.prompt_n {
+                    let prev = self.last_attempt_stats.fresh_prefill_tokens.unwrap_or(0);
+                    self.last_attempt_stats.fresh_prefill_tokens = Some(prev.saturating_add(pn));
+                }
+                if let Some(cn) = t.cache_n {
+                    let prev = self.last_attempt_stats.cached_tokens.unwrap_or(0);
+                    self.last_attempt_stats.cached_tokens = Some(prev.saturating_add(cn));
+                }
+                if let Some(pms) = t.prompt_ms {
+                    let prev = self.last_attempt_stats.prefill_ms.unwrap_or(0.0);
+                    self.last_attempt_stats.prefill_ms = Some(prev + pms);
+                }
             }
             let step_generated = completion
                 .usage
@@ -1563,6 +1616,7 @@ impl Session {
             reply["tool_calls"] = tool_calls.iter().map(replayable).collect();
             current.push(reply);
             if let Some(message) = steer {
+                self.last_attempt_stats.guard_steers += 1;
                 let _ = out.status("Repeated tool call detected, steering model");
                 for call in &tool_calls {
                     check_cancel(cancel)?;
@@ -2598,14 +2652,50 @@ fn format_trimmed_tool_result(raw: &str, meta: Option<&(String, Option<String>)>
                 "{DROPPED_RESULT_PREFIX} (run_command `{cmd}`, exit={exit}, {bytes}B{tail}). Do not re-run unchanged; edit code or change arguments first.]"
             );
         }
-        if tool_name == "read_file" || obj.contains_key("returned_lines") {
+        if tool_name == "read_file"
+            || obj.contains_key("returned_lines")
+            || obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| matches!(k, "outline" | "source" | "ambiguous"))
+        {
             let path = obj
                 .get("path")
                 .and_then(Value::as_str)
                 .or(target)
                 .unwrap_or("file");
+            let kind = obj.get("kind").and_then(Value::as_str);
+            let rev = obj
+                .get("rev")
+                .and_then(Value::as_str)
+                .map(|r| format!(" rev={r}"))
+                .unwrap_or_default();
+            if kind == Some("outline") {
+                return format!(
+                    "{DROPPED_RESULT_PREFIX} (outline {path}{rev}, {bytes}B). Call read_file(path, symbol=...) for source if needed.]"
+                );
+            }
+            if let Some(symbol) = obj.get("symbol").and_then(Value::as_str) {
+                let range = match (
+                    obj.get("offset").and_then(Value::as_u64),
+                    obj.get("end_line").and_then(Value::as_u64),
+                ) {
+                    (Some(a), Some(b)) => format!(" L{a}-{b}"),
+                    _ => String::new(),
+                };
+                return format!(
+                    "{DROPPED_RESULT_PREFIX} (read {path}#{symbol}{range}{rev}, {bytes}B). Re-read with symbol or offset/limit only if needed.]"
+                );
+            }
+            let range = match (
+                obj.get("offset").and_then(Value::as_u64),
+                obj.get("returned_lines").and_then(Value::as_u64),
+            ) {
+                (Some(off), Some(n)) if n > 0 => format!(" L{off}-{}", off.saturating_add(n - 1)),
+                _ => String::new(),
+            };
             return format!(
-                "{DROPPED_RESULT_PREFIX} (read_file {path}, {bytes}B). Re-read only specific line ranges if needed.]"
+                "{DROPPED_RESULT_PREFIX} (read {path}{range}{rev}, {bytes}B). Re-read only specific symbols or line ranges if needed.]"
             );
         }
     }
@@ -2645,8 +2735,21 @@ fn build_compaction_state_ledger(messages: &[Value]) -> Option<String> {
                     }
                     "read_file" => {
                         if let Some(path) = target {
-                            if !read_files.iter().any(|p| p == path) {
-                                read_files.push(path.to_owned());
+                            let symbol = call["function"]["arguments"]
+                                .as_str()
+                                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                                .and_then(|args| {
+                                    args.get("symbol")
+                                        .and_then(Value::as_str)
+                                        .map(|s| clip_single_line(s, 48))
+                                })
+                                .filter(|s| !s.is_empty());
+                            let entry = match symbol {
+                                Some(sym) => format!("{path}#{sym}"),
+                                None => path.to_owned(),
+                            };
+                            if !read_files.iter().any(|p| p == &entry) {
+                                read_files.push(entry);
                             }
                         }
                     }
@@ -2820,21 +2923,25 @@ fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
     message
 }
 
-fn attach_foundry_pack(user_msg: &Value, pack: &str) -> Value {
-    let mut msg = user_msg.clone();
-    match msg.get("content") {
-        Some(Value::String(text)) => {
-            msg["content"] = json!(format!("{pack}\n\n{text}"));
+const FOUNDRY_PACK_SYSTEM_GUARD: &str = "Reference API snippets below are background documentation only. Follow the workspace's actual files, tsconfig/import paths, and conventions, and use your coding tools to inspect and edit files directly.";
+
+fn attach_foundry_pack_to_system(system: Option<Value>, pack: &str) -> Value {
+    let block = format!("{FOUNDRY_PACK_SYSTEM_GUARD}\n\n{pack}");
+    match system {
+        Some(mut msg) => {
+            if let Some(existing) = msg["content"].as_str() {
+                if existing.trim().is_empty() {
+                    msg["content"] = json!(block);
+                } else {
+                    msg["content"] = json!(format!("{existing}\n\n{block}"));
+                }
+            } else {
+                msg["content"] = json!(block);
+            }
+            msg
         }
-        Some(Value::Array(parts)) => {
-            let mut next = Vec::with_capacity(parts.len() + 1);
-            next.push(json!({"type": "text", "text": format!("{pack}\n\n")}));
-            next.extend(parts.iter().cloned());
-            msg["content"] = Value::Array(next);
-        }
-        _ => {}
+        None => json!({"role": "system", "content": block}),
     }
-    msg
 }
 
 /// Inspects a completed `run_command` tool result and, when the command exited
@@ -2974,6 +3081,7 @@ mod tests {
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         }
     }
@@ -3583,6 +3691,7 @@ system_prompt = "Instructions"
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -3895,6 +4004,7 @@ system_prompt = "Instructions"
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -4097,27 +4207,22 @@ coding_tools = true
         assert!(sys_text.contains("my-repo"));
         assert!(sys_text.contains("foundry_search"));
 
-        let plain = json!({"role": "user", "content": "How does quota work?"});
-        let packed_plain = attach_foundry_pack(&plain, "[Foundry Context Pack]\nsrc/quota.rs");
-        assert_eq!(
-            packed_plain["content"].as_str().unwrap(),
-            "[Foundry Context Pack]\nsrc/quota.rs\n\nHow does quota work?"
+        let packed_existing = attach_foundry_pack_to_system(
+            Some(sys.clone()),
+            "[Foundry Context Pack]\nsrc/quota.rs",
         );
+        let packed_text = packed_existing["content"].as_str().unwrap();
+        assert!(packed_text.contains("TurnQ Foundry Index (RAG)"));
+        assert!(packed_text.contains("use your coding tools to inspect and edit files directly"));
+        assert!(packed_text.contains("[Foundry Context Pack]\nsrc/quota.rs"));
 
-        let multimodal = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Inspect this"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
-            ]
-        });
-        let packed_mm = attach_foundry_pack(&multimodal, "[Foundry Context Pack]\ndocs/ui.md");
-        let parts = packed_mm["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 3);
-        assert!(parts[0]["text"]
+        let packed_empty =
+            attach_foundry_pack_to_system(None, "[Foundry Context Pack]\ndocs/ui.md");
+        assert_eq!(packed_empty["role"], "system");
+        assert!(packed_empty["content"]
             .as_str()
             .unwrap()
-            .starts_with("[Foundry Context Pack]"));
+            .contains("[Foundry Context Pack]\ndocs/ui.md"));
     }
 
     #[test]
@@ -4403,6 +4508,7 @@ computer_control = true
             foundry_override: None,
             foundry_indexes_override: None,
             doc_packs_override: None,
+            nav_policy_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -4823,7 +4929,7 @@ max_output_tokens = 1024
 
         let read_trimmed = msgs[2]["content"].as_str().unwrap();
         assert!(
-            read_trimmed.contains("read_file src/parser.ts"),
+            read_trimmed.contains("read src/parser.ts"),
             "{read_trimmed}"
         );
         assert!(!read_trimmed.contains("Call the tool again"));
@@ -4885,5 +4991,39 @@ max_output_tokens = 1024
 
         let event_log = String::from_utf8(events_buf).unwrap();
         assert!(event_log.contains("foundry.doc_hint"), "{event_log}");
+    }
+
+    #[test]
+    fn trimmed_tool_result_preserves_symbol_range_and_rev_breadcrumbs() {
+        let meta = ("read_file".to_owned(), Some("src/client.rs".to_owned()));
+        let sym_raw = json!({
+            "path": "src/client.rs",
+            "kind": "source",
+            "symbol": "Client::send",
+            "rev": "af1834b2",
+            "offset": 411,
+            "end_line": 413,
+            "returned_lines": 3,
+            "content": "411: fn send(&self) -> bool { self.ready }\n"
+        })
+        .to_string();
+        let sym_trimmed = format_trimmed_tool_result(&sym_raw, Some(&meta));
+        assert!(
+            sym_trimmed.contains("read src/client.rs#Client::send L411-413 rev=af1834b2"),
+            "{sym_trimmed}"
+        );
+
+        let outline_raw = json!({
+            "path": "src/client.rs",
+            "kind": "outline",
+            "rev": "af1834b2",
+            "content": "L14-L22 struct Client"
+        })
+        .to_string();
+        let outline_trimmed = format_trimmed_tool_result(&outline_raw, Some(&meta));
+        assert!(
+            outline_trimmed.contains("outline src/client.rs rev=af1834b2"),
+            "{outline_trimmed}"
+        );
     }
 }

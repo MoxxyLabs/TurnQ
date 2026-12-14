@@ -2210,7 +2210,7 @@ fn pack_shadcn() -> DocPack {
                 "shadcn",
                 "cn() utility, cva variants, data-slot, and React 19 ref-as-prop",
                 "Modern shadcn/ui components target React 19 and Tailwind v4:\n\
-                 - Compose class names with `cn(...inputs)` (`twMerge(clsx(inputs))`).\n\
+                 - Compose class names with `cn(...inputs)` (`twMerge(clsx(inputs))`). Import `cn` using the workspace's configured `tsconfig.json` path aliases or relative imports (never assume `@/lib/utils` unless configured).\n\
                  - Use `data-slot=\"button\"` attributes and regular function components with `React.ComponentProps<'button'>` (no `React.forwardRef`).\n\
                  - Support polymorphic composition via `asChild` + `Slot` (`import { Slot } from '@radix-ui/react-slot'` or `import { Slot as SlotPrimitive } from 'radix-ui'`).\n\
                  - Extract variant prop types with `VariantProps<typeof buttonVariants>` from `class-variance-authority`.",
@@ -2220,7 +2220,7 @@ fn pack_shadcn() -> DocPack {
                 "Tailwind v4 CSS variables (@theme inline, oklch) and Sonner toast",
                 "In shadcn/ui with Tailwind v4:\n\
                  - Theme tokens live in CSS `:root` / `.dark` as `oklch(...)` values mapped inside `@theme inline { --color-background: var(--background); --color-foreground: var(--foreground); ... }` (no `hsl(var(--...))` wrapper in `tailwind.config.js`).\n\
-                 - `Toast` / `useToast` is deprecated in shadcn/ui; use `Sonner` (`import { toast } from 'sonner'` + `<Toaster />` from `@/components/ui/sonner`).\n\
+                 - `Toast` / `useToast` is deprecated in shadcn/ui; use `Sonner` (`import { toast } from 'sonner'` + `<Toaster />` imported via the workspace's configured `tsconfig.json` alias or relative path, never assuming `@/...`).\n\
                  - For validated forms, pair `react-hook-form` with `@hookform/resolvers/zod` (`zodResolver(schema)`) and shadcn `<Form>` / `<FormField>` / `<FormControl>`.",
             ),
         ],
