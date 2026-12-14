@@ -80,6 +80,15 @@ struct Args {
     checks: Vec<String>,
     allow_test_edits: bool,
     check_timeout: Option<u64>,
+    max_steps: Option<usize>,
+    max_gen_tokens: Option<u64>,
+    abba: bool,
+    arm_a_adapter: Option<String>,
+    arm_a_scale: Option<f64>,
+    arm_b_adapter: Option<String>,
+    arm_b_scale: Option<f64>,
+    min_ci_lower: Option<f64>,
+    bootstrap_samples: Option<usize>,
     out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     export_traces: Option<PathBuf>,
@@ -325,6 +334,15 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || !args.checks.is_empty()
             || args.allow_test_edits
             || args.check_timeout.is_some()
+            || args.max_steps.is_some()
+            || args.max_gen_tokens.is_some()
+            || args.abba
+            || args.arm_a_adapter.is_some()
+            || args.arm_a_scale.is_some()
+            || args.arm_b_adapter.is_some()
+            || args.arm_b_scale.is_some()
+            || args.min_ci_lower.is_some()
+            || args.bootstrap_samples.is_some()
             || args.out.is_some()
             || args.baseline.is_some()
             || args.export_traces.is_some()
@@ -333,7 +351,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.no_regressions)
     {
         return Err(CliError::usage(
-            "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval.",
+            "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --max-steps, --max-gen-tokens, --abba, --arm-a-adapter, --arm-a-scale, --arm-b-adapter, --arm-b-scale, --min-ci-lower, --bootstrap-samples, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval.",
         ));
     }
     if !is_install
@@ -668,6 +686,80 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.check_timeout = Some(raw_t.parse::<u64>().map_err(|_| {
                         CliError::usage("--check-timeout must be a positive integer (seconds).")
                     })?);
+                    continue;
+                }
+                Some("--max-steps") if args.max_steps.is_none() => {
+                    let raw_s = utf8(value("--max-steps")?, "Max steps")?;
+                    let parsed =
+                        raw_s
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                CliError::usage("--max-steps must be a positive integer.")
+                            })?;
+                    args.max_steps = Some(parsed);
+                    continue;
+                }
+                Some("--max-gen-tokens") if args.max_gen_tokens.is_none() => {
+                    let raw_g = utf8(value("--max-gen-tokens")?, "Max generated tokens")?;
+                    let parsed =
+                        raw_g
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                CliError::usage("--max-gen-tokens must be a positive integer.")
+                            })?;
+                    args.max_gen_tokens = Some(parsed);
+                    continue;
+                }
+                Some("--abba") if !args.abba => {
+                    args.abba = true;
+                    continue;
+                }
+                Some("--arm-a-adapter") if args.arm_a_adapter.is_none() => {
+                    args.arm_a_adapter = Some(utf8(value("--arm-a-adapter")?, "Arm A adapter")?);
+                    continue;
+                }
+                Some("--arm-a-scale") if args.arm_a_scale.is_none() => {
+                    let raw_s = utf8(value("--arm-a-scale")?, "Arm A scale")?;
+                    args.arm_a_scale = Some(adapter_scale(&raw_s).map_err(CliError::usage)?);
+                    continue;
+                }
+                Some("--arm-b-adapter") if args.arm_b_adapter.is_none() => {
+                    args.arm_b_adapter = Some(utf8(value("--arm-b-adapter")?, "Arm B adapter")?);
+                    continue;
+                }
+                Some("--arm-b-scale") if args.arm_b_scale.is_none() => {
+                    let raw_s = utf8(value("--arm-b-scale")?, "Arm B scale")?;
+                    args.arm_b_scale = Some(adapter_scale(&raw_s).map_err(CliError::usage)?);
+                    continue;
+                }
+                Some("--min-ci-lower") if args.min_ci_lower.is_none() => {
+                    let raw_c = utf8(value("--min-ci-lower")?, "Minimum bootstrap CI lower bound")?;
+                    let parsed = raw_c
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| {
+                            CliError::usage(
+                                "--min-ci-lower must be a finite percentage-point number.",
+                            )
+                        })?;
+                    args.min_ci_lower = Some(parsed);
+                    continue;
+                }
+                Some("--bootstrap-samples") if args.bootstrap_samples.is_none() => {
+                    let raw_b = utf8(value("--bootstrap-samples")?, "Bootstrap samples")?;
+                    let parsed = raw_b
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 100)
+                        .ok_or_else(|| {
+                            CliError::usage("--bootstrap-samples must be an integer >= 100.")
+                        })?;
+                    args.bootstrap_samples = Some(parsed);
                     continue;
                 }
                 Some("--out") if args.out.is_none() => {
@@ -1194,34 +1286,80 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     }
     let cancel = cancel_token()?;
     let mut session = Session::new();
-    if let Some(adapter) = args.adapter {
-        if adapter == "off" {
-            if args.scale.is_some_and(|scale| scale != 0.0) {
+    let (arm_a_adapter, arm_a_scale, arm_b_adapter, arm_b_scale) = if args.abba {
+        let a_raw = args.arm_a_adapter.as_deref().unwrap_or("off");
+        let (a_adapter, a_scale) = if a_raw == "off" {
+            if args.arm_a_scale.is_some_and(|s| s != 0.0) {
                 return Err(CliError::usage(
-                    "Use scale 0 or omit the scale when the adapter is off.",
+                    "Use --arm-a-scale 0 or omit it when --arm-a-adapter is off.",
                 ));
             }
+            (None, 0.0)
         } else {
-            select_adapter(
-                &mut selection,
-                &session,
-                &adapter,
-                args.scale.unwrap_or(1.0),
+            (Some(a_raw.to_owned()), args.arm_a_scale.unwrap_or(1.0))
+        };
+        let b_raw = args
+            .arm_b_adapter
+            .as_deref()
+            .or(args.adapter.as_deref())
+            .unwrap_or("off");
+        let (b_adapter, b_scale) = if b_raw == "off" {
+            if args.arm_b_scale.or(args.scale).is_some_and(|s| s != 0.0) {
+                return Err(CliError::usage(
+                    "Use scale 0 or omit it when --arm-b-adapter is off.",
+                ));
+            }
+            (None, 0.0)
+        } else {
+            (
+                Some(b_raw.to_owned()),
+                args.arm_b_scale.or(args.scale).unwrap_or(1.0),
             )
-            .map_err(CliError::usage)?;
+        };
+        (a_adapter, a_scale, b_adapter, b_scale)
+    } else {
+        if let Some(adapter) = args.adapter {
+            if adapter == "off" {
+                if args.scale.is_some_and(|scale| scale != 0.0) {
+                    return Err(CliError::usage(
+                        "Use scale 0 or omit the scale when the adapter is off.",
+                    ));
+                }
+                selection.explicit_zero_lora = true;
+            } else {
+                select_adapter(
+                    &mut selection,
+                    &session,
+                    &adapter,
+                    args.scale.unwrap_or(1.0),
+                )
+                .map_err(CliError::usage)?;
+            }
+            selection.manual_adapter = true;
         }
-        selection.manual_adapter = true;
-    }
+        (None, 0.0, None, 1.0)
+    };
 
     let options = eval::EvalOptions {
         suite_path,
         repo_path: args.repo,
-        k: args.k.unwrap_or(1),
+        k: args.k.unwrap_or(if args.abba { 3 } else { 1 }),
         extra_checks: args.checks,
         allow_test_edits: args.allow_test_edits,
         check_timeout_secs: args
             .check_timeout
             .unwrap_or(eval::DEFAULT_CHECK_TIMEOUT_SECS),
+        max_steps: args.max_steps,
+        max_gen_tokens: args.max_gen_tokens,
+        abba: args.abba,
+        arm_a_adapter,
+        arm_a_scale,
+        arm_b_adapter,
+        arm_b_scale,
+        bootstrap_samples: args
+            .bootstrap_samples
+            .unwrap_or(eval::DEFAULT_BOOTSTRAP_SAMPLES),
+        min_ci_lower_pct: args.min_ci_lower,
         jsonl: args.jsonl,
         out_path: args.out,
         baseline_path: args.baseline,
@@ -1242,8 +1380,13 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         print!("{}", eval::render_summary(&report));
     }
 
-    eval::check_gates(&report, options.min_net, options.no_regressions)
-        .map_err(CliError::runtime)?;
+    eval::check_gates(
+        &report,
+        options.min_net,
+        options.no_regressions,
+        options.min_ci_lower_pct,
+    )
+    .map_err(CliError::runtime)?;
     Ok(())
 }
 

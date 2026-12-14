@@ -423,13 +423,16 @@ impl Config {
         let backend = match profile.provider {
             ProviderKind::Llama => match (&profile.engine, &profile.base_url) {
                 (Some(engine), None) => self.managed_backend(profile, engine)?,
-                (None, Some(base_url)) if profile.adapters.is_empty() => Backend::LocalEndpoint {
-                    base_url: base_url.clone(),
-                    api_key_env: None,
-                    reasoning_effort: false,
-                    vision: profile.vision,
-                },
-                (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
+                (None, Some(base_url)) => {
+                    let adapters = self.resolve_profile_adapters(profile)?;
+                    Backend::LocalEndpoint {
+                        base_url: base_url.clone(),
+                        api_key_env: None,
+                        reasoning_effort: false,
+                        vision: profile.vision,
+                        adapters,
+                    }
+                }
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
             },
             ProviderKind::OpenAi | ProviderKind::LocalCompatible => {
@@ -437,15 +440,23 @@ impl Config {
                     return Err("OpenAI-compatible profiles support base_url and api_key_env. Local engines and LoRA require a llama.cpp profile.".into());
                 }
                 Backend::LocalEndpoint {
-                    base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
+                    base_url: profile
+                        .base_url
+                        .clone()
+                        .ok_or("Set base_url on the OpenAI-compatible profile.")?,
                     api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: profile.provider == ProviderKind::OpenAi,
                     vision: profile.vision,
+                    adapters: Vec::new(),
                 }
             }
             ProviderKind::Demo => {
-                if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some()
-                    || !profile.adapters.is_empty() || profile.tools {
+                if profile.engine.is_some()
+                    || profile.base_url.is_some()
+                    || profile.api_key_env.is_some()
+                    || !profile.adapters.is_empty()
+                    || profile.tools
+                {
                     return Err("The offline demo uses the built-in provider without an engine, endpoint, adapters, or tools.".into());
                 }
                 Backend::Demo
@@ -496,13 +507,7 @@ impl Config {
         paths
     }
 
-    fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
-        let model = self.models.get(&profile.model).ok_or_else(|| {
-            format!(
-                "Register model {:?} under [models] with its GGUF file.",
-                profile.model
-            )
-        })?;
+    fn resolve_profile_adapters(&self, profile: &Profile) -> Result<Vec<LocalAdapter>, String> {
         let mut adapters = Vec::new();
         for alias in &profile.adapters {
             if adapters
@@ -528,6 +533,17 @@ impl Config {
                 base_digest: adapter.base_sha256.clone(),
             });
         }
+        Ok(adapters)
+    }
+
+    fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
+        let model = self.models.get(&profile.model).ok_or_else(|| {
+            format!(
+                "Register model {:?} under [models] with its GGUF file.",
+                profile.model
+            )
+        })?;
+        let adapters = self.resolve_profile_adapters(profile)?;
         Ok(Backend::Llama {
             engine: engine.to_path_buf(),
             model_file: model.file.clone(),

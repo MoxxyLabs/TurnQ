@@ -237,6 +237,15 @@ Options:
   --check CMD           Extra shell check command to run after each attempt (repeatable)
   --allow-test-edits    Allow patches that modify test files
   --check-timeout SECS  Timeout per check command in seconds (default 180)
+  --max-steps N         Cumulative model-step cap per attempt (budget-fair across arms)
+  --max-gen-tokens N    Cumulative generated-token cap per attempt
+  --abba                Counterbalanced paired ABBA mode (requires --k >= 3, default 3)
+  --arm-a-adapter NAME  ABBA Arm A adapter or `off` for explicit zero-scale base (default off)
+  --arm-a-scale N       ABBA Arm A adapter scale (0..2, default 0 when off else 1)
+  --arm-b-adapter NAME  ABBA Arm B adapter or `off` (defaults to --adapter)
+  --arm-b-scale N       ABBA Arm B adapter scale (0..2, defaults to --scale or 1)
+  --min-ci-lower PCT    Fail if ABBA paired bootstrap 95% CI lower bound (pp) is below PCT
+  --bootstrap-samples N Bootstrap resamples for ABBA paired CI (default 10000)
   --config FILE         Configuration file path
   --profile NAME        Profile name
   --context TOKENS      Override context window size (e.g. 16k, 32768; alias --ctx)

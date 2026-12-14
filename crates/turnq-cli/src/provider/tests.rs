@@ -40,17 +40,20 @@ fn read_request(stream: &mut TcpStream) -> RecordedRequest {
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .unwrap()
-        .1
-        .trim()
-        .parse::<usize>()
-        .unwrap();
+        .map(|(_, val)| val.trim().parse::<usize>().unwrap())
+        .unwrap_or(0);
     let mut body = vec![0; body_size];
-    reader.read_exact(&mut body).unwrap();
+    if body_size > 0 {
+        reader.read_exact(&mut body).unwrap();
+    }
     RecordedRequest {
         line,
         headers,
-        body: serde_json::from_slice(&body).unwrap(),
+        body: if body_size > 0 {
+            serde_json::from_slice(&body).unwrap()
+        } else {
+            Value::Null
+        },
     }
 }
 
@@ -106,6 +109,7 @@ fn local(base_url: String) -> Backend {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        adapters: Vec::new(),
     }
 }
 
@@ -114,6 +118,7 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         messages,
         tools: &[],
         adapter: None,
+        explicit_zero_lora: false,
         max_tokens: None,
         temperature: None,
         presence_penalty: None,
@@ -418,6 +423,7 @@ fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
             api_key_env: None,
             reasoning_effort: cloud,
             vision: None,
+            adapters: Vec::new(),
         };
         let messages = [json!({"role": "user", "content": "hello"})];
         let request = Request {
@@ -803,6 +809,7 @@ fn endpoint_without_vision_setting_asks_props_once() {
         api_key_env: None,
         reasoning_effort: false,
         vision: Some(true),
+        adapters: Vec::new(),
     };
     assert!(overridden.supports_vision());
 }
@@ -868,4 +875,158 @@ fn endpoint_that_does_not_answer_props_keeps_images_on() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     drop(listener);
     assert!(local(base_url).supports_vision());
+}
+
+#[test]
+fn local_endpoint_queries_lora_adapters_and_sends_active_and_zero_scale_vectors() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lora_json = r#"[{"id":0,"path":"/opt/adapters/nextjs16.gguf","scale":1.0},{"id":1,"path":"/opt/adapters/other.gguf","scale":0.0}]"#;
+    let sse_ok = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    let server = thread::spawn(move || {
+        let mut seen_paths = Vec::new();
+        let mut chat_bodies = Vec::new();
+        // Expect: 1 GET /lora-adapters + 3 POST /v1/chat/completions
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            seen_paths.push(req.line.clone());
+            if req.line.starts_with("GET /lora-adapters") {
+                reply(
+                    &mut stream,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    lora_json.as_bytes(),
+                );
+            } else {
+                chat_bodies.push(req.body);
+                reply(
+                    &mut stream,
+                    "200 OK",
+                    "Content-Type: text/event-stream\r\n",
+                    sse_ok.as_bytes(),
+                );
+            }
+        }
+        (seen_paths, chat_bodies)
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let backend = Backend::LocalEndpoint {
+        base_url: base_url.clone(),
+        api_key_env: None,
+        reasoning_effort: false,
+        vision: Some(false),
+        adapters: vec![LocalAdapter {
+            alias: "nextjs16".into(),
+            path: PathBuf::from("/opt/adapters/nextjs16.gguf"),
+            digest: None,
+            base_digest: None,
+        }],
+    };
+    let messages = [json!({"role": "user", "content": "hi"})];
+    let mut provider = Provider::new();
+
+    // 1. Active adapter request: sends scale=1.0 for id 0 and 0.0 for id 1.
+    let req_on = Request {
+        adapter: Some(("nextjs16", 1.0)),
+        ..test_request(&messages)
+    };
+    provider
+        .generate(
+            &backend,
+            "kern-35b",
+            req_on,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+    // 2. Base request on LoRA-configured endpoint: sends explicit zero-scale vector for BOTH ids.
+    let req_base = test_request(&messages);
+    provider
+        .generate(
+            &backend,
+            "kern-35b",
+            req_base,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+    // 3. Explicit zero-lora on unconfigured LocalEndpoint also sends explicit zero-scale vector.
+    let unconfigured = local(base_url);
+    let req_off = Request {
+        explicit_zero_lora: true,
+        ..test_request(&messages)
+    };
+    provider
+        .generate(
+            &unconfigured,
+            "kern-35b",
+            req_off,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+    let (paths, bodies) = server.join().unwrap();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|p| p.starts_with("GET /lora-adapters"))
+            .count(),
+        1,
+        "GET /lora-adapters should be queried and cached: {paths:?}"
+    );
+    assert_eq!(
+        bodies[0]["lora"],
+        json!([{"id": 0, "scale": 1.0}, {"id": 1, "scale": 0.0}])
+    );
+    assert_eq!(
+        bodies[1]["lora"],
+        json!([{"id": 0, "scale": 0.0}, {"id": 1, "scale": 0.0}])
+    );
+    assert_eq!(
+        bodies[2]["lora"],
+        json!([{"id": 0, "scale": 0.0}, {"id": 1, "scale": 0.0}])
+    );
+}
+
+#[test]
+fn local_endpoint_fails_loudly_when_requested_adapter_not_loaded() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lora_json = r#"[{"id":0,"path":"/opt/adapters/other.gguf","scale":0.0}]"#;
+
+    let server = thread::spawn(move || {
+        // Initial probe + one re-probe on cache miss = 2 GET /lora-adapters
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.line.starts_with("GET /lora-adapters"), "{}", req.line);
+            reply(
+                &mut stream,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                lora_json.as_bytes(),
+            );
+        }
+    });
+
+    let backend = local(format!("http://127.0.0.1:{port}/v1"));
+    let messages = [json!({"role": "user", "content": "hi"})];
+    let req = Request {
+        adapter: Some(("missing-adapter", 1.0)),
+        ..test_request(&messages)
+    };
+    let err = Provider::new()
+        .generate(&backend, "kern-35b", req, &AtomicBool::new(false), |_| {
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "adapter_incompatible");
+    assert!(err.message.contains("missing-adapter"), "{}", err.message);
+    server.join().unwrap();
 }

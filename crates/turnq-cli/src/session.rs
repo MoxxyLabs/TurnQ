@@ -55,9 +55,12 @@ pub struct Selection<'a> {
     pub backend: Backend,
     pub adapter: Option<AdapterSelection>,
     pub manual_adapter: bool,
+    pub explicit_zero_lora: bool,
     pub disabled_adapters: BTreeSet<String>,
     pub thinking: Thinking,
     pub context_tokens_override: Option<u32>,
+    pub max_steps_override: Option<usize>,
+    pub max_generated_tokens_override: Option<u64>,
     pub computer_control_override: Option<bool>,
     pub foundry_override: Option<bool>,
     pub foundry_indexes_override: Option<Vec<String>>,
@@ -75,9 +78,12 @@ impl<'a> Selection<'a> {
             backend: config.backend(profile)?,
             adapter: None,
             manual_adapter: false,
+            explicit_zero_lora: false,
             disabled_adapters: BTreeSet::new(),
             thinking: profile.thinking(),
             context_tokens_override: None,
+            max_steps_override: None,
+            max_generated_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
@@ -193,6 +199,8 @@ impl<'a> Selection<'a> {
 pub struct Session {
     pub provider: Provider,
     history: Vec<Vec<Value>>,
+    last_turn_trajectory: Vec<Value>,
+    last_turn_tools: Vec<Value>,
     next_turn: u64,
     pub(crate) last_usage: ReportedUsage,
     applied_adapter: Option<routing::Decision>,
@@ -309,6 +317,9 @@ impl ContextUsage {
 pub struct TurnReport {
     pub compaction: Option<compaction::Report>,
     pub truncated: bool,
+    pub steps: usize,
+    pub generated_tokens: u64,
+    pub budget_stop: Option<String>,
 }
 
 #[derive(Debug)]
@@ -628,6 +639,8 @@ impl Session {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.last_turn_trajectory.clear();
+        self.last_turn_tools.clear();
         self.last_usage = ReportedUsage::default();
         self.anchor = None;
         self.project_instructions = None;
@@ -812,6 +825,8 @@ impl Session {
                 messages: &messages,
                 tools: &[],
                 adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
+                explicit_zero_lora: selection.explicit_zero_lora
+                    || (selection.manual_adapter && adapter.is_none()),
                 max_tokens: Some(max_tokens),
                 temperature: Some(0.1),
                 presence_penalty: None,
@@ -848,6 +863,14 @@ impl Session {
 
     pub fn history(&self) -> &[Vec<Value>] {
         &self.history
+    }
+
+    pub fn last_turn_trajectory(&self) -> &[Value] {
+        &self.last_turn_trajectory
+    }
+
+    pub fn last_turn_tools(&self) -> &[Value] {
+        &self.last_turn_tools
     }
 
     pub fn restore_history(&mut self, history: Vec<Vec<Value>>) {
@@ -1014,6 +1037,9 @@ impl Session {
             .values()
             .map(|tool| tool.definition.clone())
             .collect();
+        let definitions_snapshot = definitions.clone();
+        self.last_turn_trajectory.clear();
+        self.last_turn_tools.clear();
         let project = self.project_instructions().cloned();
         let system = system_message(
             profile,
@@ -1062,6 +1088,15 @@ impl Session {
                 self.anchor = None;
             }
         }
+        // Capture the full multi-turn trajectory (including system message, tool calls,
+        // tool results, and reasoning_content) before history compaction strips reasoning.
+        let mut trajectory = Vec::with_capacity(current.len() + usize::from(system.is_some()));
+        if let Some(sys) = &system {
+            trajectory.push(sys.clone());
+        }
+        trajectory.extend(current.iter().cloned());
+        self.last_turn_trajectory = trajectory;
+        self.last_turn_tools = definitions_snapshot;
         match outcome {
             Ok(turn) => {
                 if strip_reasoning(&mut current) {
@@ -1101,6 +1136,8 @@ impl Session {
         let mut overflows = 0;
         let mut loop_steers = 0;
         let mut transient_retries = 0;
+        let mut steps_taken: usize = 0;
+        let mut cumulative_generated_tokens: u64 = 0;
         let mut tool_loop = tool_loop::ToolLoopGuard::default();
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
@@ -1120,6 +1157,38 @@ impl Session {
         self.checks.begin_turn(check_settings);
         loop {
             check_cancel(cancel)?;
+            if let Some(max_steps) = selection.max_steps_override.filter(|&n| n > 0) {
+                if steps_taken >= max_steps {
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: false,
+                            steps: steps_taken,
+                            generated_tokens: cumulative_generated_tokens,
+                            budget_stop: Some("step_cap".into()),
+                        },
+                    });
+                }
+            }
+            if let Some(max_gen) = selection.max_generated_tokens_override.filter(|&n| n > 0) {
+                if cumulative_generated_tokens >= max_gen {
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: false,
+                            steps: steps_taken,
+                            generated_tokens: cumulative_generated_tokens,
+                            budget_stop: Some("token_cap".into()),
+                        },
+                    });
+                }
+            }
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
@@ -1156,6 +1225,8 @@ impl Session {
                         messages: &messages,
                         tools: &definitions,
                         adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
+                        explicit_zero_lora: selection.explicit_zero_lora
+                            || (selection.manual_adapter && adapter.is_none()),
                         max_tokens: Some(step_max_tokens),
                         temperature: selection.effective_temperature(),
                         presence_penalty: selection.effective_presence_penalty(),
@@ -1274,6 +1345,22 @@ impl Session {
                 Err(error) => return Err(error.into()),
             };
             check_cancel(cancel)?;
+            steps_taken += 1;
+            let step_gen_tokens = completion
+                .usage
+                .as_ref()
+                .and_then(|u| u["completion_tokens"].as_u64())
+                .or_else(|| completion.timings.and_then(|t| t.predicted_n))
+                .unwrap_or_else(|| {
+                    let tc_bytes: usize = completion
+                        .tool_calls
+                        .iter()
+                        .map(|tc| tc.to_string().len())
+                        .sum();
+                    ((text.len() + reasoning.len() + tc_bytes).div_ceil(4)).max(1) as u64
+                });
+            cumulative_generated_tokens =
+                cumulative_generated_tokens.saturating_add(step_gen_tokens);
             if let Some(prompt_tokens) = completion
                 .usage
                 .as_ref()
@@ -1305,12 +1392,24 @@ impl Session {
             }
             if completion.tool_calls.is_empty() {
                 current.push(reply);
-                let repair = match self.workspace_dir() {
-                    Ok(workspace) => self
-                        .checks
-                        .at_final_answer(&workspace, true, cancel, out)
-                        .map_err(|completion_check::Cancelled| Failure::cancelled())?,
-                    Err(_) => None,
+                let budget_reached = selection
+                    .max_steps_override
+                    .filter(|&n| n > 0)
+                    .is_some_and(|max_steps| steps_taken >= max_steps)
+                    || selection
+                        .max_generated_tokens_override
+                        .filter(|&n| n > 0)
+                        .is_some_and(|max_gen| cumulative_generated_tokens >= max_gen);
+                let repair = if budget_reached {
+                    None
+                } else {
+                    match self.workspace_dir() {
+                        Ok(workspace) => self
+                            .checks
+                            .at_final_answer(&workspace, true, cancel, out)
+                            .map_err(|completion_check::Cancelled| Failure::cancelled())?,
+                        Err(_) => None,
+                    }
                 };
                 if let Some(repair) = repair {
                     current.push(json!({"role": "user", "content": repair}));
@@ -1323,6 +1422,9 @@ impl Session {
                     report: TurnReport {
                         compaction: self.compacted.take(),
                         truncated: completion.truncated,
+                        steps: steps_taken,
+                        generated_tokens: cumulative_generated_tokens,
+                        budget_stop: None,
                     },
                 });
             }
@@ -1772,6 +1874,7 @@ impl Session {
                     messages: &messages,
                     tools: definitions,
                     adapter: None,
+                    explicit_zero_lora: false,
                     max_tokens: Some(selection.effective_max_output_tokens()),
                     temperature: selection.effective_temperature(),
                     presence_penalty: None,
@@ -2017,6 +2120,8 @@ impl Session {
                 messages: &messages,
                 tools: definitions,
                 adapter: adapter.map(|adapter| (adapter.alias.as_str(), adapter.scale)),
+                explicit_zero_lora: selection.explicit_zero_lora
+                    || (selection.manual_adapter && adapter.is_none()),
                 max_tokens: Some(max_tokens),
                 temperature: selection.effective_temperature(),
                 presence_penalty: None,
@@ -2473,9 +2578,12 @@ mod tests {
             backend: Backend::Demo,
             adapter: None,
             manual_adapter: false,
+            explicit_zero_lora: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            max_steps_override: None,
+            max_generated_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
@@ -2553,6 +2661,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             ..selection(&profile)
         };
@@ -3069,12 +3178,16 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
+            explicit_zero_lora: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            max_steps_override: None,
+            max_generated_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
@@ -3378,12 +3491,16 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: Some(vision),
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
+            explicit_zero_lora: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            max_steps_override: None,
+            max_generated_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
@@ -3883,12 +4000,16 @@ computer_control = true
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
+            explicit_zero_lora: false,
             disabled_adapters: BTreeSet::new(),
             thinking: Thinking::Auto,
             context_tokens_override: None,
+            max_steps_override: None,
+            max_generated_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,

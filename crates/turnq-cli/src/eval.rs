@@ -9,13 +9,15 @@
 //! for adapter training.
 
 use crate::coding_tools::truncate_output;
+use crate::config::AdapterSelection;
 use crate::events::{OutputMode, TurnOutput};
 use crate::hex;
 use crate::provider::Timings;
 use crate::session::{Selection, Session};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_TRACE_CHARS: usize = 48_000;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_BOOTSTRAP_SAMPLES: usize = 10_000;
 const MAX_CHECK_READ_BYTES: u64 = 256 * 1024;
 const MAX_CHECK_OUTPUT_BYTES: usize = 4096;
 
@@ -48,6 +51,15 @@ pub struct EvalOptions {
     pub extra_checks: Vec<String>,
     pub allow_test_edits: bool,
     pub check_timeout_secs: u64,
+    pub max_steps: Option<usize>,
+    pub max_gen_tokens: Option<u64>,
+    pub abba: bool,
+    pub arm_a_adapter: Option<String>,
+    pub arm_a_scale: f64,
+    pub arm_b_adapter: Option<String>,
+    pub arm_b_scale: f64,
+    pub bootstrap_samples: usize,
+    pub min_ci_lower_pct: Option<f64>,
     pub jsonl: bool,
     pub out_path: Option<PathBuf>,
     pub baseline_path: Option<PathBuf>,
@@ -66,6 +78,15 @@ impl Default for EvalOptions {
             extra_checks: Vec::new(),
             allow_test_edits: false,
             check_timeout_secs: DEFAULT_CHECK_TIMEOUT_SECS,
+            max_steps: None,
+            max_gen_tokens: None,
+            abba: false,
+            arm_a_adapter: None,
+            arm_a_scale: 0.0,
+            arm_b_adapter: None,
+            arm_b_scale: 1.0,
+            bootstrap_samples: DEFAULT_BOOTSTRAP_SAMPLES,
+            min_ci_lower_pct: None,
             jsonl: false,
             out_path: None,
             baseline_path: None,
@@ -89,9 +110,25 @@ pub struct CheckOutcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AttemptOutcome {
     pub id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub passed_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub steps: usize,
+    #[serde(default)]
+    pub generated_tokens: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
     pub changed_lines: usize,
@@ -103,6 +140,25 @@ pub struct AttemptOutcome {
     pub checks: Vec<CheckOutcome>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AbbaTaskOutcome {
+    pub k: usize,
+    pub arm_a_passed: usize,
+    pub arm_b_passed: usize,
+    pub arm_a_rate: f64,
+    pub arm_b_rate: f64,
+    pub delta_rate: f64,
+    pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_a_attempts: Vec<AttemptOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_b_attempts: Vec<AttemptOutcome>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,12 +181,55 @@ pub struct EvalTaskOutcome {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<Timings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abba: Option<AbbaTaskOutcome>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WilsonCi {
     pub lower_pct: f64,
     pub upper_pct: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BootstrapCi {
+    pub samples: usize,
+    pub mean_delta_pct: f64,
+    pub lower_pct: f64,
+    pub upper_pct: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AbbaArmSummary {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    pub scale: f64,
+    pub attempts: usize,
+    pub passed_attempts: usize,
+    pub pass_rate_pct: f64,
+    pub total_steps: usize,
+    pub median_steps: f64,
+    pub total_generated_tokens: u64,
+    pub median_generated_tokens: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AbbaReport {
+    pub k: usize,
+    pub tasks: usize,
+    pub arm_a: AbbaArmSummary,
+    pub arm_b: AbbaArmSummary,
+    pub task_wins: usize,
+    pub task_losses: usize,
+    pub task_ties: usize,
+    pub expected_net_tasks: f64,
+    pub sign_test_p_two_sided: f64,
+    pub paired_bootstrap_ci_95: BootstrapCi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_token_ratio_b_vs_a: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -156,12 +255,18 @@ pub struct EvalReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     pub k: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gen_tokens: Option<u64>,
     pub total: usize,
     pub passed: usize,
     pub pass_rate_pct: f64,
     pub wilson_ci_95: WilsonCi,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_vs_baseline: Option<PairedComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abba: Option<AbbaReport>,
     pub tasks: Vec<EvalTaskOutcome>,
 }
 
@@ -255,35 +360,79 @@ pub fn exact_mcnemar_two_sided(wins: usize, losses: usize) -> f64 {
     (2.0 * one_sided).min(1.0)
 }
 
-/// Compare candidate report against a baseline report strictly on shared task IDs.
-pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> PairedComparison {
-    let base_map: BTreeMap<&str, bool> = baseline
-        .tasks
-        .iter()
-        .map(|t| (t.id.as_str(), t.passed))
-        .collect();
+/// Compare candidate report against a baseline report, requiring strict task-set equality.
+pub fn compare_reports(
+    baseline: &EvalReport,
+    candidate: &EvalReport,
+) -> Result<PairedComparison, String> {
+    let mut base_map: BTreeMap<&str, bool> = BTreeMap::new();
+    for t in &baseline.tasks {
+        if base_map.insert(t.id.as_str(), t.passed).is_some() {
+            return Err(format!(
+                "Baseline report contains duplicate task id {:?}.",
+                t.id
+            ));
+        }
+    }
+    let mut cand_map: BTreeMap<&str, bool> = BTreeMap::new();
+    for t in &candidate.tasks {
+        if cand_map.insert(t.id.as_str(), t.passed).is_some() {
+            return Err(format!(
+                "Candidate report contains duplicate task id {:?}.",
+                t.id
+            ));
+        }
+    }
+    if base_map.is_empty() || cand_map.is_empty() {
+        return Err(
+            "Paired comparison requires non-empty baseline and candidate task sets.".into(),
+        );
+    }
+    let base_ids: BTreeSet<&str> = base_map.keys().copied().collect();
+    let cand_ids: BTreeSet<&str> = cand_map.keys().copied().collect();
+    if base_ids != cand_ids {
+        let missing_in_cand: Vec<&str> = base_ids.difference(&cand_ids).copied().collect();
+        let extra_in_cand: Vec<&str> = cand_ids.difference(&base_ids).copied().collect();
+        let sample = |ids: &[&str]| {
+            let head: Vec<&str> = ids.iter().take(5).copied().collect();
+            if ids.len() > 5 {
+                format!("{:?} (+{} more)", head, ids.len() - 5)
+            } else {
+                format!("{head:?}")
+            }
+        };
+        return Err(format!(
+            "Paired comparison requires identical task ID sets (baseline={}, candidate={}): {} missing in candidate ({}), {} extra in candidate ({}).",
+            base_ids.len(),
+            cand_ids.len(),
+            missing_in_cand.len(),
+            sample(&missing_in_cand),
+            extra_in_cand.len(),
+            sample(&extra_in_cand),
+        ));
+    }
+
     let mut shared = 0usize;
     let mut base_pass = 0usize;
     let mut cand_pass = 0usize;
     let mut wins = 0usize;
     let mut losses = 0usize;
-    for t in &candidate.tasks {
-        if let Some(&b_ok) = base_map.get(t.id.as_str()) {
-            shared += 1;
-            if b_ok {
-                base_pass += 1;
-            }
-            if t.passed {
-                cand_pass += 1;
-            }
-            match (b_ok, t.passed) {
-                (false, true) => wins += 1,
-                (true, false) => losses += 1,
-                _ => {}
-            }
+    for (id, &c_ok) in &cand_map {
+        let b_ok = base_map[id];
+        shared += 1;
+        if b_ok {
+            base_pass += 1;
+        }
+        if c_ok {
+            cand_pass += 1;
+        }
+        match (b_ok, c_ok) {
+            (false, true) => wins += 1,
+            (true, false) => losses += 1,
+            _ => {}
         }
     }
-    PairedComparison {
+    Ok(PairedComparison {
         shared_tasks: shared,
         baseline_passed: base_pass,
         candidate_passed: cand_pass,
@@ -291,6 +440,95 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> PairedC
         losses,
         net_delta: wins as i64 - losses as i64,
         mcnemar_p_two_sided: (exact_mcnemar_two_sided(wins, losses) * 10_000.0).round() / 10_000.0,
+    })
+}
+
+/// Deterministic paired cluster bootstrap 95% confidence interval over per-task paired rate deltas
+/// (`delta_i = rate_B_i - rate_A_i`, expressed in percentage points).
+pub fn paired_cluster_bootstrap_ci_95(task_deltas: &[f64], samples: usize) -> BootstrapCi {
+    let n = task_deltas.len();
+    let b = samples.max(1);
+    if n == 0 {
+        return BootstrapCi {
+            samples: b,
+            mean_delta_pct: 0.0,
+            lower_pct: 0.0,
+            upper_pct: 0.0,
+        };
+    }
+    let observed = task_deltas.iter().sum::<f64>() / n as f64;
+    let mut state: u64 = 0x5455_524E_5141_4242; // "TURNQABB"
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut means = Vec::with_capacity(b);
+    for _ in 0..b {
+        let mut sum = 0.0_f64;
+        for _ in 0..n {
+            let idx = (next_u64() as usize) % n;
+            sum += task_deltas[idx];
+        }
+        means.push(sum / n as f64);
+    }
+    means.sort_by(|a, b| a.total_cmp(b));
+    let lo_idx = ((b - 1) as f64 * 0.025).floor() as usize;
+    let hi_idx = ((b - 1) as f64 * 0.975).ceil().min((b - 1) as f64) as usize;
+    let round2 = |v: f64| (v * 100.0 * 100.0).round() / 100.0;
+    BootstrapCi {
+        samples: b,
+        mean_delta_pct: round2(observed),
+        lower_pct: round2(means[lo_idx]),
+        upper_pct: round2(means[hi_idx]),
+    }
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    let raw = if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    };
+    (raw * 100.0).round() / 100.0
+}
+
+fn summarize_abba_arm(
+    label: &str,
+    adapter: Option<String>,
+    scale: f64,
+    attempts: &[&AttemptOutcome],
+) -> AbbaArmSummary {
+    let total = attempts.len();
+    let passed = attempts.iter().filter(|a| a.passed_gate).count();
+    let pass_rate_pct = if total == 0 {
+        0.0
+    } else {
+        ((passed as f64 / total as f64) * 1000.0).round() / 10.0
+    };
+    let total_steps: usize = attempts.iter().map(|a| a.steps).sum();
+    let total_generated_tokens: u64 = attempts.iter().map(|a| a.generated_tokens).sum();
+    let step_vals: Vec<f64> = attempts.iter().map(|a| a.steps as f64).collect();
+    let tok_vals: Vec<f64> = attempts.iter().map(|a| a.generated_tokens as f64).collect();
+    AbbaArmSummary {
+        label: label.to_owned(),
+        adapter,
+        scale,
+        attempts: total,
+        passed_attempts: passed,
+        pass_rate_pct,
+        total_steps,
+        median_steps: median_f64(&step_vals),
+        total_generated_tokens,
+        median_generated_tokens: median_f64(&tok_vals),
     }
 }
 
@@ -299,6 +537,7 @@ pub fn check_gates(
     report: &EvalReport,
     min_net: Option<i64>,
     no_regressions: bool,
+    min_ci_lower_pct: Option<f64>,
 ) -> Result<(), String> {
     if let Some(req_net) = min_net {
         let Some(cmp) = &report.paired_vs_baseline else {
@@ -322,10 +561,31 @@ pub fn check_gates(
             ));
         }
     }
+    if let Some(req_ci_lower) = min_ci_lower_pct {
+        let Some(abba) = &report.abba else {
+            return Err(
+                "--min-ci-lower requires --abba to compute paired cluster bootstrap CI.".into(),
+            );
+        };
+        if abba.paired_bootstrap_ci_95.lower_pct < req_ci_lower {
+            return Err(format!(
+                "ABBA eval gate failed: paired cluster bootstrap 95% CI lower bound {:.2}pp is below required --min-ci-lower {:.2}pp (mean {:+.2}pp, CI [{:.2}pp, {:.2}pp]).",
+                abba.paired_bootstrap_ci_95.lower_pct,
+                req_ci_lower,
+                abba.paired_bootstrap_ci_95.mean_delta_pct,
+                abba.paired_bootstrap_ci_95.lower_pct,
+                abba.paired_bootstrap_ci_95.upper_pct,
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Export verified passing task outcomes into chat JSONL (`traces.jsonl`) for adapter training.
+/// Export verified passing multi-turn trajectories into chat JSONL (`traces.jsonl`).
+///
+/// Only attempts that passed at least one deterministic check (`checks` non-empty and all passing)
+/// and captured a real multi-turn message trajectory (`messages` containing at least one assistant
+/// turn) are exported. Synthetic 1-turn diff reconstructions are never generated.
 pub fn export_verified_traces(
     report: &EvalReport,
     out_path: &Path,
@@ -341,37 +601,90 @@ pub fn export_verified_traces(
     let mut file = fs::File::create(out_path)
         .map_err(|e| format!("Cannot create trace export {}: {e}.", out_path.display()))?;
     let mut exported = 0usize;
-    for t in &report.tasks {
-        if !t.passed || t.winning_diff.trim().is_empty() {
-            continue;
+
+    let mut write_attempt = |task_id: &str,
+                             attempt: &AttemptOutcome,
+                             adapter_override: Option<&str>|
+     -> Result<(), String> {
+        if !attempt.passed_gate
+            || attempt.duplicate_of.is_some()
+            || attempt.diff.trim().is_empty()
+            || attempt.checks.is_empty()
+            || !attempt.checks.iter().all(|c| c.passed)
+        {
+            return Ok(());
         }
-        let user_prompt = t.prompt.as_deref().unwrap_or("").trim();
-        if user_prompt.is_empty() {
-            continue;
+        let has_user = attempt.messages.iter().any(|m| m["role"] == "user");
+        let has_assistant = attempt.messages.iter().any(|m| m["role"] == "assistant");
+        if !has_user || !has_assistant {
+            return Ok(());
         }
-        let assistant_reply = format!("```diff\n{}\n```", t.winning_diff.trim());
-        if user_prompt.len() + assistant_reply.len() > max_trace_chars {
-            continue;
+        let serialized_msgs = serde_json::to_string(&attempt.messages)
+            .map_err(|e| format!("Cannot measure trace {task_id}: {e}."))?;
+        if serialized_msgs.len() > max_trace_chars {
+            return Ok(());
         }
         let mut record = serde_json::json!({
-            "id": t.id,
+            "id": task_id,
+            "attempt_id": attempt.id,
             "verified": true,
             "source": "turnq-eval",
+            "format": "multi-turn-trajectory",
             "model": report.model,
-            "messages": [
-                {"role": "system", "content": "You are KERN, an on-device software engineering agent. Produce minimal, test-verified patches."},
-                {"role": "user", "content": user_prompt},
-                {"role": "assistant", "content": assistant_reply}
-            ]
+            "steps": attempt.steps,
+            "generated_tokens": attempt.generated_tokens,
+            "diff": attempt.diff,
+            "checks": attempt.checks,
+            "messages": attempt.messages,
         });
-        if let Some(adapter) = &report.adapter {
+        if let Some(arm) = &attempt.arm {
+            record["arm"] = serde_json::json!(arm);
+        }
+        if let Some(pair_idx) = attempt.pair_index {
+            record["pair_index"] = serde_json::json!(pair_idx);
+        }
+        if let Some(seed) = attempt.seed {
+            record["seed"] = serde_json::json!(seed);
+        }
+        if let Some(adapter) = adapter_override {
             record["adapter"] = serde_json::json!(adapter);
         }
+        if !attempt.tools.is_empty() {
+            record["tools"] = serde_json::json!(attempt.tools);
+        }
         serde_json::to_writer(&mut file, &record)
-            .map_err(|e| format!("Cannot serialize trace {}: {e}.", t.id))?;
+            .map_err(|e| format!("Cannot serialize trace {task_id}: {e}."))?;
         file.write_all(b"\n")
-            .map_err(|e| format!("Cannot write trace {}: {e}.", t.id))?;
+            .map_err(|e| format!("Cannot write trace {task_id}: {e}."))?;
         exported += 1;
+        Ok(())
+    };
+
+    for t in &report.tasks {
+        if let Some(abba) = &t.abba {
+            let arm_a_adapter = report
+                .abba
+                .as_ref()
+                .and_then(|a| a.arm_a.adapter.as_deref());
+            let arm_b_adapter = report
+                .abba
+                .as_ref()
+                .and_then(|a| a.arm_b.adapter.as_deref());
+            for attempt in &abba.arm_a_attempts {
+                write_attempt(&t.id, attempt, arm_a_adapter)?;
+            }
+            for attempt in &abba.arm_b_attempts {
+                write_attempt(&t.id, attempt, arm_b_adapter)?;
+            }
+        } else if let Some(win_id) = t.winner_id {
+            if let Some(win) = t.attempts.iter().find(|a| a.id == win_id) {
+                write_attempt(&t.id, win, report.adapter.as_deref())?;
+            }
+        } else {
+            for attempt in &t.attempts {
+                write_attempt(&t.id, attempt, report.adapter.as_deref())?;
+            }
+        }
     }
     Ok(exported)
 }
@@ -421,6 +734,23 @@ pub fn run(
     if !(1..=8).contains(&options.k) {
         return Err("--k must be between 1 and 8.".into());
     }
+    if options.abba && options.k < 3 {
+        return Err("--abba requires --k >= 3 (counterbalanced pairs per task).".into());
+    }
+    if options.abba {
+        if let Some(alias) = &options.arm_a_adapter {
+            session
+                .provider
+                .validate_adapter(&selection.backend, alias)
+                .map_err(|e| e.message)?;
+        }
+        if let Some(alias) = &options.arm_b_adapter {
+            session
+                .provider
+                .validate_adapter(&selection.backend, alias)
+                .map_err(|e| e.message)?;
+        }
+    }
     let tasks = load_suite(&options.suite_path)?;
     let baseline = match &options.baseline_path {
         Some(path) => Some(load_report(path)?),
@@ -450,7 +780,7 @@ pub fn run(
     let mut outcomes = Vec::with_capacity(tasks.len());
 
     let result = (|| -> Result<(), String> {
-        for task in &tasks {
+        for (task_idx, task) in tasks.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Evaluation cancelled.".into());
             }
@@ -465,19 +795,34 @@ pub fn run(
             checks.extend(options.extra_checks.iter().cloned());
             let allow_test_edits = options.allow_test_edits || task.allow_test_edits;
 
-            let outcome = run_task(
-                session,
-                selection,
-                task,
-                &repo_root,
-                &head,
-                options.k,
-                &checks,
-                allow_test_edits,
-                options.check_timeout_secs,
-                started,
-                cancel,
-            )?;
+            let outcome = if options.abba {
+                run_abba_task(
+                    session,
+                    selection,
+                    task,
+                    task_idx,
+                    &repo_root,
+                    &head,
+                    options,
+                    &checks,
+                    allow_test_edits,
+                    started,
+                    cancel,
+                )?
+            } else {
+                run_task(
+                    session,
+                    selection,
+                    task,
+                    &repo_root,
+                    &head,
+                    options,
+                    &checks,
+                    allow_test_edits,
+                    started,
+                    cancel,
+                )?
+            };
 
             if options.jsonl {
                 let mut out = io::stdout().lock();
@@ -516,25 +861,109 @@ pub fn run(
         options.repo_path.as_ref().map(|p| p.display().to_string())
     };
 
+    let abba_report = if options.abba {
+        let mut arm_a_all = Vec::new();
+        let mut arm_b_all = Vec::new();
+        let mut deltas = Vec::with_capacity(outcomes.len());
+        let mut task_wins = 0usize;
+        let mut task_losses = 0usize;
+        let mut task_ties = 0usize;
+        for t in &outcomes {
+            if let Some(a) = &t.abba {
+                for att in &a.arm_a_attempts {
+                    arm_a_all.push(att);
+                }
+                for att in &a.arm_b_attempts {
+                    arm_b_all.push(att);
+                }
+                deltas.push(a.delta_rate);
+                if a.arm_b_passed > a.arm_a_passed {
+                    task_wins += 1;
+                } else if a.arm_b_passed < a.arm_a_passed {
+                    task_losses += 1;
+                } else {
+                    task_ties += 1;
+                }
+            }
+        }
+        let arm_a_summary = summarize_abba_arm(
+            "A",
+            options.arm_a_adapter.clone(),
+            if options.arm_a_adapter.is_some() {
+                options.arm_a_scale
+            } else {
+                0.0
+            },
+            &arm_a_all,
+        );
+        let arm_b_summary = summarize_abba_arm(
+            "B",
+            options.arm_b_adapter.clone(),
+            if options.arm_b_adapter.is_some() {
+                options.arm_b_scale
+            } else {
+                0.0
+            },
+            &arm_b_all,
+        );
+        let expected_net_tasks = (deltas.iter().sum::<f64>() * 100.0).round() / 100.0;
+        let sign_test_p_two_sided =
+            (exact_mcnemar_two_sided(task_wins, task_losses) * 10_000.0).round() / 10_000.0;
+        let paired_bootstrap_ci_95 =
+            paired_cluster_bootstrap_ci_95(&deltas, options.bootstrap_samples);
+        let median_token_ratio_b_vs_a = if arm_a_summary.median_generated_tokens > 0.0 {
+            Some(
+                ((arm_b_summary.median_generated_tokens / arm_a_summary.median_generated_tokens)
+                    * 1000.0)
+                    .round()
+                    / 1000.0,
+            )
+        } else {
+            None
+        };
+        Some(AbbaReport {
+            k: options.k,
+            tasks: outcomes.len(),
+            arm_a: arm_a_summary,
+            arm_b: arm_b_summary,
+            task_wins,
+            task_losses,
+            task_ties,
+            expected_net_tasks,
+            sign_test_p_two_sided,
+            paired_bootstrap_ci_95,
+            median_token_ratio_b_vs_a,
+        })
+    } else {
+        None
+    };
+
     let mut report = EvalReport {
-        schema_version: 1,
+        schema_version: 2,
         timestamp_unix,
         suite: options.suite_path.display().to_string(),
         repo: report_repo,
         profile: selection.name.to_owned(),
         model: selection.profile.model.clone(),
-        adapter: selection.adapter.as_ref().map(|a| a.alias.clone()),
+        adapter: if options.abba {
+            options.arm_b_adapter.clone()
+        } else {
+            selection.adapter.as_ref().map(|a| a.alias.clone())
+        },
         k: options.k,
+        max_steps: options.max_steps,
+        max_gen_tokens: options.max_gen_tokens,
         total,
         passed,
         pass_rate_pct,
         wilson_ci_95: wilson_ci_95(passed, total),
         paired_vs_baseline: None,
+        abba: abba_report,
         tasks: outcomes,
     };
 
     if let Some(base) = &baseline {
-        report.paired_vs_baseline = Some(compare_reports(base, &report));
+        report.paired_vs_baseline = Some(compare_reports(base, &report)?);
     }
 
     if let Some(out_path) = &options.out_path {
@@ -559,19 +988,147 @@ pub fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_single_attempt(
+    session: &mut Session,
+    selection: &Selection<'_>,
+    task: &EvalTask,
+    repo_root: &Path,
+    head: &str,
+    attempt_id: usize,
+    arm: Option<&str>,
+    pair_index: Option<usize>,
+    seed: Option<u64>,
+    adapter_override: Option<Option<AdapterSelection>>,
+    explicit_zero_lora: bool,
+    options: &EvalOptions,
+    checks: &[String],
+    allow_test_edits: bool,
+    cancel: &AtomicBool,
+) -> Result<AttemptOutcome, String> {
+    let attempt_started = Instant::now();
+    let worktree = WorktreeGuard::create(repo_root, head, attempt_id)?;
+
+    let mut cand_profile = selection.profile.clone();
+    cand_profile.coding_tools = true;
+    cand_profile.tools = true;
+    if let Some(s) = seed {
+        cand_profile.seed = Some(s);
+    }
+    if (options.k > 1 || options.abba) && cand_profile.temperature.is_none() {
+        cand_profile.temperature = Some(selection.effective_temperature().unwrap_or(0.4));
+    }
+
+    let (adapter, manual_adapter) = match adapter_override {
+        Some(opt) => (opt, true),
+        None => (selection.adapter.clone(), selection.manual_adapter),
+    };
+
+    let cand_selection = Selection {
+        name: selection.name,
+        profile: &cand_profile,
+        backend: selection.backend.clone(),
+        adapter,
+        manual_adapter,
+        explicit_zero_lora: explicit_zero_lora || selection.explicit_zero_lora,
+        disabled_adapters: selection.disabled_adapters.clone(),
+        thinking: selection.thinking,
+        context_tokens_override: selection.context_tokens_override,
+        max_steps_override: options.max_steps,
+        max_generated_tokens_override: options.max_gen_tokens,
+        computer_control_override: Some(false),
+        foundry_override: Some(false),
+        foundry_indexes_override: None,
+    };
+
+    session.clear_history();
+    session.clear_applied_adapter();
+    session.workspace_root = Some(worktree.path().to_path_buf());
+
+    let mut sink = io::sink();
+    let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, session.next_turn());
+    let gen_res = session.generate(&cand_selection, &task.prompt, cancel, &mut out);
+    let timings = session.last_usage.timings;
+    let trajectory = session.last_turn_trajectory().to_vec();
+    let tools = session.last_turn_tools().to_vec();
+
+    let (steps, generated_tokens, stop_reason) = match gen_res {
+        Ok(report) => (
+            report.steps,
+            report.generated_tokens,
+            report.budget_stop.or_else(|| {
+                Some(
+                    if report.truncated {
+                        "truncated"
+                    } else {
+                        "stop"
+                    }
+                    .into(),
+                )
+            }),
+        ),
+        Err(err) => {
+            if err.code == "cancelled" {
+                return Err("Evaluation cancelled.".into());
+            }
+            return Ok(AttemptOutcome {
+                id: attempt_id,
+                arm: arm.map(str::to_owned),
+                pair_index,
+                seed,
+                passed_gate: false,
+                rejected_reason: Some(format!("generation_failed: {}", err.message)),
+                stop_reason: Some(format!("error:{}", err.code)),
+                steps: 0,
+                generated_tokens: 0,
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                timings,
+                changed_files: Vec::new(),
+                changed_lines: 0,
+                diff_sha256: String::new(),
+                duplicate_of: None,
+                checks: Vec::new(),
+                diff: String::new(),
+                messages: trajectory,
+                tools,
+            });
+        }
+    };
+
+    let mut outcome = evaluate_worktree(
+        attempt_id,
+        worktree.path(),
+        checks,
+        allow_test_edits,
+        options.check_timeout_secs,
+        cancel,
+    )?;
+    outcome.arm = arm.map(str::to_owned);
+    outcome.pair_index = pair_index;
+    outcome.seed = seed;
+    outcome.steps = steps;
+    outcome.generated_tokens = generated_tokens;
+    outcome.elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+    outcome.stop_reason = stop_reason;
+    outcome.timings = timings;
+    outcome.messages = trajectory;
+    outcome.tools = tools;
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_task(
     session: &mut Session,
     selection: &Selection<'_>,
     task: &EvalTask,
     repo_root: &Path,
     head: &str,
-    k: usize,
+    options: &EvalOptions,
     checks: &[String],
     allow_test_edits: bool,
-    check_timeout_secs: u64,
     started: Instant,
     cancel: &AtomicBool,
 ) -> Result<EvalTaskOutcome, String> {
+    let k = options.k;
     let mut attempts = Vec::with_capacity(k);
     let mut seen_hashes: BTreeMap<String, usize> = BTreeMap::new();
     let mut last_timings = None;
@@ -581,8 +1138,31 @@ fn run_task(
             return Err("Evaluation cancelled.".into());
         }
         let attempt_id = idx + 1;
-        let worktree = match WorktreeGuard::create(repo_root, head, attempt_id) {
-            Ok(wt) => wt,
+        let seed = if k > 1 {
+            Some(selection.profile.seed.unwrap_or(1000) + idx as u64)
+        } else {
+            selection.profile.seed
+        };
+
+        let mut outcome = match run_single_attempt(
+            session,
+            selection,
+            task,
+            repo_root,
+            head,
+            attempt_id,
+            None,
+            None,
+            seed,
+            None,
+            false,
+            options,
+            checks,
+            allow_test_edits,
+            cancel,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) if err == "Evaluation cancelled." => return Err(err),
             Err(err) => {
                 return Ok(EvalTaskOutcome {
                     id: task.id.clone(),
@@ -597,69 +1177,15 @@ fn run_task(
                     winning_diff: String::new(),
                     prompt: Some(task.prompt.clone()),
                     timings: last_timings,
+                    attempts,
+                    abba: None,
                 });
             }
         };
 
-        let mut cand_profile = selection.profile.clone();
-        cand_profile.coding_tools = true;
-        cand_profile.tools = true;
-        if k > 1 {
-            cand_profile.seed = Some(selection.profile.seed.unwrap_or(1000) + idx as u64);
-            if cand_profile.temperature.is_none() {
-                cand_profile.temperature = Some(selection.effective_temperature().unwrap_or(0.4));
-            }
+        if outcome.timings.is_some() {
+            last_timings = outcome.timings;
         }
-        let cand_selection = Selection {
-            name: selection.name,
-            profile: &cand_profile,
-            backend: selection.backend.clone(),
-            adapter: selection.adapter.clone(),
-            manual_adapter: selection.manual_adapter,
-            disabled_adapters: selection.disabled_adapters.clone(),
-            thinking: selection.thinking,
-            context_tokens_override: selection.context_tokens_override,
-            computer_control_override: Some(false),
-            foundry_override: Some(false),
-            foundry_indexes_override: None,
-        };
-
-        session.clear_history();
-        session.clear_applied_adapter();
-        session.workspace_root = Some(worktree.path().to_path_buf());
-
-        let mut sink = io::sink();
-        let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, session.next_turn());
-        let gen_res = session.generate(&cand_selection, &task.prompt, cancel, &mut out);
-        if session.last_usage.timings.is_some() {
-            last_timings = session.last_usage.timings;
-        }
-        if let Err(err) = gen_res {
-            if err.code == "cancelled" {
-                return Err("Evaluation cancelled.".into());
-            }
-            attempts.push(AttemptOutcome {
-                id: attempt_id,
-                passed_gate: false,
-                rejected_reason: Some(format!("generation_failed: {}", err.message)),
-                changed_files: Vec::new(),
-                changed_lines: 0,
-                diff_sha256: String::new(),
-                duplicate_of: None,
-                checks: Vec::new(),
-                diff: String::new(),
-            });
-            continue;
-        }
-
-        let mut outcome = evaluate_worktree(
-            attempt_id,
-            worktree.path(),
-            checks,
-            allow_test_edits,
-            check_timeout_secs,
-            cancel,
-        )?;
         if outcome.passed_gate {
             if let Some(&first_id) = seen_hashes.get(&outcome.diff_sha256) {
                 outcome.duplicate_of = Some(first_id);
@@ -718,7 +1244,228 @@ fn run_task(
         winning_diff,
         prompt: Some(task.prompt.clone()),
         timings: last_timings,
+        attempts,
+        abba: None,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_abba_task(
+    session: &mut Session,
+    selection: &Selection<'_>,
+    task: &EvalTask,
+    task_idx: usize,
+    repo_root: &Path,
+    head: &str,
+    options: &EvalOptions,
+    checks: &[String],
+    allow_test_edits: bool,
+    started: Instant,
+    cancel: &AtomicBool,
+) -> Result<EvalTaskOutcome, String> {
+    let k = options.k;
+    let base_seed = selection.profile.seed.unwrap_or(42);
+    let mut arm_a_attempts = Vec::with_capacity(k);
+    let mut arm_b_attempts = Vec::with_capacity(k);
+    let mut seen_a: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_b: BTreeMap<String, usize> = BTreeMap::new();
+    let mut order = Vec::with_capacity(k * 2);
+    let mut last_timings = None;
+
+    let arm_a_sel = options
+        .arm_a_adapter
+        .as_ref()
+        .map(|alias| AdapterSelection {
+            alias: alias.clone(),
+            scale: options.arm_a_scale,
+        });
+    let arm_b_sel = options
+        .arm_b_adapter
+        .as_ref()
+        .map(|alias| AdapterSelection {
+            alias: alias.clone(),
+            scale: options.arm_b_scale,
+        });
+
+    for pair_idx in 0..k {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Evaluation cancelled.".into());
+        }
+        let pair_num = pair_idx + 1;
+        let pair_seed = Some(base_seed + pair_idx as u64);
+        let pair_arms: [&str; 2] = if (task_idx + pair_idx) % 2 == 0 {
+            ["A", "B"]
+        } else {
+            ["B", "A"]
+        };
+
+        for &arm_label in &pair_arms {
+            order.push(arm_label.to_owned());
+            let (adapter_sel, explicit_zero, attempt_id) = if arm_label == "A" {
+                (arm_a_sel.clone(), arm_a_sel.is_none(), pair_num)
+            } else {
+                (arm_b_sel.clone(), arm_b_sel.is_none(), pair_num)
+            };
+            let mut outcome = match run_single_attempt(
+                session,
+                selection,
+                task,
+                repo_root,
+                head,
+                attempt_id,
+                Some(arm_label),
+                Some(pair_num),
+                pair_seed,
+                Some(adapter_sel),
+                explicit_zero,
+                options,
+                checks,
+                allow_test_edits,
+                cancel,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) if err == "Evaluation cancelled." => return Err(err),
+                Err(err) => {
+                    return Ok(EvalTaskOutcome {
+                        id: task.id.clone(),
+                        passed: false,
+                        survivors: 0,
+                        unique_survivors: 0,
+                        winner_id: None,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        changed_files: Vec::new(),
+                        rejected_reason: None,
+                        error: Some(err),
+                        winning_diff: String::new(),
+                        prompt: Some(task.prompt.clone()),
+                        timings: last_timings,
+                        attempts: Vec::new(),
+                        abba: None,
+                    });
+                }
+            };
+            if outcome.timings.is_some() {
+                last_timings = outcome.timings;
+            }
+            if arm_label == "A" {
+                if outcome.passed_gate {
+                    if let Some(&first_id) = seen_a.get(&outcome.diff_sha256) {
+                        outcome.duplicate_of = Some(first_id);
+                    } else {
+                        seen_a.insert(outcome.diff_sha256.clone(), attempt_id);
+                    }
+                }
+                arm_a_attempts.push(outcome);
+            } else {
+                if outcome.passed_gate {
+                    if let Some(&first_id) = seen_b.get(&outcome.diff_sha256) {
+                        outcome.duplicate_of = Some(first_id);
+                    } else {
+                        seen_b.insert(outcome.diff_sha256.clone(), attempt_id);
+                    }
+                }
+                arm_b_attempts.push(outcome);
+            }
+        }
+    }
+
+    let arm_a_passed = arm_a_attempts.iter().filter(|a| a.passed_gate).count();
+    let arm_b_passed = arm_b_attempts.iter().filter(|a| a.passed_gate).count();
+    let arm_a_rate = arm_a_passed as f64 / k as f64;
+    let arm_b_rate = arm_b_passed as f64 / k as f64;
+    let delta_rate = arm_b_rate - arm_a_rate;
+
+    let b_survivors: Vec<&AttemptOutcome> =
+        arm_b_attempts.iter().filter(|a| a.passed_gate).collect();
+    let b_unique: Vec<&AttemptOutcome> = b_survivors
+        .iter()
+        .copied()
+        .filter(|a| a.duplicate_of.is_none())
+        .collect();
+    let winner = b_unique.iter().copied().min_by(|a, b| {
+        a.changed_lines
+            .cmp(&b.changed_lines)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let (passed, winner_id, winning_diff, changed_files, rejected_reason) = match winner {
+        Some(win) => (
+            true,
+            Some(win.id),
+            win.diff.clone(),
+            win.changed_files.clone(),
+            None,
+        ),
+        None => {
+            let last = arm_b_attempts.last();
+            (
+                false,
+                None,
+                String::new(),
+                last.map(|a| a.changed_files.clone()).unwrap_or_default(),
+                last.and_then(|a| a.rejected_reason.clone()),
+            )
+        }
+    };
+
+    Ok(EvalTaskOutcome {
+        id: task.id.clone(),
+        passed,
+        survivors: b_survivors.len(),
+        unique_survivors: b_unique.len(),
+        winner_id,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        changed_files,
+        rejected_reason,
+        error: None,
+        winning_diff,
+        prompt: Some(task.prompt.clone()),
+        timings: last_timings,
+        attempts: Vec::new(),
+        abba: Some(AbbaTaskOutcome {
+            k,
+            arm_a_passed,
+            arm_b_passed,
+            arm_a_rate,
+            arm_b_rate,
+            delta_rate,
+            order,
+            arm_a_attempts,
+            arm_b_attempts,
+        }),
+    })
+}
+
+fn empty_attempt_meta(
+    id: usize,
+    passed_gate: bool,
+    rejected_reason: Option<String>,
+    changed_files: Vec<String>,
+    changed_lines: usize,
+    diff_sha256: String,
+    checks: Vec<CheckOutcome>,
+    diff: String,
+) -> AttemptOutcome {
+    AttemptOutcome {
+        id,
+        arm: None,
+        pair_index: None,
+        seed: None,
+        passed_gate,
+        rejected_reason,
+        stop_reason: None,
+        steps: 0,
+        generated_tokens: 0,
+        elapsed_ms: 0,
+        timings: None,
+        changed_files,
+        changed_lines,
+        diff_sha256,
+        duplicate_of: None,
+        checks,
+        diff,
+        messages: Vec::new(),
+        tools: Vec::new(),
+    }
 }
 
 pub fn evaluate_worktree(
@@ -749,34 +1496,46 @@ pub fn evaluate_worktree(
     let diff_sha256 = hex::encode(&Sha256::digest(diff.as_bytes()));
 
     if diff.trim().is_empty() || changed_files.is_empty() {
-        return Ok(AttemptOutcome {
+        return Ok(empty_attempt_meta(
             id,
-            passed_gate: false,
-            rejected_reason: Some("empty_diff".into()),
+            false,
+            Some("empty_diff".into()),
             changed_files,
             changed_lines,
             diff_sha256,
-            duplicate_of: None,
-            checks: Vec::new(),
+            Vec::new(),
             diff,
-        });
+        ));
     }
 
     if !allow_test_edits {
         let edited_tests = touches_test_files(&changed_files);
         if !edited_tests.is_empty() {
-            return Ok(AttemptOutcome {
+            return Ok(empty_attempt_meta(
                 id,
-                passed_gate: false,
-                rejected_reason: Some(format!("test_files_modified: {}", edited_tests.join(", "))),
+                false,
+                Some(format!("test_files_modified: {}", edited_tests.join(", "))),
                 changed_files,
                 changed_lines,
                 diff_sha256,
-                duplicate_of: None,
-                checks: Vec::new(),
+                Vec::new(),
                 diff,
-            });
+            ));
         }
+    }
+
+    // Never accept an unchecked diff as verified.
+    if checks.is_empty() {
+        return Ok(empty_attempt_meta(
+            id,
+            false,
+            Some("no_checks_configured".into()),
+            changed_files,
+            changed_lines,
+            diff_sha256,
+            Vec::new(),
+            diff,
+        ));
     }
 
     let mut check_outcomes = Vec::new();
@@ -785,31 +1544,29 @@ pub fn evaluate_worktree(
         let passed = outcome.passed;
         check_outcomes.push(outcome);
         if !passed {
-            return Ok(AttemptOutcome {
+            return Ok(empty_attempt_meta(
                 id,
-                passed_gate: false,
-                rejected_reason: Some(format!("check_failed: {cmd}")),
+                false,
+                Some(format!("check_failed: {cmd}")),
                 changed_files,
                 changed_lines,
                 diff_sha256,
-                duplicate_of: None,
-                checks: check_outcomes,
+                check_outcomes,
                 diff,
-            });
+            ));
         }
     }
 
-    Ok(AttemptOutcome {
+    Ok(empty_attempt_meta(
         id,
-        passed_gate: true,
-        rejected_reason: None,
+        true,
+        None,
         changed_files,
         changed_lines,
         diff_sha256,
-        duplicate_of: None,
-        checks: check_outcomes,
+        check_outcomes,
         diff,
-    })
+    ))
 }
 
 fn count_changed_lines(diff: &str) -> usize {
@@ -1010,6 +1767,32 @@ pub fn render_summary(report: &EvalReport) -> String {
         report.model,
         adapter_note
     ));
+    if let Some(abba) = &report.abba {
+        let a_name = abba.arm_a.adapter.as_deref().unwrap_or("off (base)");
+        let b_name = abba.arm_b.adapter.as_deref().unwrap_or("off (base)");
+        out.push_str(&format!(
+            "ABBA paired (k={}, {} tasks): A[{}] {}/{} ({:.1}%, med {:.0} tok) vs B[{}] {}/{} ({:.1}%, med {:.0} tok) · delta {:+.2}pp (95% bootstrap CI [{:.2}pp, {:.2}pp], W={} L={} T={}, sign p={:.4})\n",
+            abba.k,
+            abba.tasks,
+            a_name,
+            abba.arm_a.passed_attempts,
+            abba.arm_a.attempts,
+            abba.arm_a.pass_rate_pct,
+            abba.arm_a.median_generated_tokens,
+            b_name,
+            abba.arm_b.passed_attempts,
+            abba.arm_b.attempts,
+            abba.arm_b.pass_rate_pct,
+            abba.arm_b.median_generated_tokens,
+            abba.paired_bootstrap_ci_95.mean_delta_pct,
+            abba.paired_bootstrap_ci_95.lower_pct,
+            abba.paired_bootstrap_ci_95.upper_pct,
+            abba.task_wins,
+            abba.task_losses,
+            abba.task_ties,
+            abba.sign_test_p_two_sided,
+        ));
+    }
     if let Some(cmp) = &report.paired_vs_baseline {
         out.push_str(&format!(
             "Paired vs baseline ({} shared): {} -> {} (net {:+}, W={}, L={}, McNemar p={:.4})\n",
@@ -1023,7 +1806,17 @@ pub fn render_summary(report: &EvalReport) -> String {
         ));
     }
     for t in &report.tasks {
-        let status = if t.passed {
+        let status = if let Some(abba) = &t.abba {
+            format!(
+                "ABBA A={}/{} B={}/{} (delta {:+.0}%, {}ms)",
+                abba.arm_a_passed,
+                abba.k,
+                abba.arm_b_passed,
+                abba.k,
+                abba.delta_rate * 100.0,
+                t.elapsed_ms
+            )
+        } else if t.passed {
             format!("PASS (survivors={}, {}ms)", t.survivors, t.elapsed_ms)
         } else if let Some(err) = &t.error {
             format!("ERROR ({err})")
@@ -1044,25 +1837,62 @@ mod tests {
     fn fake_report(outcomes: &[(&str, bool, &str)]) -> EvalReport {
         let tasks: Vec<EvalTaskOutcome> = outcomes
             .iter()
-            .map(|(id, ok, diff)| EvalTaskOutcome {
-                id: (*id).to_owned(),
-                passed: *ok,
-                survivors: usize::from(*ok),
-                unique_survivors: usize::from(*ok),
-                winner_id: ok.then_some(1),
-                elapsed_ms: 100,
-                changed_files: Vec::new(),
-                rejected_reason: (!ok).then(|| "check_failed: test".to_owned()),
-                error: None,
-                winning_diff: (*diff).to_owned(),
-                prompt: Some(format!("Fix issue {id}")),
-                timings: None,
+            .map(|(id, ok, diff)| {
+                let mut attempt = empty_attempt_meta(
+                    1,
+                    *ok,
+                    (!ok).then(|| "check_failed: test".to_owned()),
+                    if *ok { vec!["a.ts".into()] } else { Vec::new() },
+                    usize::from(*ok),
+                    if *ok { format!("sha-{id}") } else { String::new() },
+                    vec![CheckOutcome {
+                        command: "npm test".into(),
+                        exit_code: Some(if *ok { 0 } else { 1 }),
+                        passed: *ok,
+                        timed_out: false,
+                        output: String::new(),
+                    }],
+                    (*diff).to_owned(),
+                );
+                attempt.steps = 2;
+                attempt.generated_tokens = 42;
+                attempt.messages = vec![
+                    serde_json::json!({"role": "system", "content": "You are TurnQ."}),
+                    serde_json::json!({"role": "user", "content": format!("Fix issue {id}")}),
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "edit_file", "arguments": format!("{{\"diff\":{diff:?}}}")}
+                        }]
+                    }),
+                    serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+                    serde_json::json!({"role": "assistant", "content": "Fixed."}),
+                ];
+                EvalTaskOutcome {
+                    id: (*id).to_owned(),
+                    passed: *ok,
+                    survivors: usize::from(*ok),
+                    unique_survivors: usize::from(*ok),
+                    winner_id: ok.then_some(1),
+                    elapsed_ms: 100,
+                    changed_files: Vec::new(),
+                    rejected_reason: (!ok).then(|| "check_failed: test".to_owned()),
+                    error: None,
+                    winning_diff: (*diff).to_owned(),
+                    prompt: Some(format!("Fix issue {id}")),
+                    timings: None,
+                    attempts: vec![attempt],
+                    abba: None,
+                }
             })
             .collect();
         let passed = tasks.iter().filter(|t| t.passed).count();
         let total = tasks.len();
         EvalReport {
-            schema_version: 1,
+            schema_version: 2,
             timestamp_unix: 1,
             suite: "suite.jsonl".into(),
             repo: None,
@@ -1070,11 +1900,14 @@ mod tests {
             model: "kern-qwen4".into(),
             adapter: Some("nextjs16".into()),
             k: 1,
+            max_steps: None,
+            max_gen_tokens: None,
             total,
             passed,
             pass_rate_pct: (passed as f64 / total.max(1) as f64) * 100.0,
             wilson_ci_95: wilson_ci_95(passed, total),
             paired_vs_baseline: None,
+            abba: None,
             tasks,
         }
     }
@@ -1100,15 +1933,15 @@ mod tests {
             ("t3", true, "diff --git a/y.ts b/y.ts\n+ok"),
             ("t4", false, ""),
         ]);
-        let cmp = compare_reports(&base, &cand);
+        let cmp = compare_reports(&base, &cand).expect("equal task sets");
         assert_eq!(cmp.shared_tasks, 4);
         assert_eq!(cmp.wins, 2);
         assert_eq!(cmp.losses, 0);
         assert_eq!(cmp.net_delta, 2);
         assert!((cmp.mcnemar_p_two_sided - 0.5).abs() < 0.01);
         cand.paired_vs_baseline = Some(cmp);
-        assert!(check_gates(&cand, Some(2), true).is_ok());
-        assert!(check_gates(&cand, Some(3), false).is_err());
+        assert!(check_gates(&cand, Some(2), true, None).is_ok());
+        assert!(check_gates(&cand, Some(3), false, None).is_err());
 
         let mut reg = fake_report(&[
             ("t1", false, ""),
@@ -1116,31 +1949,66 @@ mod tests {
             ("t3", true, "d"),
             ("t4", false, ""),
         ]);
-        reg.paired_vs_baseline = Some(compare_reports(&base, &reg));
-        assert!(check_gates(&reg, None, true).is_err());
+        reg.paired_vs_baseline = Some(compare_reports(&base, &reg).expect("equal task sets"));
+        assert!(check_gates(&reg, None, true, None).is_err());
+
+        // Strict task-set equality: mismatched task IDs must fail loudly.
+        let mismatched = fake_report(&[("t1", true, "d1"), ("t2", true, "d2"), ("t99", true, "d")]);
+        let err = compare_reports(&base, &mismatched).unwrap_err();
+        assert!(
+            err.contains("identical task ID sets"),
+            "expected strict task-set equality error, got: {err}"
+        );
     }
 
     #[test]
     fn exports_only_verified_passing_concise_traces() {
-        let rep = fake_report(&[
+        let mut rep = fake_report(&[
             (
                 "pass_short",
                 true,
                 "diff --git a/a.ts b/a.ts\n+const x = 1;",
             ),
             ("fail_case", false, ""),
-            ("pass_too_long", true, &"x".repeat(500)),
+            ("pass_too_long", true, &"x".repeat(600)),
         ]);
+        // Also add a task whose checks list is empty: must NOT be exported as verified.
+        let mut unchecked = rep.tasks[0].clone();
+        unchecked.id = "unchecked_pass".into();
+        unchecked.attempts[0].checks.clear();
+        rep.tasks.push(unchecked);
+
         let tmp =
             std::env::temp_dir().join(format!("turnq-eval-trace-{}.jsonl", std::process::id()));
-        let n = export_verified_traces(&rep, &tmp, 300).expect("export");
+        let n = export_verified_traces(&rep, &tmp, 500).expect("export");
         assert_eq!(n, 1);
         let body = fs::read_to_string(&tmp).expect("read");
         assert!(body.contains("pass_short"));
         assert!(body.contains("\"adapter\":\"nextjs16\""));
+        assert!(body.contains("\"format\":\"multi-turn-trajectory\""));
+        assert!(body.contains("\"tool_calls\""));
         assert!(!body.contains("fail_case"));
         assert!(!body.contains("pass_too_long"));
+        assert!(!body.contains("unchecked_pass"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn paired_bootstrap_ci_detects_positive_gain_and_null() {
+        let positive = vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.25, 0.5, 0.5, 0.25, 0.5];
+        let ci = paired_cluster_bootstrap_ci_95(&positive, 2000);
+        assert!(
+            ci.lower_pct > 25.0,
+            "expected strictly positive CI, got {ci:?}"
+        );
+        assert!(ci.mean_delta_pct >= ci.lower_pct && ci.mean_delta_pct <= ci.upper_pct);
+
+        let null = vec![0.25, -0.25, 0.25, -0.25, 0.0, 0.0];
+        let ci_null = paired_cluster_bootstrap_ci_95(&null, 2000);
+        assert!(
+            ci_null.lower_pct <= 0.0 && ci_null.upper_pct >= 0.0,
+            "got {ci_null:?}"
+        );
     }
 
     #[test]
@@ -1282,6 +2150,15 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .starts_with("check_failed"));
+        }
+
+        // Empty-check diffs must NEVER be accepted as verified.
+        {
+            let wt4 = WorktreeGuard::create(&repo, &head, 4).unwrap();
+            fs::write(wt4.path().join("src/lib.txt"), "value=2\n").unwrap();
+            let r4 = evaluate_worktree(4, wt4.path(), &[], false, 30, &cancel).unwrap();
+            assert!(!r4.passed_gate);
+            assert_eq!(r4.rejected_reason.as_deref(), Some("no_checks_configured"));
         }
 
         let _ = fs::remove_dir_all(&repo);
