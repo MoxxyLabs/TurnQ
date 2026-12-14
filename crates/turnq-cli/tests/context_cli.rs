@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 const ASK: &str = "The conversation above is about to be removed";
 // The engine renders and counts a prompt before it is sent.
 const COUNTS: &str = r#"extra_args = ["--counts"]"#;
-const DROPPED: &str = "[Result removed to free context. Call the tool again if you need it.]";
+const DROPPED_PREFIX: &str = "[Result trimmed to free context";
 
 struct Fixture(PathBuf);
 
@@ -204,9 +204,14 @@ fn reads_many_files(settings: &str) {
         .map(|message| message["content"].as_str().unwrap())
         .collect();
     assert_eq!(results.len(), 8);
-    let dropped = results.iter().filter(|text| **text == DROPPED).count();
+    let dropped = results
+        .iter()
+        .filter(|text| text.starts_with(DROPPED_PREFIX))
+        .count();
     assert!((3..8).contains(&dropped), "{dropped}");
-    assert!(results[..dropped].iter().all(|text| *text == DROPPED));
+    assert!(results[..dropped]
+        .iter()
+        .all(|text| text.starts_with(DROPPED_PREFIX)));
     assert!(results[7].contains("f8 line 099"));
     // Each call still names the file it read.
     let calls = messages(requests.last().unwrap())

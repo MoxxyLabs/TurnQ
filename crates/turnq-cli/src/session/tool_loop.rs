@@ -26,6 +26,7 @@ const MAX_STEERS: usize = 4;
 const PRODUCTIVE_STEPS_TO_RESET_STEERS: usize = 3;
 const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 10;
 const MAX_CONSECUTIVE_FAILED_STEPS: usize = 16;
+const MAX_COMPACTION_RESETS: usize = 6;
 
 type Fingerprint = [u8; 32];
 
@@ -67,9 +68,47 @@ pub(super) struct ToolLoopGuard {
     same_search_output_streak: usize,
     last_read_payload: Option<(Fingerprint, Fingerprint)>,
     same_read_payload_streak: usize,
+    compaction_resets: usize,
 }
 
 impl ToolLoopGuard {
+    /// Notify the guard that context compaction just masked or summarized older
+    /// tool outputs. Clearing stale pre-compaction read/repeat streaks prevents
+    /// false `tool_loop` aborts when the model legitimately recovers trimmed
+    /// file contents or re-checks state after compaction, while keeping a hard
+    /// reset cap so true post-compaction doom loops are still caught.
+    pub(super) fn on_compaction(&mut self, summarized: bool) {
+        if self.compaction_resets >= MAX_COMPACTION_RESETS {
+            return;
+        }
+        self.compaction_resets += 1;
+        self.steered_hashes.clear();
+        self.steered_intents.clear();
+        self.steered_search_spin = false;
+        self.steered_read_path = None;
+        self.last_read_payload = None;
+        self.same_read_payload_streak = 0;
+        if summarized {
+            self.recent.clear();
+            self.search_streak = 0;
+            self.empty_search_streak = 0;
+            self.last_search_output = None;
+            self.same_search_output_streak = 0;
+            if self.hard_error_streak == 0 {
+                self.steers = 0;
+                self.productive_steps_since_steer = 0;
+            } else {
+                self.steers = self.steers.saturating_sub(1);
+            }
+        } else {
+            // Keep only the newest unmasked step so masked calls can be recovered
+            // once if needed while repeated post-masking loops still trigger.
+            while self.recent.len() > 1 {
+                self.recent.pop_front();
+            }
+            self.steers = self.steers.saturating_sub(1);
+        }
+    }
     /// Inspect the calls a model just proposed before running them.
     pub(super) fn before_step(&mut self, calls: &[Value]) -> Action {
         let next = hash_calls(calls);
@@ -1333,5 +1372,53 @@ mod tests {
         assert!(normalize_shell_grep_command("grep -rn -C 3 '.card' src/").is_some());
         assert!(normalize_shell_grep_command("grep '.card' src/ > out.txt").is_none());
         assert!(normalize_shell_grep_command("grep '.card' src/ | sed -i 's/a/b/'").is_none());
+    }
+
+    #[test]
+    fn compaction_allows_legitimate_reread_while_catching_post_compaction_loops() {
+        let mut guard = ToolLoopGuard::default();
+        let read = [call(
+            "read_file",
+            r#"{"path":"src/app.ts","offset":1,"limit":100}"#,
+        )];
+        let payload =
+            json!({"path": "src/app.ts", "offset": 1, "returned_lines": 2, "content": "1: a\n2: b\n"})
+                .to_string();
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read), Action::Run);
+            guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+        }
+        // Without compaction, repeating the same read immediately steers.
+        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+
+        // Compaction removes the earlier output from context; re-reading once is allowed.
+        guard.on_compaction(true);
+        assert_eq!(guard.before_step(&read), Action::Run);
+        guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+
+        // Repeating 4x *after* compaction is still caught as a real loop.
+        for _ in 1..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read), Action::Run);
+            guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+        }
+        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&read), Action::Stop(_)));
+    }
+
+    #[test]
+    fn compaction_resets_are_bounded_against_infinite_loops() {
+        let mut guard = ToolLoopGuard::default();
+        let cmd = [call("run_command", r#"{"command":"npm test"}"#)];
+        for _ in 0..MAX_COMPACTION_RESETS {
+            guard.on_compaction(true);
+        }
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&cmd), Action::Run);
+            guard.after_step(&cmd, &[ok_outcome("FAIL")]).unwrap();
+        }
+        assert!(matches!(guard.before_step(&cmd), Action::Steer(_)));
+        // Further compaction resets no longer clear the steer lock once the cap is hit.
+        guard.on_compaction(true);
+        assert!(matches!(guard.before_step(&cmd), Action::Stop(_)));
     }
 }

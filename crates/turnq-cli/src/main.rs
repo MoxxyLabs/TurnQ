@@ -10,6 +10,7 @@ mod doctor;
 mod eval;
 mod events;
 mod foundry;
+mod foundry_packs;
 mod goal;
 mod hardware;
 mod hex;
@@ -82,6 +83,7 @@ struct Args {
     check_timeout: Option<u64>,
     max_steps: Option<usize>,
     max_generated_tokens: Option<u64>,
+    doc_packs: Option<foundry_packs::DocPacksMode>,
     paired: Option<String>,
     order: Option<eval::PairedOrder>,
     require_complete_pairs: bool,
@@ -711,6 +713,13 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.max_generated_tokens = Some(parsed);
                     continue;
                 }
+                Some("--doc-packs") if args.doc_packs.is_none() => {
+                    let raw_dp = utf8(value("--doc-packs")?, "Doc packs")?;
+                    args.doc_packs = Some(
+                        foundry_packs::DocPacksMode::parse_cli(&raw_dp).map_err(CliError::usage)?,
+                    );
+                    continue;
+                }
                 Some("--paired") if args.paired.is_none() => {
                     args.paired = Some(utf8(value("--paired")?, "Paired arms")?);
                     continue;
@@ -883,6 +892,9 @@ fn run_once(args: Args) -> Result<(), CliError> {
         selection
             .set_context_tokens(context)
             .map_err(CliError::usage)?;
+    }
+    if let Some(doc_packs) = args.doc_packs {
+        selection.doc_packs_override = Some(doc_packs);
     }
     let prompt = if prompt == "-" {
         let mut bytes = Vec::new();
@@ -1273,6 +1285,9 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             .set_context_tokens(context)
             .map_err(CliError::usage)?;
     }
+    if let Some(doc_packs) = args.doc_packs {
+        selection.doc_packs_override = Some(doc_packs);
+    }
     let cancel = cancel_token()?;
     let mut session = Session::new();
     if let Some(adapter) = args.adapter {
@@ -1317,6 +1332,7 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             .unwrap_or(eval::DEFAULT_CHECK_TIMEOUT_SECS),
         max_steps: args.max_steps,
         max_generated_tokens: args.max_generated_tokens,
+        doc_packs: selection.doc_packs_override.clone(),
         paired,
         order: args.order.unwrap_or_default(),
         require_complete_pairs: args.require_complete_pairs,

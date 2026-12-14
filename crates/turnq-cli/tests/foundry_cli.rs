@@ -270,3 +270,59 @@ Customers may request a full SLA refund within 14 calendar days when uptime drop
     assert!(uninstall.status.success(), "{uninstall:?}");
     assert!(!sb.foundry_dir.join("manifest.json").exists());
 }
+
+#[test]
+fn foundry_doc_packs_list_and_search_work_without_login_or_gpu() {
+    let sb = FoundrySandbox::new("docpacks");
+
+    // 1. Listing built-in JS/TS doc packs works without login or paid Foundry entitlement.
+    let list_out = sb.cmd(&["foundry", "packs", "--json"]).output().unwrap();
+    assert!(list_out.status.success(), "{list_out:?}");
+    let packs: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let names: Vec<&str> = packs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for expected in [
+        "vitest3",
+        "zod4",
+        "effect3",
+        "react19",
+        "nextjs16",
+        "threejs",
+        "shadcn",
+        "tailwind4",
+        "drizzle",
+        "vite6",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing built-in doc pack {expected} in {names:?}"
+        );
+    }
+
+    // 2. Searching built-in doc packs returns exact BM25 breaking-API cards.
+    let search_out = sb
+        .cmd(&[
+            "foundry",
+            "packs",
+            "search",
+            "WebGPURenderer init TSL MeshStandardNodeMaterial",
+            "--pack",
+            "threejs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search_out.status.success(), "{search_out:?}");
+    let hits: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    let arr = hits.as_array().unwrap();
+    assert!(!arr.is_empty(), "expected threejs doc pack hit");
+    assert_eq!(arr[0]["index"], "threejs");
+    assert!(arr[0]["symbol"]
+        .as_str()
+        .unwrap()
+        .contains("WebGPURenderer"));
+}

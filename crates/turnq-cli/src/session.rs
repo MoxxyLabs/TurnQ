@@ -38,16 +38,20 @@ const COMPACT_TO: usize = 4;
 const SUMMARY_TOKENS: (usize, usize) = (64, 768);
 // Below this many words a summary is not worth asking the model for.
 const MIN_SUMMARY_WORDS: usize = 40;
-const DROPPED_RESULT: &str =
-    "[Result removed to free context. Call the tool again if you need it.]";
-const DROPPED_WRITE_CONTENT: &str =
-    "[Content removed to free context. Call read_file if you need it.]";
-const DROPPED_EDIT_TEXT: &str =
-    "[Diff text removed to free context. Call read_file if you need it.]";
+const DROPPED_RESULT_PREFIX: &str = "[Result trimmed to free context";
+const DROPPED_WRITE_CONTENT: &str = "[Content trimmed to free context; file was already written.]";
+const DROPPED_EDIT_TEXT: &str = "[Diff text trimmed to free context; edit was already applied.]";
+const COMPACTION_STATE_HEADER: &str = "\n\n## Compaction State (verified before compaction)\n";
 const KEEP_RECENT_STEPS: usize = 3;
 const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
 const MAX_LOOP_STEERS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+struct FitOutcome {
+    report: compaction::Report,
+    summarized: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AttemptBudget {
@@ -76,6 +80,7 @@ pub struct Selection<'a> {
     pub computer_control_override: Option<bool>,
     pub foundry_override: Option<bool>,
     pub foundry_indexes_override: Option<Vec<String>>,
+    pub doc_packs_override: Option<crate::foundry_packs::DocPacksMode>,
     pub attempt_budget: Option<AttemptBudget>,
 }
 
@@ -97,6 +102,7 @@ impl<'a> Selection<'a> {
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
             attempt_budget: None,
         })
     }
@@ -125,6 +131,32 @@ impl<'a> Selection<'a> {
         let fallback = PathBuf::from(".");
         let dir = workspace.unwrap_or(fallback.as_path());
         crate::foundry::resolve_active_indexes(dir, configured)
+    }
+
+    pub(crate) fn active_doc_packs(&self, workspace: Option<&std::path::Path>) -> Vec<String> {
+        let mode = self
+            .doc_packs_override
+            .clone()
+            .unwrap_or_else(|| self.profile.effective_doc_packs());
+        if mode == crate::foundry_packs::DocPacksMode::Off {
+            return Vec::new();
+        }
+        let fallback = PathBuf::from(".");
+        let dir = workspace.unwrap_or(fallback.as_path());
+        crate::foundry_packs::resolve_active_packs(dir, &mode)
+    }
+
+    pub(crate) fn all_active_foundry_sources(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Vec<String> {
+        let mut sources = self.active_foundry_indexes(workspace);
+        for pack in self.active_doc_packs(workspace) {
+            if !sources.contains(&pack) {
+                sources.push(pack);
+            }
+        }
+        sources
     }
 
     pub fn set_context_tokens(&mut self, tokens: u32) -> Result<(), String> {
@@ -394,7 +426,7 @@ impl Session {
         let thinking = selection.thinking;
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
         self.provider.prewarm_async(
@@ -555,7 +587,7 @@ impl Session {
                 .as_ref()
                 .and_then(|(_, loaded)| loaded.as_ref());
             let workspace = self.workspace_dir().ok();
-            let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+            let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
             let workspace_indexed =
                 selection.profile.coding_tools && self.workspace_index.is_active();
             if let Some(system) = system_message(
@@ -591,7 +623,7 @@ impl Session {
         let project = self.project_instructions().cloned();
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let workspace_indexed = selection.profile.coding_tools && self.workspace_index.is_active();
         let system = system_message(
             selection.profile,
@@ -1009,6 +1041,13 @@ impl Session {
         });
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
+        let active_doc_packs = selection.active_doc_packs(workspace_dir.as_deref());
+        let mut foundry_sources = foundry_indexes.clone();
+        for pack in &active_doc_packs {
+            if !foundry_sources.contains(pack) {
+                foundry_sources.push(pack.clone());
+            }
+        }
         let goal_active = self.is_goal_running();
         let workspace_indexed = profile.coding_tools && self.workspace_index.is_active();
         let selectable_adapters = routing
@@ -1018,7 +1057,7 @@ impl Session {
             profile,
             selectable_adapters,
             computer_control,
-            &foundry_indexes,
+            &foundry_sources,
             goal_active,
             &self.mcp,
             Some(cancel),
@@ -1038,7 +1077,7 @@ impl Session {
             profile,
             project.as_ref(),
             computer_control,
-            &foundry_indexes,
+            &foundry_sources,
             workspace_indexed,
             goal_active,
         );
@@ -1051,7 +1090,7 @@ impl Session {
         }
         let mut injected_foundry_pack = false;
         let first_user_msg = if let Some(pack) =
-            crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes)
+            crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes, &active_doc_packs)
         {
             injected_foundry_pack = true;
             attach_foundry_pack(&clean_user_msg, &pack)
@@ -1197,7 +1236,7 @@ impl Session {
             let adapter = routing
                 .as_ref()
                 .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
-            let compacted = self.fit(
+            let fit = self.fit(
                 selection,
                 system,
                 &definitions,
@@ -1206,6 +1245,10 @@ impl Session {
                 cancel,
                 out,
             )?;
+            let compacted = fit.map(|outcome| outcome.report);
+            if let Some(outcome) = fit {
+                tool_loop.on_compaction(outcome.summarized);
+            }
             self.compacted = compacted.or(self.compacted);
             let mut step_max_tokens = selection.effective_max_output_tokens().max(1);
             if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
@@ -1631,7 +1674,7 @@ impl Session {
         current: &mut Vec<Value>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<Option<compaction::Report>, Failure> {
+    ) -> Result<Option<FitOutcome>, Failure> {
         let window = Window::of(selection);
         let fixed = fixed_cost(system, definitions);
         let mut before = self.prompt_tokens(fixed, &self.history, current);
@@ -1687,11 +1730,12 @@ impl Session {
         //    few turns/steps raw so the KV prefix stays valid on normal steps.
         let history_recent_cutoff = self.history.len().saturating_sub(KEEP_RECENT_TURNS);
         for turn_idx in 0..history_recent_cutoff {
+            let call_meta = collect_tool_call_meta(&self.history[turn_idx]);
             for msg_idx in 0..self.history[turn_idx].len() {
                 if now <= window.target {
                     break;
                 }
-                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx], &call_meta)
                     || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
                 if masked {
                     self.anchor = None;
@@ -1700,11 +1744,12 @@ impl Session {
                 }
             }
         }
+        let current_call_meta = collect_tool_call_meta(current);
         for index in 0..step_cutoff {
             if now <= window.target {
                 break;
             }
-            let masked = mask_tool_payload(&mut current[index])
+            let masked = mask_tool_payload(&mut current[index], &current_call_meta)
                 || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
             if masked {
                 self.anchor = None;
@@ -1716,11 +1761,12 @@ impl Session {
         // 3. If still above target, mask large tool payloads in recent history turns
         //    and remaining steps before the newest unanswered tool result.
         for turn_idx in history_recent_cutoff..self.history.len() {
+            let call_meta = collect_tool_call_meta(&self.history[turn_idx]);
             for msg_idx in 0..self.history[turn_idx].len() {
                 if now <= window.target {
                     break;
                 }
-                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx], &call_meta)
                     || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
                 if masked {
                     self.anchor = None;
@@ -1733,7 +1779,7 @@ impl Session {
             if now <= window.target {
                 break;
             }
-            let masked = mask_tool_payload(&mut current[index])
+            let masked = mask_tool_payload(&mut current[index], &current_call_meta)
                 || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
             if masked {
                 self.anchor = None;
@@ -1884,7 +1930,7 @@ impl Session {
             event["summary"] = self.history[0][0]["content"].clone();
         }
         out.event("context.compacted", event)?;
-        Ok(Some(report))
+        Ok(Some(FitOutcome { report, summarized }))
     }
 
     /// The engine's own count for a request with these messages, `None` when
@@ -2088,6 +2134,12 @@ impl Session {
             self.memory.record_compaction_snapshot(clean);
             self.memory_nudged = false;
         }
+        let mut summary = strip_session_indexes(&summary).to_owned();
+        if selection.profile.coding_tools {
+            if let Some(ledger) = build_compaction_state_ledger(&current[..split_idx]) {
+                summary.push_str(&ledger);
+            }
+        }
         let summary = self.append_memory_index(summary);
         Ok(Some((split_idx, summary)))
     }
@@ -2248,6 +2300,7 @@ fn first_user_prompt(turns: &[Vec<Value>]) -> Option<String> {
 fn strip_session_indexes(text: &str) -> &str {
     let mut trimmed = text.trim_end();
     for marker in [
+        COMPACTION_STATE_HEADER,
         crate::todo::COMPACTION_HEADER,
         crate::bg_tasks::COMPACTION_HEADER,
         crate::memory::COMPACTION_HEADER,
@@ -2415,13 +2468,216 @@ fn strip_reasoning(messages: &mut [Value]) -> bool {
     changed
 }
 
-fn mask_tool_payload(message: &mut Value) -> bool {
+fn clip_single_line(text: &str, max_bytes: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() <= max_bytes {
+        return compact;
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !compact.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &compact[..end])
+}
+
+fn collect_tool_call_meta(
+    messages: &[Value],
+) -> std::collections::HashMap<String, (String, Option<String>)> {
+    let mut map = std::collections::HashMap::new();
+    for message in messages {
+        let Some(calls) = message["tool_calls"].as_array() else {
+            continue;
+        };
+        for call in calls {
+            let Some(id) = call["id"].as_str() else {
+                continue;
+            };
+            let name = call["function"]["name"].as_str().unwrap_or("").to_owned();
+            let target = call["function"]["arguments"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|args| {
+                    args.get("path")
+                        .or_else(|| args.get("command"))
+                        .or_else(|| args.get("pattern"))
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .map(|s| clip_single_line(s, 72))
+                })
+                .filter(|s| !s.is_empty());
+            map.insert(id.to_owned(), (name, target));
+        }
+    }
+    map
+}
+
+fn format_trimmed_tool_result(raw: &str, meta: Option<&(String, Option<String>)>) -> String {
+    let bytes = raw.len();
+    let parsed = serde_json::from_str::<Value>(raw).ok();
+    let tool_name = meta.map(|(n, _)| n.as_str()).unwrap_or("");
+    let target = meta.and_then(|(_, t)| t.as_deref());
+
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        if let Some(err) = obj.get("error").and_then(Value::as_str) {
+            let snippet = clip_single_line(err, 80);
+            let label = match (tool_name.is_empty(), target) {
+                (false, Some(t)) => format!("{tool_name} {t}"),
+                (false, None) => tool_name.to_owned(),
+                (true, _) => "tool".to_owned(),
+            };
+            return format!(
+                "{DROPPED_RESULT_PREFIX} ({label}, error: {snippet}, {bytes}B). Fix the cause before retrying.]"
+            );
+        }
+        if let Some(exit) = obj.get("exit_code").and_then(Value::as_i64) {
+            let cmd = target.unwrap_or("command");
+            let mut tail = String::new();
+            if exit != 0 {
+                let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+                let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+                let sample = if !stderr.trim().is_empty() {
+                    stderr
+                } else {
+                    stdout
+                };
+                if let Some(line) = sample.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    tail = format!(", last line: {}", clip_single_line(line, 72));
+                }
+            }
+            return format!(
+                "{DROPPED_RESULT_PREFIX} (run_command `{cmd}`, exit={exit}, {bytes}B{tail}). Do not re-run unchanged; edit code or change arguments first.]"
+            );
+        }
+        if tool_name == "read_file" || obj.contains_key("returned_lines") {
+            let path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .or(target)
+                .unwrap_or("file");
+            return format!(
+                "{DROPPED_RESULT_PREFIX} (read_file {path}, {bytes}B). Re-read only specific line ranges if needed.]"
+            );
+        }
+    }
+
+    match (tool_name.is_empty(), target) {
+        (false, Some(t)) => format!(
+            "{DROPPED_RESULT_PREFIX} ({tool_name} {t}, {bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+        (false, None) => format!(
+            "{DROPPED_RESULT_PREFIX} ({tool_name}, {bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+        (true, _) => format!(
+            "{DROPPED_RESULT_PREFIX} ({bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+    }
+}
+
+fn build_compaction_state_ledger(messages: &[Value]) -> Option<String> {
+    let call_meta = collect_tool_call_meta(messages);
+    let mut edited: Vec<String> = Vec::new();
+    let mut read_files: Vec<String> = Vec::new();
+    let mut last_command: Option<(String, Option<i64>)> = None;
+
+    for message in messages {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                let name = call["function"]["name"].as_str().unwrap_or("");
+                let id = call["id"].as_str().unwrap_or("");
+                let target = call_meta.get(id).and_then(|(_, t)| t.as_deref());
+                match name {
+                    "edit_file" | "write_file" => {
+                        if let Some(path) = target {
+                            if !edited.iter().any(|p| p == path) {
+                                edited.push(path.to_owned());
+                            }
+                        }
+                    }
+                    "read_file" => {
+                        if let Some(path) = target {
+                            if !read_files.iter().any(|p| p == path) {
+                                read_files.push(path.to_owned());
+                            }
+                        }
+                    }
+                    "run_command" => {
+                        if let Some(cmd) = target {
+                            last_command = Some((cmd.to_owned(), None));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if message["role"] == "tool" {
+            let id = message["tool_call_id"].as_str().unwrap_or("");
+            if call_meta.get(id).is_some_and(|(n, _)| n == "run_command") {
+                if let Some(raw) = message["content"].as_str() {
+                    let parsed_exit = serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("exit_code").and_then(Value::as_i64))
+                        .or_else(|| {
+                            raw.split("exit=")
+                                .nth(1)
+                                .and_then(|rest| {
+                                    rest.split(|c: char| !c.is_ascii_digit() && c != '-').next()
+                                })
+                                .and_then(|num| num.parse::<i64>().ok())
+                        });
+                    if let Some(exit) = parsed_exit {
+                        if let Some((_, code)) = &mut last_command {
+                            *code = Some(exit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if edited.is_empty() && read_files.is_empty() && last_command.is_none() {
+        return None;
+    }
+
+    let mut out = String::from(COMPACTION_STATE_HEADER);
+    if !edited.is_empty() {
+        let shown: Vec<&str> = edited.iter().rev().take(8).map(String::as_str).collect();
+        out.push_str(&format!("- Modified files: {}\n", shown.join(", ")));
+    }
+    if let Some((cmd, exit)) = last_command {
+        match exit {
+            Some(code) => out.push_str(&format!("- Last command: `{cmd}` (exit={code})\n")),
+            None => out.push_str(&format!("- Last command: `{cmd}`\n")),
+        }
+    }
+    if !read_files.is_empty() {
+        let shown: Vec<&str> = read_files
+            .iter()
+            .rev()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("- Recently read: {}\n", shown.join(", ")));
+    }
+    out.push_str("- Continue from this state; do not re-read unchanged files or re-run the same failing command verbatim without editing code first.");
+    Some(out)
+}
+
+fn mask_tool_payload(
+    message: &mut Value,
+    call_meta: &std::collections::HashMap<String, (String, Option<String>)>,
+) -> bool {
     if message["role"] == "tool" {
-        let large = message["content"]
+        let Some(text) = message["content"].as_str() else {
+            return false;
+        };
+        if text.starts_with(DROPPED_RESULT_PREFIX) {
+            return false;
+        }
+        let meta = message["tool_call_id"]
             .as_str()
-            .is_some_and(|text| text.len() > DROPPED_RESULT.len());
-        if large {
-            message["content"] = json!(DROPPED_RESULT);
+            .and_then(|id| call_meta.get(id));
+        let replacement = format_trimmed_tool_result(text, meta);
+        if text.len() > replacement.len() {
+            message["content"] = json!(replacement);
             return true;
         }
         return false;
@@ -2619,6 +2875,7 @@ mod tests {
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
             attempt_budget: None,
         }
     }
@@ -2807,8 +3064,12 @@ system_prompt = "Instructions"
             .fit(&selection, None, &[], None, &mut current, &cancel, &mut out)
             .unwrap();
         assert!(report.is_some());
-        assert_eq!(current[2]["content"], DROPPED_RESULT);
-        assert_eq!(current[4]["content"], DROPPED_RESULT);
+        assert!(current[2]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
+        assert!(current[4]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
         assert_eq!(current[6]["content"], result);
         assert_eq!(session.history, earlier);
         assert!(session.prompt_tokens(8, &earlier, &current) <= 2000);
@@ -3065,7 +3326,9 @@ system_prompt = "Instructions"
         .unwrap();
         assert_eq!(masked_step0_args["path"], "src/main.rs");
         assert_eq!(masked_step0_args["content"], DROPPED_WRITE_CONTENT);
-        assert_eq!(current[2]["content"], DROPPED_RESULT);
+        assert!(current[2]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
         assert!(current
             .last()
             .unwrap()
@@ -3221,6 +3484,7 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -3532,6 +3796,7 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -4039,6 +4304,7 @@ computer_control = true
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
             attempt_budget: None,
         };
         let mut session = Session::new();
@@ -4404,5 +4670,83 @@ max_output_tokens = 1024
         assert_eq!(session.rewind_turns(5).unwrap().dropped, 1);
         assert!(session.history().is_empty());
         assert_eq!(session.rewind_turns(1).unwrap().dropped, 0);
+    }
+
+    #[test]
+    fn masked_tool_breadcrumbs_preserve_exit_code_and_ledger_survives_masking() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "Fix the failing parser test"}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": r#"{"path":"src/parser.ts"}"#}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": json!({"path": "src/parser.ts", "returned_lines": 50, "content": "x".repeat(1200)}).to_string()
+            }),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "edit_file", "arguments": r#"{"path":"src/parser.ts","old_string":"a","new_string":"b"}"#}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": r#"{"ok":true}"#}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c3",
+                    "type": "function",
+                    "function": {"name": "run_command", "arguments": r#"{"command":"npx vitest run"}"#}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c3",
+                "content": json!({"exit_code": 1, "stdout": "", "stderr": format!("{}\nAssertionError: expected 3 to be 4", "noise\n".repeat(120))}).to_string()
+            }),
+        ];
+
+        let meta = collect_tool_call_meta(&msgs);
+        assert!(mask_tool_payload(&mut msgs[2], &meta));
+        assert!(mask_tool_payload(&mut msgs[6], &meta));
+        // Idempotent on second pass.
+        assert!(!mask_tool_payload(&mut msgs[2], &meta));
+        assert!(!mask_tool_payload(&mut msgs[6], &meta));
+
+        let read_trimmed = msgs[2]["content"].as_str().unwrap();
+        assert!(
+            read_trimmed.contains("read_file src/parser.ts"),
+            "{read_trimmed}"
+        );
+        assert!(!read_trimmed.contains("Call the tool again"));
+
+        let cmd_trimmed = msgs[6]["content"].as_str().unwrap();
+        assert!(cmd_trimmed.contains("exit=1"), "{cmd_trimmed}");
+        assert!(
+            cmd_trimmed.contains("AssertionError: expected 3 to be 4"),
+            "{cmd_trimmed}"
+        );
+        assert!(
+            cmd_trimmed.contains("Do not re-run unchanged"),
+            "{cmd_trimmed}"
+        );
+
+        let ledger = build_compaction_state_ledger(&msgs).expect("ledger");
+        assert!(ledger.contains("Modified files: src/parser.ts"), "{ledger}");
+        assert!(
+            ledger.contains("Last command: `npx vitest run` (exit=1)"),
+            "{ledger}"
+        );
+        assert!(ledger.contains("Recently read: src/parser.ts"), "{ledger}");
     }
 }
