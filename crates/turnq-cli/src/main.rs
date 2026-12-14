@@ -206,6 +206,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         }
         ["mcp", rest @ ..] => return mcp::run_cli(rest),
         ["foundry", rest @ ..] => return foundry::run_cli(rest),
+        ["pack", rest @ ..] => return run_pack_cli(rest),
         ["logs", rest @ ..] => return logging::run_cli(rest),
         ["sessions", rest @ ..] => return session_store::run_cli(rest),
         _ => {}
@@ -1616,6 +1617,284 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
         _ => Err(CliError::usage(
             "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
         )),
+    }
+}
+
+fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
+    if raw
+        .first()
+        .is_some_and(|a| matches!(*a, "-h" | "--help" | "help"))
+        || raw.iter().any(|a| matches!(*a, "-h" | "--help"))
+    {
+        if let Some(help) = cli_help::command_help("pack") {
+            println!("{help}");
+        }
+        return Ok(());
+    }
+    let (sub, rest) = match raw {
+        [] => ("list", &[][..]),
+        [first, tail @ ..] if first.starts_with('-') => ("list", raw),
+        [first, tail @ ..] => (*first, tail),
+    };
+    let as_json = rest.iter().any(|a| *a == "--json");
+
+    match sub {
+        "list" => {
+            let mut remote = false;
+            let mut portal_override: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--remote" => remote = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {other:?} for `turnq pack list`."
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if remote {
+                let packs =
+                    portal::pack_list(portal_override.as_deref()).map_err(CliError::runtime)?;
+                if as_json {
+                    write_pretty_json(&packs)?;
+                } else if packs.is_empty() {
+                    println!("No signed Foundry Doc Packs published in the registry catalog.");
+                } else {
+                    println!("Registry Foundry Doc Packs ({} available):", packs.len());
+                    for rel in &packs {
+                        let eco = if rel.ecosystem.is_empty() {
+                            "any"
+                        } else {
+                            rel.ecosystem.as_str()
+                        };
+                        let range = rel
+                            .semver_range
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        println!(
+                            "  - {:<24} {:<10} [{}] {}{}",
+                            rel.slug, rel.version, eco, rel.name, range
+                        );
+                    }
+                }
+            } else {
+                let packs = foundry_packs::list_pack_summaries();
+                if as_json {
+                    write_pretty_json(&packs)?;
+                } else {
+                    println!(
+                        "Installed Foundry Doc Packs ({} available, 0 GPU):",
+                        packs.len()
+                    );
+                    for p in &packs {
+                        let eco = if p.ecosystem.is_empty() {
+                            "any"
+                        } else {
+                            p.ecosystem.as_str()
+                        };
+                        let range = p
+                            .semver_range
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        let lora = p
+                            .recommended_lora
+                            .as_ref()
+                            .map(|l| format!("  lora: {}", l.spec()))
+                            .unwrap_or_default();
+                        let triggers = if !p.packages.is_empty() {
+                            p.packages.join(", ")
+                        } else {
+                            p.files.join(", ")
+                        };
+                        println!(
+                            "  - {:<14} {:<30} {:>2} cards  [{}/{}]  {}{}{}",
+                            p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "pull" => {
+            let mut spec: Option<String> = None;
+            let mut portal_override: Option<String> = None;
+            let mut with_lora = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--with-lora" => with_lora = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack pull`."
+                        )));
+                    }
+                    pos => {
+                        if spec.is_some() {
+                            return Err(CliError::usage(
+                                "Pass a single pack slug to `turnq pack pull <slug[@version]>`.",
+                            ));
+                        }
+                        spec = Some(pos.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let spec = spec.ok_or_else(|| {
+                CliError::usage(
+                    "Use `turnq pack pull <slug[@version]> [--portal URL] [--with-lora] [--json]`.",
+                )
+            })?;
+            let cancel = cancel_token()?;
+            let res = portal::pack_pull(
+                &portal::PackPullOptions {
+                    spec,
+                    portal_override,
+                    with_lora,
+                    json: as_json,
+                },
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if as_json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pack_pull_summary(&res));
+            }
+            Ok(())
+        }
+        "sync" => {
+            let mut workspace: Option<PathBuf> = None;
+            let mut portal_override: Option<String> = None;
+            let mut with_lora = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--with-lora" => with_lora = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack sync`."
+                        )));
+                    }
+                    pos => {
+                        if workspace.is_some() {
+                            return Err(CliError::usage(
+                                "Pass at most one workspace path to `turnq pack sync [PATH]`.",
+                            ));
+                        }
+                        workspace = Some(PathBuf::from(pos));
+                    }
+                }
+                i += 1;
+            }
+            let target = match workspace {
+                Some(p) => p,
+                None => env::current_dir().map_err(|e| CliError::runtime(e.to_string()))?,
+            };
+            let cancel = cancel_token()?;
+            let res = portal::pack_sync(
+                &target,
+                portal_override.as_deref(),
+                with_lora,
+                as_json,
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if as_json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pack_sync_summary(&res));
+            }
+            if !res.errors.is_empty() && res.pulled.is_empty() {
+                return Err(CliError::runtime(res.errors.join("; ")));
+            }
+            Ok(())
+        }
+        "search" => {
+            let mut pack_name: Option<String> = None;
+            let mut top_k = 5usize;
+            let mut query_parts: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--pack" | "--index" => {
+                        i += 1;
+                        pack_name = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--pack requires a value."))?
+                                .to_string(),
+                        );
+                    }
+                    "--top-k" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| CliError::usage("--top-k requires a number."))?;
+                        top_k = val
+                            .parse::<usize>()
+                            .map_err(|_| CliError::usage("--top-k must be a positive integer."))?
+                            .clamp(1, 20);
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack search`."
+                        )));
+                    }
+                    part => query_parts.push(part.to_owned()),
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ");
+            if query.trim().is_empty() {
+                return Err(CliError::usage(
+                    "Use `turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]`.",
+                ));
+            }
+            let scope: Vec<String> = pack_name.into_iter().collect();
+            let hits = foundry_packs::search_packs(&scope, &query, top_k);
+            if as_json {
+                write_pretty_json(&hits)?;
+            } else if hits.is_empty() {
+                println!("No Doc Pack matches found for {query:?}.");
+            } else {
+                println!("{}", foundry::format_context_pack(&hits, 9_000));
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "Unknown pack subcommand {other:?}. Use `turnq pack --help`."
+        ))),
     }
 }
 

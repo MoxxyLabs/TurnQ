@@ -43,7 +43,9 @@ const STOPWORDS: &[&str] = &[
     "when", "where", "which", "into", "only", "also", "then", "than", "make", "add", "use",
     "should", "must", "will", "can", "all", "any", "each", "more", "most", "some", "such", "your",
     "our", "its", "their", "them", "they", "what", "how", "why", "does", "did", "was", "were",
-    "been", "being", "about", "after", "before", "between", "under", "over", "into", "through",
+    "been", "being", "about", "after", "before", "between", "under", "over", "through", "in", "of",
+    "on", "to", "an", "as", "at", "by", "is", "it", "or", "be", "do", "if", "no", "so", "up", "we",
+    "my", "us",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub struct SearchHit {
     pub start_line: usize,
     pub end_line: usize,
     pub score: f64,
+    #[serde(default)]
+    pub matched_terms: usize,
     pub content: String,
 }
 
@@ -902,7 +906,7 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
     let k1 = 1.5_f64;
     let b = 0.75_f64;
 
-    let mut scored: Vec<(usize, f64)> = Vec::new();
+    let mut scored: Vec<(usize, f64, usize)> = Vec::new();
     for (i, (dl, tf)) in doc_tf.iter().enumerate() {
         if tf.is_empty() {
             continue;
@@ -916,16 +920,21 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
             score += idf * (freq * (k1 + 1.0) / denom);
         }
         if score > 0.0 {
-            scored.push((i, score));
+            scored.push((i, score, tf.len()));
         }
     }
 
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut hits = Vec::new();
-    let mut seen_loc: BTreeSet<(&str, usize)> = BTreeSet::new();
-    for (i, score) in scored {
+    let mut seen_loc: BTreeSet<(&str, usize, &str)> = BTreeSet::new();
+    for (i, score, matched_terms) in scored {
         let ch = &idx.chunks[i];
-        if !seen_loc.insert((ch.path.as_str(), ch.start_line)) {
+        let dedup_sym = if ch.start_line == 0 {
+            ch.symbol.as_str()
+        } else {
+            ""
+        };
+        if !seen_loc.insert((ch.path.as_str(), ch.start_line, dedup_sym)) {
             continue;
         }
         hits.push(SearchHit {
@@ -936,6 +945,7 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
             start_line: ch.start_line,
             end_line: ch.end_line,
             score: (score * 1000.0).round() / 1000.0,
+            matched_terms,
             content: ch.content.clone(),
         });
         if hits.len() >= top_k {
@@ -1131,6 +1141,7 @@ pub(crate) fn execute_tool(args: &Value, active_indexes: &[String]) -> Result<Va
             "start_line": h.start_line,
             "end_line": h.end_line,
             "score": h.score,
+            "matched_terms": h.matched_terms,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1561,9 +1572,24 @@ fn run_packs_cli(rest: &[String], as_json: bool) -> Result<(), CliError> {
             } else {
                 p.files.join(", ")
             };
+            let eco = if p.ecosystem.is_empty() {
+                "any"
+            } else {
+                p.ecosystem.as_str()
+            };
+            let range = p
+                .semver_range
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let lora = p
+                .recommended_lora
+                .as_ref()
+                .map(|l| format!("  lora: {}", l.spec()))
+                .unwrap_or_default();
             println!(
-                "  - {:<12} {:<30} {:>2} cards  [{}]  packages: {}",
-                p.name, p.title, p.cards_count, p.source, triggers
+                "  - {:<14} {:<30} {:>2} cards  [{}/{}]  packages: {}{}{}",
+                p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
             );
         }
     }

@@ -24,6 +24,8 @@ Tools:
   turnq mcp [list | get | login]     Check MCP servers or sign in to one
   turnq foundry [status | packs | install | index | search]
                                      Local BM25 RAG indexer & curated Doc Packs (0 GPU)
+  turnq pack [list | pull | sync | search]
+                                     Manage signed Foundry Doc Packs (0 GPU)
 
 Account:
   turnq login | logout | whoami      Sign in to the MoxxyLabs registry
@@ -78,6 +80,7 @@ Tools:
   turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
   turnq foundry search <QUERY> [--index NAME] [--top-k N] [--json]
   turnq foundry list | remove NAME [--json]
+  turnq pack [list [--remote]] | pull SLUG[@VERSION] [--with-lora] | sync [PATH] [--with-lora] | search <QUERY> [--pack NAME] [--json]
 
 Account:
   turnq login [--portal URL] [--no-open] [--json]
@@ -147,6 +150,25 @@ Options:
   --json                           Machine-readable output for list and get",
         ),
         "foundry" => Some(crate::foundry::help_text()),
+        "pack" => Some(
+            "\
+Usage: turnq pack [list] [--remote] [--portal URL] [--json]
+       turnq pack pull SLUG[@VERSION] [--portal URL] [--with-lora] [--json]
+       turnq pack sync [PATH] [--portal URL] [--with-lora] [--json]
+       turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]
+
+Manage zero-GPU Foundry Doc Packs (built-in and Ed25519-signed registry packs).
+Packs auto-match workspace dependencies across package.json, pyproject.toml,
+requirements.txt, Cargo.toml, and go.mod with semver awareness.
+
+Options:
+  --remote            For `list`: query signed Doc Packs published in the registry
+  --with-lora         For `pull` / `sync`: also pull each pack's recommended LoRA adapter
+  --pack NAME         For `search`: restrict search to one pack
+  --top-k N           For `search`: maximum cards to return (default 5)
+  --portal URL        Override MoxxyLabs Registry portal URL
+  --json              Machine-readable JSON output",
+        ),
         "setup" => Some(
             "\
 Usage: turnq setup [--config FILE] [--profile NAME]

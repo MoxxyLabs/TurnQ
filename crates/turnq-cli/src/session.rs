@@ -1042,6 +1042,39 @@ impl Session {
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
         let active_doc_packs = selection.active_doc_packs(workspace_dir.as_deref());
+        let pack_recs = crate::foundry_packs::pack_recommendations(&active_doc_packs);
+        if !active_doc_packs.is_empty() {
+            out.event(
+                "foundry.packs_active",
+                json!({
+                    "packs": &active_doc_packs,
+                    "recommended_loras": pack_recs.loras.iter().map(|(pack, lora)| json!({
+                        "pack": pack,
+                        "slug": lora.slug,
+                        "version": lora.version,
+                        "scale": lora.scale,
+                        "when_thinking_off_only": lora.when_thinking_off_only,
+                    })).collect::<Vec<_>>(),
+                    "recommended_checks": &pack_recs.checks,
+                }),
+            )?;
+            if !selection.manual_adapter && selection.adapter.is_none() {
+                if let Some((_pack, adapter)) = crate::foundry_packs::resolve_pack_recommended_lora(
+                    &active_doc_packs,
+                    &enabled_adapters,
+                    selection.thinking == Thinking::Off,
+                ) {
+                    if let Some(r) = routing.as_mut() {
+                        r.apply_pack_recommendation(adapter);
+                    } else {
+                        routing = Some(routing::Turn::from_pack_recommendation(
+                            enabled_adapters.clone(),
+                            adapter,
+                        ));
+                    }
+                }
+            }
+        }
         let mut foundry_sources = foundry_indexes.clone();
         for pack in &active_doc_packs {
             if !foundry_sources.contains(pack) {
@@ -1106,6 +1139,8 @@ impl Session {
             &registry,
             definitions,
             system.as_ref(),
+            &active_doc_packs,
+            &pack_recs.checks,
             &mut current,
             cancel,
             out,
@@ -1163,6 +1198,8 @@ impl Session {
         registry: &BTreeMap<String, tools::RegisteredTool>,
         mut definitions: Vec<Value>,
         system: Option<&Value>,
+        active_doc_packs: &[String],
+        recommended_checks: &[String],
         current: &mut Vec<Value>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
@@ -1170,6 +1207,7 @@ impl Session {
         let profile = selection.profile;
         let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
         let mut ids = BTreeSet::new();
+        let mut hinted_doc_cards: BTreeSet<(String, String)> = BTreeSet::new();
         let mut usage = None;
         let mut tokens_per_second = None;
         let mut timings = None;
@@ -1190,7 +1228,9 @@ impl Session {
         let check_settings = if self.is_goal_running() {
             completion_check::Settings::default()
         } else {
-            completion_check::Settings::of(profile)
+            let mut settings = completion_check::Settings::of(profile);
+            settings.apply_recommended_checks(profile, recommended_checks);
+            settings
         };
         self.checks.begin_turn(check_settings);
         let attempt_budget = selection.attempt_budget;
@@ -1543,7 +1583,7 @@ impl Session {
                         .before_tool(workspace, call, cancel, out)
                         .map_err(|completion_check::Cancelled| Failure::cancelled())?;
                 }
-                let result = self.run_tool(
+                let mut result = self.run_tool(
                     selection,
                     call,
                     registry,
@@ -1555,6 +1595,16 @@ impl Session {
                 )?;
                 if let Some(workspace) = &workspace {
                     self.checks.after_tool(workspace, call, &result.message);
+                }
+                if call["function"]["name"].as_str() == Some("run_command")
+                    && !active_doc_packs.is_empty()
+                {
+                    maybe_inject_error_doc_hint(
+                        &mut result.message,
+                        active_doc_packs,
+                        &mut hinted_doc_cards,
+                        out,
+                    )?;
                 }
                 flags.push((result.ok, result.hard_error));
                 tool_images.extend(result.images);
@@ -2785,6 +2835,54 @@ fn attach_foundry_pack(user_msg: &Value, pack: &str) -> Value {
         _ => {}
     }
     msg
+}
+
+/// Inspects a completed `run_command` tool result and, when the command exited
+/// non-zero, runs a fast BM25 lookup over active Foundry Doc Packs against
+/// `stderr` (falling back to `stdout`) to inject at most one high-confidence
+/// `_turnq_doc_hint` field directly into the tool result JSON.
+fn maybe_inject_error_doc_hint(
+    tool_message: &mut Value,
+    active_doc_packs: &[String],
+    hinted_cards: &mut BTreeSet<(String, String)>,
+    out: &mut TurnOutput<'_>,
+) -> Result<bool, Failure> {
+    let Some(raw) = tool_message["content"].as_str() else {
+        return Ok(false);
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+        return Ok(false);
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return Ok(false);
+    };
+    let timed_out = obj
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exit_code = obj.get("exit_code").and_then(Value::as_i64);
+    if timed_out || matches!(exit_code, None | Some(0)) {
+        return Ok(false);
+    }
+    let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let Some(doc_hint) =
+        crate::foundry_packs::error_driven_doc_hint(stderr, stdout, active_doc_packs, hinted_cards)
+    else {
+        return Ok(false);
+    };
+    obj.insert("_turnq_doc_hint".to_owned(), json!(doc_hint.hint));
+    tool_message["content"] = json!(parsed.to_string());
+    out.event(
+        "foundry.doc_hint",
+        json!({
+            "pack": doc_hint.pack,
+            "symbol": doc_hint.symbol,
+            "score": doc_hint.score,
+            "matched_terms": doc_hint.matched_terms,
+        }),
+    )?;
+    Ok(true)
 }
 
 fn system_message(
@@ -4748,5 +4846,44 @@ max_output_tokens = 1024
             "{ledger}"
         );
         assert!(ledger.contains("Recently read: src/parser.ts"), "{ledger}");
+    }
+
+    #[test]
+    fn run_command_failure_injects_turnq_doc_hint_once_and_skips_success() {
+        let active = vec!["zod4".to_owned()];
+        let mut hinted = BTreeSet::new();
+        let mut events_buf: Vec<u8> = Vec::new();
+        let mut out = TurnOutput::new(&mut events_buf, OutputMode::Jsonl, 1);
+
+        // Exit 0 must NOT inject a hint.
+        let mut ok_msg = json!({
+            "role": "tool",
+            "tool_call_id": "t0",
+            "content": json!({"exit_code": 0, "timed_out": false, "stdout": "ok", "stderr": ""}).to_string()
+        });
+        assert!(!maybe_inject_error_doc_hint(&mut ok_msg, &active, &mut hinted, &mut out).unwrap());
+
+        // Non-zero exit with a Zod v4 breaking-API error MUST inject `_turnq_doc_hint`.
+        let mut fail_msg = json!({
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": json!({
+                "exit_code": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr": "error TS2339: Property 'format' does not exist on ZodError. Use z.treeifyError / z.flattenError."
+            }).to_string()
+        });
+        assert!(
+            maybe_inject_error_doc_hint(&mut fail_msg, &active, &mut hinted, &mut out).unwrap()
+        );
+        let parsed: Value = serde_json::from_str(fail_msg["content"].as_str().unwrap()).unwrap();
+        let hint = parsed["_turnq_doc_hint"]
+            .as_str()
+            .expect("missing _turnq_doc_hint");
+        assert!(hint.contains("Foundry Doc Hint [zod4]"), "{hint}");
+
+        let event_log = String::from_utf8(events_buf).unwrap();
+        assert!(event_log.contains("foundry.doc_hint"), "{event_log}");
     }
 }

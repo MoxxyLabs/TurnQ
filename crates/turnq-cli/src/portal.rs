@@ -2,8 +2,9 @@
 //! and private VELM Adapter Registry client (`turnq login`, `turnq logout`,
 //! `turnq whoami`, `turnq adapter list`, `turnq adapter pull`).
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -199,7 +200,7 @@ pub struct WhoamiResult {
     pub kid: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogRelease {
     #[serde(default)]
     pub id: String,
@@ -215,6 +216,35 @@ pub struct CatalogRelease {
     pub size_mb: f64,
     #[serde(default)]
     pub scope: String,
+    #[serde(default, alias = "artifact_kind", alias = "artifactKind")]
+    pub kind: String,
+    #[serde(default)]
+    pub ecosystem: String,
+    #[serde(default, alias = "semverRange")]
+    pub semver_range: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
+impl CatalogRelease {
+    pub fn is_doc_pack(&self) -> bool {
+        let kind_l = self.kind.trim().to_ascii_lowercase();
+        let slug_l = self.slug.trim().to_ascii_lowercase();
+        matches!(
+            kind_l.as_str(),
+            "pack" | "doc_pack" | "docpack" | "foundry_pack"
+        ) || slug_l.starts_with("pack-")
+            || slug_l.starts_with("docpack-")
+    }
+
+    pub fn pack_local_name(&self) -> String {
+        let trimmed = self.slug.trim();
+        let stripped = trimmed
+            .strip_prefix("pack-")
+            .or_else(|| trimmed.strip_prefix("docpack-"))
+            .unwrap_or(trimmed);
+        crate::foundry::normalize_index_name(stripped).unwrap_or_else(|_| stripped.to_owned())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1822,6 +1852,652 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
     })
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifiedSignature {
+    pub kid: String,
+    pub key_fingerprint_sha256: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackPullOptions {
+    pub spec: String,
+    pub portal_override: Option<String>,
+    pub with_lora: bool,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PackPullResult {
+    pub slug: String,
+    pub pack_name: String,
+    pub version: String,
+    pub ecosystem: String,
+    pub cards_count: usize,
+    pub pack_path: String,
+    pub sig_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub verified_ed25519: bool,
+    pub kid: String,
+    pub key_fingerprint_sha256: String,
+    pub provenance_id: String,
+    pub downloaded_at: String,
+    pub cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_lora: Option<crate::foundry_packs::RecommendedLora>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_pull: Option<Box<PullResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PackSyncResult {
+    pub workspace: String,
+    pub detected_deps_count: usize,
+    pub matched_slugs: Vec<String>,
+    pub pulled: Vec<PackPullResult>,
+    pub errors: Vec<String>,
+}
+
+/// ASN.1 DER SubjectPublicKeyInfo prefix for a 32-byte Ed25519 public key (RFC 8410).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Produces deterministic sorted-key compact UTF-8 JSON bytes matching
+/// `moxxy.release.signature.v1` (`json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
+    let sorted = sort_json_value(value);
+    serde_json::to_vec(&sorted).map_err(|e| format!("Failed canonicalizing manifest JSON: {e}."))
+}
+
+fn sort_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), sort_json_value(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn decode_b64_flexible(raw: &str) -> Result<Vec<u8>, String> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .map_err(|e| format!("Invalid base64 encoding: {e}."))
+}
+
+/// Parses an Ed25519 public key from SPKI PEM (`-----BEGIN PUBLIC KEY-----`)
+/// or raw 32-byte base64.
+pub fn parse_ed25519_public_key(pem_or_b64: &str) -> Result<VerifyingKey, String> {
+    let trimmed = pem_or_b64.trim();
+    if trimmed.is_empty() {
+        return Err("Missing registry Ed25519 public key (publicKeyPem).".into());
+    }
+    let b64_body: String = if trimmed.contains("-----BEGIN") {
+        trimmed
+            .lines()
+            .filter(|l| !l.trim().starts_with("-----"))
+            .map(str::trim)
+            .collect()
+    } else {
+        trimmed.to_owned()
+    };
+    let der = decode_b64_flexible(&b64_body)
+        .map_err(|e| format!("Cannot decode Ed25519 public key: {e}"))?;
+    let raw_key: [u8; 32] = if der.len() == 44 && der[..12] == ED25519_SPKI_PREFIX {
+        der[12..44]
+            .try_into()
+            .map_err(|_| "Invalid Ed25519 SPKI key length.".to_owned())?
+    } else if der.len() == 32 {
+        der.as_slice()
+            .try_into()
+            .map_err(|_| "Invalid raw Ed25519 key length.".to_owned())?
+    } else {
+        return Err(format!(
+            "Unsupported Ed25519 public key format ({} DER bytes; expected 44-byte SPKI or 32-byte raw key).",
+            der.len()
+        ));
+    };
+    VerifyingKey::from_bytes(&raw_key).map_err(|e| format!("Invalid Ed25519 verifying key: {e}."))
+}
+
+/// Verifies a `moxxy.release.signature.v1` Ed25519 signature over canonical
+/// sorted-key JSON bytes of `signedManifest.payload`.
+pub fn verify_ed25519_signed_manifest(
+    signed_manifest_raw: &Value,
+    public_key_pem: &str,
+) -> Result<VerifiedSignature, String> {
+    let payload = signed_manifest_raw
+        .get("payload")
+        .or_else(|| signed_manifest_raw.get("manifest"))
+        .ok_or("Signed manifest is missing `payload`.")?;
+    let sig_b64 = signed_manifest_raw
+        .get("signature_b64")
+        .or_else(|| signed_manifest_raw.get("signatureB64"))
+        .or_else(|| signed_manifest_raw.get("signature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Signed manifest is missing `signature_b64`.")?;
+    let kid = signed_manifest_raw
+        .get("kid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    let verifying_key = parse_ed25519_public_key(public_key_pem)?;
+    let sig_bytes = decode_b64_flexible(sig_b64)
+        .map_err(|e| format!("Cannot decode Ed25519 signature_b64: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into().map_err(|_| {
+        format!(
+            "Invalid Ed25519 signature length: got {} bytes, expected 64.",
+            sig_bytes.len()
+        )
+    })?;
+    let signature = Signature::from_bytes(&sig_arr);
+    let canonical = canonical_json_bytes(payload)?;
+
+    verifying_key.verify_strict(&canonical, &signature).map_err(|_| {
+        "Ed25519 signature verification failed for signedManifest: payload may have been tampered with or signed by an untrusted key.".to_owned()
+    })?;
+
+    let mut fp_hasher = Sha256::new();
+    fp_hasher.update(verifying_key.as_bytes());
+    let key_fingerprint_sha256 = crate::hex::encode(&fp_hasher.finalize());
+    Ok(VerifiedSignature {
+        kid,
+        key_fingerprint_sha256,
+    })
+}
+
+/// Lists Foundry Doc Packs published in the MoxxyLabs registry catalog.
+pub fn pack_list(portal_override: Option<&str>) -> Result<Vec<CatalogRelease>, String> {
+    let catalog = adapter_list(portal_override)?;
+    Ok(catalog
+        .releases
+        .into_iter()
+        .filter(CatalogRelease::is_doc_pack)
+        .collect())
+}
+
+/// Downloads, cryptographically verifies (Ed25519 + SHA-256), validates as a
+/// `DocPack`, and installs a signed Foundry Doc Pack into `~/.turnq/foundry/packs/`.
+pub fn pack_pull(opts: &PackPullOptions, cancel: &AtomicBool) -> Result<PackPullResult, String> {
+    let (req_slug, req_version) = parse_adapter_spec(&opts.spec)?;
+    let (_path, creds, _claims) = load_valid_credentials()?;
+    let portal_url = resolve_portal_url(opts.portal_override.as_deref(), Some(&creds.portal_url))?;
+    let packs_dir = crate::foundry_packs::packs_dir()
+        .ok_or("Cannot determine Foundry packs directory (~/.turnq/foundry/packs).")?;
+    fs::create_dir_all(&packs_dir).map_err(|e| {
+        format!(
+            "Cannot create Foundry packs directory {}: {e}.",
+            packs_dir.display()
+        )
+    })?;
+
+    let rt = build_runtime()?;
+    let mut res = rt.block_on(async {
+        let api_client = build_api_client()?;
+        let url = format!("{portal_url}/api/registry/download");
+        let resp = api_client
+            .post(&url)
+            .bearer_auth(&creds.entitlement_jwt)
+            .json(&DownloadRequest {
+                slug: &req_slug,
+                version: req_version.as_deref(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Failed requesting pack download from {url}: {e}."))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading pack download response: {e}."))?;
+
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(format!(
+                "Registry pack download unauthorized (HTTP {}). Run `turnq login` or check your seat entitlement.",
+                status.as_u16()
+            ));
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(format!(
+                "Foundry pack {:?} was not found in the registry.",
+                opts.spec
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "Registry pack download failed (HTTP {}): {}",
+                status.as_u16(),
+                extract_error_detail(&body)
+            ));
+        }
+
+        let raw_json: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("Invalid JSON from {url}: {e}."))?;
+        let download_url = raw_json
+            .get("downloadUrl")
+            .or_else(|| raw_json.get("download_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Registry response is missing downloadUrl.")?
+            .to_owned();
+        let provenance_id = raw_json
+            .get("provenanceId")
+            .or_else(|| raw_json.get("provenance_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let env_pub_key = env::var("TURNQ_REGISTRY_PUBLIC_KEY_PEM").ok();
+        let public_key_pem = raw_json
+            .get("publicKeyPem")
+            .or_else(|| raw_json.get("public_key_pem"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                creds
+                    .public_key_pem
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                env_pub_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .ok_or("Registry response is missing publicKeyPem for Ed25519 signature verification.")?;
+        let signed_manifest_raw = raw_json
+            .get("signedManifest")
+            .or_else(|| raw_json.get("signed_manifest"))
+            .cloned()
+            .ok_or("Registry response is missing signedManifest.")?;
+
+        // Cryptographically verify the Ed25519 manifest signature BEFORE trusting
+        // any field or downloading the artifact.
+        let verified_sig = verify_ed25519_signed_manifest(&signed_manifest_raw, &public_key_pem)?;
+
+        let signed_manifest: SignedManifest = serde_json::from_value(signed_manifest_raw.clone())
+            .map_err(|e| format!("Invalid signedManifest in registry response: {e}."))?;
+        let resolved_slug = if signed_manifest.payload.slug.trim().is_empty() {
+            req_slug.clone()
+        } else {
+            signed_manifest.payload.slug.trim().to_owned()
+        };
+        let resolved_version = signed_manifest.payload.version.trim().to_owned();
+        validate_path_segment(&resolved_slug, "manifest slug")?;
+        validate_path_segment(&resolved_version, "manifest version")?;
+        let expected_sha256 = signed_manifest.payload.sha256.trim().to_owned();
+        if expected_sha256.is_empty() {
+            return Err("Signed manifest is missing payload.sha256.".into());
+        }
+
+        let local_slug = resolved_slug
+            .strip_prefix("pack-")
+            .or_else(|| resolved_slug.strip_prefix("docpack-"))
+            .unwrap_or(&resolved_slug);
+        let local_name = crate::foundry::normalize_index_name(local_slug)?;
+        let pack_path = packs_dir.join(format!("{local_name}.json"));
+        let sig_path = packs_dir.join(format!("{local_name}.sig.json"));
+
+        // Cache hit: exact SHA-256 already installed and valid on disk.
+        if pack_path.is_file() && sig_path.is_file() {
+            if let Ok(existing_bytes) = fs::read(&pack_path) {
+                let mut h = Sha256::new();
+                h.update(&existing_bytes);
+                let local_sha = crate::hex::encode(&h.finalize());
+                if local_sha.eq_ignore_ascii_case(&expected_sha256) {
+                    if let Ok(existing_pack) =
+                        serde_json::from_slice::<crate::foundry_packs::DocPack>(&existing_bytes)
+                    {
+                        let downloaded_at = format_unix_utc(now_unix());
+                        return Ok(PackPullResult {
+                            slug: resolved_slug,
+                            pack_name: existing_pack.name,
+                            version: resolved_version,
+                            ecosystem: existing_pack.ecosystem,
+                            cards_count: existing_pack.chunks.len(),
+                            pack_path: pack_path.display().to_string(),
+                            sig_path: sig_path.display().to_string(),
+                            sha256: local_sha,
+                            bytes: existing_bytes.len() as u64,
+                            verified_ed25519: true,
+                            kid: verified_sig.kid,
+                            key_fingerprint_sha256: verified_sig.key_fingerprint_sha256,
+                            provenance_id: if provenance_id.is_empty() {
+                                signed_manifest.payload.provenance_id
+                            } else {
+                                provenance_id
+                            },
+                            downloaded_at,
+                            cached: true,
+                            recommended_lora: existing_pack.recommended_lora,
+                            lora_pull: None,
+                            lora_note: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled.".into());
+        }
+
+        let dl_client = build_download_client()?;
+        let mut dl_resp = dl_client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading pack artifact: {e}."))?;
+        if !dl_resp.status().is_success() {
+            return Err(format!(
+                "Pack artifact download failed with HTTP {}.",
+                dl_resp.status().as_u16()
+            ));
+        }
+
+        const MAX_PACK_BYTES: usize = 32 * 1024 * 1024;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = dl_resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Pack download interrupted: {e}."))?
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
+            }
+            if bytes.len().saturating_add(chunk.len()) > MAX_PACK_BYTES {
+                return Err("Pack artifact exceeds 32 MiB safety limit.".into());
+            }
+            hasher.update(&chunk);
+            bytes.extend_from_slice(&chunk);
+        }
+        let actual_sha256 = crate::hex::encode(&hasher.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            return Err(format!(
+                "SHA-256 verification failed for {resolved_slug}@{resolved_version}: expected {expected_sha256}, got {actual_sha256}."
+            ));
+        }
+
+        let parsed_pack: crate::foundry_packs::DocPack = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Downloaded artifact is not a valid Foundry DocPack JSON: {e}."))?;
+        if parsed_pack.chunks.is_empty() {
+            return Err(format!(
+                "Downloaded pack {resolved_slug}@{resolved_version} contains zero doc cards."
+            ));
+        }
+        let pack_name = crate::foundry::normalize_index_name(&parsed_pack.name)?;
+        let final_pack_path = packs_dir.join(format!("{pack_name}.json"));
+        let final_sig_path = packs_dir.join(format!("{pack_name}.sig.json"));
+
+        let downloaded_at = format_unix_utc(now_unix());
+        let effective_provenance = if provenance_id.is_empty() {
+            signed_manifest.payload.provenance_id.clone()
+        } else {
+            provenance_id
+        };
+        let sig_doc = serde_json::json!({
+            "signedManifest": signed_manifest_raw,
+            "provenanceId": effective_provenance,
+            "publicKeyPem": public_key_pem,
+            "verified_ed25519": true,
+            "kid": verified_sig.kid,
+            "key_fingerprint_sha256": verified_sig.key_fingerprint_sha256,
+            "sha256": actual_sha256,
+            "bytes": bytes.len(),
+            "downloaded_at": downloaded_at,
+        });
+        let mut sig_bytes = serde_json::to_vec_pretty(&sig_doc)
+            .map_err(|e| format!("Cannot serialize pack signature file: {e}."))?;
+        sig_bytes.push(b'\n');
+
+        let pack_tmp = packs_dir.join(format!("{pack_name}.json.tmp"));
+        let sig_tmp = packs_dir.join(format!("{pack_name}.sig.json.tmp"));
+        fs::write(&pack_tmp, &bytes)
+            .map_err(|e| format!("Cannot write {}: {e}.", pack_tmp.display()))?;
+        if let Err(e) = fs::write(&sig_tmp, &sig_bytes) {
+            let _ = fs::remove_file(&pack_tmp);
+            return Err(format!("Cannot write {}: {e}.", sig_tmp.display()));
+        }
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(&final_pack_path);
+            let _ = fs::remove_file(&final_sig_path);
+        }
+        if let Err(e) = fs::rename(&pack_tmp, &final_pack_path) {
+            let _ = fs::remove_file(&pack_tmp);
+            let _ = fs::remove_file(&sig_tmp);
+            return Err(format!("Cannot install {}: {e}.", final_pack_path.display()));
+        }
+        if let Err(e) = fs::rename(&sig_tmp, &final_sig_path) {
+            let _ = fs::remove_file(&sig_tmp);
+            return Err(format!("Cannot install {}: {e}.", final_sig_path.display()));
+        }
+
+        Ok(PackPullResult {
+            slug: resolved_slug,
+            pack_name,
+            version: resolved_version,
+            ecosystem: parsed_pack.ecosystem,
+            cards_count: parsed_pack.chunks.len(),
+            pack_path: final_pack_path.display().to_string(),
+            sig_path: final_sig_path.display().to_string(),
+            sha256: actual_sha256,
+            bytes: bytes.len() as u64,
+            verified_ed25519: true,
+            kid: verified_sig.kid,
+            key_fingerprint_sha256: verified_sig.key_fingerprint_sha256,
+            provenance_id: effective_provenance,
+            downloaded_at,
+            cached: false,
+            recommended_lora: parsed_pack.recommended_lora,
+            lora_pull: None,
+            lora_note: None,
+        })
+    })?;
+
+    if opts.with_lora {
+        if let Some(lora) = &res.recommended_lora {
+            let lora_opts = PullOptions {
+                spec: lora.spec(),
+                portal_override: opts.portal_override.clone(),
+                dir: None,
+                pull_base: false,
+                json: opts.json,
+            };
+            match adapter_pull(&lora_opts, cancel) {
+                Ok(pulled) => res.lora_pull = Some(Box::new(pulled)),
+                Err(err) => {
+                    res.lora_note = Some(format!(
+                        "Paired LoRA {} could not be pulled ({err}).",
+                        lora.spec()
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(res)
+}
+
+/// Scans `workspace` dependencies across npm, PyPI, Cargo, and Go, finds
+/// matching signed Foundry Doc Packs in the MoxxyLabs registry catalog, and
+/// pulls/verifies them into `~/.turnq/foundry/packs/`.
+pub fn pack_sync(
+    workspace: &Path,
+    portal_override: Option<&str>,
+    with_lora: bool,
+    json: bool,
+    cancel: &AtomicBool,
+) -> Result<PackSyncResult, String> {
+    let deps = crate::foundry_packs::collect_workspace_deps(workspace);
+    let remote_packs = pack_list(portal_override)?;
+    let mut matched_slugs: Vec<String> = Vec::new();
+    for rel in &remote_packs {
+        if catalog_pack_matches_deps(rel, &deps) {
+            let spec = format!("{}@{}", rel.slug, rel.version);
+            if !matched_slugs.contains(&spec) {
+                matched_slugs.push(spec);
+            }
+        }
+    }
+
+    let mut pulled = Vec::new();
+    let mut errors = Vec::new();
+    for spec in &matched_slugs {
+        if cancel.load(Ordering::Relaxed) {
+            errors.push("Sync cancelled.".into());
+            break;
+        }
+        let pull_opts = PackPullOptions {
+            spec: spec.clone(),
+            portal_override: portal_override.map(str::to_owned),
+            with_lora,
+            json,
+        };
+        match pack_pull(&pull_opts, cancel) {
+            Ok(item) => pulled.push(item),
+            Err(err) => errors.push(format!("{spec}: {err}")),
+        }
+    }
+
+    Ok(PackSyncResult {
+        workspace: workspace.display().to_string(),
+        detected_deps_count: deps.len(),
+        matched_slugs,
+        pulled,
+        errors,
+    })
+}
+
+fn catalog_pack_matches_deps(
+    rel: &CatalogRelease,
+    deps: &[crate::foundry_packs::WorkspaceDep],
+) -> bool {
+    let rel_eco = rel.ecosystem.trim().to_ascii_lowercase();
+    let candidate_pkgs: Vec<String> = if !rel.packages.is_empty() {
+        rel.packages.clone()
+    } else {
+        vec![rel.pack_local_name()]
+    };
+    deps.iter().any(|dep| {
+        let eco_ok = rel_eco.is_empty() || dep.ecosystem == rel_eco;
+        if !eco_ok {
+            return false;
+        }
+        let name_ok = candidate_pkgs.iter().any(|pkg| {
+            dep.name.eq_ignore_ascii_case(pkg)
+                || dep
+                    .name
+                    .replace('_', "-")
+                    .eq_ignore_ascii_case(&pkg.replace('_', "-"))
+        });
+        if !name_ok {
+            return false;
+        }
+        match rel.semver_range.as_deref().filter(|r| !r.trim().is_empty()) {
+            Some(range) => {
+                crate::foundry_packs::semver_spec_matches_range(&dep.version_spec, range)
+            }
+            None => true,
+        }
+    })
+}
+
+pub fn render_pack_pull_summary(res: &PackPullResult) -> String {
+    let mut out = String::new();
+    let state = if res.cached {
+        "cached & verified"
+    } else {
+        "installed & verified"
+    };
+    out.push_str(&format!(
+        "Pack {}@{} ({state}, Ed25519 + SHA-256)\n",
+        res.slug, res.version
+    ));
+    out.push_str(&format!(
+        "  Local name:  {} ({} cards, ecosystem: {})\n",
+        res.pack_name,
+        res.cards_count,
+        if res.ecosystem.is_empty() {
+            "any"
+        } else {
+            &res.ecosystem
+        }
+    ));
+    out.push_str(&format!("  Pack file:   {}\n", res.pack_path));
+    out.push_str(&format!(
+        "  Signature:   {} (kid: {})\n",
+        res.sig_path, res.kid
+    ));
+    out.push_str(&format!("  SHA-256:     {}\n", res.sha256));
+    if let Some(lora) = &res.recommended_lora {
+        out.push_str(&format!("  Paired LoRA: {}\n", lora.spec()));
+    }
+    if let Some(lp) = &res.lora_pull {
+        out.push_str(&format!(
+            "  Pulled LoRA: {}@{} -> {}\n",
+            lp.slug, lp.version, lp.artifact_path
+        ));
+    }
+    if let Some(note) = &res.lora_note {
+        out.push_str(&format!("  LoRA note:   {note}\n"));
+    }
+    out
+}
+
+pub fn render_pack_sync_summary(res: &PackSyncResult) -> String {
+    let mut out = format!(
+        "Foundry Pack Sync ({} workspace dependencies scanned)\n",
+        res.detected_deps_count
+    );
+    if res.matched_slugs.is_empty() {
+        out.push_str("  No additional signed registry packs matched this workspace.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "  Matched: {} · Pulled: {} · Errors: {}\n",
+        res.matched_slugs.len(),
+        res.pulled.len(),
+        res.errors.len()
+    ));
+    for item in &res.pulled {
+        let tag = if item.cached { "cached" } else { "pulled" };
+        out.push_str(&format!(
+            "  - {:<18} {:<10} {} cards [{} · Ed25519 verified]\n",
+            item.pack_name, item.version, item.cards_count, tag
+        ));
+    }
+    for err in &res.errors {
+        out.push_str(&format!("  ! {err}\n"));
+    }
+    out
+}
+
 pub fn render_login_summary(res: &LoginResult) -> String {
     let mut out = String::new();
     out.push_str("Logged in to MoxxyLabs Control Plane\n");
@@ -2199,6 +2875,7 @@ mod tests {
                 sha256: "a".into(),
                 size_mb: 16560.0,
                 scope: "global".into(),
+                ..Default::default()
             },
             CatalogRelease {
                 id: "1b".into(),
@@ -2209,6 +2886,7 @@ mod tests {
                 sha256: "a3".into(),
                 size_mb: 13100.0,
                 scope: "global".into(),
+                ..Default::default()
             },
             CatalogRelease {
                 id: "2".into(),
@@ -2219,6 +2897,7 @@ mod tests {
                 sha256: "b".into(),
                 size_mb: 8584.0,
                 scope: "global".into(),
+                ..Default::default()
             },
             CatalogRelease {
                 id: "3".into(),
@@ -2229,6 +2908,7 @@ mod tests {
                 sha256: "c".into(),
                 size_mb: 342.0,
                 scope: "global".into(),
+                ..Default::default()
             },
         ];
 
@@ -2261,6 +2941,7 @@ mod tests {
             sha256: "a".into(),
             size_mb: 1.0,
             scope: "global".into(),
+            ..Default::default()
         };
         let adapter = "Qwen/Qwen4-35B-A3B (UD-IQ4_XS)";
         let today = vec![
@@ -2344,6 +3025,7 @@ mod tests {
                     sha256: "a".into(),
                     size_mb: 19_566.0,
                     scope: "global".into(),
+                    ..Default::default()
                 },
                 CatalogRelease {
                     id: "2".into(),
@@ -2354,6 +3036,7 @@ mod tests {
                     sha256: "b".into(),
                     size_mb: 10_987.0,
                     scope: "global".into(),
+                    ..Default::default()
                 },
                 CatalogRelease {
                     id: "3".into(),
@@ -2364,6 +3047,7 @@ mod tests {
                     sha256: "c".into(),
                     size_mb: 22_568.0,
                     scope: "global".into(),
+                    ..Default::default()
                 },
                 CatalogRelease {
                     id: "4".into(),
@@ -2374,6 +3058,7 @@ mod tests {
                     sha256: "d".into(),
                     size_mb: 342.4,
                     scope: "global".into(),
+                    ..Default::default()
                 },
             ],
         };
@@ -2394,5 +3079,91 @@ mod tests {
         let body = format!("{}żółć", "a".repeat(239));
         let detail = extract_error_detail(&body);
         assert_eq!(detail, format!("{}...", "a".repeat(239)));
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verifies_canonical_payload_and_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let secret = [0x42u8; 32];
+        let signing_key = SigningKey::from_bytes(&secret);
+        let verifying_key = signing_key.verifying_key();
+
+        let mut spki_der = Vec::with_capacity(44);
+        spki_der.extend_from_slice(&ED25519_SPKI_PREFIX);
+        spki_der.extend_from_slice(verifying_key.as_bytes());
+        let pub_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            STANDARD.encode(&spki_der)
+        );
+
+        // Intentionally supply unsorted keys to verify canonicalization matches
+        // `moxxy.release.signature.v1` sorted-key compact JSON.
+        let payload = serde_json::json!({
+            "version": "1.0.0",
+            "slug": "pack-better-auth",
+            "schema": "moxxy.release.signature.v1",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_mb": 0.04
+        });
+        let canonical = canonical_json_bytes(&payload).unwrap();
+        let sig = signing_key.sign(&canonical);
+        let sig_b64 = STANDARD.encode(sig.to_bytes());
+
+        let signed_manifest = serde_json::json!({
+            "payload": payload,
+            "kid": "moxxy-test-key-1",
+            "signature_b64": sig_b64,
+        });
+
+        let verified = verify_ed25519_signed_manifest(&signed_manifest, &pub_pem)
+            .expect("valid Ed25519 signature must pass");
+        assert_eq!(verified.kid, "moxxy-test-key-1");
+        assert_eq!(verified.key_fingerprint_sha256.len(), 64);
+
+        // Tamper with payload sha256 -> MUST fail.
+        let mut tampered = signed_manifest.clone();
+        tampered["payload"]["sha256"] =
+            serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert!(verify_ed25519_signed_manifest(&tampered, &pub_pem).is_err());
+
+        // Wrong public key -> MUST fail.
+        let wrong_key = SigningKey::from_bytes(&[0x99u8; 32]).verifying_key();
+        let mut wrong_der = Vec::with_capacity(44);
+        wrong_der.extend_from_slice(&ED25519_SPKI_PREFIX);
+        wrong_der.extend_from_slice(wrong_key.as_bytes());
+        let wrong_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            STANDARD.encode(&wrong_der)
+        );
+        assert!(verify_ed25519_signed_manifest(&signed_manifest, &wrong_pem).is_err());
+    }
+
+    #[test]
+    fn catalog_pack_matching_respects_ecosystem_and_semver_range() {
+        let rel = CatalogRelease {
+            slug: "pack-pydantic2".into(),
+            version: "2.10.0".into(),
+            kind: "pack".into(),
+            ecosystem: "pypi".into(),
+            semver_range: Some(">=2.0.0 <3.0.0".into()),
+            packages: vec!["pydantic".into()],
+            ..Default::default()
+        };
+        assert!(rel.is_doc_pack());
+        assert_eq!(rel.pack_local_name(), "pydantic2");
+
+        let v2_deps = vec![crate::foundry_packs::WorkspaceDep {
+            ecosystem: "pypi".into(),
+            name: "pydantic".into(),
+            version_spec: ">=2.7,<3.0".into(),
+        }];
+        let v1_deps = vec![crate::foundry_packs::WorkspaceDep {
+            ecosystem: "pypi".into(),
+            name: "pydantic".into(),
+            version_spec: "==1.10.14".into(),
+        }];
+        assert!(catalog_pack_matches_deps(&rel, &v2_deps));
+        assert!(!catalog_pack_matches_deps(&rel, &v1_deps));
     }
 }

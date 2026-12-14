@@ -1694,6 +1694,7 @@ mod tests {
                 sha256: "a".into(),
                 size_mb: 16560.0,
                 scope: "global".into(),
+                ..Default::default()
             },
             portal::CatalogRelease {
                 id: "2".into(),
@@ -1704,6 +1705,7 @@ mod tests {
                 sha256: "b".into(),
                 size_mb: 608.0,
                 scope: "global".into(),
+                ..Default::default()
             },
         ];
         let matched = select_registry_release(
@@ -1948,6 +1950,7 @@ mod tests {
             sha256: "0".repeat(64),
             size_mb,
             scope: "global".into(),
+            ..Default::default()
         };
         let gib = crate::hardware::GIB;
         let full_catalog = vec![

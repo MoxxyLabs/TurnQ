@@ -135,6 +135,30 @@ impl Settings {
     fn limit(&self, kind: Kind) -> Duration {
         self.limit.unwrap_or_else(|| kind.limit())
     }
+
+    /// Parses check kind names (such as `recommended_checks` from a Foundry Doc Pack)
+    /// into recognized completion check kinds.
+    pub(crate) fn parse_recommended_kinds(names: &[String]) -> Vec<Kind> {
+        let mut out = Vec::new();
+        for name in names {
+            let lower = name.trim().to_ascii_lowercase();
+            if let Some(kind) = Kind::ALL.into_iter().find(|k| k.name() == lower) {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies pack-declared `recommended_checks` when the profile left
+    /// `completion_check` unset and no checks were already active.
+    pub(crate) fn apply_recommended_checks(&mut self, profile: &Profile, names: &[String]) {
+        if profile.completion_check.is_some() || !self.kinds.is_empty() {
+            return;
+        }
+        self.kinds = Self::parse_recommended_kinds(names);
+    }
 }
 
 #[derive(Debug)]

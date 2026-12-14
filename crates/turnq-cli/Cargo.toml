@@ -15,6 +15,7 @@ publish = false
 base64 = "0.22"
 ctrlc = "3.4"
 crossterm = "0.29"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 getrandom = "0.3"
 # Newer versions require Rust 1.88 / 1.96; keep compatible with MSRV 1.85.1.
 grep-regex = "=0.1.14"
