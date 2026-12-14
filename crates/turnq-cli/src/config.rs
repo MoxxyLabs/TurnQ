@@ -289,6 +289,8 @@ pub struct Profile {
     pub foundry_indexes: Vec<String>,
     #[serde(default)]
     pub doc_packs: Option<crate::foundry_packs::DocPacksMode>,
+    #[serde(default)]
+    pub nav_mode: Option<crate::code_nav::ReadPolicy>,
     pub max_tool_output_bytes: Option<usize>,
     /// Ignored. Kept so older config.toml files written by `turnq install` still load.
     #[allow(dead_code)]
@@ -861,6 +863,10 @@ impl Profile {
         } else {
             crate::foundry_packs::DocPacksMode::Off
         }
+    }
+
+    pub fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
+        self.nav_mode.unwrap_or(crate::code_nav::ReadPolicy::Legacy)
     }
 
     pub fn thinking(&self) -> Thinking {

@@ -273,6 +273,37 @@ impl Turn {
         self.decision.adapter.as_ref()
     }
 
+    /// Creates a routing turn from an active Foundry Doc Pack's `recommended_lora`.
+    pub(crate) fn from_pack_recommendation(
+        aliases: Vec<String>,
+        adapter: AdapterSelection,
+    ) -> Self {
+        Self {
+            aliases,
+            decision: Decision {
+                adapter: Some(adapter),
+                reason: "doc_pack",
+            },
+            pending: true,
+            model_allowed: false,
+            selection_call: None,
+        }
+    }
+
+    /// Applies a Foundry Doc Pack's `recommended_lora` when routing fell through
+    /// to an empty default (no manual override and no explicit rule match).
+    pub(crate) fn apply_pack_recommendation(&mut self, adapter: AdapterSelection) -> bool {
+        if self.decision.reason != "default" || self.decision.adapter.is_some() {
+            return false;
+        }
+        self.decision = Decision {
+            adapter: Some(adapter),
+            reason: "doc_pack",
+        };
+        self.pending = true;
+        true
+    }
+
     pub(crate) fn pending_decision(&mut self) -> Option<&Decision> {
         std::mem::take(&mut self.pending).then_some(&self.decision)
     }

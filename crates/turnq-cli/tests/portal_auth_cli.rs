@@ -1341,3 +1341,232 @@ fn install_kern_35b_pulls_fitting_core_engram_and_all_qwen4_adapters() {
         assert!(!small_cfg.exists());
     }
 }
+
+#[test]
+fn pack_pull_and_sync_verify_ed25519_signature_and_reject_tampering() {
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let tmp = TempDir::new("pack-pull-sync");
+    let foundry_dir = tmp.root.join("foundry");
+    let creds_path = tmp.root.join("credentials.json");
+    let ws = tmp.root.join("py-workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\ndependencies = [\"pydantic>=2.8,<3\"]\n",
+    )
+    .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[0x5au8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let spki_prefix: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let mut spki_der = Vec::with_capacity(44);
+    spki_der.extend_from_slice(&spki_prefix);
+    spki_der.extend_from_slice(verifying_key.as_bytes());
+    let pub_pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        STANDARD.encode(&spki_der)
+    );
+
+    let pack_json = json!({
+        "name": "pydantic2",
+        "title": "Pydantic v2",
+        "version": "2.10.0",
+        "ecosystem": "pypi",
+        "semver_range": ">=2.0.0 <3.0.0",
+        "packages": ["pydantic"],
+        "files": [],
+        "chunks": [
+            {
+                "path": "packs/pydantic2/card-a.md",
+                "kind": "doc",
+                "symbol": "model_validate and model_dump (replaces parse_obj and dict)",
+                "start_line": 0,
+                "end_line": 0,
+                "content": "In Pydantic v2 use Model.model_validate(data) and instance.model_dump() instead of parse_obj() and dict()."
+            }
+        ]
+    });
+    let pack_bytes = serde_json::to_vec_pretty(&pack_json).unwrap();
+    let pack_sha = sha256_hex(&pack_bytes);
+
+    let r2_bytes = pack_bytes.clone();
+    let r2 = MockServer::start(move |req| {
+        if req.path == "/packs/pydantic2.json" {
+            MockResponse::bytes("200 OK", "application/json", r2_bytes.clone())
+        } else {
+            MockResponse::json("404 Not Found", &json!({"error": "missing"}))
+        }
+    });
+
+    let r2_url = r2.base_url.clone();
+    let pub_pem_srv = pub_pem.clone();
+    let sha_srv = pack_sha.clone();
+    let tamper_sig = Arc::new(AtomicBool::new(false));
+    let tamper_flag = Arc::clone(&tamper_sig);
+
+    let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/registry/catalog") => MockResponse::json(
+            "200 OK",
+            &json!({
+                "orgSlug": "moxxy",
+                "planTier": "pro",
+                "hasDevSeat": true,
+                "releases": [
+                    {
+                        "id": "rel-pydantic2",
+                        "slug": "pack-pydantic2",
+                        "name": "Pydantic v2 Doc Pack",
+                        "version": "2.10.0",
+                        "kind": "pack",
+                        "ecosystem": "pypi",
+                        "semver_range": ">=2.0.0 <3.0.0",
+                        "packages": ["pydantic"],
+                        "sha256": sha_srv,
+                        "sizeMb": 0.01,
+                        "scope": "global"
+                    },
+                    {
+                        "id": "rel-pydantic1",
+                        "slug": "pack-pydantic1",
+                        "name": "Pydantic v1 Doc Pack",
+                        "version": "1.10.0",
+                        "kind": "pack",
+                        "ecosystem": "pypi",
+                        "semver_range": ">=1.0.0 <2.0.0",
+                        "packages": ["pydantic"],
+                        "sha256": sha_srv,
+                        "sizeMb": 0.01,
+                        "scope": "global"
+                    }
+                ]
+            }),
+        ),
+        ("POST", "/api/registry/download") => {
+            let payload = json!({
+                "base_model": "",
+                "provenance_id": "prov-pydantic2",
+                "schema": "moxxy.release.signature.v1",
+                "sha256": sha_srv,
+                "size_mb": 0.01,
+                "slug": "pack-pydantic2",
+                "version": "2.10.0"
+            });
+            // Canonical sorted-key compact JSON bytes (serde_json Map is BTreeMap).
+            let canonical = serde_json::to_vec(&payload).unwrap();
+            let sig = signing_key.sign(&canonical);
+            let mut sig_bytes = sig.to_bytes();
+            if tamper_flag.load(Ordering::Relaxed) {
+                sig_bytes[0] ^= 0xff;
+            }
+            MockResponse::json(
+                "200 OK",
+                &json!({
+                    "downloadUrl": format!("{r2_url}/packs/pydantic2.json"),
+                    "provenanceId": "prov-pydantic2",
+                    "publicKeyPem": pub_pem_srv,
+                    "signedManifest": {
+                        "payload": payload,
+                        "kid": "moxxy-pack-k1",
+                        "signature_b64": STANDARD.encode(sig_bytes),
+                    }
+                }),
+            )
+        }
+        _ => MockResponse::json("404 Not Found", &json!({"error": "not found"})),
+    });
+
+    let exp = now_unix() + 3600;
+    let jwt = make_test_jwt(&json!({
+        "sub": "user-pack",
+        "email": "dev@moxxylabs.com",
+        "orgSlug": "moxxy",
+        "planTier": "pro",
+        "hasDevSeat": true,
+        "exp": exp
+    }));
+    fs::write(
+        &creds_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "portal_url": portal.base_url,
+            "token_type": "Bearer",
+            "entitlement_jwt": jwt,
+            "expires_at_unix": exp,
+            "saved_at_unix": now_unix(),
+            "has_dev_seat": true,
+            "public_key_pem": pub_pem,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Tampered Ed25519 signature MUST fail and install nothing.
+    tamper_sig.store(true, Ordering::Relaxed);
+    let bad = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_FOUNDRY_DIR", &foundry_dir)
+        .args(["pack", "pull", "pack-pydantic2@2.10.0", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "tampered signature must be rejected");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("Ed25519 signature verification failed"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(!foundry_dir.join("packs/pydantic2.json").exists());
+    tamper_sig.store(false, Ordering::Relaxed);
+
+    // 2. `turnq pack sync` scans pyproject.toml, matches pydantic2 (>=2.8,<3) while skipping pydantic1,
+    //    verifies Ed25519 + SHA-256, and installs pydantic2.json + pydantic2.sig.json.
+    let sync = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_FOUNDRY_DIR", &foundry_dir)
+        .args(["pack", "sync", ws.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sync.status.success(),
+        "pack sync failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let sync_json: Value = serde_json::from_slice(&sync.stdout).unwrap();
+    assert_eq!(sync_json["matched_slugs"], json!(["pack-pydantic2@2.10.0"]));
+    assert_eq!(sync_json["pulled"][0]["pack_name"], "pydantic2");
+    assert_eq!(sync_json["pulled"][0]["verified_ed25519"], true);
+    assert_eq!(sync_json["pulled"][0]["cached"], false);
+    assert!(foundry_dir.join("packs/pydantic2.json").is_file());
+    assert!(foundry_dir.join("packs/pydantic2.sig.json").is_file());
+
+    // 3. Installed pack is immediately searchable via `turnq pack search` and second pull hits cache.
+    let search = Command::new(turnq_bin())
+        .env("TURNQ_FOUNDRY_DIR", &foundry_dir)
+        .args([
+            "pack",
+            "search",
+            "model_validate model_dump parse_obj",
+            "--pack",
+            "pydantic2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search.status.success());
+    let hits: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(hits[0]["index"], "pydantic2");
+
+    let cached_pull = Command::new(turnq_bin())
+        .env("TURNQ_CREDENTIALS_PATH", &creds_path)
+        .env("TURNQ_FOUNDRY_DIR", &foundry_dir)
+        .args(["pack", "pull", "pack-pydantic2@2.10.0", "--json"])
+        .output()
+        .unwrap();
+    assert!(cached_pull.status.success());
+    let cached_json: Value = serde_json::from_slice(&cached_pull.stdout).unwrap();
+    assert_eq!(cached_json["cached"], true);
+    assert_eq!(cached_json["verified_ed25519"], true);
+}
