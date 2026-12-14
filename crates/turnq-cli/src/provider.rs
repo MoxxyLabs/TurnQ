@@ -43,6 +43,12 @@ pub struct LocalAdapter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointAdapter {
+    pub alias: String,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlamaOptions {
     pub cache_prompt: bool,
     pub kv_cache_type: Option<String>,
@@ -80,6 +86,8 @@ pub enum Backend {
         reasoning_effort: bool,
         /// Profile override for image input. `None` asks llama-server's `/props`.
         vision: Option<bool>,
+        /// Optional declared adapters served by a local llama-server endpoint.
+        adapters: Vec<EndpointAdapter>,
     },
     Llama {
         engine: PathBuf,
@@ -570,11 +578,18 @@ impl Provider {
     }
 }
 
+#[derive(Clone, Debug)]
+struct EndpointAdapterMap {
+    all_ids: Vec<u64>,
+    alias_to_id: HashMap<String, u64>,
+}
+
 #[derive(Default)]
 struct Connection {
     transport: Option<Transport>,
     managed: Option<Managed>,
     recovery: Option<JoinHandle<Option<Managed>>>,
+    endpoint_adapters: HashMap<String, EndpointAdapterMap>,
 }
 
 impl Connection {
@@ -637,32 +652,43 @@ impl Connection {
     }
 
     pub fn validate_adapter(&self, backend: &Backend, alias: &str) -> Result<(), Error> {
-        let Backend::Llama {
-            model_file,
-            model_digest,
-            adapters,
-            ..
-        } = backend
-        else {
-            return Err(Error::new(
+        match backend {
+            Backend::Llama {
+                model_file,
+                model_digest,
+                adapters,
+                ..
+            } => {
+                let adapter = adapters
+                    .iter()
+                    .find(|adapter| adapter.alias == alias)
+                    .ok_or_else(|| {
+                        Error::new("adapter_unsupported", format!("Unknown adapter '{alias}'."))
+                    })?;
+                if let Some(engine) = self
+                    .managed
+                    .as_ref()
+                    .filter(|engine| engine.matches(backend))
+                {
+                    return engine.check_files();
+                }
+                managed::validate_adapter(model_file, model_digest.as_deref(), adapter)
+            }
+            Backend::LocalEndpoint { adapters, .. } if !adapters.is_empty() => {
+                if adapters.iter().any(|adapter| adapter.alias == alias) {
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        "adapter_unsupported",
+                        format!("Unknown adapter '{alias}'."),
+                    ))
+                }
+            }
+            _ => Err(Error::new(
                 "adapter_unsupported",
-                "Adapters require a managed llama-server profile.",
-            ));
-        };
-        let adapter = adapters
-            .iter()
-            .find(|adapter| adapter.alias == alias)
-            .ok_or_else(|| {
-                Error::new("adapter_unsupported", format!("Unknown adapter '{alias}'."))
-            })?;
-        if let Some(engine) = self
-            .managed
-            .as_ref()
-            .filter(|engine| engine.matches(backend))
-        {
-            return engine.check_files();
+                "Adapters require a llama.cpp profile with configured adapters.",
+            )),
         }
-        managed::validate_adapter(model_file, model_digest.as_deref(), adapter)
     }
 
     fn count_tokens(
@@ -706,8 +732,16 @@ impl Connection {
                     "Adapter scale must be finite and between 0 and 2.",
                 ));
             }
-            if !matches!(backend, Backend::Llama { adapters, .. } if adapters.iter().any(|entry| entry.alias == alias))
-            {
+            let backend_has_adapter = match backend {
+                Backend::Llama { adapters, .. } => {
+                    adapters.iter().any(|entry| entry.alias == alias)
+                }
+                Backend::LocalEndpoint { adapters, .. } => {
+                    adapters.iter().any(|entry| entry.alias == alias)
+                }
+                Backend::Demo => false,
+            };
+            if !backend_has_adapter {
                 return Err(Error::new(
                     "adapter_unsupported",
                     format!("Adapter '{alias}' is not configured for this backend."),
@@ -734,12 +768,26 @@ impl Connection {
             Backend::LocalEndpoint {
                 base_url,
                 api_key_env,
+                adapters,
                 ..
-            } => (
-                Endpoint::new(base_url)?,
-                api_key_env.as_deref().map(api_key_from_env).transpose()?,
-                None,
-            ),
+            } => {
+                let endpoint = Endpoint::new(base_url)?;
+                let key = api_key_env.as_deref().map(api_key_from_env).transpose()?;
+                let scales = if adapters.is_empty() {
+                    None
+                } else {
+                    let map = resolve_endpoint_adapters(
+                        &mut self.endpoint_adapters,
+                        transport,
+                        base_url,
+                        key.as_deref(),
+                        adapters,
+                        cancel,
+                    )?;
+                    Some(build_endpoint_lora_scales(&map, request.adapter)?)
+                };
+                (endpoint, key, scales)
+            }
             Backend::Demo => unreachable!("handled without HTTP transport"),
             Backend::Llama { .. } => {
                 if !self.managed.as_mut().is_some_and(|engine| {
@@ -787,6 +835,8 @@ impl Connection {
             if let Some(scales) = scales {
                 body["lora"] = scales;
             }
+        } else if let Some(scales) = scales {
+            body["lora"] = scales;
         }
         if let Some(cb) = on_status {
             cb("Processing prompt");
@@ -1159,4 +1209,200 @@ async fn status_error(mut response: reqwest::Response) -> Error {
         }
     }
     error
+}
+
+fn endpoint_lora_adapters_url(base_url: &str) -> Result<Url, Error> {
+    let mut url = Url::parse(base_url)
+        .map_err(|_| Error::new("configuration", "Invalid endpoint base_url."))?;
+    let path = url.path().trim_end_matches('/');
+    let root = path.strip_suffix("/v1").unwrap_or(path);
+    let lora_path = if root.is_empty() {
+        "/lora-adapters".to_owned()
+    } else {
+        format!("{root}/lora-adapters")
+    };
+    url.set_path(&lora_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn resolve_endpoint_adapters(
+    cache: &mut HashMap<String, EndpointAdapterMap>,
+    transport: &Transport,
+    base_url: &str,
+    api_key: Option<&str>,
+    declared: &[EndpointAdapter],
+    cancel: &AtomicBool,
+) -> Result<EndpointAdapterMap, Error> {
+    if let Some(existing) = cache.get(base_url) {
+        if declared
+            .iter()
+            .all(|entry| existing.alias_to_id.contains_key(&entry.alias))
+        {
+            return Ok(existing.clone());
+        }
+    }
+    let url = endpoint_lora_adapters_url(base_url)?;
+    let fetch = async {
+        let mut req = transport.client.get(url).timeout(Duration::from_secs(5));
+        if let Some(key) = api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await.map_err(|_| {
+            Error::new(
+                "adapter_incompatible",
+                "Could not query GET /lora-adapters on the llama-server endpoint.",
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(Error::new(
+                "adapter_incompatible",
+                format!(
+                    "Endpoint rejected GET /lora-adapters (HTTP {}). Per-request LoRA requires llama-server.",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+        let bytes = response.bytes().await.map_err(|_| {
+            Error::new(
+                "adapter_incompatible",
+                "Could not read GET /lora-adapters response body.",
+            )
+        })?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            Error::new(
+                "adapter_incompatible",
+                "GET /lora-adapters returned invalid JSON.",
+            )
+        })
+    };
+    let entries = transport.runtime.block_on(wait_or_cancel(fetch, cancel))?;
+    let list = entries.as_array().ok_or_else(|| {
+        Error::new(
+            "adapter_incompatible",
+            "GET /lora-adapters did not return a JSON array.",
+        )
+    })?;
+
+    struct ServerAdapter {
+        id: u64,
+        path: String,
+        alias: Option<String>,
+    }
+    let mut server_adapters = Vec::with_capacity(list.len());
+    let mut all_ids = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(id) = item["id"].as_u64() else {
+            return Err(Error::new(
+                "adapter_incompatible",
+                "GET /lora-adapters entry is missing integer `id`.",
+            ));
+        };
+        let path = item["path"].as_str().unwrap_or("").to_owned();
+        let alias = item["alias"].as_str().map(str::to_owned);
+        all_ids.push(id);
+        server_adapters.push(ServerAdapter { id, path, alias });
+    }
+    all_ids.sort_unstable();
+    all_ids.dedup();
+
+    let mut alias_to_id = HashMap::new();
+    for entry in declared {
+        let matches: Vec<u64> = server_adapters
+            .iter()
+            .filter(|srv| {
+                if let Some(expected_file) = &entry.file {
+                    let srv_path = std::path::Path::new(&srv.path);
+                    if srv_path == expected_file.as_path() {
+                        return true;
+                    }
+                    if let (Ok(a), Ok(b)) = (
+                        std::fs::canonicalize(srv_path),
+                        std::fs::canonicalize(expected_file),
+                    ) {
+                        if a == b {
+                            return true;
+                        }
+                    }
+                }
+                if srv.alias.as_deref() == Some(entry.alias.as_str()) {
+                    return true;
+                }
+                if srv.path == entry.alias {
+                    return true;
+                }
+                let srv_path = std::path::Path::new(&srv.path);
+                let name_match = srv_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == entry.alias);
+                let stem_match = srv_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s == entry.alias);
+                name_match || stem_match
+            })
+            .map(|srv| srv.id)
+            .collect();
+        match matches.as_slice() {
+            [id] => {
+                alias_to_id.insert(entry.alias.clone(), *id);
+            }
+            [] => {
+                return Err(Error::new(
+                    "adapter_incompatible",
+                    format!(
+                        "Adapter '{}' was not found in endpoint GET /lora-adapters.",
+                        entry.alias
+                    ),
+                ));
+            }
+            _ => {
+                return Err(Error::new(
+                    "adapter_incompatible",
+                    format!(
+                        "Adapter '{}' matched multiple entries in endpoint GET /lora-adapters.",
+                        entry.alias
+                    ),
+                ));
+            }
+        }
+    }
+
+    let map = EndpointAdapterMap {
+        all_ids,
+        alias_to_id,
+    };
+    cache.insert(base_url.to_owned(), map.clone());
+    Ok(map)
+}
+
+fn build_endpoint_lora_scales(
+    map: &EndpointAdapterMap,
+    selection: Option<(&str, f64)>,
+) -> Result<Value, Error> {
+    let selected_id = match selection {
+        Some((alias, scale)) => {
+            let Some(&id) = map.alias_to_id.get(alias) else {
+                return Err(Error::new(
+                    "adapter_incompatible",
+                    format!("Adapter '{alias}' is not resolved on this endpoint."),
+                ));
+            };
+            Some((id, scale))
+        }
+        None => None,
+    };
+    let scales = map
+        .all_ids
+        .iter()
+        .map(|&id| {
+            let scale = selected_id
+                .filter(|(sel_id, _)| *sel_id == id)
+                .map_or(0.0, |(_, s)| s);
+            json!({ "id": id, "scale": scale })
+        })
+        .collect();
+    Ok(Value::Array(scales))
 }

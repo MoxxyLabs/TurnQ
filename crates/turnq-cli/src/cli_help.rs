@@ -236,21 +236,28 @@ Options:
   --k N                 Attempts per task (1..8, default 1); picks smallest passing diff
   --check CMD           Extra shell check command to run after each attempt (repeatable)
   --allow-test-edits    Allow patches that modify test files
-  --check-timeout SECS  Timeout per check command in seconds (default 180)
-  --config FILE         Configuration file path
-  --profile NAME        Profile name
-  --context TOKENS      Override context window size (e.g. 16k, 32768; alias --ctx)
-  --think MODE          off, low, medium, high, on or auto
-  --adapter NAME        Pin a LoRA adapter or `off` for base-only evaluation
-  --scale N             Adapter scale (0..2, default 1)
-  --baseline FILE       Previous EvalReport JSON for paired McNemar comparison
-  --min-net N           Fail if paired net delta (wins - losses) is below N
-  --no-regressions      Fail if any task passed in --baseline fails here
-  --out FILE            Write full JSON EvalReport to FILE
-  --export-traces FILE  Export verified passing patches as chat JSONL for adapter training
-  --max-trace-chars N   Max prompt+diff chars per exported trace (default 48000)
-  --json                Print full EvalReport JSON to stdout
-  --jsonl               Stream one EvalTaskOutcome JSON line per task",
+  --check-timeout SECS        Timeout per check command in seconds (default 180)
+  --max-steps N               Cumulative model-step cap per attempt (1..500)
+  --max-generated-tokens N    Cumulative generated-token cap per attempt
+  --paired ARM_A,ARM_B        Run counterbalanced paired ABBA evaluation on one warm server
+  --order abba|baab           Interleaving schedule for --paired (default abba)
+  --require-complete-pairs    Fail if task sets differ or any paired attempt hits an infra error
+  --config FILE               Configuration file path
+  --profile NAME              Profile name
+  --context TOKENS            Override context window size (e.g. 16k, 32768; alias --ctx)
+  --think MODE                off, low, medium, high, on or auto
+  --adapter NAME              Pin a LoRA adapter or `off` for base-only evaluation
+  --scale N                   Adapter scale (0..2, default 1)
+  --baseline FILE             Previous EvalReport JSON for paired McNemar comparison
+  --min-net N                 Fail if paired net delta (wins - losses) is below N
+  --no-regressions            Fail if any task passed in --baseline fails here
+  --out FILE                  Write full JSON EvalReport to FILE
+  --attempts-out FILE         Write every attempt outcome (pass and fail) as JSONL
+  --export-traces FILE        Export verified passing multi-turn traces as JSONL
+  --export-trajectories FILE  Export ALL attempts (pass and fail) with full multi-turn messages
+  --max-trace-chars N         Max serialized chars per exported trace (default 48000)
+  --json                      Print full EvalReport JSON to stdout
+  --jsonl                     Stream one EvalTaskOutcome JSON line per task",
         ),
         "engine" => Some(
             "\

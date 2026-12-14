@@ -782,6 +782,7 @@ fn validate_url(value: &str) -> Result<String, String> {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        adapters: Vec::new(),
     })
     .map_err(|error| error.message)?;
     Ok(value.to_owned())

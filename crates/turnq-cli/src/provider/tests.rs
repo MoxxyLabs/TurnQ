@@ -106,6 +106,7 @@ fn local(base_url: String) -> Backend {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        adapters: Vec::new(),
     }
 }
 
@@ -418,6 +419,7 @@ fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
             api_key_env: None,
             reasoning_effort: cloud,
             vision: None,
+            adapters: Vec::new(),
         };
         let messages = [json!({"role": "user", "content": "hello"})];
         let request = Request {
@@ -803,6 +805,7 @@ fn endpoint_without_vision_setting_asks_props_once() {
         api_key_env: None,
         reasoning_effort: false,
         vision: Some(true),
+        adapters: Vec::new(),
     };
     assert!(overridden.supports_vision());
 }

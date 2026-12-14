@@ -49,6 +49,21 @@ const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
 const MAX_LOOP_STEERS: usize = 3;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttemptBudget {
+    pub max_steps: Option<usize>,
+    pub max_generated_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttemptStats {
+    pub model_steps: usize,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+    pub tool_calls: usize,
+    pub termination_reason: Option<String>,
+}
+
 pub struct Selection<'a> {
     pub name: &'a str,
     pub profile: &'a Profile,
@@ -61,6 +76,7 @@ pub struct Selection<'a> {
     pub computer_control_override: Option<bool>,
     pub foundry_override: Option<bool>,
     pub foundry_indexes_override: Option<Vec<String>>,
+    pub attempt_budget: Option<AttemptBudget>,
 }
 
 impl<'a> Selection<'a> {
@@ -81,6 +97,7 @@ impl<'a> Selection<'a> {
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            attempt_budget: None,
         })
     }
 
@@ -195,6 +212,8 @@ pub struct Session {
     history: Vec<Vec<Value>>,
     next_turn: u64,
     pub(crate) last_usage: ReportedUsage,
+    pub(crate) last_attempt_stats: AttemptStats,
+    pub(crate) last_attempt_messages: Vec<Value>,
     applied_adapter: Option<routing::Decision>,
     pub(crate) workspace_root: Option<PathBuf>,
     project_instructions: Option<(PathBuf, Option<instructions::ProjectInstructions>)>,
@@ -1039,6 +1058,8 @@ impl Session {
         } else {
             clean_user_msg.clone()
         };
+        self.last_attempt_stats = AttemptStats::default();
+        self.last_attempt_messages.clear();
         let mut current = vec![first_user_msg];
         let outcome = self.steps(
             selection,
@@ -1062,8 +1083,20 @@ impl Session {
                 self.anchor = None;
             }
         }
+        // Snapshot the full multi-turn trajectory (including system prompt,
+        // reasoning_content, tool_calls, tool results, and completion-check repairs)
+        // before reasoning is stripped for future turns.
+        let mut full_messages = Vec::with_capacity(current.len() + usize::from(system.is_some()));
+        if let Some(sys) = &system {
+            full_messages.push(sys.clone());
+        }
+        full_messages.extend(current.iter().cloned());
+        self.last_attempt_messages = full_messages;
         match outcome {
             Ok(turn) => {
+                if self.last_attempt_stats.termination_reason.is_none() {
+                    self.last_attempt_stats.termination_reason = Some("completed".to_owned());
+                }
                 if strip_reasoning(&mut current) {
                     self.anchor = None;
                 }
@@ -1072,6 +1105,9 @@ impl Session {
                 Ok(turn)
             }
             Err(error) => {
+                if self.last_attempt_stats.termination_reason.is_none() {
+                    self.last_attempt_stats.termination_reason = Some(error.code.to_owned());
+                }
                 self.keep_interrupted(current, &error);
                 Err(error)
             }
@@ -1118,8 +1154,38 @@ impl Session {
             completion_check::Settings::of(profile)
         };
         self.checks.begin_turn(check_settings);
+        let attempt_budget = selection.attempt_budget;
         loop {
             check_cancel(cancel)?;
+            if let Some(max_steps) = attempt_budget.and_then(|b| b.max_steps) {
+                if self.last_attempt_stats.model_steps >= max_steps {
+                    self.last_attempt_stats.termination_reason = Some("max_steps".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+            }
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                if self.last_attempt_stats.generated_tokens >= max_gen {
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+            }
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
@@ -1141,7 +1207,26 @@ impl Session {
                 out,
             )?;
             self.compacted = compacted.or(self.compacted);
-            let step_max_tokens = selection.effective_max_output_tokens().max(1);
+            let mut step_max_tokens = selection.effective_max_output_tokens().max(1);
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                let remaining = max_gen.saturating_sub(self.last_attempt_stats.generated_tokens);
+                if remaining == 0 {
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+                step_max_tokens = step_max_tokens
+                    .min(remaining.min(u32::MAX as u64) as u32)
+                    .max(1);
+            }
             let messages = build_messages(system, &self.history, current, carries_reasoning);
             let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
@@ -1296,12 +1381,67 @@ impl Session {
                     tokens: tokens as usize,
                 });
             }
+            self.last_attempt_stats.model_steps += 1;
+            if let Some(pt) = completion
+                .usage
+                .as_ref()
+                .and_then(|u| u["prompt_tokens"].as_u64())
+            {
+                self.last_attempt_stats.prompt_tokens =
+                    self.last_attempt_stats.prompt_tokens.saturating_add(pt);
+            }
+            let step_generated = completion
+                .usage
+                .as_ref()
+                .and_then(|u| u["completion_tokens"].as_u64())
+                .or_else(|| completion.timings.and_then(|t| t.predicted_n))
+                .unwrap_or_else(|| {
+                    let chars = text.len()
+                        + reasoning.len()
+                        + completion
+                            .tool_calls
+                            .iter()
+                            .map(|c| c.to_string().len())
+                            .sum::<usize>();
+                    ((chars + 3) / 4).max(1) as u64
+                });
+            self.last_attempt_stats.generated_tokens = self
+                .last_attempt_stats
+                .generated_tokens
+                .saturating_add(step_generated);
+            self.last_attempt_stats.tool_calls = self
+                .last_attempt_stats
+                .tool_calls
+                .saturating_add(completion.tool_calls.len());
             usage = completion.usage.or(usage);
             tokens_per_second = completion.tokens_per_second.or(tokens_per_second);
             timings = completion.timings.or(timings);
             let mut reply = json!({"role": "assistant", "content": text});
             if !reasoning.is_empty() {
                 reply["reasoning_content"] = json!(reasoning);
+            }
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                if self.last_attempt_stats.generated_tokens >= max_gen {
+                    if !completion.tool_calls.is_empty() {
+                        if reply["content"] == "" {
+                            reply["content"] = Value::Null;
+                        }
+                        reply["tool_calls"] =
+                            completion.tool_calls.iter().map(replayable).collect();
+                    }
+                    current.push(reply);
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
             }
             if completion.tool_calls.is_empty() {
                 current.push(reply);
@@ -2479,6 +2619,7 @@ mod tests {
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            attempt_budget: None,
         }
     }
 
@@ -2553,6 +2694,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             ..selection(&profile)
         };
@@ -3069,6 +3211,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3078,6 +3221,7 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
@@ -3378,6 +3522,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: Some(vision),
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3387,6 +3532,7 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
@@ -3883,6 +4029,7 @@ computer_control = true
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3892,6 +4039,7 @@ computer_control = true
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
