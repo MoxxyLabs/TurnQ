@@ -65,9 +65,9 @@ pub(crate) struct HardwareRecommendation {
 /// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
 /// - <= 18 GB (16 GB laptops): KERN-14B Q4_K_M @ 16K
 /// - 19..=26 GB (24 GB Macs):  KERN-27B Q3_K_M @ 32K (pending Qwen4 2-bit Stage 3 quality gate)
-/// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 32K (19.1 GB core + 10.7 GB CPU Engram)
-/// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 64K (22.0 GB core + 10.7 GB CPU Engram)
-/// - >= 45 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q5_K_M @ 64K (25.2 GB core + 14.3 GB CPU Engram)
+/// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 128K (19.1 GB core + 10.7 GB CPU Engram)
+/// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 128K (22.0 GB core + 10.7 GB CPU Engram)
+/// - >= 45 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q5_K_M @ 128K (25.2 GB core + 14.3 GB CPU Engram)
 pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendation {
     let Some(ram) = ram_bytes else {
         return HardwareRecommendation {
@@ -97,32 +97,44 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
             spec: "kern@35B",
             quant: "UD-IQ4_XS",
             label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
-            default_context_tokens: 32_768,
+            default_context_tokens: 131_072,
         }
     } else if ram_gb <= 44 {
         HardwareRecommendation {
             spec: "kern@35B",
             quant: "UD-Q4_K_M",
             label: "kern-qwen4 UD-Q4_K_M (22.0 GB core + 10.7 GB Engram)",
-            default_context_tokens: 65_536,
+            default_context_tokens: 131_072,
         }
     } else {
         HardwareRecommendation {
             spec: "kern@35B",
             quant: "UD-Q5_K_M",
             label: "kern-qwen4 UD-Q5_K_M (25.2 GB core + 14.3 GB Engram)",
-            default_context_tokens: 65_536,
+            default_context_tokens: 131_072,
         }
     }
 }
 
 /// Server slots when a profile does not set `parallel_sessions`. Every slot keeps a
 /// whole context of KV. Qwen4-35B-A3B has 10 attention layers, so a second slot adds
-/// about 0.33 GiB at 32K. Dense models would double their KV.
-pub(crate) fn default_parallel_sessions(family: ModelFamily) -> u32 {
-    match family {
-        ModelFamily::KernQwen4 => 2,
-        ModelFamily::Kern27B | ModelFamily::Kern14B | ModelFamily::Other => 1,
+/// about 0.33 GiB at 32K. Dense models would double their KV. When a second slot
+/// does not fit at this context, the context wins and the engine keeps one slot.
+pub(crate) fn default_parallel_sessions(
+    family: ModelFamily,
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    context_tokens: u32,
+    kv_cache_type: Option<&str>,
+) -> u32 {
+    match (family, ram_bytes, model_size_bytes) {
+        (ModelFamily::KernQwen4, Some(ram), Some(core))
+            if !qwen4_fits(ram, core, context_tokens, 2, kv_cache_type) =>
+        {
+            1
+        }
+        (ModelFamily::KernQwen4, ..) => 2,
+        (ModelFamily::Kern27B | ModelFamily::Kern14B | ModelFamily::Other, ..) => 1,
     }
 }
 
@@ -171,6 +183,9 @@ pub(crate) fn recommended_context_tokens(
 
     let ctx = match family {
         ModelFamily::KernQwen4 => {
+            if let Some(core) = model_size_bytes {
+                return qwen4_context_cap(ram, core, family.native_max_context(), 1, Some("q8_0"));
+            }
             // Qwen4-35B-A3B has only 10 Sparse Attention layers x 2 KV heads (~0.33 GiB @ 32K, ~0.66 GiB @ 64K).
             if ram_gb <= 18 {
                 16_384
@@ -215,12 +230,35 @@ pub(crate) fn recommended_context_tokens(
     ctx.min(family.native_max_context())
 }
 
+/// Context the profile setting `context_tokens = "auto"` resolves to: the largest
+/// that fits this host, the model and its KV cache.
+pub(crate) fn auto_context_tokens(
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    family: ModelFamily,
+    kv_cache_type: Option<&str>,
+    parallel_sessions: Option<u32>,
+) -> u32 {
+    match (family, ram_bytes, model_size_bytes) {
+        (ModelFamily::KernQwen4, Some(ram), Some(core)) => qwen4_context_cap(
+            ram,
+            core,
+            family.native_max_context(),
+            parallel_sessions.unwrap_or(1),
+            kv_cache_type,
+        ),
+        _ => recommended_context_tokens(ram_bytes, model_size_bytes, family),
+    }
+}
+
 /// Clamp configured context to hardware-safe & native-model limits unless explicitly bypassed.
 pub(crate) fn effective_context_tokens(
     configured: u32,
     ram_bytes: Option<u64>,
     model_size_bytes: Option<u64>,
     family: ModelFamily,
+    kv_cache_type: Option<&str>,
+    parallel_sessions: Option<u32>,
 ) -> u32 {
     if cfg!(test) || std::env::var("TURNQ_ALLOW_UNSAFE_CTX").ok().as_deref() == Some("1") {
         return configured;
@@ -229,6 +267,15 @@ pub(crate) fn effective_context_tokens(
     let Some(ram) = ram_bytes else {
         return native_clamped;
     };
+    if let (ModelFamily::KernQwen4, Some(core)) = (family, model_size_bytes) {
+        return qwen4_context_cap(
+            ram,
+            core,
+            native_clamped,
+            parallel_sessions.unwrap_or(1),
+            kv_cache_type,
+        );
+    }
     let ram_gb = ram / GIB;
     if ram_gb >= 57 {
         return native_clamped;
@@ -248,10 +295,65 @@ const GPU_SHARE: f64 = 22.0 / 32.0;
 // Left for macOS, a terminal and an editor.
 const SYSTEM_RESERVE_GIB: f64 = 6.0;
 
+// The 24K measurement used one slot with a q8_0 KV cache.
+const QWEN4_MEASURED_CONTEXT: u32 = 24_576;
+// K and V of 10 attention layers with 2 KV heads of 256 dims: 1.32 GiB per slot at 128K in q8_0.
+const QWEN4_KV_VALUES_PER_TOKEN: f64 = 10.0 * 2.0 * 256.0 * 2.0;
+/// Context sizes the hardware cap steps down through, largest first.
+const CONTEXT_STEPS: [u32; 4] = [131_072, 65_536, 32_768, 16_384];
+
 /// Memory in GiB a host needs to run a Qwen4 core of this size.
 pub(crate) fn qwen4_memory_needed_gib(core_bytes: u64) -> f64 {
     let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB;
-    (gpu / GPU_SHARE).max(gpu + QWEN4_SHARD_RESIDENT_GIB + SYSTEM_RESERVE_GIB)
+    memory_needed_gib(gpu)
+}
+
+fn memory_needed_gib(gpu_gib: f64) -> f64 {
+    (gpu_gib / GPU_SHARE).max(gpu_gib + QWEN4_SHARD_RESIDENT_GIB + SYSTEM_RESERVE_GIB)
+}
+
+fn kv_bytes_per_value(kv_cache_type: Option<&str>) -> f64 {
+    match kv_cache_type.map(str::to_ascii_lowercase).as_deref() {
+        Some("q8_0") => 34.0 / 32.0,
+        Some("q5_1") => 24.0 / 32.0,
+        Some("q5_0") => 22.0 / 32.0,
+        Some("q4_1") => 20.0 / 32.0,
+        Some("q4_0" | "iq4_nl") => 18.0 / 32.0,
+        Some("f32") => 4.0,
+        _ => 2.0,
+    }
+}
+
+fn qwen4_kv_gib(context_tokens: u32, kv_cache_type: Option<&str>) -> f64 {
+    f64::from(context_tokens) * QWEN4_KV_VALUES_PER_TOKEN * kv_bytes_per_value(kv_cache_type)
+        / GIB as f64
+}
+
+fn qwen4_fits(
+    ram_bytes: u64,
+    core_bytes: u64,
+    context_tokens: u32,
+    slots: u32,
+    kv_cache_type: Option<&str>,
+) -> bool {
+    let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB
+        - qwen4_kv_gib(QWEN4_MEASURED_CONTEXT, Some("q8_0"))
+        + f64::from(slots.max(1)) * qwen4_kv_gib(context_tokens, kv_cache_type);
+    memory_needed_gib(gpu) <= ram_bytes as f64 / GIB as f64
+}
+
+/// Largest context up to `limit` that fits a Qwen4 core serving `slots` sessions.
+fn qwen4_context_cap(
+    ram_bytes: u64,
+    core_bytes: u64,
+    limit: u32,
+    slots: u32,
+    kv_cache_type: Option<&str>,
+) -> u32 {
+    std::iter::once(limit)
+        .chain(CONTEXT_STEPS.into_iter().filter(|&step| step < limit))
+        .find(|&tokens| qwen4_fits(ram_bytes, core_bytes, tokens, slots, kv_cache_type))
+        .unwrap_or_else(|| limit.min(CONTEXT_STEPS[CONTEXT_STEPS.len() - 1]))
 }
 
 /// Fast (<2 ms), zero-dependency GGUF header scan checking whether a GGUF file
@@ -289,14 +391,79 @@ mod tests {
 
     #[test]
     fn only_qwen4_shares_its_engine_between_sessions_by_default() {
-        assert_eq!(default_parallel_sessions(ModelFamily::KernQwen4), 2);
+        assert_eq!(
+            default_parallel_sessions(ModelFamily::KernQwen4, None, None, 131_072, None),
+            2
+        );
         for family in [
             ModelFamily::Kern27B,
             ModelFamily::Kern14B,
             ModelFamily::Other,
         ] {
-            assert_eq!(default_parallel_sessions(family), 1);
+            assert_eq!(
+                default_parallel_sessions(family, Some(64 * GIB), Some(9 * GIB), 32_768, None),
+                1
+            );
         }
+    }
+
+    #[test]
+    fn auto_context_picks_the_largest_that_fits_and_drops_the_second_slot_first() {
+        let mib = |n: u64| n * 1024 * 1024;
+        let q8 = Some("q8_0");
+        let (q5km, q4km, iq4xs, q3xl, iq2m) = (
+            mib(25_764),
+            mib(22_568),
+            mib(19_566),
+            mib(18_464),
+            mib(14_398),
+        );
+        let auto = |ram_gb: u64, core: u64, kv: Option<&str>| {
+            auto_context_tokens(
+                Some(ram_gb * GIB),
+                Some(core),
+                ModelFamily::KernQwen4,
+                kv,
+                None,
+            )
+        };
+        let slots = |ram_gb: u64, core: u64, ctx: u32| {
+            default_parallel_sessions(
+                ModelFamily::KernQwen4,
+                Some(ram_gb * GIB),
+                Some(core),
+                ctx,
+                q8,
+            )
+        };
+
+        // 32 GB with the verified IQ4_XS core: 128K for one session, not two.
+        assert_eq!(auto(32, iq4xs, q8), 131_072);
+        assert_eq!(slots(32, iq4xs, 131_072), 1);
+        assert_eq!(slots(32, iq4xs, 65_536), 2);
+        // A smaller core keeps both slots at 128K.
+        assert_eq!(slots(32, q3xl, 131_072), 2);
+        assert_eq!(auto(36, q4km, q8), 131_072);
+        assert_eq!(slots(36, q4km, 131_072), 1);
+        assert_eq!(auto(48, q5km, q8), 131_072);
+        assert_eq!(slots(48, q5km, 131_072), 2);
+        assert_eq!(auto(24, iq2m, q8), 65_536);
+        // An f16 cache takes twice the memory of q8_0.
+        assert_eq!(auto(32, iq4xs, None), 65_536);
+        // An explicit slot count is honored.
+        assert_eq!(
+            auto_context_tokens(
+                Some(32 * GIB),
+                Some(iq4xs),
+                ModelFamily::KernQwen4,
+                q8,
+                Some(2)
+            ),
+            65_536
+        );
+        // Never above the native ceiling, and a model that does not fit gets the smallest step.
+        assert_eq!(auto(128, iq4xs, q8), KERN_27B_SAFE_MAX_CTX);
+        assert_eq!(auto(24, iq4xs, q8), 16_384);
     }
 
     #[test]
@@ -328,14 +495,14 @@ mod tests {
             32_768
         );
 
-        // 32 GB Mac (M1/M2 Max) -> Qwen4 UD-IQ4_XS @ 32K; legacy 27B Q3 @ 64K / Q4 @ 32K
+        // 32 GB Mac (M1/M2 Max) -> Qwen4 UD-IQ4_XS @ 128K; legacy 27B Q3 @ 64K / Q4 @ 32K
         let r32 = recommend_for_ram(Some(32 * GIB));
         assert_eq!(r32.spec, "kern@35B");
         assert_eq!(r32.quant, "UD-IQ4_XS");
-        assert_eq!(r32.default_context_tokens, 32_768);
+        assert_eq!(r32.default_context_tokens, 131_072);
         assert_eq!(
             recommended_context_tokens(Some(32 * GIB), Some(19 * GIB), ModelFamily::KernQwen4),
-            32_768
+            131_072
         );
         assert_eq!(
             recommended_context_tokens(Some(32 * GIB), Some(13 * GIB), ModelFamily::Kern27B),
@@ -350,18 +517,18 @@ mod tests {
             32_768
         );
 
-        // 36 GB Mac -> Qwen4 UD-Q4_K_M @ 64K; 48 GB+ Mac -> Qwen4 UD-Q5_K_M @ 64K
+        // 36 GB Mac -> Qwen4 UD-Q4_K_M @ 128K; 48 GB+ Mac -> Qwen4 UD-Q5_K_M @ 128K
         let r36 = recommend_for_ram(Some(36 * GIB));
         assert_eq!(r36.spec, "kern@35B");
         assert_eq!(r36.quant, "UD-Q4_K_M");
-        assert_eq!(r36.default_context_tokens, 65_536);
+        assert_eq!(r36.default_context_tokens, 131_072);
         let r48 = recommend_for_ram(Some(48 * GIB));
         assert_eq!(r48.spec, "kern@35B");
         assert_eq!(r48.quant, "UD-Q5_K_M");
-        assert_eq!(r48.default_context_tokens, 65_536);
+        assert_eq!(r48.default_context_tokens, 131_072);
         assert_eq!(
             recommended_context_tokens(Some(36 * GIB), Some(22 * GIB), ModelFamily::KernQwen4),
-            65_536
+            131_072
         );
         assert_eq!(
             recommended_context_tokens(Some(48 * GIB), Some(17 * GIB), ModelFamily::Kern27B),

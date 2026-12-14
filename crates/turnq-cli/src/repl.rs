@@ -600,7 +600,7 @@ fn handle_command<'a>(
             return apply_context_arg(config, current, session, console, size, true);
         }
         ("context" | "ctx", _) => console.notice(
-            "Use /context to choose a size, or /context SIZE (for example /context 32k or /context 16384). Add --session to change only this chat.",
+            "Use /context to choose a size, /context auto to size it for this machine, or /context SIZE (for example /context 32k or /context 16384). Add --session to change only this chat.",
         )?,
         ("model", []) => {
             let mut choices: Vec<_> = config
@@ -2999,15 +2999,29 @@ struct ContextBounds {
 
 fn context_bounds(current: &Selection<'_>) -> ContextBounds {
     match &current.backend {
-        Backend::Llama { model_file, .. } => {
+        Backend::Llama {
+            model_file,
+            options,
+            ..
+        } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
             let ram = crate::provider::daemon::host_ram_bytes();
             let family =
                 crate::hardware::ModelFamily::from_hint(&current.profile.model, model_bytes);
             let native_max = family.native_max_context();
-            let recommended = crate::hardware::recommended_context_tokens(ram, model_bytes, family);
-            let effective_cap =
-                crate::hardware::effective_context_tokens(native_max, ram, model_bytes, family);
+            let recommended = crate::provider::daemon::auto_context_tokens_for_model(
+                model_file,
+                &current.profile.model,
+                options,
+            );
+            let effective_cap = crate::hardware::effective_context_tokens(
+                native_max,
+                ram,
+                model_bytes,
+                family,
+                options.kv_cache_type.as_deref(),
+                options.parallel_sessions,
+            );
             ContextBounds {
                 recommended: Some(recommended),
                 native_max: Some(native_max),
@@ -3053,29 +3067,58 @@ fn select_context(
     let bounds = context_bounds(current);
     let active = crate::session::effective_context_tokens(current);
     let presets = context_presets(current, &bounds);
-    let initial = presets
-        .iter()
-        .position(|&tokens| tokens == active)
-        .unwrap_or(0);
-    let choices: Vec<_> = presets
-        .iter()
-        .map(|&tokens| {
-            let label = crate::config::format_context_tokens(tokens);
-            let mut parts = Vec::new();
-            if tokens == active {
-                parts.push("● active".to_owned());
-            }
-            parts.push(format!("{tokens} tokens"));
-            if bounds.recommended == Some(tokens) {
-                parts.push("recommended".to_owned());
-            }
-            Choice::new(label, parts.join(" · "))
-        })
-        .collect();
+    let auto_active =
+        current.profile.context_is_auto() && current.context_tokens_override.is_none();
+    let mut choices = Vec::new();
+    if let Some(auto) = bounds.recommended {
+        let detail = format!(
+            "{} on this machine",
+            crate::config::format_context_tokens(auto)
+        );
+        choices.push(Choice::new(
+            "Auto",
+            if auto_active {
+                format!("● active · {detail}")
+            } else {
+                detail
+            },
+        ));
+    }
+    let offset = choices.len();
+    choices.extend(presets.iter().map(|&tokens| {
+        let label = crate::config::format_context_tokens(tokens);
+        let mut parts = Vec::new();
+        if tokens == active && !(auto_active && offset > 0) {
+            parts.push("● active".to_owned());
+        }
+        parts.push(format!("{tokens} tokens"));
+        if bounds.recommended == Some(tokens) {
+            parts.push("recommended".to_owned());
+        }
+        Choice::new(label, parts.join(" · "))
+    }));
+    let initial = if auto_active && offset > 0 {
+        0
+    } else {
+        presets
+            .iter()
+            .position(|&tokens| tokens == active)
+            .map_or(0, |index| index + offset)
+    };
     let Some(index) = console.select("Context", &choices, initial)? else {
         return Ok(CommandResult::Continue);
     };
-    set_context(config, current, session, console, presets[index], false)
+    if index < offset {
+        return set_context_auto(config, current, session, console, false);
+    }
+    set_context(
+        config,
+        current,
+        session,
+        console,
+        presets[index - offset],
+        false,
+    )
 }
 
 fn apply_context_arg(
@@ -3086,6 +3129,9 @@ fn apply_context_arg(
     raw: &str,
     session_only: bool,
 ) -> io::Result<CommandResult> {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        return set_context_auto(config, current, session, console, session_only);
+    }
     let requested = match crate::config::parse_context_tokens(raw) {
         Ok(tokens) => tokens,
         Err(error) => {
@@ -3106,15 +3152,17 @@ fn set_context(
 ) -> io::Result<CommandResult> {
     let bounds = context_bounds(current);
     let current_effective = crate::session::effective_context_tokens(current);
-    let effective_requested = if bounds.managed_llama {
-        crate::provider::daemon::effective_context_tokens_for_model(
-            requested,
-            crate::provider::daemon::host_ram_bytes(),
-            bounds.model_bytes,
-            &current.profile.model,
-        )
-    } else {
-        requested
+    let effective_requested = match &current.backend {
+        Backend::Llama { options, .. } => {
+            crate::provider::daemon::effective_context_tokens_for_model(
+                requested,
+                crate::provider::daemon::host_ram_bytes(),
+                bounds.model_bytes,
+                &current.profile.model,
+                options,
+            )
+        }
+        _ => requested,
     };
     let req_label = crate::config::format_context_tokens(requested);
     let target = effective_requested;
@@ -3225,6 +3273,94 @@ fn set_context(
             } else {
                 CommandResult::Continue
             })
+        }
+    }
+}
+
+fn set_context_auto(
+    config: &Config,
+    current: &mut Selection<'_>,
+    session: &mut Session,
+    console: &mut Console,
+    session_only: bool,
+) -> io::Result<CommandResult> {
+    let Backend::Llama {
+        model_file,
+        options,
+        ..
+    } = &current.backend
+    else {
+        console.notice(
+            "Automatic context sizing needs a managed llama.cpp profile. Use /context SIZE here.",
+        )?;
+        return Ok(CommandResult::Continue);
+    };
+    let auto = crate::provider::daemon::auto_context_tokens_for_model(
+        model_file,
+        &current.profile.model,
+        options,
+    );
+    let label = crate::config::format_context_tokens(auto);
+    let engine_will_restart = auto != crate::session::effective_context_tokens(current);
+    let engine_note = if engine_will_restart && session.provider.is_ready() {
+        " Restarting llama-server."
+    } else {
+        ""
+    };
+    let restart_result = || {
+        if engine_will_restart {
+            CommandResult::ProfileChanged
+        } else {
+            CommandResult::Continue
+        }
+    };
+
+    if session_only {
+        let _ = current.set_context_tokens(auto);
+        if engine_will_restart {
+            session.provider.stop();
+        }
+        console.update(current, session);
+        console.notice(&format!(
+            "Context set to auto, {label} ({auto} tokens) on this machine, for this session.{engine_note}"
+        ))?;
+        return Ok(restart_result());
+    }
+    if current.profile.context_is_auto() && current.context_tokens_override.is_none() {
+        console.notice(&format!(
+            "Context is already auto: {label} ({auto} tokens) on this machine."
+        ))?;
+        return Ok(CommandResult::Continue);
+    }
+
+    let profile = current.name.to_owned();
+    let saved = crate::config_store::update(config.path(), Some(&profile), |doc| {
+        let table = doc
+            .get_mut("profiles")
+            .and_then(|profiles| profiles.get_mut(&profile))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(|| format!("Profile {profile:?} is missing from the configuration."))?;
+        table.insert("context_tokens", toml_edit::value("auto"));
+        Ok(())
+    });
+    match saved {
+        Ok(((), updated)) => {
+            current.context_tokens_override = None;
+            console.notice(&format!(
+                "Context set to auto: {label} ({auto} tokens) on this machine.{engine_note}"
+            ))?;
+            Ok(CommandResult::Reload(Box::new(updated)))
+        }
+        Err(error) => {
+            let _ = current.set_context_tokens(auto);
+            if engine_will_restart {
+                session.provider.stop();
+            }
+            console.update(current, session);
+            console.notice(&format!(
+                "Context set to auto, {label} ({auto} tokens), for this session.{engine_note}\nCould not save it to the profile: {error}"
+            ))?;
+            Ok(restart_result())
         }
     }
 }
@@ -4523,6 +4659,15 @@ impl Console {
             choices.push(Choice::new(format!("/think {}", mode.label()), detail));
         }
         let bounds = context_bounds(current);
+        if let Some(auto) = bounds.recommended {
+            choices.push(Choice::new(
+                "/context auto",
+                format!(
+                    "{} on this machine",
+                    crate::config::format_context_tokens(auto)
+                ),
+            ));
+        }
         for tokens in context_presets(current, &bounds) {
             let label = crate::config::format_context_tokens(tokens).to_ascii_lowercase();
             let detail = if bounds.recommended == Some(tokens) {
