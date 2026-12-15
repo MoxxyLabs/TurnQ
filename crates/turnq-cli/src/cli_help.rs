@@ -214,7 +214,7 @@ Options:
   --adapter NAME      Activate a registered LoRA adapter for this turn
   --scale N           Adapter scale (0..2, default 1)
   --doc-packs MODE    Foundry Doc Packs: auto, off, or comma-separated names (e.g. vitest3,zod4)
-  --nav-mode MODE     Code navigation mode for read_file/grep_files: legacy or smart
+  --nav-mode MODE     Code navigation mode for read_file/grep_files: smart (default) or legacy
   --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
   --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
@@ -264,7 +264,7 @@ Options:
   --max-steps N               Cumulative model-step cap per attempt (1..500)
   --max-generated-tokens N    Cumulative generated-token cap per attempt
   --doc-packs MODE            Foundry Doc Packs: off (eval default), auto, or comma-separated names
-  --nav-mode MODE             Code navigation mode: legacy (default) or smart (AST outlines + symbol reads)
+  --nav-mode MODE             Code navigation mode: smart (default) or legacy (AST outlines + symbol reads)
   --paired ARM_A,ARM_B        Run counterbalanced paired ABBA evaluation (LoRA aliases, docpacks:off,docpacks:auto, or nav:legacy,nav:smart)
   --order abba|baab           Interleaving schedule for --paired (default abba)
   --require-complete-pairs    Fail if task sets differ or any paired attempt hits an infra error

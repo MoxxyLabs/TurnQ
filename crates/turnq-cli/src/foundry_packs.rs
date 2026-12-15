@@ -1738,22 +1738,65 @@ fn workspace_matches_pattern(workspace: &Path, pattern: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Built-In Curated JS/TS Doc Packs
+// Built-In Curated Doc Packs (Wave 1A + Wave 1B JS/TS + Wave 2 Python)
 // ---------------------------------------------------------------------------
 
+const EMBEDDED_WAVE1B_WAVE2_PACKS: &[(&str, &str)] = &[
+    // Wave 1B JS/TS (10 packs)
+    ("better-auth", include_str!("../packs/better-auth.json")),
+    ("hono", include_str!("../packs/hono.json")),
+    ("motion", include_str!("../packs/motion.json")),
+    ("playwright", include_str!("../packs/playwright.json")),
+    ("prisma6", include_str!("../packs/prisma6.json")),
+    ("supabase-js", include_str!("../packs/supabase-js.json")),
+    (
+        "tanstack-query5",
+        include_str!("../packs/tanstack-query5.json"),
+    ),
+    (
+        "tanstack-router",
+        include_str!("../packs/tanstack-router.json"),
+    ),
+    ("trpc11", include_str!("../packs/trpc11.json")),
+    ("vercel-ai-sdk", include_str!("../packs/vercel-ai-sdk.json")),
+    // Wave 2 Python (8 packs)
+    ("fastapi", include_str!("../packs/fastapi.json")),
+    ("httpx", include_str!("../packs/httpx.json")),
+    ("polars", include_str!("../packs/polars.json")),
+    ("pydantic2", include_str!("../packs/pydantic2.json")),
+    ("pytest", include_str!("../packs/pytest.json")),
+    ("ruff", include_str!("../packs/ruff.json")),
+    ("sqlalchemy2", include_str!("../packs/sqlalchemy2.json")),
+    ("uv", include_str!("../packs/uv.json")),
+];
+
 fn builtin_packs() -> Vec<DocPack> {
-    vec![
-        pack_vitest3(),
-        pack_zod4(),
-        pack_effect3(),
-        pack_react19(),
-        pack_nextjs16(),
-        pack_threejs(),
-        pack_shadcn(),
-        pack_tailwind4(),
-        pack_drizzle(),
-        pack_vite6(),
-    ]
+    static CACHED: std::sync::OnceLock<Vec<DocPack>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut packs = vec![
+                pack_vitest3(),
+                pack_zod4(),
+                pack_effect3(),
+                pack_react19(),
+                pack_nextjs16(),
+                pack_threejs(),
+                pack_shadcn(),
+                pack_tailwind4(),
+                pack_drizzle(),
+                pack_vite6(),
+            ];
+            for (name, raw) in EMBEDDED_WAVE1B_WAVE2_PACKS {
+                match serde_json::from_str::<DocPack>(raw) {
+                    Ok(pack) => packs.push(pack),
+                    Err(err) => {
+                        debug_assert!(false, "Invalid embedded Foundry pack {name}: {err}");
+                    }
+                }
+            }
+            packs
+        })
+        .clone()
 }
 
 fn pack_vitest3() -> DocPack {
@@ -2728,5 +2771,41 @@ tokio = { version = "1.42", features = ["full"] }
             .expect("should match loaded nextjs16 adapter");
         assert_eq!(resolved.0, "nextjs16");
         assert_eq!(resolved.1.alias, "nextjs16");
+    }
+
+    #[test]
+    fn all_28_builtin_packs_load_and_retrieve_cleanly() {
+        let packs = builtin_packs();
+        assert_eq!(packs.len(), 28);
+        let mut names = BTreeSet::new();
+        for pack in &packs {
+            assert!(
+                names.insert(pack.name.clone()),
+                "duplicate built-in pack {}",
+                pack.name
+            );
+            assert!(
+                !pack.chunks.is_empty(),
+                "built-in pack {} has no cards",
+                pack.name
+            );
+        }
+        assert!(names.contains("fastapi"));
+        assert!(names.contains("pydantic2"));
+        assert!(names.contains("sqlalchemy2"));
+        assert!(names.contains("hono"));
+        assert!(names.contains("prisma6"));
+        assert!(names.contains("tanstack-query5"));
+
+        // Verify BM25 retrieval works out of the box on newly embedded Wave 2 Python pack.
+        let hit = prefetch_doc_pack(
+            "FastAPI lifespan asynccontextmanager replace on_event startup shutdown",
+            &["fastapi".to_owned()],
+        );
+        assert!(hit.is_some(), "expected FastAPI lifespan card hit");
+        assert!(
+            prefetch_doc_pack("fix typo in changelog", &["fastapi".to_owned()]).is_none(),
+            "neutral prompt must not false-positive on fastapi pack"
+        );
     }
 }

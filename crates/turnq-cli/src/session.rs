@@ -2654,10 +2654,9 @@ fn format_trimmed_tool_result(raw: &str, meta: Option<&(String, Option<String>)>
         }
         if tool_name == "read_file"
             || obj.contains_key("returned_lines")
-            || obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| matches!(k, "outline" | "source" | "ambiguous"))
+            || obj.get("kind").and_then(Value::as_str).is_some_and(|k| {
+                matches!(k, "outline" | "source" | "ambiguous" | "symbol_not_found")
+            })
         {
             let path = obj
                 .get("path")
@@ -2670,9 +2669,9 @@ fn format_trimmed_tool_result(raw: &str, meta: Option<&(String, Option<String>)>
                 .and_then(Value::as_str)
                 .map(|r| format!(" rev={r}"))
                 .unwrap_or_default();
-            if kind == Some("outline") {
+            if kind == Some("outline") || kind == Some("symbol_not_found") {
                 return format!(
-                    "{DROPPED_RESULT_PREFIX} (outline {path}{rev}, {bytes}B). Call read_file(path, symbol=...) for source if needed.]"
+                    "{DROPPED_RESULT_PREFIX} (outline {path}{rev}, {bytes}B). Call read_file(path, symbol=...) or offset/limit if needed.]"
                 );
             }
             if let Some(symbol) = obj.get("symbol").and_then(Value::as_str) {

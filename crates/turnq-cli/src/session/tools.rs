@@ -1310,6 +1310,9 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
         if result.get("kind").and_then(Value::as_str) == Some("ambiguous") {
             return (true, Some("ambiguous symbol".to_owned()));
         }
+        if result.get("kind").and_then(Value::as_str) == Some("symbol_not_found") {
+            return (false, Some("symbol not found".to_owned()));
+        }
         if result.get("kind").and_then(Value::as_str) == Some("image") {
             let mime = result
                 .get("mime_type")
