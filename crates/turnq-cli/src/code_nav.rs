@@ -529,6 +529,25 @@ pub(crate) fn render_ambiguous_payload(
     })
 }
 
+/// Render an explicit `symbol_not_found` diagnostic plus the compact file outline
+/// so the model never misreads a miss as an ordinary outline and never retries the
+/// same missing symbol name.
+pub(crate) fn render_symbol_not_found_payload(
+    raw_path: &str,
+    nav: &FileNav,
+    query: &str,
+    imported_by: &[String],
+    max_bytes: usize,
+) -> Value {
+    let hint = format!(
+        "Symbol {query:?} was NOT found in the AST outline of {raw_path}. Do NOT retry {query:?}; pick one of the listed symbols below, or call read_file with offset/limit or grep_files."
+    );
+    let mut payload = render_outline_payload(raw_path, nav, imported_by, Some(&hint), max_bytes);
+    payload["kind"] = json!("symbol_not_found");
+    payload["symbol"] = json!(query);
+    payload
+}
+
 fn format_dep_lines(imports: &[DepEdge], imported_by: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     let mut used_bytes = 0usize;
@@ -1225,30 +1244,25 @@ fn extract_js_ts_decl(
                 if name_node.kind() != "identifier" {
                     continue;
                 }
-                let Some(val_node) = child.child_by_field_name("value") else {
+                let n = node_text(name_node, src).trim().to_owned();
+                if n.is_empty() {
                     continue;
-                };
-                if matches!(
-                    val_node.kind(),
-                    "arrow_function" | "function_expression" | "function" | "class"
-                ) {
-                    let n = node_text(name_node, src).trim().to_owned();
-                    let kind = if val_node.kind() == "class" {
-                        "class"
-                    } else {
-                        "fn"
-                    };
-                    push_decl(
-                        decls,
-                        src,
-                        line_starts,
-                        n.clone(),
-                        n,
-                        kind,
-                        outer_start..node.end_byte(),
-                        0,
-                    );
                 }
+                let kind = match child.child_by_field_name("value").map(|v| v.kind()) {
+                    Some("class") => "class",
+                    Some("arrow_function" | "function_expression" | "function") => "fn",
+                    _ => "const",
+                };
+                push_decl(
+                    decls,
+                    src,
+                    line_starts,
+                    n.clone(),
+                    n,
+                    kind,
+                    outer_start..node.end_byte(),
+                    0,
+                );
             }
         }
         _ => {}
@@ -1399,6 +1413,29 @@ fn extract_python(
             }
             "function_definition" | "class_definition" => {
                 extract_python_def(child, child.start_byte(), None, src, line_starts, decls);
+            }
+            "expression_statement" => {
+                if let Some(assign) = child.named_child(0) {
+                    if assign.kind() == "assignment" && node_is_reliable(assign) {
+                        if let Some(left) = assign.child_by_field_name("left") {
+                            if left.kind() == "identifier" {
+                                let name = node_text(left, src).trim().to_owned();
+                                if !name.is_empty() && !name.starts_with('_') {
+                                    push_decl(
+                                        decls,
+                                        src,
+                                        line_starts,
+                                        name.clone(),
+                                        name,
+                                        "const",
+                                        child.start_byte()..child.end_byte(),
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1586,6 +1623,33 @@ fn extract_go(
                                 child.start_byte()..child.end_byte(),
                                 0,
                             );
+                        }
+                    }
+                }
+            }
+            "const_declaration" | "var_declaration" => {
+                let kind = if child.kind() == "const_declaration" {
+                    "const"
+                } else {
+                    "var"
+                };
+                let mut vcur = child.walk();
+                for spec in child.children(&mut vcur) {
+                    if matches!(spec.kind(), "const_spec" | "var_spec") && node_is_reliable(spec) {
+                        if let Some(name) = spec.child_by_field_name("name") {
+                            let n = node_text(name, src).trim().to_owned();
+                            if !n.is_empty() && n != "_" {
+                                push_decl(
+                                    decls,
+                                    src,
+                                    line_starts,
+                                    n.clone(),
+                                    n,
+                                    kind,
+                                    spec.start_byte()..spec.end_byte(),
+                                    0,
+                                );
+                            }
                         }
                     }
                 }
@@ -1793,6 +1857,38 @@ export const estimateTokens = (s: string): number => {
             other => panic!("expected Unique arrow fn, got {other:?}"),
         };
         assert_eq!(arrow.first_line, 13);
+
+        // Top-level `export const` object literals (e.g. CURRENCY_DECIMALS from Step 6 nav_01)
+        // must be indexed and directly readable by symbol.
+        let const_file = src_dir.join("currency.ts");
+        let const_code = r#"export const CURRENCY_DECIMALS: Record<string, number> = {
+  USD: 2,
+  JPY: 0,
+  KWD: 3,
+} as const;
+
+export function roundAmount(code: string, n: number): number {
+  const d = CURRENCY_DECIMALS[code] ?? 2;
+  return Number(n.toFixed(d));
+}
+"#;
+        fs::write(&const_file, const_code).unwrap();
+        let cnav = cache
+            .get_or_parse(&ws, &const_file, "src/currency.ts", const_code)
+            .expect("ts const nav");
+        let cdecl = match cnav.lookup_symbol("CURRENCY_DECIMALS") {
+            SymbolMatch::Unique(d) => d,
+            other => panic!("expected Unique for CURRENCY_DECIMALS, got {other:?}"),
+        };
+        assert_eq!(cdecl.kind, "const");
+        assert_eq!(cdecl.first_line, 1);
+        assert_eq!(cdecl.last_line, 5);
+
+        let missing =
+            render_symbol_not_found_payload("src/currency.ts", &cnav, "NON_EXISTENT", &[], 2048);
+        assert_eq!(missing["kind"], "symbol_not_found");
+        assert_eq!(missing["symbol"], "NON_EXISTENT");
+        assert!(missing["hint"].as_str().unwrap().contains("Do NOT retry"));
 
         let _ = fs::remove_dir_all(&ws);
     }

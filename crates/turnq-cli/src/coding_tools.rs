@@ -71,22 +71,13 @@ impl BuiltinTool {
                 "type": "function",
                 "function": {
                     "name": self.name(),
-                    "description": "Read a workspace file or image. Large code files may show an outline with symbol names first. Pass symbol (e.g. Client::send or Compactor.compact) to read its exact source, or use offset/limit for raw lines. Read source before editing.",
+                    "description": "Read file/image. Large code outlines first; use symbol or offset/limit.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "minLength": 1 },
-                            "mode": {
-                                "type": "string",
-                                "enum": ["auto", "outline", "lines"],
-                                "default": "auto"
-                            },
-                            "symbol": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": 256,
-                                "description": "Exact declaration name from outline, e.g. Client::send or Compactor.compact. Use alone with path."
-                            },
+                            "path": { "type": "string" },
+                            "mode": { "type": "string", "enum": ["auto", "outline", "lines"] },
+                            "symbol": { "type": "string" },
                             "offset": { "type": "integer", "minimum": 1 },
                             "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
                         },
@@ -479,14 +470,11 @@ fn read_file(
                         return Ok(ToolOutput::structural(payload, NavReadKind::Ambiguous));
                     }
                     SymbolMatch::Missing => {
-                        let hint = format!(
-                            "Symbol {query:?} was not found in {raw_path}. Pick a listed symbol or use offset/limit."
-                        );
-                        let payload = code_nav::render_outline_payload(
+                        let payload = code_nav::render_symbol_not_found_payload(
                             raw_path,
                             &nav,
+                            query,
                             &imported_by,
-                            Some(&hint),
                             max_output_bytes,
                         );
                         return Ok(ToolOutput::structural(

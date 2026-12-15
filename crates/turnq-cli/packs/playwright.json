@@ -1,0 +1,154 @@
+{
+  "name": "playwright",
+  "title": "Playwright Test v1.45+",
+  "version": "1.45+",
+  "ecosystem": "npm",
+  "semver_range": ">=1.45.0 <2.0.0",
+  "packages": [
+    "@playwright/test",
+    "playwright",
+    "playwright-core"
+  ],
+  "files": [
+    "playwright.config.ts",
+    "playwright.config.js"
+  ],
+  "chunks": [
+    {
+      "path": "packs/playwright/card-a.md",
+      "kind": "doc",
+      "symbol": "page.getByRole getByLabel getByTestId Locator (replaces page.$ page.$$ ElementHandle querySelector)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`. Modern locator-first API returns a lazy `Locator`, not an `ElementHandle`.\n```ts\nawait page.getByRole('button', { name: 'Save changes', exact: true }).click();\nawait page.getByLabel('Email address').fill('a@b.co');\nawait page.getByTestId('cart-total').textContent();\n```\nRemoved/Deprecated vs Modern:\n- `page.$(sel)` / `page.$$(sel)` / `elementHandle.$()` are discouraged legacy ElementHandle APIs; they resolve ONCE and go stale after re-render. Use `page.locator(sel)` or role/label/testid locators which re-resolve on every action.\n- `page.$eval` / `$$eval` / `$eval` handle plumbing → `locator.evaluateAll()` / `locator.evaluate()`.\n- `getByTestId` reads `data-testid` by default; change via `testIdAttribute` in playwright.config.ts (`use: { testIdAttribute: 'data-qa' }`).\n- `getByRole` name matching is case-insensitive substring unless `exact: true`; `getByText` matches substrings too.\n- Locators are chainable and auto-wait for actionability (visible, stable, enabled, receives events); ElementHandles do NOT auto-wait."
+    },
+    {
+      "path": "packs/playwright/card-b.md",
+      "kind": "doc",
+      "symbol": "expect(locator).toBeVisible toHaveText toContainText web-first retrying assertions (replaces expect(await locator.textContent()))",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { expect } from '@playwright/test'`. Web-first assertions auto-retry until timeout (`expect.timeout`, default 5000ms; separate from `actionTimeout`).\n```ts\nawait expect(page.getByTestId('status')).toBeVisible();\nawait expect(page.getByRole('heading')).toHaveText('Order confirmed');\nawait expect(page.getByTestId('summary')).toContainText('3 items');\nawait expect(page.getByRole('listitem')).toHaveCount(3);\nawait expect(page.getByLabel('Qty')).toHaveValue('2');\n```\nRemoved/Deprecated vs Modern:\n- Generic `expect(await locator.textContent()).toBe('x')` does NOT retry — flaky. Must use `await expect(locator).toHaveText(...)`.\n- ALWAYS `await` the assertion; un-awaited web-first assertions silently pass.\n- `toHaveText(string)` normalizes whitespace and requires full match; `toContainText` is substring. Pass arrays for multi-element lists.\n- Negation: `await expect(locator).not.toBeVisible()` passes for detached elements; `toBeHidden()` is the inverse.\n- `expect(locator).toBeVisible()` does not accept `{ visible: true }` (that was removed from `toBeVisible` options); use `toBeVisible({ timeout })` only."
+    },
+    {
+      "path": "packs/playwright/card-c.md",
+      "kind": "doc",
+      "symbol": "locator.filter({ hasText, has, hasNot }) locator.and locator.or (replaces page.$$ manual filtering css :has-text chaining)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { expect } from '@playwright/test'` (locators come from `page`). Compose locators declaratively instead of iterating ElementHandles.\n```ts\nconst row = page.getByRole('row').filter({ hasText: 'INV-2041' });\nawait row.getByRole('button', { name: 'Refund' }).click();\nconst active = page.getByRole('listitem').filter({ hasNot: page.getByText('Archived') });\nconst banner = page.getByRole('alert').or(page.getByRole('status'));\nconst both = page.getByRole('button').and(page.getByTitle('Subscribe'));\n```\nRemoved/Deprecated vs Modern:\n- Manual `(await page.$$('li'))` + `for` loop text checks → `locator.filter({ hasText })`.\n- `filter({ has })` takes a LOCATOR (relative to the outer locator), not a selector string; `hasText` accepts string | RegExp.\n- `locator.or()` / `locator.and()` added in 1.33+; both operands must be locators bound to the same frame/page.\n- `.or()` matching two elements still triggers strict mode violation — narrow with `.first()`.\n- CSS pseudo `:has-text()` / `text=` engines still work but `filter` is preferred and composable with `getByRole`."
+    },
+    {
+      "path": "packs/playwright/card-d.md",
+      "kind": "doc",
+      "symbol": "page.clock.install setFixedTime fastForward pauseAt runFor (new 1.45 replaces page.evaluate Date.now monkeypatch addInitScript fake timers)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Added in Playwright 1.45. Import types via `@playwright/test`; clock lives on `page.clock`.\n```ts\ntest('countdown', async ({ page }) => {\n  await page.clock.install({ time: new Date('2025-02-02T10:00:00Z') });\n  await page.goto('/session-expiry');\n  await page.clock.pauseAt(new Date('2025-02-02T10:00:00Z'));\n  await page.clock.fastForward('30:00');\n  await expect(page.getByText('Session expired')).toBeVisible();\n});\n```\nRemoved/Deprecated vs Modern:\n- Hand-rolled `addInitScript` overriding `Date`, `setTimeout`, `performance.now` → `page.clock.install()`.\n- `clock.install()` MUST be called BEFORE `page.goto()` so timers are instrumented at document start.\n- `setFixedTime(time)` freezes `Date.now()`/`new Date()` ONLY — timers still fire normally. `pauseAt(time)` pauses timers too. `fastForward(ms|'mm:ss')` jumps and fires due timers at most once each; `runFor(ms)` fires EVERY scheduled tick (intervals repeat).\n- `clock.resume()` restores real flow; `install()` without args uses current real time.\n- Not available on `APIRequestContext`; browser pages only."
+    },
+    {
+      "path": "packs/playwright/card-e.md",
+      "kind": "doc",
+      "symbol": "test.extend<TestFixtures, WorkerFixtures> fixture scope:'worker' (replaces beforeEach global setup mutable module state)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test as base, expect } from '@playwright/test'`.\n```ts\ntype TestFx = { seededCart: Cart };\ntype WorkerFx = { apiToken: string };\nexport const test = base.extend<TestFx, WorkerFx>({\n  apiToken: [async ({}, use) => {\n    const t = await mintToken();\n    await use(t);\n    await revoke(t);\n  }, { scope: 'worker' }],\n  seededCart: async ({ page, apiToken }, use) => {\n    const cart = await seed(apiToken);\n    await use(cart);\n    await cleanup(cart.id);\n  },\n});\n```\nRemoved/Deprecated vs Modern:\n- Module-level mutable singletons + `test.beforeEach` hooks → typed fixtures with automatic teardown after `await use(value)`.\n- Two generics: FIRST is test-scoped, SECOND is worker-scoped. A test fixture CANNOT depend on nothing while a worker fixture depends on test-scoped fixtures — that is a compile/runtime error.\n- `{ scope: 'worker' }` runs once per worker process; `{ auto: true }` runs for every test without being requested.\n- Fixture tuple form `[fn, opts]` is required to pass options; bare fn defaults to test scope.\n- Override built-ins by name (`page`, `context`) inside `extend`; `base.extend` merges, never mutate `base`."
+    },
+    {
+      "path": "packs/playwright/card-f.md",
+      "kind": "doc",
+      "symbol": "playwright.config.ts projects dependencies storageState setup project (replaces globalSetup login beforeEach cookie injection)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Config: `import { defineConfig, devices } from '@playwright/test'`.\n```ts\nexport default defineConfig({\n  projects: [\n    { name: 'setup', testMatch: /auth\\.setup\\.ts/ },\n    {\n      name: 'chromium-authed',\n      use: { ...devices['Desktop Chrome'], storageState: 'playwright/.auth/user.json' },\n      dependencies: ['setup'],\n    },\n  ],\n});\n// auth.setup.ts\nsetup('authenticate', async ({ page }) => {\n  await page.goto('/login'); /* ... */\n  await page.context().storageState({ path: 'playwright/.auth/user.json' });\n});\n```\nRemoved/Deprecated vs Modern:\n- `globalSetup` doing UI login then writing cookies manually → dedicated setup PROJECT + `dependencies: ['setup']` so it reruns correctly with `--last-failed`/sharding.\n- `storageState` accepts a path OR an inline object `{ cookies, origins }`; it captures localStorage per origin, NOT sessionStorage.\n- Setup project must be listed in `projects`; `dependencies` names must match exactly or config errors.\n- Per-test override: `test.use({ storageState: 'other.json' })`; opt out with `test.use({ storageState: { cookies: [], origins: [] } })`.\n- `globalSetup` still exists for non-browser bootstrapping but cannot use the `page` fixture."
+    },
+    {
+      "path": "packs/playwright/card-g.md",
+      "kind": "doc",
+      "symbol": "page.route context.route route.fetch route.fulfill route.fallback (replaces route.continue manual request interception ordering)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`.\n```ts\nawait page.route('**/api/quotes', async route => {\n  const response = await route.fetch();\n  const json = await response.json();\n  json.currency = 'EUR';\n  await route.fulfill({ response, json });\n});\nawait context.route('**/*.png', route => route.abort());\nawait page.route('**/api/**', route => route.fallback());\n```\nRemoved/Deprecated vs Modern:\n- Routes registered LATER win; handlers run in reverse registration order. `route.continue()` ends the chain immediately — use `route.fallback()` to defer to the next matching handler (added 1.23, required for layered mocks).\n- `route.fulfill({ response })` forwards status/headers from a real fetch; combine with `json`/`body` to patch. Passing both `body` and `json` throws.\n- `route.fetch({ url, method, postData, headers })` overrides the outgoing request; `maxRedirects: 0` keeps redirects observable.\n- `context.route` applies to all pages incl. future ones; `page.route` does NOT intercept service-worker requests unless `serviceWorkers: 'block'` in context options.\n- `route.continue({ postData })` cannot change the URL host; use `route.fetch` + `fulfill`.\n- Always `await` one terminal call (`fulfill`/`abort`/`continue`/`fallback`) or the request hangs."
+    },
+    {
+      "path": "packs/playwright/card-h.md",
+      "kind": "doc",
+      "symbol": "page.routeFromHAR context.routeFromHAR update:true updateContent:'attach' (replaces hand-written route.fulfill fixture JSON stubs)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test } from '@playwright/test'`.\n```ts\n// record\ntest('record', async ({ page }) => {\n  await page.routeFromHAR('hars/catalog.har', { url: '**/api/catalog*', update: true, updateContent: 'attach' });\n  await page.goto('/catalog');\n});\n// replay\ntest('replay', async ({ page }) => {\n  await page.routeFromHAR('hars/catalog.har', { url: '**/api/catalog*', notFound: 'abort' });\n  await page.goto('/catalog');\n});\n```\nRemoved/Deprecated vs Modern:\n- Manually maintained `route.fulfill({ path: 'stub.json' })` per endpoint → HAR record/replay.\n- `update: true` RECORDS into the har file (creates it if missing); without it the HAR is replay-only and unmatched requests hit the network.\n- `notFound: 'abort' | 'fallback'` (default `'abort'`) controls misses; `'fallback'` lets real network serve them.\n- `updateContent: 'embed' | 'attach'` (1.32+) — `'attach'` stores bodies as separate files next to the HAR, keeping diffs small.\n- `url` glob/RegExp filters which entries are recorded/served; omit to capture everything.\n- HAR routing registers like `page.route`, so later `page.route` handlers take precedence; use `route.fallback()` inside them to reach the HAR."
+    },
+    {
+      "path": "packs/playwright/card-i.md",
+      "kind": "doc",
+      "symbol": "expect(locator).toMatchAriaSnapshot() aria snapshot YAML (new 1.49 replaces toMatchSnapshot screenshot text dumps)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`.\n\nSignature: `await expect(locator).toMatchAriaSnapshot(expected?: string, options?: { timeout?: number })` — matches the accessibility tree of the locator against a YAML-formatted aria snapshot string or an external `.aria.yml` baseline file.\n\nMinimal snippet:\n```ts\nawait expect(page.getByRole('navigation')).toMatchAriaSnapshot(`\n  - navigation \"Main\":\n    - list:\n      - listitem:\n        - link \"Home\"\n      - listitem:\n        - link \"Products\"\n`);\n```\n\nRegenerate baselines: `npx playwright test --update-snapshots`. Inline snapshots are stored in the spec; external baselines land next to the spec as `<test-title>.aria.yml`.\n\nRemoved/Deprecated vs Modern:\n- `toMatchSnapshot()` on raw text or screenshot buffers is NOT equivalent — it compares pixel or string output, not semantic structure.\n- `toHaveScreenshot()` captures pixels and breaks on theme/font changes; `toMatchAriaSnapshot` is resilient to visual-only diffs.\n- Aria snapshots require Playwright >= 1.49; earlier versions have no equivalent built-in API."
+    },
+    {
+      "path": "packs/playwright/card-j.md",
+      "kind": "doc",
+      "symbol": "test('title', { tag: ['@smoke','@regression'] }, fn) + --grep @tag (new 1.42 replaces grep title-string conventions projectName suffix hacks)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, describe } from '@playwright/test'`.\n```ts\ntest('refund invoice', { tag: ['@smoke', '@billing'] }, async ({ page }) => {});\ntest.describe('ledger', { tag: '@ledger' }, () => {\n  test('balances', async ({ page }) => {});\n});\n// CLI: npx playwright test --grep @smoke   /  --grep-invert @flaky\n```\nRemoved/Deprecated vs Modern:\n- Encoding tags inside the title (`'refund @smoke'`) and grepping raw strings → structured `tag` option; titles stay clean.\n- Tags MUST start with `@` or config validation throws `Tag must start with \"@\"`.\n- `tag` accepts a single string OR string[]; tags inherit from `describe` and from `testProject` config (`projects: [{ name:'chromium', tag:'@desktop' }]` — 1.47+).\n- Second argument is the details object; the callback moves to the THIRD position. `test('t', fn, { tag })` is invalid.\n- `test.describe` supports `{ tag }` but NOT `{ annotation }` in the same slot pre-1.46; use `test.info().annotations.push()` for dynamic annotations.\n- `--grep` matches tags and titles; `--grep-invert` excludes. Tag filtering also works via `grep: /@smoke/` in config."
+    },
+    {
+      "path": "packs/playwright/card-k.md",
+      "kind": "doc",
+      "symbol": "test.step('name', fn, { box: true }) step boxing (new 1.44 replaces nested helper stack traces reporter noise)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test } from '@playwright/test'`.\n\nSignature: `await test.step(title: string, body: () => Promise<T>, options?: { box?: boolean }): Promise<T>` — when `box: true`, failures inside the step report the step's call-site location instead of the innermost frame, hiding internal utility stack frames from the reporter.\n\nMinimal snippet:\n```ts\nasync function loginAsAdmin(page: Page) {\n  await test.step('Login as admin', async () => {\n    await page.goto('/login');\n    await page.getByLabel('Email').fill('admin@example.com');\n    await page.getByLabel('Password').fill('secret');\n    await page.getByRole('button', { name: 'Sign in' }).click();\n  }, { box: true });\n}\n```\n\nRemoved/Deprecated vs Modern:\n- Before 1.44 there was no `box` option; deep utility stacks polluted HTML/line reporters with irrelevant frames.\n- `test.step` without `{ box: true }` still works but exposes full internal stack on failure — use boxing for shared utilities.\n- The `box` option only affects error location reporting, not execution semantics or retry behavior."
+    },
+    {
+      "path": "packs/playwright/card-l.md",
+      "kind": "doc",
+      "symbol": "strict mode violation locator.first locator.last locator.nth (replaces page.$$ index access ElementHandle array iteration)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`.\n\nPlaywright locators enforce strict mode by default: any action or assertion on a locator that resolves to more than one element throws `Error: strict mode violation`. Use `.first()`, `.last()`, or `.nth(index)` to narrow to a single element, or `.filter()` / `.and()` / `.or()` for semantic narrowing.\n\nSignatures:\n- `locator.first(): Locator`\n- `locator.last(): Locator`\n- `locator.nth(index: number): Locator` (zero-based)\n- `await expect(locator).toHaveCount(expected: number)` — asserts total match count with auto-retry.\n\nMinimal snippet:\n```ts\nconst rows = page.getByRole('row');\nawait expect(rows).toHaveCount(5);\nawait rows.nth(2).getByRole('checkbox').check();\nawait rows.first().click();\n```\n\nRemoved/Deprecated vs Modern:\n- `page.$$()` returns `ElementHandle[]` — no auto-wait, no strict mode, stale references after DOM mutations.\n- `page.$()` returns a single `ElementHandle | null` — bypasses strict mode silently.\n- Iterating `ElementHandle` arrays with index access is fragile; `locator.nth()` re-resolves on each action and participates in auto-waiting."
+    },
+    {
+      "path": "packs/playwright/card-m.md",
+      "kind": "doc",
+      "symbol": "APIRequestContext request fixture request.newContext baseURL extraHTTPHeaders (replaces axios supertest node-fetch inside tests)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`.\n```ts\ntest('create ledger entry', async ({ request }) => {\n  const res = await request.post('/api/ledger', {\n    data: { amount: 4200, currency: 'GBP' },\n    headers: { 'X-Trace': 'e2e' },\n  });\n  expect(res.status()).toBe(201);\n  expect(await res.json()).toMatchObject({ id: expect.any(String) });\n});\n```\nRemoved/Deprecated vs Modern:\n- External HTTP clients (axios/supertest/node-fetch) lose cookie sharing, proxy, TLS and trace integration → use the built-in `request` fixture (`APIRequestContext`).\n- Methods are `response.status()` / `response.ok()` / `await response.json()` / `await response.text()` / `await response.body()` — NOT axios-style `res.data` / `res.statusCode`.\n- Payload options: `data` (string|object|Buffer), `form` (urlencoded), `multipart` (file uploads), `params` (query). `data` + `form` together throws.\n- The `request` fixture shares cookies with the `context` fixture in the same test; standalone `await request.newContext({ baseURL, extraHTTPHeaders, httpCredentials, ignoreHTTPSErrors })` is isolated and MUST be `dispose()`d.\n- `baseURL` comes from `use.baseURL` in playwright.config.ts; relative paths require it.\n- Non-2xx does NOT throw — assert `expect(res.ok()).toBeTruthy()` explicitly."
+    },
+    {
+      "path": "packs/playwright/card-n.md",
+      "kind": "doc",
+      "symbol": "expect.poll expect.toPass retrying non-locator assertions (replaces waitForTimeout sleep loops manual retry while)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { expect } from '@playwright/test'`.\n```ts\nawait expect.poll(async () => {\n  const r = await request.get('/api/jobs/42');\n  return (await r.json()).state;\n}, { timeout: 30_000, intervals: [1000, 2000, 5000] }).toBe('succeeded');\n\nawait expect(async () => {\n  await page.getByRole('button', { name: 'Sync' }).click();\n  await expect(page.getByTestId('sync-state')).toHaveText('idle');\n}).toPass({ timeout: 20_000 });\n```\nRemoved/Deprecated vs Modern:\n- `await page.waitForTimeout(3000)` and hand-written `while (!ok) sleep()` retry loops → `expect.poll` (polls a producer fn) and `expect.toPass` (retries a whole block incl. actions).\n- `expect.poll(fn, opts)` MUST be followed by a matcher; `.not` is supported. Options: `timeout`, `intervals` (ms backoff array), `message`.\n- `expect(async () => {...}).toPass(opts)` retries until NO assertion throws; it swallows intermediate errors, so put only the retryable logic inside.\n- Both respect `expect.timeout` default (5s) unless overridden — long backend jobs need explicit `timeout`.\n- `page.waitForTimeout` is discouraged/flagged in lint; never use it for synchronization.\n- `toPass` cannot be negated with `.not`."
+    },
+    {
+      "path": "packs/playwright/card-o.md",
+      "kind": "doc",
+      "symbol": "expect.soft(locator) soft assertions configure({ expect: { timeout } }) (replaces hard-fail expect aborting test early)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { expect, test } from '@playwright/test'`.\n```ts\ntest('invoice layout', async ({ page }) => {\n  await expect.soft(page.getByTestId('total')).toHaveText('£42.00');\n  await expect.soft(page.getByTestId('vat')).toHaveText('£7.00');\n  await page.getByRole('button', { name: 'Pay' }).click(); // still runs\n});\n```\nRemoved/Deprecated vs Modern:\n- Plain `await expect(...)` fails FAST and aborts the test body; `expect.soft(...)` records the failure and CONTINUES, marking the test failed at the end.\n- Soft failures still count as failures — they are not warnings; exit code is non-zero.\n- `expect.soft` works with web-first matchers AND generic matchers (`expect.soft(obj).toEqual(...)`).\n- Configure timeouts in playwright.config.ts: `expect: { timeout: 10_000, toHaveScreenshot: { maxDiffPixelRatio: 0.01 } }`. `expect.configure({ soft: true, timeout: 8000 })` creates a preconfigured instance.\n- After a soft failure, subsequent dependent actions may cascade — guard critical steps with a hard `expect`.\n- `test.info().errors` contains all soft failures for custom reporting."
+    },
+    {
+      "path": "packs/playwright/card-p.md",
+      "kind": "doc",
+      "symbol": "defineConfig trace:'on-first-retry' retries video screenshot webServer reuseExistingServer (replaces always-on tracing manual dev server spawn)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Config: `import { defineConfig } from '@playwright/test'`.\n```ts\nexport default defineConfig({\n  retries: process.env.CI ? 2 : 0,\n  use: {\n    baseURL: 'http://127.0.0.1:4173',\n    trace: 'on-first-retry',\n    screenshot: 'only-on-failure',\n    video: 'retain-on-failure',\n  },\n  webServer: {\n    command: 'npm run preview',\n    url: 'http://127.0.0.1:4173',\n    reuseExistingServer: !process.env.CI,\n    timeout: 120_000,\n    stdout: 'pipe',\n  },\n});\n```\nRemoved/Deprecated vs Modern:\n- `trace: 'on'` everywhere bloats artifacts; `'on-first-retry'` records only when retry #1 starts — REQUIRES `retries >= 1` or no trace is ever produced.\n- Valid trace values: `'on' | 'off' | 'on-first-retry' | 'on-all-retries' | 'retain-on-failure'`. `'retain-on-failure'` for video/screenshot means delete on success.\n- `webServer.url` is polled for readiness (any 2xx-3xx, plus 400-499 treated as up); `port` is the legacy alternative — supplying both throws.\n- `reuseExistingServer: true` locally avoids EADDRINUSE; set false in CI so a stale server can't mask a broken build.\n- `webServer` can be an ARRAY for multiple services; `cwd`, `env`, `gracefulShutdown: { signal: 'SIGTERM', timeout }` supported.\n- Open artifacts with `npx playwright show-trace trace.zip`."
+    },
+    {
+      "path": "packs/playwright/card-q.md",
+      "kind": "doc",
+      "symbol": "page.waitForResponse page.waitForEvent('download') locator.waitFor (replaces page.waitForTimeout page.waitForNavigation waitForSelector deprecated)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { test, expect } from '@playwright/test'`.\n```ts\nconst [resp] = await Promise.all([\n  page.waitForResponse(r => r.url().includes('/api/invoices') && r.status() === 200),\n  page.getByRole('button', { name: 'Load' }).click(),\n]);\nconst [download] = await Promise.all([\n  page.waitForEvent('download'),\n  page.getByRole('link', { name: 'Export CSV' }).click(),\n]);\nawait download.saveAs(`out/${download.suggestedFilename()}`);\n```\nRemoved/Deprecated vs Modern:\n- `page.waitForNavigation()` is DEPRECATED (racy, resolves on wrong nav) — use `page.waitForURL('**/dashboard')` or `await expect(page).toHaveURL(...)`.\n- `page.waitForSelector()` is discouraged → `locator.waitFor({ state: 'visible' | 'attached' | 'detached' | 'hidden' })`.\n- `page.waitForTimeout()` is discouraged for sync; only acceptable inside clock-driven tests.\n- Event waiters MUST be registered BEFORE the triggering action — use `Promise.all` (or start the promise first) or you miss the event.\n- `waitForResponse` predicate gets a `Response`; `waitForRequest` gets a `Request`. String glob matches URL.\n- `page.waitForLoadState('networkidle')` is DISCOURAGED (never settles with polling/websockets); assert on UI instead."
+    }
+  ]
+}

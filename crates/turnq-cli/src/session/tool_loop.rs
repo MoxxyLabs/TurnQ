@@ -72,6 +72,8 @@ pub(super) struct ToolLoopGuard {
     last_outline_path: Option<Fingerprint>,
     same_outline_streak: usize,
     steered_outline_path: Option<Fingerprint>,
+    last_missing_symbol: Option<(Fingerprint, Fingerprint)>,
+    steered_missing_symbol: Option<(Fingerprint, Fingerprint)>,
     compaction_resets: usize,
 }
 
@@ -95,6 +97,8 @@ impl ToolLoopGuard {
         self.last_outline_path = None;
         self.same_outline_streak = 0;
         self.steered_outline_path = None;
+        self.last_missing_symbol = None;
+        self.steered_missing_symbol = None;
         if summarized {
             self.recent.clear();
             self.search_streak = 0;
@@ -123,12 +127,14 @@ impl ToolLoopGuard {
         let is_search = is_search_step(calls);
         let read_path = single_read_path_hash(calls);
         let outline_read_path = single_outline_read_path_hash(calls);
+        let symbol_read_key = single_symbol_read_key(calls);
 
         if !self.steered_hashes.is_empty()
             || !self.steered_intents.is_empty()
             || self.steered_search_spin
             || self.steered_read_path.is_some()
             || self.steered_outline_path.is_some()
+            || self.steered_missing_symbol.is_some()
         {
             if self.steered_hashes.contains(&next) {
                 return Action::Stop(
@@ -160,11 +166,20 @@ impl ToolLoopGuard {
                     );
                 }
             }
+            if let (Some(steered), Some(proposed)) = (self.steered_missing_symbol, symbol_read_key)
+            {
+                if steered == proposed {
+                    return Action::Stop(
+                        "The model kept requesting a missing symbol instead of using offset/limit or grep_files.",
+                    );
+                }
+            }
             self.steered_hashes.clear();
             self.steered_intents.clear();
             self.steered_search_spin = false;
             self.steered_read_path = None;
             self.steered_outline_path = None;
+            self.steered_missing_symbol = None;
         }
 
         let is_polling = is_polling_step(calls);
@@ -220,6 +235,23 @@ impl ToolLoopGuard {
             if self.search_streak >= MAX_CONSECUTIVE_SEARCH_STEPS {
                 return self.steer_search_spin(
                     "Skipped search: you ran many consecutive searches without reading or editing any file. Open the most relevant file with read_file, apply your change, or give your final answer.",
+                );
+            }
+        }
+
+        if let (Some(proposed), Some(last_missing)) = (symbol_read_key, self.last_missing_symbol) {
+            if proposed == last_missing {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept requesting a missing symbol instead of using offset/limit or grep_files.",
+                    );
+                }
+                self.steers += 1;
+                self.productive_steps_since_steer = 0;
+                self.steered_missing_symbol = Some(proposed);
+                self.last_missing_symbol = None;
+                return Action::Steer(
+                    "Skipped repeated missing symbol: this symbol is not in the file's AST outline. Use read_file with offset/limit or grep_files instead.",
                 );
             }
         }
@@ -377,6 +409,8 @@ impl ToolLoopGuard {
             self.last_outline_path = None;
             self.same_outline_streak = 0;
         }
+
+        self.last_missing_symbol = single_missing_symbol_result_key(calls, outcomes);
 
         let any_ok = outcomes.iter().any(|outcome| outcome.ok);
         let all_hard_error = !outcomes.is_empty() && outcomes.iter().all(|o| o.hard_error);
@@ -1019,6 +1053,28 @@ fn single_read_path_hash(calls: &[Value]) -> Option<Fingerprint> {
     Some(hasher.finalize().into())
 }
 
+fn single_symbol_read_key(calls: &[Value]) -> Option<(Fingerprint, Fingerprint)> {
+    let path_hash = single_read_path_hash(calls)?;
+    let args = parse_args(&calls[0])?;
+    let sym = args.get("symbol")?.as_str()?.trim();
+    if sym.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, sym);
+    Some((path_hash, hasher.finalize().into()))
+}
+
+fn single_missing_symbol_result_key(
+    calls: &[Value],
+    outcomes: &[ToolOutcome<'_>],
+) -> Option<(Fingerprint, Fingerprint)> {
+    let key = single_symbol_read_key(calls)?;
+    let outcome = outcomes.first()?;
+    let parsed = serde_json::from_str::<Value>(outcome.content).ok()?;
+    (parsed.get("kind").and_then(Value::as_str) == Some("symbol_not_found")).then_some(key)
+}
+
 fn single_outline_read_path_hash(calls: &[Value]) -> Option<Fingerprint> {
     if calls.len() != 1 || calls[0]["function"]["name"].as_str() != Some("read_file") {
         return None;
@@ -1548,5 +1604,29 @@ mod tests {
         assert!(matches!(guard.before_step(&outline_call), Action::Steer(_)));
         // Switching to a symbol read after the outline steer is allowed!
         assert_eq!(guard.before_step(&symbol_call), Action::Run);
+
+        // Retrying the exact same missing symbol steers immediately instead of looping 5+ times.
+        let miss_call = [call(
+            "read_file",
+            r#"{"path":"src/currency.ts","symbol":"MISSING_SYM"}"#,
+        )];
+        let miss_res = json!({
+            "path": "src/currency.ts",
+            "kind": "symbol_not_found",
+            "symbol": "MISSING_SYM",
+            "content": "L1-L5 roundAmount"
+        })
+        .to_string();
+        assert_eq!(guard.before_step(&miss_call), Action::Run);
+        guard
+            .after_step(&miss_call, &[ok_outcome(&miss_res)])
+            .unwrap();
+        assert!(matches!(guard.before_step(&miss_call), Action::Steer(_)));
+        // Switching to offset/limit recovers cleanly.
+        let range_call = [call(
+            "read_file",
+            r#"{"path":"src/currency.ts","offset":1,"limit":40}"#,
+        )];
+        assert_eq!(guard.before_step(&range_call), Action::Run);
     }
 }

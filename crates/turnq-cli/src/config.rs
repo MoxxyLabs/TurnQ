@@ -866,7 +866,14 @@ impl Profile {
     }
 
     pub fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
-        self.nav_mode.unwrap_or(crate::code_nav::ReadPolicy::Legacy)
+        if let Some(mode) = self.nav_mode {
+            return mode;
+        }
+        if self.coding_tools {
+            crate::code_nav::ReadPolicy::SmartV1
+        } else {
+            crate::code_nav::ReadPolicy::Legacy
+        }
     }
 
     pub fn thinking(&self) -> Thinking {
