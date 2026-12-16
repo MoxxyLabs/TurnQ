@@ -1803,15 +1803,7 @@ fn run_gate_check(
     timeout_secs: u64,
     cancel: &AtomicBool,
 ) -> Result<CheckOutcome, String> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command_text]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command_text]);
-        c
-    };
+    let mut cmd = crate::coding_tools::shell_command(command_text, false);
     let mut child = cmd
         .current_dir(worktree)
         .stdin(Stdio::null())

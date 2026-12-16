@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -323,15 +323,7 @@ impl TaskManager {
             }
         }
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", command_text]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", command_text]);
-            c
-        };
+        let mut cmd = crate::coding_tools::shell_command(command_text, false);
         cmd.current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

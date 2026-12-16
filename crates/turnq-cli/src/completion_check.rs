@@ -1140,15 +1140,7 @@ fn run_shown(
 fn run_for(check: &Check, timeout: Duration, cancel: &AtomicBool) -> Result<Run, Cancelled> {
     let started = Instant::now();
     let line = format!("{} 2>&1", check.command);
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", &line]);
-        command
-    } else {
-        let mut command = Command::new("sh");
-        command.args(["-c", &line]);
-        command
-    };
+    let mut command = crate::coding_tools::shell_command(&line, false);
     command
         .current_dir(&check.dir)
         // Test runners and linters leave watch mode and prompts when CI is set.

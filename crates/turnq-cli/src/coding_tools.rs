@@ -1000,6 +1000,27 @@ fn write_file(workspace: &Path, args: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Builds a platform shell command (`cmd /S /C "<command>"` on Windows, `sh -c`/`sh -lc` on Unix).
+///
+/// On Windows, `Command::arg` escapes embedded double quotes as `\"` using MSVC CRT rules,
+/// which `cmd.exe` does not unescape and passes verbatim to child programs such as `findstr`.
+/// Using `CommandExt::raw_arg` with `/S /C` forwards the shell string intact while instructing
+/// `cmd.exe` to strip only the single outer pair of quotes.
+#[cfg(windows)]
+pub(crate) fn shell_command(command: &str, _login_shell: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd");
+    c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
+    c
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shell_command(command: &str, login_shell: bool) -> Command {
+    let mut c = Command::new("sh");
+    c.args([if login_shell { "-lc" } else { "-c" }, command]);
+    c
+}
+
 fn run_command(
     workspace: &Path,
     args: &Value,
@@ -1020,15 +1041,7 @@ fn run_command(
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
     let effective_command = maybe_rewrite_with_rtk(command_text);
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", effective_command.as_ref()]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", effective_command.as_ref()]);
-        c
-    };
+    let mut cmd = shell_command(effective_command.as_ref(), false);
     cmd.current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
