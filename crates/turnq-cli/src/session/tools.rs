@@ -1639,7 +1639,10 @@ mod tests {
                     "stderr": ""
                 })
             ),
-            (false, Some("timed out (idle after test summary)".to_owned()))
+            (
+                false,
+                Some("timed out (idle after test summary)".to_owned())
+            )
         );
         assert_eq!(
             summarize_tool_result(

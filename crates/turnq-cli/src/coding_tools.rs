@@ -1102,21 +1102,13 @@ fn run_command(
                         && elapsed_ms.saturating_sub(last_summary_check_ms) >= 250
                     {
                         last_summary_check_ms = elapsed_ms;
-                        let out_has_summary = has_completed_test_summary(
-                            &String::from_utf8_lossy(
-                                &stdout_kept
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()),
-                            ),
-                        );
+                        let out_has_summary = has_completed_test_summary(&String::from_utf8_lossy(
+                            &stdout_kept.lock().unwrap_or_else(|p| p.into_inner()),
+                        ));
                         let err_has_summary = !out_has_summary
-                            && has_completed_test_summary(
-                                &String::from_utf8_lossy(
-                                    &stderr_kept
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner()),
-                                ),
-                            );
+                            && has_completed_test_summary(&String::from_utf8_lossy(
+                                &stderr_kept.lock().unwrap_or_else(|p| p.into_inner()),
+                            ));
                         if out_has_summary || err_has_summary {
                             timed_out = true;
                             idle_after_test_summary = true;
@@ -1174,9 +1166,17 @@ fn test_idle_hang_millis() -> u64 {
 
 fn looks_like_test_command(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
-    ["mocha", "jest", "vitest", "karma", "run test", "npm test", "yarn test"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "mocha",
+        "jest",
+        "vitest",
+        "karma",
+        "run test",
+        "npm test",
+        "yarn test",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Detect clear end-of-run test-runner summary markers (Mocha, Jest, Vitest, Karma)
@@ -1200,7 +1200,8 @@ fn has_completed_test_summary(text: &str) -> bool {
         // Jest / Vitest
         if line.starts_with("Test Suites:")
             || line.starts_with("Ran all test suites")
-            || (line.starts_with("Test Files") && (line.contains("passed") || line.contains("failed")))
+            || (line.starts_with("Test Files")
+                && (line.contains("passed") || line.contains("failed")))
         {
             return true;
         }
@@ -2224,11 +2225,7 @@ esac
         assert!(err.contains("3:   return value * scale;"), "got: {err}");
 
         // CRLF mismatch diagnostic
-        fs::write(
-            dir.0.join("win.js"),
-            "const a = 1;\r\nconst b = 2;\r\n",
-        )
-        .unwrap();
+        fs::write(dir.0.join("win.js"), "const a = 1;\r\nconst b = 2;\r\n").unwrap();
         let crlf_err = execute(
             BuiltinTool::EditFile,
             &dir.0,
@@ -2247,10 +2244,16 @@ esac
     #[test]
     fn test_summary_detection_and_idle_hang_termination() {
         assert!(has_completed_test_summary("  12 passing (3s)\n"));
-        assert!(has_completed_test_summary("  1 failing\n  1) Tabs should focus\n"));
-        assert!(has_completed_test_summary("Test Suites: 1 passed, 1 total\nTests: 4 passed\n"));
+        assert!(has_completed_test_summary(
+            "  1 failing\n  1) Tabs should focus\n"
+        ));
+        assert!(has_completed_test_summary(
+            "Test Suites: 1 passed, 1 total\nTests: 4 passed\n"
+        ));
         assert!(has_completed_test_summary("TOTAL: 5 SUCCESS\n"));
-        assert!(!has_completed_test_summary("Compiling packages/mui-material...\nDone.\n"));
+        assert!(!has_completed_test_summary(
+            "Compiling packages/mui-material...\nDone.\n"
+        ));
         assert!(!has_completed_test_summary("passing value into function\n"));
 
         #[cfg(unix)]

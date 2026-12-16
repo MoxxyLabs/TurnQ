@@ -738,10 +738,7 @@ fn normalized_scratch_intent(name: &str, call: &Value) -> Option<String> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let script_args = obj
-        .get("args")
-        .map(Value::to_string)
-        .unwrap_or_default();
+    let script_args = obj.get("args").map(Value::to_string).unwrap_or_default();
     let mut norm_lines = Vec::new();
     for raw_line in code.lines() {
         let trimmed = raw_line.trim();
@@ -753,15 +750,18 @@ fn normalized_scratch_intent(name: &str, call: &Value) -> Option<String> {
             norm_lines.push(collapsed);
         }
     }
-    Some(format!("{runtime}\0{script_args}\0{}", norm_lines.join("\n")))
+    Some(format!(
+        "{runtime}\0{script_args}\0{}",
+        norm_lines.join("\n")
+    ))
 }
 
 fn is_mutating_step(calls: &[Value]) -> bool {
     calls.iter().any(|call| {
         let name = call["function"]["name"].as_str().unwrap_or("");
         match name {
-            "edit_file" | "write_file" | "apply_patch" | "goal_update"
-            | "todo_write" | "memory_save" => true,
+            "edit_file" | "write_file" | "apply_patch" | "goal_update" | "todo_write"
+            | "memory_save" => true,
             "run_command" => !is_search_call(call),
             _ => false,
         }
@@ -1349,8 +1349,14 @@ mod tests {
             assert_eq!(real_guard.before_step(&c), Action::Run);
             real_guard.after_step(&c, &[ok_outcome(&res)]).unwrap();
         }
-        assert!(matches!(real_guard.before_step(&named(98)), Action::Steer(_)));
-        assert!(matches!(real_guard.before_step(&named(99)), Action::Stop(_)));
+        assert!(matches!(
+            real_guard.before_step(&named(98)),
+            Action::Steer(_)
+        ));
+        assert!(matches!(
+            real_guard.before_step(&named(99)),
+            Action::Stop(_)
+        ));
 
         // Comment/whitespace tweaks across renamed scratch scripts still match intent cycle.
         let mut tweak_guard = ToolLoopGuard::default();
@@ -1835,10 +1841,7 @@ mod tests {
             "read_file",
             r#"{"path":"src/Tabs.js","symbol":"getFirstTabChild"}"#,
         )];
-        assert!(matches!(
-            guard2.before_step(&third_guess),
-            Action::Steer(_)
-        ));
+        assert!(matches!(guard2.before_step(&third_guess), Action::Steer(_)));
         // Switching to offset/limit on the same file recovers cleanly.
         let tabs_range = [call(
             "read_file",
