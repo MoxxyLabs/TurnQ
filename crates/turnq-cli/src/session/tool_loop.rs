@@ -23,6 +23,7 @@ const EMPTY_SEARCH_STREAK_LIMIT: usize = 10;
 const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 24;
 const SAME_READ_CONTENT_REPEATS: usize = 6;
 const SAME_OUTLINE_REPEATS: usize = 2;
+const SAME_FILE_MISSING_SYMBOL_STREAK: usize = 2;
 const MAX_STEERS: usize = 4;
 const PRODUCTIVE_STEPS_TO_RESET_STEERS: usize = 3;
 const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 10;
@@ -74,6 +75,9 @@ pub(super) struct ToolLoopGuard {
     steered_outline_path: Option<Fingerprint>,
     last_missing_symbol: Option<(Fingerprint, Fingerprint)>,
     steered_missing_symbol: Option<(Fingerprint, Fingerprint)>,
+    last_missing_symbol_file: Option<Fingerprint>,
+    same_file_missing_symbol_streak: usize,
+    steered_missing_symbol_file: Option<Fingerprint>,
     compaction_resets: usize,
 }
 
@@ -99,6 +103,9 @@ impl ToolLoopGuard {
         self.steered_outline_path = None;
         self.last_missing_symbol = None;
         self.steered_missing_symbol = None;
+        self.last_missing_symbol_file = None;
+        self.same_file_missing_symbol_streak = 0;
+        self.steered_missing_symbol_file = None;
         if summarized {
             self.recent.clear();
             self.search_streak = 0;
@@ -135,6 +142,7 @@ impl ToolLoopGuard {
             || self.steered_read_path.is_some()
             || self.steered_outline_path.is_some()
             || self.steered_missing_symbol.is_some()
+            || self.steered_missing_symbol_file.is_some()
         {
             if self.steered_hashes.contains(&next) {
                 return Action::Stop(
@@ -174,12 +182,22 @@ impl ToolLoopGuard {
                     );
                 }
             }
+            if let (Some(steered_file), Some((proposed_file, _))) =
+                (self.steered_missing_symbol_file, symbol_read_key)
+            {
+                if steered_file == proposed_file {
+                    return Action::Stop(
+                        "The model kept guessing missing symbols in the same file instead of using offset/limit or grep_files.",
+                    );
+                }
+            }
             self.steered_hashes.clear();
             self.steered_intents.clear();
             self.steered_search_spin = false;
             self.steered_read_path = None;
             self.steered_outline_path = None;
             self.steered_missing_symbol = None;
+            self.steered_missing_symbol_file = None;
         }
 
         let is_polling = is_polling_step(calls);
@@ -252,6 +270,27 @@ impl ToolLoopGuard {
                 self.last_missing_symbol = None;
                 return Action::Steer(
                     "Skipped repeated missing symbol: this symbol is not in the file's AST outline. Use read_file with offset/limit or grep_files instead.",
+                );
+            }
+        }
+
+        if let (Some((proposed_file, _)), Some(last_file)) =
+            (symbol_read_key, self.last_missing_symbol_file)
+        {
+            if proposed_file == last_file
+                && self.same_file_missing_symbol_streak >= SAME_FILE_MISSING_SYMBOL_STREAK
+            {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept guessing missing symbols in the same file instead of using offset/limit or grep_files.",
+                    );
+                }
+                self.steers += 1;
+                self.productive_steps_since_steer = 0;
+                self.steered_missing_symbol_file = Some(proposed_file);
+                self.same_file_missing_symbol_streak = 0;
+                return Action::Steer(
+                    "Skipped symbol lookup: multiple symbols were not found in this file's AST outline. Stop guessing symbol names and use read_file with offset/limit or grep_files instead.",
                 );
             }
         }
@@ -411,6 +450,17 @@ impl ToolLoopGuard {
         }
 
         self.last_missing_symbol = single_missing_symbol_result_key(calls, outcomes);
+        if let Some((path_hash, _)) = self.last_missing_symbol {
+            if self.last_missing_symbol_file == Some(path_hash) {
+                self.same_file_missing_symbol_streak += 1;
+            } else {
+                self.last_missing_symbol_file = Some(path_hash);
+                self.same_file_missing_symbol_streak = 1;
+            }
+        } else {
+            self.last_missing_symbol_file = None;
+            self.same_file_missing_symbol_streak = 0;
+        }
 
         let any_ok = outcomes.iter().any(|outcome| outcome.ok);
         let all_hard_error = !outcomes.is_empty() && outcomes.iter().all(|o| o.hard_error);
@@ -1628,5 +1678,37 @@ mod tests {
             r#"{"path":"src/currency.ts","offset":1,"limit":40}"#,
         )];
         assert_eq!(guard.before_step(&range_call), Action::Run);
+
+        // Guessing DIFFERENT nonexistent symbols on the same file steers after 2 misses.
+        let mut guard2 = ToolLoopGuard::default();
+        for sym in ["getNextEnabledTab", "getPreviousEnabledTab"] {
+            let c = [call(
+                "read_file",
+                &format!(r#"{{"path":"src/Tabs.js","symbol":"{sym}"}}"#),
+            )];
+            let r = json!({
+                "path": "src/Tabs.js",
+                "kind": "symbol_not_found",
+                "symbol": sym,
+                "content": "L1-L400 Tabs"
+            })
+            .to_string();
+            assert_eq!(guard2.before_step(&c), Action::Run);
+            guard2.after_step(&c, &[ok_outcome(&r)]).unwrap();
+        }
+        let third_guess = [call(
+            "read_file",
+            r#"{"path":"src/Tabs.js","symbol":"getFirstTabChild"}"#,
+        )];
+        assert!(matches!(
+            guard2.before_step(&third_guess),
+            Action::Steer(_)
+        ));
+        // Switching to offset/limit on the same file recovers cleanly.
+        let tabs_range = [call(
+            "read_file",
+            r#"{"path":"src/Tabs.js","offset":1,"limit":80}"#,
+        )];
+        assert_eq!(guard2.before_step(&tabs_range), Action::Run);
     }
 }

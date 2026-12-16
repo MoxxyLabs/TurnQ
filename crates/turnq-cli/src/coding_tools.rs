@@ -19,7 +19,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ const DEFAULT_GREP_RESULTS: usize = 50;
 const MAX_GREP_RESULTS: usize = 200;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_CMD_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_TEST_IDLE_HANG_SECS: u64 = 15;
 const LEFT_RUNNING_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -959,7 +960,7 @@ fn edit_file(workspace: &Path, args: &Value) -> Result<Value, String> {
         .map_err(|error| format!("Cannot read UTF-8 file {raw_path:?}: {error}."))?;
     let occurrences = original.matches(old_string).count();
     if occurrences == 0 {
-        return Err(format!("old_string was not found in {raw_path:?}."));
+        return Err(diagnose_edit_miss(raw_path, &original, old_string));
     }
     if occurrences > 1 && !replace_all {
         return Err(format!(
@@ -1056,12 +1057,29 @@ fn run_command(
         .map_err(|error| format!("Cannot launch command: {error}."))?;
 
     let cap = max_output_bytes.saturating_mul(4).max(65_536);
+    let started = Instant::now();
+    let last_output_ms = Arc::new(AtomicU64::new(0));
     let (reading, read) = mpsc::channel::<()>();
-    let stdout_kept = keep_output(child.stdout.take(), cap, reading.clone());
-    let stderr_kept = keep_output(child.stderr.take(), cap, reading);
+    let stdout_kept = keep_output(
+        child.stdout.take(),
+        cap,
+        started,
+        Arc::clone(&last_output_ms),
+        reading.clone(),
+    );
+    let stderr_kept = keep_output(
+        child.stderr.take(),
+        cap,
+        started,
+        Arc::clone(&last_output_ms),
+        reading,
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let idle_hang_ms = test_idle_hang_millis();
+    let deadline = started + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
+    let mut idle_after_test_summary = false;
+    let mut last_summary_check_ms: u64 = 0;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             kill_with_children(&mut child);
@@ -1070,10 +1088,42 @@ fn run_command(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     timed_out = true;
                     kill_with_children(&mut child);
                     break None;
+                }
+                if idle_hang_ms > 0 {
+                    let elapsed_ms = now.duration_since(started).as_millis() as u64;
+                    let last_ms = last_output_ms.load(Ordering::Relaxed);
+                    if last_ms > 0
+                        && elapsed_ms.saturating_sub(last_ms) >= idle_hang_ms
+                        && elapsed_ms.saturating_sub(last_summary_check_ms) >= 250
+                    {
+                        last_summary_check_ms = elapsed_ms;
+                        let out_has_summary = has_completed_test_summary(
+                            &String::from_utf8_lossy(
+                                &stdout_kept
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()),
+                            ),
+                        );
+                        let err_has_summary = !out_has_summary
+                            && has_completed_test_summary(
+                                &String::from_utf8_lossy(
+                                    &stderr_kept
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()),
+                                ),
+                            );
+                        if out_has_summary || err_has_summary {
+                            timed_out = true;
+                            idle_after_test_summary = true;
+                            kill_with_children(&mut child);
+                            break None;
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1093,13 +1143,216 @@ fn run_command(
     let half = (max_output_bytes / 2).max(256);
     let (stdout, out_trunc) = truncate_output(&stdout_raw, half);
     let (stderr, err_trunc) = truncate_output(&stderr_raw, half);
-    Ok(json!({
+    let mut payload = json!({
         "exit_code": status.and_then(|s| s.code()),
         "timed_out": timed_out,
         "truncated": out_trunc || err_trunc,
         "stdout": stdout,
         "stderr": stderr,
-    }))
+    });
+    if idle_after_test_summary {
+        payload["idle_after_test_summary"] = json!(true);
+        payload["hint"] = json!(
+            "Tests printed a completion summary and then stayed idle with open handles; process was terminated early. Re-run with --exit (mocha), --watchAll=false (jest), --run (vitest), or --single-run (karma) to exit cleanly."
+        );
+    } else if timed_out && looks_like_test_command(command_text) {
+        payload["hint"] = json!(format!(
+            "Command timed out after {timeout_secs}s. If the test runner hung in watch mode or on open handles, re-run with --exit (mocha), --watchAll=false (jest), --run (vitest), or --single-run (karma), or target a single test file."
+        ));
+    }
+    Ok(payload)
+}
+
+fn test_idle_hang_millis() -> u64 {
+    if let Ok(raw) = std::env::var("TURNQ_TEST_IDLE_HANG_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return secs.saturating_mul(1000);
+        }
+    }
+    DEFAULT_TEST_IDLE_HANG_SECS * 1000
+}
+
+fn looks_like_test_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["mocha", "jest", "vitest", "karma", "run test", "npm test", "yarn test"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Detect clear end-of-run test-runner summary markers (Mocha, Jest, Vitest, Karma)
+/// so a test process that finished printing results and then hung on open handles
+/// can be terminated cleanly instead of burning the entire 300s timeout.
+fn has_completed_test_summary(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let tail_start = text.len().saturating_sub(8192);
+    let mut start = tail_start;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    for raw_line in tail.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Jest / Vitest
+        if line.starts_with("Test Suites:")
+            || line.starts_with("Ran all test suites")
+            || (line.starts_with("Test Files") && (line.contains("passed") || line.contains("failed")))
+        {
+            return true;
+        }
+        // Karma
+        if line.starts_with("TOTAL:") && (line.contains("SUCCESS") || line.contains("FAILED")) {
+            return true;
+        }
+        // Mocha: e.g. "12 passing (3s)" or "1 failing"
+        let mut parts = line.split_whitespace();
+        if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
+            if !first.is_empty()
+                && first.bytes().all(|b| b.is_ascii_digit())
+                && (second == "passing" || second == "failing")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build an actionable error message when `edit_file`'s `old_string` is not found:
+/// preserves the exact `old_string was not found in ...` prefix, notes CRLF mismatch,
+/// and returns the closest line-numbered window in the file so the model can fix
+/// whitespace/context drift on the very next call instead of looping.
+fn diagnose_edit_miss(raw_path: &str, original: &str, old_string: &str) -> String {
+    let base = format!("old_string was not found in {raw_path:?}.");
+    let orig_lines: Vec<&str> = original.lines().collect();
+    if orig_lines.is_empty() {
+        return format!("{base} File is empty.");
+    }
+    let mut notes = Vec::new();
+    let orig_crlf = original.contains("\r\n");
+    let old_crlf = old_string.contains("\r\n");
+    if orig_crlf != old_crlf {
+        notes.push(if orig_crlf {
+            "Note: file uses CRLF (\\r\\n) line endings while old_string uses LF (\\n).".to_owned()
+        } else {
+            "Note: file uses LF (\\n) line endings while old_string uses CRLF (\\r\\n).".to_owned()
+        });
+    }
+
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
+    let max_scan = orig_lines.len().min(50_000);
+
+    // 1. Exact trimmed multi-line sequence match (catches indentation/trailing-space drift).
+    let mut best_range: Option<(usize, usize, bool)> = None; // (start_idx, len, trimmed_exact)
+    if !old_trimmed.is_empty() && old_trimmed.len() <= max_scan {
+        for i in 0..=(max_scan - old_trimmed.len()) {
+            if orig_lines[i].trim() == old_trimmed[0]
+                && (0..old_trimmed.len()).all(|j| orig_lines[i + j].trim() == old_trimmed[j])
+            {
+                best_range = Some((i, old_trimmed.len(), true));
+                break;
+            }
+        }
+    }
+
+    // 2. Otherwise score windows around the longest non-empty anchor lines of old_string.
+    if best_range.is_none() {
+        let mut anchors: Vec<(usize, &str)> = old_trimmed
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.len() >= 4)
+            .map(|(idx, l)| (idx, *l))
+            .collect();
+        anchors.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        anchors.truncate(6);
+
+        let old_nonempty: Vec<&str> = old_trimmed
+            .iter()
+            .copied()
+            .filter(|l| !l.is_empty())
+            .collect();
+        let win_len = old_lines.len().clamp(1, 20);
+        let mut best_score = 0usize;
+        let mut best_start = 0usize;
+
+        for (anchor_rel, anchor_text) in &anchors {
+            for (idx, line) in orig_lines[..max_scan].iter().enumerate() {
+                let lt = line.trim();
+                if lt == *anchor_text || (anchor_text.len() >= 10 && lt.contains(anchor_text)) {
+                    let start = idx.saturating_sub(*anchor_rel);
+                    let end = (start + win_len).min(max_scan);
+                    let mut score = 2; // anchor hit
+                    for ol in &old_nonempty {
+                        if orig_lines[start..end].iter().any(|fl| {
+                            let ft = fl.trim();
+                            ft == *ol || (ol.len() >= 10 && ft.contains(ol))
+                        }) {
+                            score += 3;
+                        }
+                    }
+                    if score > best_score {
+                        best_score = score;
+                        best_start = start;
+                    }
+                }
+            }
+        }
+        if best_score > 0 {
+            best_range = Some((best_start, win_len, false));
+        }
+    }
+
+    let Some((match_start, match_len, trimmed_exact)) = best_range else {
+        let note_str = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", notes.join(" "))
+        };
+        return format!(
+            "{base}{note_str} File has {} lines and none matched old_string. Use read_file or grep_files to inspect the current file.",
+            orig_lines.len()
+        );
+    };
+
+    if trimmed_exact {
+        notes.push(
+            "Note: lines match after trimming whitespace; check exact leading indentation or trailing spaces."
+                .to_owned(),
+        );
+    }
+    let ctx_start = match_start.saturating_sub(2);
+    let ctx_end = (match_start + match_len + 2)
+        .min(orig_lines.len())
+        .min(ctx_start + 18);
+
+    let mut snippet = String::new();
+    for (idx, line) in orig_lines[ctx_start..ctx_end].iter().enumerate() {
+        let entry = format!("  {}: {}\n", ctx_start + idx + 1, line);
+        if snippet.len() + entry.len() > 2048 {
+            snippet.push_str("  ... [truncated]\n");
+            break;
+        }
+        snippet.push_str(&entry);
+    }
+
+    let note_block = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", notes.join("\n"))
+    };
+    format!(
+        "{base}{note_block}\nClosest lines in {raw_path:?} (L{}-L{} of {}; copy exact indentation/text into old_string or call read_file with offset={}):\n{}",
+        ctx_start + 1,
+        ctx_end,
+        orig_lines.len(),
+        ctx_start + 1,
+        snippet.trim_end()
+    )
 }
 
 /// Reads a pipe to its end on its own thread and keeps the first `cap` bytes, so
@@ -1108,6 +1361,8 @@ fn run_command(
 fn keep_output(
     pipe: Option<impl Read + Send + 'static>,
     cap: usize,
+    started: Instant,
+    last_output_ms: Arc<AtomicU64>,
     reading: mpsc::Sender<()>,
 ) -> Arc<Mutex<Vec<u8>>> {
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -1122,6 +1377,8 @@ fn keep_output(
             if read == 0 {
                 break;
             }
+            let elapsed = started.elapsed().as_millis().max(1) as u64;
+            last_output_ms.store(elapsed, Ordering::Relaxed);
             let mut kept = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let room = cap.saturating_sub(kept.len()).min(read);
             kept.extend_from_slice(&chunk[..room]);
@@ -1938,5 +2195,94 @@ esac
             missing_err.contains("src/terminalContrib/links/terminalLinkParsing.js"),
             "expected basename suggestion, got: {missing_err}"
         );
+    }
+
+    #[test]
+    fn edit_file_miss_returns_closest_line_numbered_snippet_and_crlf_note() {
+        let dir = TempDir::new();
+        fs::write(
+            dir.0.join("spacing.js"),
+            "export function spacing(value) {\n  const scale = 8;\n  return value * scale;\n}\n",
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = execute(
+            BuiltinTool::EditFile,
+            &dir.0,
+            &json!({
+                "path": "spacing.js",
+                "old_string": "    const scale = 8;\n    return value * scale;",
+                "new_string": "  const scale = 4;\n  return value * scale;"
+            }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("old_string was not found in \"spacing.js\"."));
+        assert!(err.contains("trimming whitespace"), "got: {err}");
+        assert!(err.contains("2:   const scale = 8;"), "got: {err}");
+        assert!(err.contains("3:   return value * scale;"), "got: {err}");
+
+        // CRLF mismatch diagnostic
+        fs::write(
+            dir.0.join("win.js"),
+            "const a = 1;\r\nconst b = 2;\r\n",
+        )
+        .unwrap();
+        let crlf_err = execute(
+            BuiltinTool::EditFile,
+            &dir.0,
+            &json!({
+                "path": "win.js",
+                "old_string": "const a = 1;\nconst b = 2;",
+                "new_string": "const a = 1;\nconst b = 3;"
+            }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(crlf_err.contains("CRLF"), "got: {crlf_err}");
+    }
+
+    #[test]
+    fn test_summary_detection_and_idle_hang_termination() {
+        assert!(has_completed_test_summary("  12 passing (3s)\n"));
+        assert!(has_completed_test_summary("  1 failing\n  1) Tabs should focus\n"));
+        assert!(has_completed_test_summary("Test Suites: 1 passed, 1 total\nTests: 4 passed\n"));
+        assert!(has_completed_test_summary("TOTAL: 5 SUCCESS\n"));
+        assert!(!has_completed_test_summary("Compiling packages/mui-material...\nDone.\n"));
+        assert!(!has_completed_test_summary("passing value into function\n"));
+
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new();
+            let cancel = AtomicBool::new(false);
+            // Temporarily set a 1s idle hang threshold so the test finishes quickly.
+            std::env::set_var("TURNQ_TEST_IDLE_HANG_SECS", "1");
+            let started = Instant::now();
+            let res = execute(
+                BuiltinTool::RunCommand,
+                &dir.0,
+                &json!({
+                    "command": "sh -c 'echo \"  12 passing (1s)\"; sleep 30'",
+                    "timeout_secs": 30
+                }),
+                DEFAULT_MAX_OUTPUT_BYTES,
+                &cancel,
+            )
+            .unwrap();
+            std::env::remove_var("TURNQ_TEST_IDLE_HANG_SECS");
+            let elapsed = started.elapsed();
+            assert_eq!(res["timed_out"], json!(true));
+            assert_eq!(res["idle_after_test_summary"], json!(true));
+            assert!(
+                res["hint"].as_str().unwrap_or("").contains("--exit"),
+                "expected --exit hint, got: {res}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "expected early idle kill (<10s), took {elapsed:?}"
+            );
+        }
     }
 }
