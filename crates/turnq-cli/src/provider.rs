@@ -223,6 +223,7 @@ pub struct Request<'a> {
     pub include_usage: bool,
     pub include_reasoning: bool,
     pub thinking: crate::config::Thinking,
+    pub reasoning_budget_tokens: Option<i64>,
     pub loop_guard: bool,
 }
 
@@ -253,6 +254,7 @@ impl Opening {
             include_usage: false,
             include_reasoning: false,
             thinking: self.thinking,
+            reasoning_budget_tokens: None,
             loop_guard: false,
         }
     }
@@ -1067,10 +1069,11 @@ fn chat_body(model: &str, request: &Request<'_>) -> Value {
     if let Some(kwargs) = request.thinking.template_kwargs() {
         body["chat_template_kwargs"] = kwargs;
     }
-    if let Some(budget) = request
-        .thinking
-        .reasoning_budget_tokens(request.max_tokens, !request.tools.is_empty())
-    {
+    if let Some(budget) = request.reasoning_budget_tokens.or_else(|| {
+        request
+            .thinking
+            .reasoning_budget_tokens(request.max_tokens, !request.tools.is_empty())
+    }) {
         body["reasoning_budget_tokens"] = json!(budget);
     }
     body

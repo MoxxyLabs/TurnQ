@@ -55,8 +55,8 @@ Chat:
   turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
-  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
+  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
@@ -215,6 +215,8 @@ Options:
   --scale N           Adapter scale (0..2, default 1)
   --doc-packs MODE    Foundry Doc Packs: auto, off, or comma-separated names (e.g. vitest3,zod4)
   --nav-mode MODE     Code navigation mode for read_file/grep_files: smart (default) or legacy
+  --candidates N      Run N isolated git-worktree candidates (1..8, default 1) and pick the
+                      winner with Verifier v2 (4,096/256 sanitized pairwise judge)
   --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
   --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
@@ -239,6 +241,8 @@ Options:
   --think MODE        off, low, medium, high, on or auto
   --adapter NAME      Activate a registered LoRA adapter
   --scale N           Adapter scale (0..2, default 1)
+  --candidates N      Run N isolated git-worktree candidates (1..8, default 1) and pick the
+                      winner with Verifier v2 (4,096/256 sanitized pairwise judge)
   --verify CMD        Shell command that must exit 0 before completion (repeatable)
   --max-iters N       Maximum autonomous iterations (default 100, max 1000)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)

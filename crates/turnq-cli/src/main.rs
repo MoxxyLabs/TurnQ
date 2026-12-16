@@ -1,4 +1,5 @@
 mod bg_tasks;
+mod candidates;
 mod cli_help;
 mod code_nav;
 mod coding_tools;
@@ -98,6 +99,7 @@ struct Args {
     min_net: Option<i64>,
     no_regressions: bool,
     goal: bool,
+    candidates: Option<usize>,
     verify: Vec<String>,
     max_iters: Option<usize>,
     max_mins: Option<u64>,
@@ -295,6 +297,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     if !is_run
         && !is_goal
         && (args.goal
+            || args.candidates.is_some()
             || !args.verify.is_empty()
             || args.max_iters.is_some()
             || args.max_mins.is_some()
@@ -303,7 +306,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.no_auto_check)
     {
         return Err(CliError::usage(
-            "--goal, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
+            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
         ));
     }
     if args.context.is_some()
@@ -791,6 +794,24 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.goal = true;
                     continue;
                 }
+                Some("--candidates") if args.candidates.is_none() => {
+                    let raw_c = utf8(value("--candidates")?, "Candidate count")?;
+                    let parsed = raw_c
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| {
+                            (candidates::MIN_CANDIDATES..=candidates::MAX_CANDIDATES).contains(&n)
+                        })
+                        .ok_or_else(|| {
+                            CliError::usage(format!(
+                                "--candidates must be an integer from {} to {}.",
+                                candidates::MIN_CANDIDATES,
+                                candidates::MAX_CANDIDATES
+                            ))
+                        })?;
+                    args.candidates = Some(parsed);
+                    continue;
+                }
                 Some("--verify") => {
                     args.verify
                         .push(utf8(value("--verify")?, "Verify command")?);
@@ -865,18 +886,23 @@ fn cancel_token() -> Result<Arc<AtomicBool>, CliError> {
 }
 
 fn run_once(args: Args) -> Result<(), CliError> {
+    let candidate_count = args.candidates.unwrap_or(1);
     let is_goal_cmd = args
         .positionals
         .first()
         .is_some_and(|command| command == "goal");
-    let goal_mode = is_goal_cmd
-        || args.goal
-        || !args.verify.is_empty()
-        || args.max_iters.is_some()
-        || args.max_mins.is_some()
-        || args.review
-        || args.no_review
-        || args.no_auto_check;
+    let goal_mode = if candidate_count > 1 {
+        is_goal_cmd || args.goal || args.max_iters.is_some() || args.review || args.no_review
+    } else {
+        is_goal_cmd
+            || args.goal
+            || !args.verify.is_empty()
+            || args.max_iters.is_some()
+            || args.max_mins.is_some()
+            || args.review
+            || args.no_review
+            || args.no_auto_check
+    };
     let prompt = match args.positionals.as_slice() {
         [_, prompt] => prompt.clone(),
         [_, rest @ ..] if goal_mode && !rest.is_empty() => rest.join(" "),
@@ -949,6 +975,47 @@ fn run_once(args: Args) -> Result<(), CliError> {
         for failure in session.mcp.take_failures() {
             eprintln!("turnq: {}", terminal_text(&failure));
         }
+    }
+    if candidate_count > 1 {
+        let goal_cfg = if goal_mode {
+            let mut g = goal::GoalConfig {
+                verify_commands: args.verify.clone(),
+                ..Default::default()
+            };
+            if let Some(iters) = args.max_iters {
+                g.max_iterations = iters;
+            }
+            if let Some(mins) = args.max_mins {
+                g.max_minutes = mins;
+            }
+            if args.review {
+                g.self_review = true;
+            }
+            if args.no_review {
+                g.self_review = false;
+            }
+            if args.no_auto_check {
+                g.auto_detect_checks = false;
+            }
+            Some(g)
+        } else {
+            None
+        };
+        return candidates::run_candidates(
+            &mut session,
+            &selection,
+            &prompt,
+            candidates::CandidatesConfig {
+                count: candidate_count,
+                goal_cfg,
+                verify_commands: args.verify,
+                no_auto_check: args.no_auto_check,
+                max_minutes: args.max_mins,
+                yolo: args.yolo,
+                jsonl: args.jsonl,
+            },
+            &cancel,
+        );
     }
     if goal_mode {
         let mut goal_cfg = goal::GoalConfig {

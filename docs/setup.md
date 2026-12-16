@@ -12,7 +12,7 @@ Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's un
 | --- | --- | --- | --- | --- |
 | 48 GB+ | `kern@35B` `UD-Q5_K_M` | 25.2 GB + 14.3 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
 | 36 GB | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
-| 32 GB | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB | 32K | Verified flagship; `UD-Q3_K_XL` (18.0 GB) adds +1 GB headroom |
+| 32 GB | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB | 64K | Verified flagship; `UD-Q3_K_XL` (18.0 GB) adds +1 GB headroom |
 | 24 GB | `kern@27B` `Q3_K_M` *(or experimental `kern@35B` `UD-IQ2_M`)* | 13.1 GB *(or 14.1 GB + 10.7 GB)* | 32K | `UD-IQ2_M` pending Stage 3 quality gate (`--cache-ram 1024`) |
 | 16 GB | `kern@14B` `Q4_K_M` | 8.4 GB | 16K | Compact fallback for 16 GB machines |
 

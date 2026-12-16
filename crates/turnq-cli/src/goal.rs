@@ -882,7 +882,7 @@ pub fn run_verification(
     Ok(results)
 }
 
-fn run_shell_check(
+pub(crate) fn run_shell_check(
     workspace: &Path,
     command: &str,
     timeout: Duration,
@@ -988,7 +988,7 @@ fn run_shell_check(
 }
 
 /// Auto-detect sensible project verification commands only for languages touched by workspace edits.
-fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
+pub(crate) fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
     let changed = git_changed_files(workspace, start_head);
     if changed.is_empty() {
         return Vec::new();

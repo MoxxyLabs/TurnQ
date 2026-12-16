@@ -109,14 +109,20 @@ impl<'a> Selection<'a> {
             .profiles
             .get(name)
             .ok_or_else(|| format!("Unknown profile {name:?}."))?;
+        let backend = config.backend(profile)?;
+        let model_file = match &backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        let thinking = profile.effective_thinking_for(name, model_file);
         Ok(Self {
             name,
             profile,
-            backend: config.backend(profile)?,
+            backend,
             adapter: None,
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
-            thinking: profile.thinking(),
+            thinking,
             context_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
@@ -900,6 +906,7 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking: selection.thinking.quiet(),
+                reasoning_budget_tokens: None,
                 loop_guard: true,
             },
             cancel,
@@ -924,6 +931,65 @@ impl Session {
                 ))
             }
         }
+    }
+
+    /// Run a single fresh-context pairwise candidate judge call (Verifier v2: 4,096 output /
+    /// 256 reasoning budget, temperature 0.0, seed 42, no tools).
+    pub(crate) fn run_pairwise_judge(
+        &mut self,
+        selection: &Selection<'_>,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+        reasoning_budget: i64,
+        cancel: &AtomicBool,
+    ) -> Result<(String, String), Failure> {
+        check_cancel(cancel)?;
+        let messages = vec![
+            json!({"role": "system", "content": system_prompt}),
+            json!({"role": "user", "content": user_prompt}),
+        ];
+        let adapter = self
+            .applied_adapter
+            .as_ref()
+            .and_then(|d| d.adapter.as_ref())
+            .or(selection.adapter.as_ref());
+        let ctx_cap = (effective_context_tokens(selection) / 2).max(128);
+        let bounded_max_tokens = max_tokens.min(ctx_cap);
+        let mut text = String::new();
+        let completion = self.provider.generate_with_status(
+            &selection.backend,
+            &selection.profile.model,
+            Request {
+                messages: &messages,
+                tools: &[],
+                adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
+                max_tokens: Some(bounded_max_tokens),
+                temperature: Some(0.0),
+                presence_penalty: None,
+                dry_multiplier: None,
+                seed: Some(42),
+                include_usage: false,
+                include_reasoning: false,
+                thinking: Thinking::On,
+                reasoning_budget_tokens: Some(reasoning_budget),
+                loop_guard: true,
+            },
+            cancel,
+            None,
+            |delta| {
+                if let StreamDelta::Text(chunk) = delta {
+                    text.push_str(chunk);
+                }
+                Ok(())
+            },
+        )?;
+        let finish_reason = if completion.truncated {
+            "length".to_owned()
+        } else {
+            "stop".to_owned()
+        };
+        Ok((text, finish_reason))
     }
 
     pub fn history(&self) -> &[Vec<Value>] {
@@ -1370,6 +1436,7 @@ impl Session {
                         include_usage,
                         include_reasoning: carries_reasoning || shows_reasoning,
                         thinking: selection.thinking,
+                        reasoning_budget_tokens: None,
                         loop_guard: true,
                     },
                     cancel,
@@ -2070,6 +2137,7 @@ impl Session {
                     include_usage: false,
                     include_reasoning: false,
                     thinking: selection.thinking,
+                    reasoning_budget_tokens: None,
                     loop_guard: false,
                 },
                 cancel,
@@ -2321,6 +2389,7 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking,
+                reasoning_budget_tokens: None,
                 loop_guard: true,
             },
             cancel,

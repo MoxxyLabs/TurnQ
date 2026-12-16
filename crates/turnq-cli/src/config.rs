@@ -2,6 +2,8 @@ use crate::hardware::ModelFamily;
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 
 pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
+/// Locked SWE / agent-turn reasoning budget (confirmed by P1.M21 think-sweep `KEEP_1024`).
+pub(crate) const KERN_QWEN4_DEFAULT_SWE_REASONING_BUDGET: i64 = 1_024;
 /// Gentle anti-repetition defaults for Qwen4 / `kern@35B` at low temperature.
 pub(crate) const KERN_QWEN4_DEFAULT_PRESENCE_PENALTY: f64 = 0.4;
 pub(crate) const KERN_QWEN4_DEFAULT_DRY_MULTIPLIER: f64 = 0.5;
@@ -193,7 +195,7 @@ impl Thinking {
         let budget = match self {
             Self::Auto => return None,
             Self::Off => return Some(0),
-            Self::On if has_tools => 1_024_i64,
+            Self::On if has_tools => KERN_QWEN4_DEFAULT_SWE_REASONING_BUDGET,
             Self::On => 4_096_i64,
             Self::Low => 1_024_i64,
             Self::Medium => 2_048_i64,
@@ -883,6 +885,22 @@ impl Profile {
             .unwrap_or(Thinking::Auto)
     }
 
+    /// Default thinking level for a session, locking `Thinking::On` (`reasoning_budget = 1024`
+    /// on tool/SWE turns) for Qwen4 / `kern@35B` coding profiles when `reasoning` is unset.
+    pub fn effective_thinking_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Thinking {
+        if let Some(thinking) = self.reasoning.as_deref().and_then(Thinking::parse) {
+            return thinking;
+        }
+        if self.coding_tools && self.is_kern_qwen4(profile_name, model_file) {
+            return Thinking::On;
+        }
+        Thinking::Auto
+    }
+
     pub fn destination(&self) -> String {
         if self.provider == ProviderKind::Demo {
             return "built-in offline demo".into();
@@ -1061,6 +1079,37 @@ mod tests {
         assert_eq!(
             llama_qwen4.effective_dry_multiplier_for("kern@35B", None),
             Some(KERN_QWEN4_DEFAULT_DRY_MULTIPLIER)
+        );
+
+        let swe_qwen4: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=65536",
+        )
+        .unwrap();
+        assert_eq!(
+            swe_qwen4.effective_thinking_for("kern-qwen4", None),
+            Thinking::On
+        );
+        assert_eq!(
+            swe_qwen4
+                .effective_thinking_for("kern-qwen4", None)
+                .reasoning_budget_tokens(Some(16_384), true),
+            Some(1_024)
+        );
+        let swe_qwen4_off: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\nreasoning='off'\ncontext_tokens=65536",
+        )
+        .unwrap();
+        assert_eq!(
+            swe_qwen4_off.effective_thinking_for("kern-qwen4", None),
+            Thinking::Off
+        );
+        let generic_swe: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='local-model'\ncoding_tools=true\ncontext_tokens=32768",
+        )
+        .unwrap();
+        assert_eq!(
+            generic_swe.effective_thinking_for("local", None),
+            Thinking::Auto
         );
     }
 

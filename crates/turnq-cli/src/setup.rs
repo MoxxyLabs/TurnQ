@@ -416,7 +416,7 @@ fn guide(
                         "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
                     ],
                     Some(gb) if gb <= 34 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (32K ctx, bounded thinking 1024) is recommended."),
+                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended."),
                         "Engram shard stays CPU-mmap (-ot per_layer_token_embd=CPU); UD-Q3_K_XL saves +1 GB wired RAM.".into(),
                     ],
                     Some(gb) if gb <= 44 => vec![
@@ -1098,7 +1098,7 @@ mod tests {
 
         let choices_32 = format_kern_model_choices(Some(32));
         assert!(choices_32[2].contains("UD-IQ4_XS"));
-        assert!(choices_32[2].contains("32K ctx"));
+        assert!(choices_32[2].contains("64K ctx"));
         assert!(choices_32[2].contains("[Recommended]"));
         assert!(!choices_32[1].contains("[Recommended]"));
 

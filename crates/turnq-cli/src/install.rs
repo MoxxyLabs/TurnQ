@@ -216,14 +216,14 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
                     "q3xl",
                     "18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs (+1 GB headroom)",
-                    32_768,
+                    65_536,
                     &["kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"],
                 ),
                 "UD-IQ4_XS" => (
                     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
                     "iq4xs",
                     "19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs (verified flagship)",
-                    32_768,
+                    65_536,
                     &["kern-qwen4-iq4xs-core"],
                 ),
                 "UD-Q4_K_S" => (
@@ -752,7 +752,7 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             repo: String::new(),
             filename: filename.to_owned(),
             registry_slugs: Vec::new(),
-            // Hardware sizing clamps this to 32K on 24-32 GB Macs and keeps 64K on 36 GB+.
+            // Hardware sizing clamps this to 32K on 24 GB Macs and keeps 64K on 32 GB+.
             context_tokens: 65_536,
             max_output_tokens: 16_384,
             ram_note: "KERN Qwen4-35B-A3B".into(),
@@ -1595,7 +1595,7 @@ mod tests {
                 assert_eq!(id, "kern-qwen4");
                 assert_eq!(filename, "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
                 assert_eq!(registry_slugs, vec!["kern-qwen4-iq4xs-core"]);
-                assert_eq!(context_tokens, 32_768);
+                assert_eq!(context_tokens, 65_536);
             }
             _ => panic!("expected model"),
         }
