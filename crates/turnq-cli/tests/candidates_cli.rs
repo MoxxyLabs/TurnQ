@@ -111,6 +111,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                stream.set_nonblocking(false).expect("set blocking");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .expect("set timeout");
