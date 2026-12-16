@@ -378,6 +378,52 @@ pub(crate) fn resolve_workspace_path(
     Ok(resolved)
 }
 
+fn suggest_similar_workspace_paths(workspace: &Path, raw: &str, max_results: usize) -> Vec<String> {
+    let Some(target_name) = Path::new(raw).file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if target_name.is_empty() {
+        return Vec::new();
+    }
+    let target_lower = target_name.to_ascii_lowercase();
+    let Ok(root) = workspace.canonicalize() else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 8_000;
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .build();
+    for entry in walker.flatten() {
+        if visited >= MAX_VISITED {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        visited += 1;
+        let matches_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase() == target_lower);
+        if matches_name {
+            if let Ok(rel) = path.strip_prefix(&root) {
+                matches.push(rel.to_string_lossy().replace('\\', "/"));
+                if matches.len() >= max_results {
+                    break;
+                }
+            }
+        }
+    }
+    matches.sort();
+    matches
+}
+
 fn read_file(
     workspace: &Path,
     args: &Value,
@@ -387,7 +433,16 @@ fn read_file(
     let raw_path = args["path"]
         .as_str()
         .ok_or("read_file requires a string path.")?;
-    let path = resolve_workspace_path(workspace, raw_path, true)?;
+    let path = match resolve_workspace_path(workspace, raw_path, true) {
+        Ok(p) => p,
+        Err(err) => {
+            let suggestions = suggest_similar_workspace_paths(workspace, raw_path, 3);
+            if suggestions.is_empty() {
+                return Err(err);
+            }
+            return Err(format!("{err} Did you mean: {}?", suggestions.join(", ")));
+        }
+    };
     if !path.is_file() {
         return Err(format!("Path {raw_path:?} is not a regular file."));
     }
@@ -454,14 +509,23 @@ fn read_file(
                 };
                 match nav.lookup_symbol(query) {
                     SymbolMatch::Unique(decl) => {
-                        let payload = code_nav::render_symbol_payload(
+                        let start_line = ctx
+                            .cache
+                            .take_symbol_cursor(&rel_path, &nav.rev_short, &decl.key)
+                            .unwrap_or(decl.first_line);
+                        let (payload, next_offset) = code_nav::render_symbol_payload_from_offset(
                             raw_path,
                             &nav,
                             decl,
                             &lines,
+                            start_line,
                             &imported_by,
                             max_output_bytes,
                         );
+                        if let Some(next) = next_offset {
+                            ctx.cache
+                                .set_symbol_cursor(&rel_path, &nav.rev_short, &decl.key, next);
+                        }
                         return Ok(ToolOutput::structural(payload, NavReadKind::Symbol));
                     }
                     SymbolMatch::Ambiguous(candidates) => {
@@ -470,6 +534,16 @@ fn read_file(
                         return Ok(ToolOutput::structural(payload, NavReadKind::Ambiguous));
                     }
                     SymbolMatch::Missing => {
+                        if let Some(payload) = code_nav::render_symbol_text_fallback_payload(
+                            raw_path,
+                            &nav,
+                            query,
+                            &lines,
+                            &imported_by,
+                            max_output_bytes,
+                        ) {
+                            return Ok(ToolOutput::structural(payload, NavReadKind::Range));
+                        }
                         let payload = code_nav::render_symbol_not_found_payload(
                             raw_path,
                             &nav,
@@ -509,7 +583,9 @@ fn read_file(
                         .cache
                         .get_or_parse(workspace, &path, &rel_path, &content)
                     {
-                        if nav.declarations.len() >= code_nav::AUTO_OUTLINE_MIN_DECLS {
+                        if nav.declarations.len() >= code_nav::AUTO_OUTLINE_MIN_DECLS
+                            && !ctx.cache.has_delivered_outline(&rel_path, &nav.rev_short)
+                        {
                             let outline = code_nav::render_outline_payload(
                                 raw_path,
                                 &nav,
@@ -525,6 +601,8 @@ fn read_file(
                                 .sum::<usize>()
                                 .min(max_output_bytes);
                             if first_page_bytes > 0 && outline_bytes * 2 < first_page_bytes {
+                                ctx.cache
+                                    .record_outline_delivered(&rel_path, &nav.rev_short);
                                 return Ok(ToolOutput::structural(outline, NavReadKind::Outline));
                             }
                         }
@@ -1689,5 +1767,163 @@ esac
             .as_str()
             .unwrap()
             .contains("[in Worker::target_method"));
+    }
+
+    #[test]
+    fn smart_nav_prevents_read_file_loops_via_text_fallback_outline_fallback_symbol_paging_and_path_hints(
+    ) {
+        let dir = TempDir::new();
+        let nested = dir.0.join("src/terminalContrib/links");
+        fs::create_dir_all(&nested).unwrap();
+        let mut src = String::from("import { buildFullPath } from './core';\n\n");
+        src.push_str("export function hugeMethod(x) {\n");
+        for i in 1..=160 {
+            src.push_str(&format!(
+                "  const step_{i} = buildFullPath(x, {i}); // padding line for size\n"
+            ));
+        }
+        src.push_str("  return step_160;\n}\n\n");
+        for i in 0..25 {
+            src.push_str(&format!(
+                "export function helper_{i}() {{\n  // helper body line A\n  // helper body line B\n  return {i};\n}}\n"
+            ));
+        }
+        src.push_str("\ndescribe('brokenLinks', () => {\n  it('should not warn on anchor', () => {\n    expect(true).toBe(true);\n  });\n});\n");
+        fs::write(nested.join("terminalLinkParsing.js"), &src).unwrap();
+
+        let mut cache = crate::code_nav::NavCache::default();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Missing AST symbol that exists in text (e.g. imported identifier or test title) returns matching source lines.
+        let text_hit = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js", "symbol": "buildFullPath"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(text_hit.payload["kind"], "source");
+        assert!(text_hit.payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("import { buildFullPath }"));
+
+        // Truly absent symbol still returns symbol_not_found.
+        let truly_missing = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js", "symbol": "COMPLETELY_ABSENT_XYZ"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(truly_missing.payload["kind"], "symbol_not_found");
+
+        // 2. First auto read returns compact outline; second auto read of same rev falls through to source lines.
+        let first_auto = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(first_auto.nav_read_kind, Some(NavReadKind::Outline));
+
+        let second_auto = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(second_auto.nav_read_kind, Some(NavReadKind::Range));
+        assert!(second_auto.payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("export function hugeMethod"));
+
+        // 3. Repeated reads of a truncated large symbol automatically advance to the next page.
+        let page1 = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js", "symbol": "hugeMethod"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1.payload["truncated"], json!(true));
+        let off1 = page1.payload["offset"].as_u64().unwrap();
+
+        let page2 = execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminalContrib/links/terminalLinkParsing.js", "symbol": "hugeMethod"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        )
+        .unwrap();
+        let off2 = page2.payload["offset"].as_u64().unwrap();
+        assert!(
+            off2 > off1,
+            "expected page2 offset {off2} > page1 offset {off1}"
+        );
+        assert!(page2.payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("return step_160;"));
+
+        // 4. Missing path suggests existing workspace file with the same filename.
+        let missing_err = match execute_with_nav(
+            BuiltinTool::ReadFile,
+            &dir.0,
+            &json!({"path": "src/terminal/links/terminalLinkParsing.js"}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &cancel,
+            Some(SmartNavContext {
+                policy: ReadPolicy::SmartV1,
+                cache: &mut cache,
+                workspace_index: None,
+            }),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected missing path error"),
+        };
+        assert!(
+            missing_err.contains("src/terminalContrib/links/terminalLinkParsing.js"),
+            "expected basename suggestion, got: {missing_err}"
+        );
     }
 }

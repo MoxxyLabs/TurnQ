@@ -175,12 +175,23 @@ struct NavCacheEntry {
 pub(crate) struct NavCache {
     entries: VecDeque<NavCacheEntry>,
     total_bytes: usize,
+    outlined_revs: VecDeque<(PathBuf, String)>,
+    symbol_cursors: BTreeMap<(PathBuf, String, String), usize>,
 }
 
 impl NavCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.outlined_revs.clear();
+        self.symbol_cursors.clear();
+    }
+
+    /// Reset per-turn navigation cursors (e.g. after context compaction masks earlier reads)
+    /// while keeping parsed AST declarations cached.
+    pub(crate) fn reset_navigation_cursors(&mut self) {
+        self.outlined_revs.clear();
+        self.symbol_cursors.clear();
     }
 
     pub(crate) fn invalidate_path(&mut self, rel_path: &str) {
@@ -194,6 +205,58 @@ impl NavCache {
             keep
         });
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        self.outlined_revs.retain(|(p, _)| *p != normalized);
+        self.symbol_cursors.retain(|(p, _, _), _| *p != normalized);
+    }
+
+    pub(crate) fn has_delivered_outline(&self, rel_path: &str, rev_short: &str) -> bool {
+        let normalized = normalize_rel_path(rel_path);
+        self.outlined_revs
+            .iter()
+            .any(|(p, r)| *p == normalized && r == rev_short)
+    }
+
+    pub(crate) fn record_outline_delivered(&mut self, rel_path: &str, rev_short: &str) {
+        let key = (normalize_rel_path(rel_path), rev_short.to_owned());
+        if self.outlined_revs.iter().any(|k| *k == key) {
+            return;
+        }
+        while self.outlined_revs.len() >= MAX_CACHE_FILES {
+            self.outlined_revs.pop_front();
+        }
+        self.outlined_revs.push_back(key);
+    }
+
+    pub(crate) fn take_symbol_cursor(
+        &mut self,
+        rel_path: &str,
+        rev_short: &str,
+        symbol_key: &str,
+    ) -> Option<usize> {
+        let key = (
+            normalize_rel_path(rel_path),
+            rev_short.to_owned(),
+            normalize_symbol_key(symbol_key),
+        );
+        self.symbol_cursors.remove(&key)
+    }
+
+    pub(crate) fn set_symbol_cursor(
+        &mut self,
+        rel_path: &str,
+        rev_short: &str,
+        symbol_key: &str,
+        next_offset: usize,
+    ) {
+        if self.symbol_cursors.len() >= MAX_CACHE_FILES * 4 {
+            self.symbol_cursors.clear();
+        }
+        let key = (
+            normalize_rel_path(rel_path),
+            rev_short.to_owned(),
+            normalize_symbol_key(symbol_key),
+        );
+        self.symbol_cursors.insert(key, next_offset);
     }
 
     pub(crate) fn get_or_parse(
@@ -408,17 +471,23 @@ fn build_outline_json(
 }
 
 /// Render a JSON-safe exact symbol source payload bounded by `MAX_SYMBOL_LINES`
-/// and `MAX_SYMBOL_SERIALIZED_BYTES` (or `max_bytes` if tighter).
-pub(crate) fn render_symbol_payload(
+/// and `MAX_SYMBOL_SERIALIZED_BYTES` (or `max_bytes` if tighter), starting at `start_line`.
+/// Returns `(payload, next_offset)` where `next_offset` is `Some` when more lines remain.
+pub(crate) fn render_symbol_payload_from_offset(
     raw_path: &str,
     nav: &FileNav,
     decl: &Decl,
     source_lines: &[&str],
+    start_line: usize,
     imported_by: &[String],
     max_bytes: usize,
-) -> Value {
+) -> (Value, Option<usize>) {
     let budget = max_bytes.min(MAX_SYMBOL_SERIALIZED_BYTES).max(1024);
-    let start_idx = decl.first_line.saturating_sub(1).min(source_lines.len());
+    let effective_start_line =
+        start_line.clamp(decl.first_line, decl.last_line.max(decl.first_line));
+    let start_idx = effective_start_line
+        .saturating_sub(1)
+        .min(source_lines.len());
     let decl_end_idx = decl.last_line.min(source_lines.len());
     let capped_end_idx = start_idx.saturating_add(MAX_SYMBOL_LINES).min(decl_end_idx);
 
@@ -436,6 +505,7 @@ pub(crate) fn render_symbol_payload(
             raw_path,
             nav,
             decl,
+            effective_start_line,
             delivered_lines + 1,
             true,
             &probe,
@@ -449,26 +519,56 @@ pub(crate) fn render_symbol_payload(
         delivered_lines += 1;
     }
 
-    let delivered_end_line = decl
-        .first_line
+    let delivered_end_line = effective_start_line
         .saturating_add(delivered_lines)
         .saturating_sub(1);
     let truncated = hit_byte_limit || delivered_end_line < decl.last_line;
-    build_symbol_json(
+    let next_offset = if truncated {
+        let next = effective_start_line.saturating_add(delivered_lines.max(1));
+        (next <= decl.last_line).then_some(next)
+    } else {
+        None
+    };
+    let payload = build_symbol_json(
         raw_path,
         nav,
         decl,
+        effective_start_line,
         delivered_lines,
         truncated,
         &rendered,
         &dep_lines,
-    )
+    );
+    (payload, next_offset)
 }
 
+#[cfg(test)]
+pub(crate) fn render_symbol_payload(
+    raw_path: &str,
+    nav: &FileNav,
+    decl: &Decl,
+    source_lines: &[&str],
+    imported_by: &[String],
+    max_bytes: usize,
+) -> Value {
+    render_symbol_payload_from_offset(
+        raw_path,
+        nav,
+        decl,
+        source_lines,
+        decl.first_line,
+        imported_by,
+        max_bytes,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_symbol_json(
     raw_path: &str,
     nav: &FileNav,
     decl: &Decl,
+    offset_line: usize,
     delivered_lines: usize,
     truncated: bool,
     content: &str,
@@ -479,7 +579,7 @@ fn build_symbol_json(
         "kind": "source",
         "symbol": decl.key,
         "rev": nav.rev_short,
-        "offset": decl.first_line,
+        "offset": offset_line,
         "returned_lines": delivered_lines,
         "total_lines": nav.total_lines,
         "end_line": decl.last_line,
@@ -490,7 +590,7 @@ fn build_symbol_json(
         obj["deps"] = json!(dep_lines);
     }
     if truncated {
-        let next_offset = decl.first_line.saturating_add(delivered_lines.max(1));
+        let next_offset = offset_line.saturating_add(delivered_lines.max(1));
         let remaining = decl.last_line.saturating_sub(next_offset).saturating_add(1);
         obj["next"] = json!({
             "path": raw_path,
@@ -527,6 +627,121 @@ pub(crate) fn render_ambiguous_payload(
         "content": content,
         "hint": "Use a qualified symbol name from the list above, or pass offset and limit.",
     })
+}
+
+/// Fallback when `symbol` is not a top-level AST declaration (e.g. an imported
+/// identifier, object-literal method, or test block description) but appears verbatim
+/// in the file text. Returns merged ±20-line context windows bounded by `max_bytes`.
+pub(crate) fn render_symbol_text_fallback_payload(
+    raw_path: &str,
+    nav: &FileNav,
+    query: &str,
+    source_lines: &[&str],
+    imported_by: &[String],
+    max_bytes: usize,
+) -> Option<Value> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || source_lines.is_empty() {
+        return None;
+    }
+    let mut needles = vec![trimmed];
+    if let Some(tail) = trimmed
+        .rsplit("::")
+        .next()
+        .and_then(|s| s.rsplit('.').next())
+    {
+        if tail != trimmed && tail.len() >= 3 {
+            needles.push(tail);
+        }
+    }
+
+    let mut hits: Vec<usize> = Vec::new();
+    for needle in &needles {
+        for (idx, line) in source_lines.iter().enumerate() {
+            if line.contains(needle) {
+                hits.push(idx);
+            }
+        }
+        if !hits.is_empty() {
+            break;
+        }
+        let lower = needle.to_ascii_lowercase();
+        for (idx, line) in source_lines.iter().enumerate() {
+            if line.to_ascii_lowercase().contains(&lower) {
+                hits.push(idx);
+            }
+        }
+        if !hits.is_empty() {
+            break;
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+
+    const CONTEXT_RADIUS: usize = 20;
+    const MAX_WINDOWS: usize = 3;
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for hit in hits {
+        let start = hit.saturating_sub(CONTEXT_RADIUS);
+        let end = hit
+            .saturating_add(CONTEXT_RADIUS + 1)
+            .min(source_lines.len());
+        if let Some(last) = windows.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        if windows.len() >= MAX_WINDOWS {
+            break;
+        }
+        windows.push((start, end));
+    }
+
+    let budget = max_bytes.min(MAX_SYMBOL_SERIALIZED_BYTES).max(1024);
+    let dep_lines = format_dep_lines(&nav.imports, imported_by);
+    let first_offset = windows[0].0 + 1;
+    let mut rendered = String::new();
+    let mut delivered = 0usize;
+    let mut truncated = false;
+
+    'outer: for (win_idx, (start, end)) in windows.iter().enumerate() {
+        if win_idx > 0 {
+            rendered.push_str("---\n");
+        }
+        for idx in *start..*end {
+            if delivered >= MAX_SYMBOL_LINES {
+                truncated = true;
+                break 'outer;
+            }
+            let line_no = idx + 1;
+            let formatted = format!("{line_no}: {}\n", source_lines[idx]);
+            if rendered.len().saturating_add(formatted.len()) + 512 > budget && delivered > 0 {
+                truncated = true;
+                break 'outer;
+            }
+            rendered.push_str(&formatted);
+            delivered += 1;
+        }
+    }
+
+    let mut obj = json!({
+        "path": raw_path,
+        "kind": "source",
+        "symbol": trimmed,
+        "rev": nav.rev_short,
+        "offset": first_offset,
+        "returned_lines": delivered,
+        "total_lines": nav.total_lines,
+        "truncated": truncated,
+        "content": rendered,
+        "note": format!("Symbol {trimmed:?} is not a top-level AST declaration; showing matching source lines in {raw_path}."),
+    });
+    if !dep_lines.is_empty() {
+        obj["deps"] = json!(dep_lines);
+    }
+    Some(obj)
 }
 
 /// Render an explicit `symbol_not_found` diagnostic plus the compact file outline

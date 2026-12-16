@@ -1392,6 +1392,7 @@ impl Session {
                     self.last_attempt_stats.mask_events += 1;
                 }
                 tool_loop.on_compaction(outcome.summarized);
+                self.nav_cache.reset_navigation_cursors();
             }
             self.compacted = compacted.or(self.compacted);
             let mut step_max_tokens = selection.effective_max_output_tokens().max(1);

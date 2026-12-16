@@ -892,13 +892,13 @@ impl Profile {
         profile_name: &str,
         model_file: Option<&Path>,
     ) -> Thinking {
-        if let Some(thinking) = self.reasoning.as_deref().and_then(Thinking::parse) {
-            return thinking;
+        if self.reasoning.is_some() {
+            return self.thinking();
         }
         if self.coding_tools && self.is_kern_qwen4(profile_name, model_file) {
             return Thinking::On;
         }
-        Thinking::Auto
+        self.thinking()
     }
 
     pub fn destination(&self) -> String {
