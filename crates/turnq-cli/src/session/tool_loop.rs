@@ -596,9 +596,36 @@ fn hash_results(outcomes: &[ToolOutcome<'_>]) -> Fingerprint {
     hasher.update((outcomes.len() as u64).to_le_bytes());
     for outcome in outcomes {
         hasher.update([u8::from(outcome.ok), u8::from(outcome.hard_error)]);
-        hash_str(&mut hasher, outcome.content);
+        let normalized = normalize_result_for_hash(outcome.content);
+        hash_str(&mut hasher, normalized.as_ref());
     }
     hasher.finalize().into()
+}
+
+/// Strip volatile script-identity fields (`name`, `path`, `evicted`, `note`) from
+/// `scratch_script` JSON results so identical outputs produced by renamed scratch
+/// scripts hash identically and trigger `EXACT_CYCLE_REPEATS`.
+fn normalize_result_for_hash(content: &str) -> std::borrow::Cow<'_, str> {
+    if !content.trim_start().starts_with('{') {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(content) else {
+        return std::borrow::Cow::Borrowed(content);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return std::borrow::Cow::Borrowed(content);
+    };
+    if obj.contains_key("runtime")
+        && obj.contains_key("stdout")
+        && (obj.contains_key("name") || obj.contains_key("path"))
+    {
+        obj.remove("name");
+        obj.remove("path");
+        obj.remove("evicted");
+        obj.remove("note");
+        return std::borrow::Cow::Owned(val.to_string());
+    }
+    std::borrow::Cow::Borrowed(content)
 }
 
 fn hash_str(hasher: &mut Sha256, text: &str) {
@@ -624,6 +651,12 @@ fn hash_call_intent(calls: &[Value]) -> (Fingerprint, bool) {
         if let Some(intent) = normalized_search_intent(name, call) {
             normalized_any = true;
             hash_str(&mut hasher, "search-intent");
+            hash_str(&mut hasher, &intent);
+            continue;
+        }
+        if let Some(intent) = normalized_scratch_intent(name, call) {
+            normalized_any = true;
+            hash_str(&mut hasher, "scratch-intent");
             hash_str(&mut hasher, &intent);
             continue;
         }
@@ -688,11 +721,46 @@ fn is_polling_step(calls: &[Value]) -> bool {
         })
 }
 
+/// Normalize `scratch_script` calls carrying `code` by ignoring `name` and
+/// stripping comment lines (`#`, `//`) plus whitespace variance so renaming a
+/// probe (`pattern_hunt7` -> `pattern_hunt8`) with minor comment/whitespace
+/// tweaks still counts as the same intent.
+fn normalized_scratch_intent(name: &str, call: &Value) -> Option<String> {
+    if name != crate::scratch::TOOL_NAME {
+        return None;
+    }
+    let args = parse_args(call)?;
+    let obj = args.as_object()?;
+    let code = obj.get("code")?.as_str()?;
+    let runtime = obj
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let script_args = obj
+        .get("args")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let mut norm_lines = Vec::new();
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let collapsed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if !collapsed.is_empty() {
+            norm_lines.push(collapsed);
+        }
+    }
+    Some(format!("{runtime}\0{script_args}\0{}", norm_lines.join("\n")))
+}
+
 fn is_mutating_step(calls: &[Value]) -> bool {
     calls.iter().any(|call| {
         let name = call["function"]["name"].as_str().unwrap_or("");
         match name {
-            "edit_file" | "write_file" | "apply_patch" | "scratch_script" | "goal_update"
+            "edit_file" | "write_file" | "apply_patch" | "goal_update"
             | "todo_write" | "memory_save" => true,
             "run_command" => !is_search_call(call),
             _ => false,
@@ -1259,6 +1327,73 @@ mod tests {
         }
         assert!(matches!(guard.before_step(&named(98)), Action::Steer(_)));
         assert!(matches!(guard.before_step(&named(99)), Action::Stop(_)));
+
+        // Realistic JSON scratch_script results containing distinct `name` and `path`
+        // fields must still match at EXACT_CYCLE_REPEATS (not silently defeat result hashing).
+        let mut real_guard = ToolLoopGuard::default();
+        for n in 0..EXACT_CYCLE_REPEATS {
+            let c = named(n);
+            let res = json!({
+                "ok": true,
+                "name": format!("hunt{n}"),
+                "path": format!("/tmp/session.scratch/hunt{n}"),
+                "runtime": "python3",
+                "wrote": true,
+                "exit_code": 0,
+                "timed_out": false,
+                "truncated": false,
+                "stdout": "45\n",
+                "stderr": ""
+            })
+            .to_string();
+            assert_eq!(real_guard.before_step(&c), Action::Run);
+            real_guard.after_step(&c, &[ok_outcome(&res)]).unwrap();
+        }
+        assert!(matches!(real_guard.before_step(&named(98)), Action::Steer(_)));
+        assert!(matches!(real_guard.before_step(&named(99)), Action::Stop(_)));
+
+        // Comment/whitespace tweaks across renamed scratch scripts still match intent cycle.
+        let mut tweak_guard = ToolLoopGuard::default();
+        for n in 0..INTENT_CYCLE_REPEATS {
+            let c = [call(
+                "scratch_script",
+                &json!({
+                    "name": format!("pattern_hunt{n}.py"),
+                    "runtime": "python3",
+                    "code": format!("# attempt {n}\n  print( sum(range(10)) )\n")
+                })
+                .to_string(),
+            )];
+            let res = json!({
+                "ok": true,
+                "name": format!("pattern_hunt{n}.py"),
+                "path": format!("/tmp/s.scratch/pattern_hunt{n}.py"),
+                "runtime": "python3",
+                "stdout": "45\n",
+                "stderr": "",
+                "exit_code": 0
+            })
+            .to_string();
+            assert_eq!(tweak_guard.before_step(&c), Action::Run);
+            tweak_guard.after_step(&c, &[ok_outcome(&res)]).unwrap();
+        }
+        let next_tweak = [call(
+            "scratch_script",
+            &json!({
+                "name": "pattern_hunt99.py",
+                "runtime": "python3",
+                "code": "# final try\nprint(sum(range(10)))"
+            })
+            .to_string(),
+        )];
+        assert!(matches!(
+            tweak_guard.before_step(&next_tweak),
+            Action::Steer(_)
+        ));
+        assert!(matches!(
+            tweak_guard.before_step(&next_tweak),
+            Action::Stop(_)
+        ));
 
         let mut rerun = ToolLoopGuard::default();
         for n in 0..EXACT_CYCLE_REPEATS + 2 {
