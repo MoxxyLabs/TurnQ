@@ -270,3 +270,103 @@ Customers may request a full SLA refund within 14 calendar days when uptime drop
     assert!(uninstall.status.success(), "{uninstall:?}");
     assert!(!sb.foundry_dir.join("manifest.json").exists());
 }
+
+#[test]
+fn foundry_doc_packs_list_and_search_work_without_login_or_gpu() {
+    let sb = FoundrySandbox::new("docpacks");
+
+    // 1. Listing built-in JS/TS doc packs works without login or paid Foundry entitlement.
+    let list_out = sb.cmd(&["foundry", "packs", "--json"]).output().unwrap();
+    assert!(list_out.status.success(), "{list_out:?}");
+    let packs: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let names: Vec<&str> = packs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for expected in [
+        "vitest3",
+        "zod4",
+        "effect3",
+        "react19",
+        "nextjs16",
+        "threejs",
+        "shadcn",
+        "tailwind4",
+        "drizzle",
+        "vite6",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing built-in doc pack {expected} in {names:?}"
+        );
+    }
+
+    // 2. Searching built-in doc packs returns exact BM25 breaking-API cards.
+    let search_out = sb
+        .cmd(&[
+            "foundry",
+            "packs",
+            "search",
+            "WebGPURenderer init TSL MeshStandardNodeMaterial",
+            "--pack",
+            "threejs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search_out.status.success(), "{search_out:?}");
+    let hits: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    let arr = hits.as_array().unwrap();
+    assert!(!arr.is_empty(), "expected threejs doc pack hit");
+    assert_eq!(arr[0]["index"], "threejs");
+    assert!(arr[0]["symbol"]
+        .as_str()
+        .unwrap()
+        .contains("WebGPURenderer"));
+    assert!(arr[0]["matched_terms"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn turnq_pack_cli_list_search_and_bundle_metadata_work() {
+    let sb = FoundrySandbox::new("pack-cli");
+
+    let help = sb.cmd(&["pack", "--help"]).output().unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help_str = String::from_utf8_lossy(&help.stdout);
+    assert!(help_str.contains("turnq pack pull"), "{help_str}");
+    assert!(help_str.contains("turnq pack sync"), "{help_str}");
+
+    let list = sb.cmd(&["pack", "list", "--json"]).output().unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let packs: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let next = packs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "nextjs16")
+        .expect("missing nextjs16 pack");
+    assert_eq!(next["ecosystem"], "npm");
+    assert_eq!(next["semver_range"], ">=16.0.0 <17.0.0");
+    assert_eq!(next["recommended_lora"]["slug"], "mod-nextjs16-jsts-qwen4");
+    assert_eq!(next["recommended_lora"]["version"], "0.2.0");
+
+    let search = sb
+        .cmd(&[
+            "pack",
+            "search",
+            "z.treeifyError z.flattenError",
+            "--pack",
+            "zod4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search.status.success(), "{search:?}");
+    let hits: Value = serde_json::from_slice(&search.stdout).unwrap();
+    let arr = hits.as_array().unwrap();
+    assert!(!arr.is_empty());
+    assert_eq!(arr[0]["index"], "zod4");
+    assert!(arr[0]["symbol"].as_str().unwrap().contains("treeifyError"));
+}

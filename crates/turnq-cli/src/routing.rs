@@ -57,10 +57,12 @@ impl Decision {
 
 impl Routing {
     pub(crate) fn validate(&self, profile: &Profile, backend: &Backend) -> Result<(), String> {
-        if !matches!(backend, Backend::Llama { .. }) {
-            return Err(
-                "Automatic LoRA routing requires a managed llama.cpp model profile.".into(),
-            );
+        let supports_lora = matches!(
+            backend,
+            Backend::Llama { .. } | Backend::LocalEndpoint { .. }
+        ) && profile.provider == crate::config::ProviderKind::Llama;
+        if !supports_lora {
+            return Err("Automatic LoRA routing requires a llama.cpp model profile.".into());
         }
         let aliases = &profile.adapters;
         if aliases
@@ -269,6 +271,37 @@ impl Turn {
 
     pub(crate) fn adapter(&self) -> Option<&AdapterSelection> {
         self.decision.adapter.as_ref()
+    }
+
+    /// Creates a routing turn from an active Foundry Doc Pack's `recommended_lora`.
+    pub(crate) fn from_pack_recommendation(
+        aliases: Vec<String>,
+        adapter: AdapterSelection,
+    ) -> Self {
+        Self {
+            aliases,
+            decision: Decision {
+                adapter: Some(adapter),
+                reason: "doc_pack",
+            },
+            pending: true,
+            model_allowed: false,
+            selection_call: None,
+        }
+    }
+
+    /// Applies a Foundry Doc Pack's `recommended_lora` when routing fell through
+    /// to an empty default (no manual override and no explicit rule match).
+    pub(crate) fn apply_pack_recommendation(&mut self, adapter: AdapterSelection) -> bool {
+        if self.decision.reason != "default" || self.decision.adapter.is_some() {
+            return false;
+        }
+        self.decision = Decision {
+            adapter: Some(adapter),
+            reason: "doc_pack",
+        };
+        self.pending = true;
+        true
     }
 
     pub(crate) fn pending_decision(&mut self) -> Option<&Decision> {

@@ -1,0 +1,141 @@
+{
+  "name": "better-auth",
+  "title": "Better Auth v1",
+  "version": "1.x",
+  "ecosystem": "npm",
+  "semver_range": ">=1.0.0 <2.0.0",
+  "packages": [
+    "better-auth"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/better-auth/card-a.md",
+      "kind": "doc",
+      "symbol": "betterAuth({ database, emailAndPassword, socialProviders, plugins }) server config (replaces authOptions)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { betterAuth } from \"better-auth\"; export const auth = betterAuth({ database, emailAndPassword: { enabled: true }, socialProviders: { github: { clientId: process.env.GITHUB_CLIENT_ID!, clientSecret: process.env.GITHUB_CLIENT_SECRET! } }, plugins: [] });\nRemoved/Deprecated vs Modern: v1 uses one exported auth instance from auth.ts; do not use NextAuth-style authOptions, providers array, or pages callbacks. database is required unless a plugin supplies storage; email/password is disabled until emailAndPassword.enabled is true. socialProviders is an object keyed by provider id, not an array."
+    },
+    {
+      "path": "packs/better-auth/card-b.md",
+      "kind": "doc",
+      "symbol": "drizzleAdapter(db, { provider: \"pg\" | \"sqlite\" | \"mysql\" }) schema adapter (replaces typeormAdapter)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { drizzleAdapter } from \"better-auth/adapters/drizzle\"; import { db } from \"./db\"; import * as schema from \"./db/auth-schema\";\nbetterAuth({ database: drizzleAdapter(db, { provider: \"pg\", schema }) });\nRemoved/Deprecated vs Modern: pass the Drizzle db instance plus explicit provider string pg/sqlite/mysql and generated Better Auth tables. Do not pass a raw SQL connection, use typeormAdapter, or omit provider when dialect cannot be inferred. CLI generate must target this schema before migrate."
+    },
+    {
+      "path": "packs/better-auth/card-c.md",
+      "kind": "doc",
+      "symbol": "prismaAdapter(prismaClient, { provider: \"postgresql\" | \"sqlite\" | \"mysql\" }) (replaces PrismaAdapter)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { prismaAdapter } from \"better-auth/adapters/prisma\"; import { PrismaClient } from \"@prisma/client\"; const prisma = new PrismaClient();\nbetterAuth({ database: prismaAdapter(prisma, { provider: \"postgresql\" }) });\nRemoved/Deprecated vs Modern: lowercase factory prismaAdapter replaces NextAuth-style PrismaAdapter import/capitalization. provider values are postgresql/sqlite/mysql matching Prisma datasource, not pg. Generate Better Auth models into schema.prisma with @better-auth/cli before using sessions."
+    },
+    {
+      "path": "packs/better-auth/card-d.md",
+      "kind": "doc",
+      "symbol": "database: new Pool(connectionString) Kysely PostgreSQL dialect (replaces createPool adapter)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { Pool } from \"pg\"; import { betterAuth } from \"better-auth\";\nexport const auth = betterAuth({ database: new Pool({ connectionString: process.env.DATABASE_URL }) });\nRemoved/Deprecated vs Modern: for built-in Kysely PostgreSQL support pass a pg Pool directly as database; no createPool(), databaseUrl string, or adapter wrapper is needed. For custom Kysely instances use the documented Kysely dialect config, not a raw mysql/sqlite driver pretending to be pg."
+    },
+    {
+      "path": "packs/better-auth/card-e.md",
+      "kind": "doc",
+      "symbol": "toNextJsHandler(auth) + nextCookies() last plugin App Router route (replaces NextAuth route)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { toNextJsHandler } from \"better-auth/next-js\"; import { nextCookies } from \"better-auth/next-js\"; import { auth } from \"@/lib/auth\";\n// auth.ts plugins: [nextCookies()] must be last\nexport const { GET, POST } = toNextJsHandler(auth);\nRemoved/Deprecated vs Modern: App Router uses app/api/auth/[...all]/route.ts exporting GET/POST from toNextJsHandler. Do not use NextAuth([...]) default export or pages/api/auth/[...nextauth]. nextCookies enables server action cookie writes and must be the final plugins entry."
+    },
+    {
+      "path": "packs/better-auth/card-f.md",
+      "kind": "doc",
+      "symbol": "auth.api.getSession({ headers: await headers() }) server session (replaces getServerSession)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { headers } from \"next/headers\"; import { auth } from \"@/lib/auth\";\nconst session = await auth.api.getSession({ headers: await headers() });\nif (!session) redirect(\"/login\");\nRemoved/Deprecated vs Modern: v1 server components/route handlers call auth.api.getSession with request headers. In Next.js 15 headers() is async, so await it. Do not use getServerSession(authOptions), unstable_getServerSession, or read cookies manually for normal session validation."
+    },
+    {
+      "path": "packs/better-auth/card-g.md",
+      "kind": "doc",
+      "symbol": "createAuthClient({ baseURL, plugins }) better-auth/react signIn.email signUp.email useSession",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { createAuthClient } from \"better-auth/react\"; export const authClient = createAuthClient({ baseURL: process.env.NEXT_PUBLIC_APP_URL! });\nawait authClient.signIn.email({ email, password }); await authClient.signUp.email({ email, password, name }); await authClient.signOut(); const { data } = authClient.useSession();\nRemoved/Deprecated vs Modern: React hooks come from better-auth/react client; vanilla clients use better-auth/client. Do not import signIn/useSession from next-auth/react or call /api/auth/callback/credentials."
+    },
+    {
+      "path": "packs/better-auth/card-h.md",
+      "kind": "doc",
+      "symbol": "organization() + organizationClient() multi-tenant plugin pair (replaces tenant middleware)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { organization } from \"better-auth/plugins\"; import { organizationClient } from \"better-auth/client/plugins\";\nbetterAuth({ plugins: [organization()] }); createAuthClient({ plugins: [organizationClient()] });\nRemoved/Deprecated vs Modern: organizations require both server organization() and matching organizationClient(). Client methods live under authClient.organization.*; do not implement custom tenantId middleware or expect organization APIs without installing the client plugin and generated organization tables."
+    },
+    {
+      "path": "packs/better-auth/card-i.md",
+      "kind": "doc",
+      "symbol": "twoFactor() + twoFactorClient({ onTwoFactorRedirect }) TOTP plugin pair (replaces mfa middleware)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { twoFactor } from \"better-auth/plugins\"; import { twoFactorClient } from \"better-auth/client/plugins\";\nbetterAuth({ plugins: [twoFactor()] }); createAuthClient({ plugins: [twoFactorClient({ onTwoFactorRedirect() { window.location.href = \"/2fa\"; } })] });\nRemoved/Deprecated vs Modern: enable server twoFactor() and client twoFactorClient() together. The redirect callback is onTwoFactorRedirect, not a generic mfa flag or custom signIn middleware. Generate twoFactor columns before enabling TOTP flows."
+    },
+    {
+      "path": "packs/better-auth/card-j.md",
+      "kind": "doc",
+      "symbol": "magicLink({ sendMagicLink }) + magicLinkClient() passwordless plugin (replaces EmailProvider)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { magicLink } from \"better-auth/plugins\"; import { magicLinkClient } from \"better-auth/client/plugins\";\nbetterAuth({ plugins: [magicLink({ async sendMagicLink({ email, url }) { await mailer.send(email, url); } })] }); createAuthClient({ plugins: [magicLinkClient()] });\nRemoved/Deprecated vs Modern: passwordless links use magicLink server plugin plus magicLinkClient, then authClient.signIn.magicLink({ email }). Do not configure NextAuth EmailProvider, nodemailer transport inside providers, or emailAndPassword for link-only login."
+    },
+    {
+      "path": "packs/better-auth/card-k.md",
+      "kind": "doc",
+      "symbol": "passkey() + passkeyClient() WebAuthn plugin registration authenticate (replaces FIDO middleware)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { passkey } from \"better-auth/plugins\"; import { passkeyClient } from \"better-auth/client/plugins\";\nbetterAuth({ plugins: [passkey()] }); createAuthClient({ plugins: [passkeyClient()] });\nawait authClient.passkey.addPasskey(); await authClient.signIn.passkey();\nRemoved/Deprecated vs Modern: WebAuthn is provided by passkey()/passkeyClient(), not custom FIDO routes or a webauthn boolean on emailAndPassword. Install both sides and run schema generation for passkey storage before calling registration/authentication endpoints."
+    },
+    {
+      "path": "packs/better-auth/card-l.md",
+      "kind": "doc",
+      "symbol": "admin() + adminClient() role ban impersonation plugin (replaces isAdmin callback)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { admin } from \"better-auth/plugins\"; import { adminClient } from \"better-auth/client/plugins\";\nbetterAuth({ plugins: [admin()] }); createAuthClient({ plugins: [adminClient()] });\nawait authClient.admin.listUsers({ query: { limit: 10 } });\nRemoved/Deprecated vs Modern: admin APIs are plugin endpoints under authClient.admin.*, not session.user.isAdmin callbacks or manual role checks baked into signIn. Add admin() server-side and adminClient() client-side, then generate admin/user role fields."
+    },
+    {
+      "path": "packs/better-auth/card-m.md",
+      "kind": "doc",
+      "symbol": "bearer() Authorization Bearer token plugin + jwt() JWKS token plugin (replaces jwt callback)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { bearer, jwt } from \"better-auth/plugins\";\nbetterAuth({ plugins: [bearer(), jwt()] });\nfetch(\"/api/auth/token\", { headers: { authorization: `Bearer ${sessionToken}` } });\nRemoved/Deprecated vs Modern: bearer() lets API requests authenticate with Authorization: Bearer <session token>; jwt() exposes JWT/JWKS endpoints for token verification. Do not use NextAuth jwt/session callbacks or encode tokens manually in signIn callbacks."
+    },
+    {
+      "path": "packs/better-auth/card-n.md",
+      "kind": "doc",
+      "symbol": "openAPI() /api/auth/reference scalar plugin (replaces swagger custom route)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { openAPI } from \"better-auth/plugins\"; import { betterAuth } from \"better-auth\";\nexport const auth = betterAuth({ plugins: [openAPI()] });\n// GET /api/auth/reference\nRemoved/Deprecated vs Modern: documentation UI is enabled by openAPI() plugin and served through the mounted Better Auth handler at /api/auth/reference. Do not add a separate swagger route, express-openapi middleware, or assume OpenAPI exists without the plugin."
+    },
+    {
+      "path": "packs/better-auth/card-o.md",
+      "kind": "doc",
+      "symbol": "databaseHooks.user.create.before session.create.after + hooks createAuthMiddleware (replaces events)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { createAuthMiddleware } from \"better-auth/api\";\nbetterAuth({ databaseHooks: { user: { create: { before: async (user) => ({ data: { ...user, role: \"member\" } }), after: async (user) => {} } }, session: { create: { after: async (session) => {} } } }, hooks: { before: createAuthMiddleware(async (ctx) => {}), after: createAuthMiddleware(async (ctx) => {}) } });\nRemoved/Deprecated vs Modern: use databaseHooks for model lifecycle and hooks.before/after with createAuthMiddleware for request lifecycle; not NextAuth events/callbacks."
+    },
+    {
+      "path": "packs/better-auth/card-p.md",
+      "kind": "doc",
+      "symbol": "user.additionalFields + session.cookieCache { enabled, maxAge } + trustedOrigins CLI generate migrate Hono auth.handler(c.req.raw)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: import { betterAuth } from \"better-auth\";\nbetterAuth({ user: { additionalFields: { plan: { type: \"string\", required: false } } }, session: { cookieCache: { enabled: true, maxAge: 300 } }, trustedOrigins: [\"https://app.example.com\"] });\nCLI: npx @better-auth/cli generate; npx @better-auth/cli migrate. Hono: app.on([\"POST\",\"GET\"], \"/api/auth/*\", (c) => auth.handler(c.req.raw)); Express: app.all(\"/api/auth/*\", toNodeHandler(auth)).\nRemoved/Deprecated vs Modern: additionalFields/cookieCache/trustedOrigins are config keys, not callbacks; regenerate schema after changes."
+    }
+  ]
+}

@@ -135,6 +135,30 @@ impl Settings {
     fn limit(&self, kind: Kind) -> Duration {
         self.limit.unwrap_or_else(|| kind.limit())
     }
+
+    /// Parses check kind names (such as `recommended_checks` from a Foundry Doc Pack)
+    /// into recognized completion check kinds.
+    pub(crate) fn parse_recommended_kinds(names: &[String]) -> Vec<Kind> {
+        let mut out = Vec::new();
+        for name in names {
+            let lower = name.trim().to_ascii_lowercase();
+            if let Some(kind) = Kind::ALL.into_iter().find(|k| k.name() == lower) {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies pack-declared `recommended_checks` when the profile left
+    /// `completion_check` unset and no checks were already active.
+    pub(crate) fn apply_recommended_checks(&mut self, profile: &Profile, names: &[String]) {
+        if profile.completion_check.is_some() || !self.kinds.is_empty() {
+            return;
+        }
+        self.kinds = Self::parse_recommended_kinds(names);
+    }
 }
 
 #[derive(Debug)]
@@ -1116,15 +1140,7 @@ fn run_shown(
 fn run_for(check: &Check, timeout: Duration, cancel: &AtomicBool) -> Result<Run, Cancelled> {
     let started = Instant::now();
     let line = format!("{} 2>&1", check.command);
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", &line]);
-        command
-    } else {
-        let mut command = Command::new("sh");
-        command.args(["-c", &line]);
-        command
-    };
+    let mut command = crate::coding_tools::shell_command(&line, false);
     command
         .current_dir(&check.dir)
         // Test runners and linters leave watch mode and prompts when CI is set.

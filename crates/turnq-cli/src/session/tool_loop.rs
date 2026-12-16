@@ -22,10 +22,12 @@ const SAME_SEARCH_OUTPUT_REPEATS: usize = 6;
 const EMPTY_SEARCH_STREAK_LIMIT: usize = 10;
 const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 24;
 const SAME_READ_CONTENT_REPEATS: usize = 6;
+const SAME_OUTLINE_REPEATS: usize = 2;
 const MAX_STEERS: usize = 4;
 const PRODUCTIVE_STEPS_TO_RESET_STEERS: usize = 3;
 const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 10;
 const MAX_CONSECUTIVE_FAILED_STEPS: usize = 16;
+const MAX_COMPACTION_RESETS: usize = 6;
 
 type Fingerprint = [u8; 32];
 
@@ -67,20 +69,72 @@ pub(super) struct ToolLoopGuard {
     same_search_output_streak: usize,
     last_read_payload: Option<(Fingerprint, Fingerprint)>,
     same_read_payload_streak: usize,
+    last_outline_path: Option<Fingerprint>,
+    same_outline_streak: usize,
+    steered_outline_path: Option<Fingerprint>,
+    last_missing_symbol: Option<(Fingerprint, Fingerprint)>,
+    steered_missing_symbol: Option<(Fingerprint, Fingerprint)>,
+    compaction_resets: usize,
 }
 
 impl ToolLoopGuard {
+    /// Notify the guard that context compaction just masked or summarized older
+    /// tool outputs. Clearing stale pre-compaction read/repeat streaks prevents
+    /// false `tool_loop` aborts when the model legitimately recovers trimmed
+    /// file contents or re-checks state after compaction, while keeping a hard
+    /// reset cap so true post-compaction doom loops are still caught.
+    pub(super) fn on_compaction(&mut self, summarized: bool) {
+        if self.compaction_resets >= MAX_COMPACTION_RESETS {
+            return;
+        }
+        self.compaction_resets += 1;
+        self.steered_hashes.clear();
+        self.steered_intents.clear();
+        self.steered_search_spin = false;
+        self.steered_read_path = None;
+        self.last_read_payload = None;
+        self.same_read_payload_streak = 0;
+        self.last_outline_path = None;
+        self.same_outline_streak = 0;
+        self.steered_outline_path = None;
+        self.last_missing_symbol = None;
+        self.steered_missing_symbol = None;
+        if summarized {
+            self.recent.clear();
+            self.search_streak = 0;
+            self.empty_search_streak = 0;
+            self.last_search_output = None;
+            self.same_search_output_streak = 0;
+            if self.hard_error_streak == 0 {
+                self.steers = 0;
+                self.productive_steps_since_steer = 0;
+            } else {
+                self.steers = self.steers.saturating_sub(1);
+            }
+        } else {
+            // Keep only the newest unmasked step so masked calls can be recovered
+            // once if needed while repeated post-masking loops still trigger.
+            while self.recent.len() > 1 {
+                self.recent.pop_front();
+            }
+            self.steers = self.steers.saturating_sub(1);
+        }
+    }
     /// Inspect the calls a model just proposed before running them.
     pub(super) fn before_step(&mut self, calls: &[Value]) -> Action {
         let next = hash_calls(calls);
         let (next_intent, has_normalized_intent) = hash_call_intent(calls);
         let is_search = is_search_step(calls);
         let read_path = single_read_path_hash(calls);
+        let outline_read_path = single_outline_read_path_hash(calls);
+        let symbol_read_key = single_symbol_read_key(calls);
 
         if !self.steered_hashes.is_empty()
             || !self.steered_intents.is_empty()
             || self.steered_search_spin
             || self.steered_read_path.is_some()
+            || self.steered_outline_path.is_some()
+            || self.steered_missing_symbol.is_some()
         {
             if self.steered_hashes.contains(&next) {
                 return Action::Stop(
@@ -104,10 +158,28 @@ impl ToolLoopGuard {
                     );
                 }
             }
+            if let (Some(steered), Some(proposed)) = (self.steered_outline_path, outline_read_path)
+            {
+                if steered == proposed {
+                    return Action::Stop(
+                        "The model kept requesting the same file outline instead of reading a symbol or line range.",
+                    );
+                }
+            }
+            if let (Some(steered), Some(proposed)) = (self.steered_missing_symbol, symbol_read_key)
+            {
+                if steered == proposed {
+                    return Action::Stop(
+                        "The model kept requesting a missing symbol instead of using offset/limit or grep_files.",
+                    );
+                }
+            }
             self.steered_hashes.clear();
             self.steered_intents.clear();
             self.steered_search_spin = false;
             self.steered_read_path = None;
+            self.steered_outline_path = None;
+            self.steered_missing_symbol = None;
         }
 
         let is_polling = is_polling_step(calls);
@@ -163,6 +235,40 @@ impl ToolLoopGuard {
             if self.search_streak >= MAX_CONSECUTIVE_SEARCH_STEPS {
                 return self.steer_search_spin(
                     "Skipped search: you ran many consecutive searches without reading or editing any file. Open the most relevant file with read_file, apply your change, or give your final answer.",
+                );
+            }
+        }
+
+        if let (Some(proposed), Some(last_missing)) = (symbol_read_key, self.last_missing_symbol) {
+            if proposed == last_missing {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept requesting a missing symbol instead of using offset/limit or grep_files.",
+                    );
+                }
+                self.steers += 1;
+                self.productive_steps_since_steer = 0;
+                self.steered_missing_symbol = Some(proposed);
+                self.last_missing_symbol = None;
+                return Action::Steer(
+                    "Skipped repeated missing symbol: this symbol is not in the file's AST outline. Use read_file with offset/limit or grep_files instead.",
+                );
+            }
+        }
+
+        if let (Some(proposed), Some(last_outline)) = (outline_read_path, self.last_outline_path) {
+            if proposed == last_outline && self.same_outline_streak >= SAME_OUTLINE_REPEATS {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept requesting the same file outline without reading a symbol or line range.",
+                    );
+                }
+                self.steers += 1;
+                self.productive_steps_since_steer = 0;
+                self.steered_outline_path = Some(proposed);
+                self.same_outline_streak = 0;
+                return Action::Steer(
+                    "Skipped repeated outline: you already viewed the outline of this file. Call read_file with a specific symbol or offset/limit, or edit the file.",
                 );
             }
         }
@@ -291,6 +397,20 @@ impl ToolLoopGuard {
             self.last_read_payload = None;
             self.same_read_payload_streak = 0;
         }
+
+        if let Some(outline_path) = single_outline_result_path(calls, outcomes) {
+            if self.last_outline_path == Some(outline_path) {
+                self.same_outline_streak += 1;
+            } else {
+                self.last_outline_path = Some(outline_path);
+                self.same_outline_streak = 1;
+            }
+        } else {
+            self.last_outline_path = None;
+            self.same_outline_streak = 0;
+        }
+
+        self.last_missing_symbol = single_missing_symbol_result_key(calls, outcomes);
 
         let any_ok = outcomes.iter().any(|outcome| outcome.ok);
         let all_hard_error = !outcomes.is_empty() && outcomes.iter().all(|o| o.hard_error);
@@ -933,6 +1053,58 @@ fn single_read_path_hash(calls: &[Value]) -> Option<Fingerprint> {
     Some(hasher.finalize().into())
 }
 
+fn single_symbol_read_key(calls: &[Value]) -> Option<(Fingerprint, Fingerprint)> {
+    let path_hash = single_read_path_hash(calls)?;
+    let args = parse_args(&calls[0])?;
+    let sym = args.get("symbol")?.as_str()?.trim();
+    if sym.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, sym);
+    Some((path_hash, hasher.finalize().into()))
+}
+
+fn single_missing_symbol_result_key(
+    calls: &[Value],
+    outcomes: &[ToolOutcome<'_>],
+) -> Option<(Fingerprint, Fingerprint)> {
+    let key = single_symbol_read_key(calls)?;
+    let outcome = outcomes.first()?;
+    let parsed = serde_json::from_str::<Value>(outcome.content).ok()?;
+    (parsed.get("kind").and_then(Value::as_str) == Some("symbol_not_found")).then_some(key)
+}
+
+fn single_outline_read_path_hash(calls: &[Value]) -> Option<Fingerprint> {
+    if calls.len() != 1 || calls[0]["function"]["name"].as_str() != Some("read_file") {
+        return None;
+    }
+    let args = parse_args(&calls[0])?;
+    let has_symbol = args
+        .get("symbol")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_range = args.get("offset").is_some() || args.get("limit").is_some();
+    let mode = args.get("mode").and_then(Value::as_str);
+    if has_symbol || has_range || mode == Some("lines") {
+        return None;
+    }
+    single_read_path_hash(calls)
+}
+
+fn single_outline_result_path(
+    calls: &[Value],
+    outcomes: &[ToolOutcome<'_>],
+) -> Option<Fingerprint> {
+    let path_hash = single_outline_read_path_hash(calls)?;
+    let outcome = outcomes.first()?;
+    if !outcome.ok {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(outcome.content).ok()?;
+    (parsed.get("kind").and_then(Value::as_str) == Some("outline")).then_some(path_hash)
+}
+
 fn single_nonempty_read_payload(
     calls: &[Value],
     outcomes: &[ToolOutcome<'_>],
@@ -948,6 +1120,12 @@ fn single_nonempty_read_payload(
         return None;
     }
     let mut hasher = Sha256::new();
+    let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("");
+    let symbol = parsed.get("symbol").and_then(Value::as_str).unwrap_or("");
+    let offset = parsed.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    hash_str(&mut hasher, kind);
+    hash_str(&mut hasher, symbol);
+    hasher.update(offset.to_le_bytes());
     hash_str(&mut hasher, content);
     Some((path_hash, hasher.finalize().into()))
 }
@@ -1333,5 +1511,122 @@ mod tests {
         assert!(normalize_shell_grep_command("grep -rn -C 3 '.card' src/").is_some());
         assert!(normalize_shell_grep_command("grep '.card' src/ > out.txt").is_none());
         assert!(normalize_shell_grep_command("grep '.card' src/ | sed -i 's/a/b/'").is_none());
+    }
+
+    #[test]
+    fn compaction_allows_legitimate_reread_while_catching_post_compaction_loops() {
+        let mut guard = ToolLoopGuard::default();
+        let read = [call(
+            "read_file",
+            r#"{"path":"src/app.ts","offset":1,"limit":100}"#,
+        )];
+        let payload =
+            json!({"path": "src/app.ts", "offset": 1, "returned_lines": 2, "content": "1: a\n2: b\n"})
+                .to_string();
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read), Action::Run);
+            guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+        }
+        // Without compaction, repeating the same read immediately steers.
+        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+
+        // Compaction removes the earlier output from context; re-reading once is allowed.
+        guard.on_compaction(true);
+        assert_eq!(guard.before_step(&read), Action::Run);
+        guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+
+        // Repeating 4x *after* compaction is still caught as a real loop.
+        for _ in 1..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read), Action::Run);
+            guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
+        }
+        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&read), Action::Stop(_)));
+    }
+
+    #[test]
+    fn compaction_resets_are_bounded_against_infinite_loops() {
+        let mut guard = ToolLoopGuard::default();
+        let cmd = [call("run_command", r#"{"command":"npm test"}"#)];
+        for _ in 0..MAX_COMPACTION_RESETS {
+            guard.on_compaction(true);
+        }
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&cmd), Action::Run);
+            guard.after_step(&cmd, &[ok_outcome("FAIL")]).unwrap();
+        }
+        assert!(matches!(guard.before_step(&cmd), Action::Steer(_)));
+        // Further compaction resets no longer clear the steer lock once the cap is hit.
+        guard.on_compaction(true);
+        assert!(matches!(guard.before_step(&cmd), Action::Stop(_)));
+    }
+
+    #[test]
+    fn outline_to_symbol_is_productive_and_repeated_outline_steers() {
+        let mut guard = ToolLoopGuard::default();
+        let outline_call = [call("read_file", r#"{"path":"src/client.rs"}"#)];
+        let outline_res = json!({
+            "path": "src/client.rs",
+            "kind": "outline",
+            "content": "L1-L20 struct Client\nL22-L40 Client::send"
+        })
+        .to_string();
+        let symbol_call = [call(
+            "read_file",
+            r#"{"path":"src/client.rs","symbol":"Client::send"}"#,
+        )];
+        let symbol_res = json!({
+            "path": "src/client.rs",
+            "kind": "source",
+            "symbol": "Client::send",
+            "offset": 22,
+            "content": "22: fn send() {}\n"
+        })
+        .to_string();
+
+        // Outline followed by symbol source is always allowed.
+        assert_eq!(guard.before_step(&outline_call), Action::Run);
+        guard
+            .after_step(&outline_call, &[ok_outcome(&outline_res)])
+            .unwrap();
+        assert_eq!(guard.before_step(&symbol_call), Action::Run);
+        guard
+            .after_step(&symbol_call, &[ok_outcome(&symbol_res)])
+            .unwrap();
+
+        // Requesting the same outline repeatedly steers the model to pick a symbol.
+        for _ in 0..SAME_OUTLINE_REPEATS {
+            assert_eq!(guard.before_step(&outline_call), Action::Run);
+            guard
+                .after_step(&outline_call, &[ok_outcome(&outline_res)])
+                .unwrap();
+        }
+        assert!(matches!(guard.before_step(&outline_call), Action::Steer(_)));
+        // Switching to a symbol read after the outline steer is allowed!
+        assert_eq!(guard.before_step(&symbol_call), Action::Run);
+
+        // Retrying the exact same missing symbol steers immediately instead of looping 5+ times.
+        let miss_call = [call(
+            "read_file",
+            r#"{"path":"src/currency.ts","symbol":"MISSING_SYM"}"#,
+        )];
+        let miss_res = json!({
+            "path": "src/currency.ts",
+            "kind": "symbol_not_found",
+            "symbol": "MISSING_SYM",
+            "content": "L1-L5 roundAmount"
+        })
+        .to_string();
+        assert_eq!(guard.before_step(&miss_call), Action::Run);
+        guard
+            .after_step(&miss_call, &[ok_outcome(&miss_res)])
+            .unwrap();
+        assert!(matches!(guard.before_step(&miss_call), Action::Steer(_)));
+        // Switching to offset/limit recovers cleanly.
+        let range_call = [call(
+            "read_file",
+            r#"{"path":"src/currency.ts","offset":1,"limit":40}"#,
+        )];
+        assert_eq!(guard.before_step(&range_call), Action::Run);
     }
 }

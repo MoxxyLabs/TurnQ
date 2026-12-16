@@ -882,7 +882,7 @@ pub fn run_verification(
     Ok(results)
 }
 
-fn run_shell_check(
+pub(crate) fn run_shell_check(
     workspace: &Path,
     command: &str,
     timeout: Duration,
@@ -890,15 +890,7 @@ fn run_shell_check(
     cancel: &AtomicBool,
 ) -> Result<VerifyResult, String> {
     let started = Instant::now();
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-lc", command]);
-        c
-    };
+    let mut cmd = crate::coding_tools::shell_command(command, true);
     cmd.current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -988,7 +980,7 @@ fn run_shell_check(
 }
 
 /// Auto-detect sensible project verification commands only for languages touched by workspace edits.
-fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
+pub(crate) fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
     let changed = git_changed_files(workspace, start_head);
     if changed.is_empty() {
         return Vec::new();
@@ -2156,6 +2148,39 @@ mod tests {
             active.finish_claim,
             Some(FinishClaim::Done { .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_shell_check_preserves_quoted_arguments() {
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-goal-shell-quote-{}-{}",
+            std::process::id(),
+            session_store::now_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("sample.txt"), "return a + b;\n").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let pass_cmd = if cfg!(windows) {
+            "findstr /C:\"return a + b;\" sample.txt"
+        } else {
+            "grep -q \"return a + b;\" sample.txt"
+        };
+        let fail_cmd = if cfg!(windows) {
+            "findstr /C:\"return a * b;\" sample.txt"
+        } else {
+            "grep -q \"return a * b;\" sample.txt"
+        };
+
+        let pass =
+            run_shell_check(&dir, pass_cmd, Duration::from_secs(10), false, &cancel).unwrap();
+        assert!(pass.passed, "expected quoted match to pass: {pass:?}");
+
+        let fail =
+            run_shell_check(&dir, fail_cmd, Duration::from_secs(10), false, &cancel).unwrap();
+        assert!(!fail.passed, "expected non-match to fail: {fail:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -106,6 +106,7 @@ fn local(base_url: String) -> Backend {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        adapters: Vec::new(),
     }
 }
 
@@ -122,6 +123,7 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         include_usage: false,
         include_reasoning: false,
         thinking: Thinking::Auto,
+        reasoning_budget_tokens: None,
         loop_guard: false,
     }
 }
@@ -418,6 +420,7 @@ fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
             api_key_env: None,
             reasoning_effort: cloud,
             vision: None,
+            adapters: Vec::new(),
         };
         let messages = [json!({"role": "user", "content": "hello"})];
         let request = Request {
@@ -751,6 +754,45 @@ fn thinking_on_picks_the_budget_by_task_type() {
 }
 
 #[test]
+fn explicit_reasoning_budget_override_travels_in_request_body() {
+    let (url, recorded, server) = server(|mut stream| {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"WINNER: A\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        reply(
+            &mut stream,
+            "200 OK",
+            "Content-Type: text/event-stream\r\n",
+            body.as_bytes(),
+        );
+    });
+    let messages = [json!({"role": "user", "content": "compare A and B"})];
+    let request = Request {
+        max_tokens: Some(4096),
+        temperature: Some(0.0),
+        seed: Some(42),
+        thinking: Thinking::On,
+        reasoning_budget_tokens: Some(256),
+        ..test_request(&messages)
+    };
+    Provider::new()
+        .generate(
+            &local(url),
+            "local",
+            request,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+    server.join().unwrap();
+    let sent = recorded.recv().unwrap();
+    assert_eq!(sent.body["max_tokens"], json!(4096));
+    assert_eq!(sent.body["reasoning_budget_tokens"], json!(256));
+    assert_eq!(sent.body["seed"], json!(42));
+}
+
+#[test]
 fn vision_from_props_reads_llama_server_modalities() {
     let reply = |status: &str, body: &str| {
         format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}").into_bytes()
@@ -803,6 +845,7 @@ fn endpoint_without_vision_setting_asks_props_once() {
         api_key_env: None,
         reasoning_effort: false,
         vision: Some(true),
+        adapters: Vec::new(),
     };
     assert!(overridden.supports_vision());
 }

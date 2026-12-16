@@ -1,0 +1,152 @@
+{
+  "name": "hono",
+  "title": "Hono v4",
+  "version": "4.x",
+  "ecosystem": "npm",
+  "semver_range": ">=4.0.0 <5.0.0",
+  "packages": [
+    "hono",
+    "@hono/zod-validator",
+    "@hono/node-server",
+    "@hono/standard-validator"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/hono/card-a.md",
+      "kind": "doc",
+      "symbol": "new Hono<{ Bindings: Env; Variables: Vars }>() c.env c.get c.set typed generics",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { Hono } from 'hono'`. The app generic is an object with named keys, not positional types:\n```ts\ntype Env = { Bindings: { DB: D1Database; API_KEY: string }; Variables: { tenantId: string } }\nconst app = new Hono<Env>()\napp.use(async (c, next) => { c.set('tenantId', 'acme'); await next() })\napp.get('/whoami', (c) => c.json({ t: c.get('tenantId'), k: c.env.API_KEY }))\n```\nRemoved/Deprecated vs Modern:\n- Old positional/untyped `new Hono()` + `(c as any).env` / `c.var` casts -> modern `new Hono<{ Bindings; Variables }>()`, `c.env.X`, `c.get('x')` / `c.set('x', v)`.\n- Gotcha: `c.get`/`c.set` only accept keys declared in `Variables`; undeclared keys are a TS error. `Bindings` values are runtime-provided (worker `fetch(req, env)` or `serve({ fetch: app.fetch }, ...)` injects nothing) — `c.env` is undefined under plain Node unless you pass env via `app.request(path, init, env)`.\n- `Variables` keys must be `string`; use `type` not `interface` for the generic so it satisfies `Record<string, unknown>`."
+    },
+    {
+      "path": "packs/hono/card-b.md",
+      "kind": "doc",
+      "symbol": "hc<typeof route> hono/client chained app.get().post() RPC AppType inference",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { hc } from 'hono/client'` plus `import type { InferResponseType, InferRequestType } from 'hono/client'`.\n```ts\nconst route = app.get('/items', (c) => c.json({ items: [] as string[] })).post('/items', zValidator('json', schema), (c) => c.json({ ok: true }, 201))\nexport type AppType = typeof route\nconst client = hc<AppType>('http://localhost:8787')\nconst res = await client.items.$get()\nconst data = await res.json()\n```\nRemoved/Deprecated vs Modern:\n- Old `hc<AppType>` where routes were registered as separate statements (`app.get(...); app.post(...)`) -> inference collapses to `Hono` and every path becomes `any`/error. You MUST chain: `const route = app.get(...).post(...)` and export `typeof route`.\n- `app.route('/api', sub)` breaks inference unless the sub-app is also built as a chained const and its type exported.\n- Client calls use `$get/$post/$put/$delete` with `{ query: {...} }`, `{ json: {...} }`, `{ param: {...} }`, `{ header: {...} }` — not `client.get('/items')`.\n- Response is a real `Response`: `await res.json()` is required; non-2xx returns still need `res.ok` checks."
+    },
+    {
+      "path": "packs/hono/card-c.md",
+      "kind": "doc",
+      "symbol": "createFactory createMiddleware hono/factory typed handlers blankEnv merge",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { createFactory, createMiddleware } from 'hono/factory'`.\n```ts\nconst factory = createFactory<{ Bindings: { KV: KVNamespace }; Variables: { userId: string } }>()\nexport const auth = factory.createMiddleware(async (c, next) => { c.set('userId', 'u1'); await next() })\nconst app = new Hono<{ Bindings: { KV: KVNamespace } }>()\napp.get('/me', auth, factory.createHandlers((c) => c.json({ id: c.get('userId') })))\n```\nRemoved/Deprecated vs Modern:\n- Hand-written `MiddlewareHandler<{ Variables: ... }>` annotations that lose `Bindings` when composed -> `createFactory<Env>()` binds env once; `factory.createHandlers(...)` returns a tuple spreadable into `app.get(path, ...handlers)` preserving inference for `hc`.\n- Standalone `createMiddleware<{ Variables: V }>(fn)` merges into the app env; declaring conflicting key types across middlewares is a TS error rather than silent `any`.\n- Gotcha: `createHandlers` returns an array — passing it directly (`app.get('/x', handlers)`) is wrong; spread it.\n- Factory generics use the same `{ Bindings; Variables }` shape as `new Hono<Env>()`."
+    },
+    {
+      "path": "packs/hono/card-d.md",
+      "kind": "doc",
+      "symbol": "zValidator @hono/zod-validator c.req.valid('json'|'query'|'param'|'header'|'form')",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { zValidator } from '@hono/zod-validator'` and `import { z } from 'zod'`.\n```ts\nconst q = z.object({ page: z.coerce.number().int().default(1) })\napp.get('/search', zValidator('query', q), (c) => {\n  const { page } = c.req.valid('query') // typed number\n  return c.json({ page })\n})\napp.post('/upload', zValidator('form', z.object({ f: z.instanceof(File) })), (c) => c.json(c.req.valid('form').f.name))\n```\nRemoved/Deprecated vs Modern:\n- Old `validator('json', (v) => ...)` custom callback / manual `await c.req.json()` + cast -> `zValidator(target, schema)` then `c.req.valid(target)`.\n- Valid targets are exactly `'json' | 'query' | 'param' | 'header' | 'form'` (also `'cookie'` in newer 4.x). `'body'` and `'queries'` are invalid.\n- Query/header/param values arrive as strings: use `z.coerce.number()` / `z.coerce.boolean()`, otherwise validation fails at runtime.\n- Default failure response is HTTP 400 with the Zod result; customize via third arg hook `zValidator('json', s, (result, c) => { if (!result.success) return c.text('bad', 422) })`.\n- Multiple validators on one route require reading each target separately; `c.req.valid()` with no arg is not typed."
+    },
+    {
+      "path": "packs/hono/card-e.md",
+      "kind": "doc",
+      "symbol": "HTTPException hono/http-exception app.onError notFound getErrorCause status",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { HTTPException } from 'hono/http-exception'`.\n```ts\napp.get('/secret', (c) => {\n  throw new HTTPException(401, { message: 'token expired', cause: err })\n})\napp.onError((err, c) => {\n  if (err instanceof HTTPException) {\n    return err.getResponse() // honors status + custom res\n  }\n  console.error(err)\n  return c.json({ error: 'internal' }, 500)\n})\napp.notFound((c) => c.json({ error: 'no route' }, 404))\n```\nRemoved/Deprecated vs Modern:\n- Returning `c.text('Unauthorized', 401)` deep inside helpers -> `throw new HTTPException(401, { res: new Response(...) })` caught centrally by `app.onError`.\n- Signature is `new HTTPException(status, options?)` where options = `{ res?: Response, message?: string, cause?: unknown }`. There is no `new HTTPException(message, status)` order.\n- `err.status` and `err.getResponse()` exist; `err.response` does not.\n- Without `app.onError`, thrown non-HTTPException errors become a 500 plain text; HTTPException without handler already renders its own status/message.\n- `app.notFound` handles unmatched routes only — it does NOT catch thrown exceptions."
+    },
+    {
+      "path": "packs/hono/card-f.md",
+      "kind": "doc",
+      "symbol": "stream streamText streamSSE hono/streaming StreamingApi writeSSE onAbort pipe",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "import { stream, streamText, streamSSE } from 'hono/streaming'\n\napp.get('/events', (c) =>\n  streamSSE(c, async (s) => {\n    s.onAbort(() => console.log('client gone'))\n    let id = 0\n    while (!s.aborted) {\n      await s.writeSSE({ data: JSON.stringify({ t: Date.now() }), event: 'tick', id: String(id++) })\n      await s.sleep(1000)\n    }\n  })\n)\napp.get('/ndjson', (c) => streamText(c, async (s) => { await s.writeln('{\"ok\":true}') }))\napp.get('/proxy', (c) => stream(c, async (s) => { await s.pipe(upstream.body!) }))\n\nStreamingApi surface: write(input), writeln(input), writeSSE({data,event,id,retry}), sleep(ms), pipe(body), onAbort(cb), aborted, abort().\n\nRemoved/Deprecated vs Modern:\n- OLD hand-built `new ReadableStream({ start(controller){ controller.enqueue(...) } })` + manual `data:` framing -> MODERN streamSSE sets Content-Type text/event-stream, Cache-Control no-cache, Connection keep-alive and frames via writeSSE.\n- Every write is async: un-awaited writes race the response close; always `await s.writeSSE(...)` / `await s.writeln(...)`.\n- No onClose hook exists; disconnect detection is onAbort(cb) plus the aborted flag.\n- streamText does not set an SSE content type; use it only for plain-text chunked responses."
+    },
+    {
+      "path": "packs/hono/card-g.md",
+      "kind": "doc",
+      "symbol": "app.request(path, init, env) testClient hono/testing $get index signature",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Imports: `import { testClient } from 'hono/testing'` (app.request needs no import).\n```ts\nconst res = await app.request('/users?page=2', { method: 'GET', headers: { Authorization: 'Bearer t' } }, { API_KEY: 'k' })\nexpect(res.status).toBe(200)\n\nconst client = testClient(app) // app must have chained route types\nconst r = await client.users.$get({ query: { page: '2' } })\n```\nRemoved/Deprecated vs Modern:\n- Spinning up a real server / `supertest(app)` -> `app.request(input, requestInit?, Env?, executionCtx?)` runs the fetch pipeline in-process and returns a `Response`.\n- Third argument is the Bindings object, so `c.env.API_KEY` works in tests; omitting it leaves `c.env` undefined.\n- `testClient` requires routes registered as a chained expression (`const app = new Hono().get(...)`) or its paths degrade to `never`/error; a bare `new Hono()` with statement-style registration loses inference.\n- `testClient` path segments mirror route paths: `/users/:id` -> `client.users[':id'].$get({ param: { id: '1' } })`.\n- No `app.inject()` (Fastify-style) exists in Hono."
+    },
+    {
+      "path": "packs/hono/card-h.md",
+      "kind": "doc",
+      "symbol": "getCookie setCookie deleteCookie getSignedCookie setSignedCookie hono/cookie",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { getCookie, getSignedCookie, setCookie, setSignedCookie, deleteCookie } from 'hono/cookie'`.\n```ts\napp.get('/login', async (c) => {\n  await setSignedCookie(c, 'sid', 'abc', 'secret-key', { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: 3600 })\n  return c.text('ok')\n})\napp.get('/me', async (c) => {\n  const sid = await getSignedCookie(c, 'secret-key', 'sid') // false if tampered, undefined if absent\n  const plain = getCookie(c, 'theme')\n  deleteCookie(c, 'legacy', { path: '/' })\n  return c.json({ sid, plain })\n})\n```\nRemoved/Deprecated vs Modern:\n- Manual `c.req.headers.get('Cookie')` parsing / `c.header('Set-Cookie', ...)` overwriting -> cookie helpers append correctly and support multiple cookies per response.\n- Signed variants are ASYNC (`await`), sync ones are not. `getSignedCookie` returns `string | false | undefined` — `false` means signature mismatch, not missing.\n- `setCookie(c, name, value, opt)` — context is the FIRST arg; old Express-style `res.cookie(name, value)` does not exist.\n- `deleteCookie` must repeat the same `path`/`domain` used when setting, or the browser keeps the cookie.\n- Options: `maxAge` (seconds), `expires` (Date), `sameSite: 'Strict'|'Lax'|'None'`, `partitioned`, `priority`."
+    },
+    {
+      "path": "packs/hono/card-i.md",
+      "kind": "doc",
+      "symbol": "cors hono/cors origin allowMethods credentials exposeHeaders maxAge preflight",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { cors } from 'hono/cors'`.\n```ts\napp.use('/api/*', cors({\n  origin: ['https://app.example.com'],\n  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],\n  allowHeaders: ['Content-Type', 'Authorization'],\n  exposeHeaders: ['X-Total-Count'],\n  maxAge: 600,\n  credentials: true,\n}))\n```\nRemoved/Deprecated vs Modern:\n- Hand-rolled OPTIONS handler + `c.header('Access-Control-Allow-Origin', '*')` -> `cors()` middleware auto-answers preflight with 204.\n- Option names are `allowMethods` / `allowHeaders` / `exposeHeaders` (NOT Express's `methods`, `allowedHeaders`, `exposedHeaders`). Wrong names silently do nothing.\n- `origin: '*'` combined with `credentials: true` is rejected by browsers; pass an explicit array or a function `(origin, c) => string | undefined | null`.\n- Mount with a wildcard path (`app.use('/api/*', cors())`) — `app.use('/api', cors())` will not match sub-paths.\n- `origin` callback returning `undefined`/`null` omits the ACAO header (denies), it does not fall back to `*`."
+    },
+    {
+      "path": "packs/hono/card-j.md",
+      "kind": "doc",
+      "symbol": "sign verify decode jwt hono/jwt HS256 exp JwtTokenExpired signature alg",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { sign, verify, decode } from 'hono/jwt'` and `import type { JwtVariables } from 'hono/jwt'`.\n```ts\nconst token = await sign({ sub: 'u1', exp: Math.floor(Date.now() / 1000) + 600 }, 'secret', 'HS256')\nconst payload = await verify(token, 'secret', 'HS256') // throws on bad/expired\nconst { header, payload: p } = decode(token) // no verification\n\nimport { jwt } from 'hono/jwt'\nconst app = new Hono<{ Variables: JwtVariables }>()\napp.use('/admin/*', jwt({ secret: 'secret', alg: 'HS256' }))\napp.get('/admin/me', (c) => c.json(c.get('jwtPayload')))\n```\nRemoved/Deprecated vs Modern:\n- `jsonwebtoken`-style sync `jwt.sign(...)` -> all Hono jwt functions are async WebCrypto-based and MUST be awaited.\n- `verify(token, secret, alg)` — the algorithm is the THIRD positional arg (or `{ alg }`); default is HS256. Passing an unexpected alg throws `JwtAlgorithmNotImplemented`.\n- Expired tokens throw `JwtTokenExpired`, invalid signature throws `JwtTokenInvalidSignature`; catch them in `app.onError` and map to 401 instead of letting a 500 escape.\n- `exp`/`nbf` are SECONDS since epoch, not milliseconds and not a `'10m'` string.\n- Middleware stores claims under `c.get('jwtPayload')`, typed via `JwtVariables`."
+    },
+    {
+      "path": "packs/hono/card-k.md",
+      "kind": "doc",
+      "symbol": "bearerAuth hono/bearer-auth token verifyToken realm noAuthenticationHeader hashFunction",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { bearerAuth } from 'hono/bearer-auth'`.\n```ts\napp.use('/hooks/*', bearerAuth({\n  token: ['primary-token', 'rotated-token'],\n  realm: 'hooks',\n  noAuthenticationHeaderMessage: 'missing bearer token',\n  invalidAuthenticationHeaderMessage: 'malformed header',\n  invalidTokenMessage: 'bad token',\n}))\n// dynamic lookup\napp.use('/api/*', bearerAuth({ verifyToken: async (token, c) => token === c.env.API_TOKEN }))\n```\nRemoved/Deprecated vs Modern:\n- Custom `c.req.header('Authorization')?.split(' ')[1]` checks -> `bearerAuth` handles scheme parsing, 401 body and `WWW-Authenticate: Bearer realm=\"...\"`.\n- Exactly one of `token` (string or string[]) or `verifyToken(token, c)` is required; supplying neither is a config error.\n- Message options are `noAuthenticationHeaderMessage`, `invalidAuthenticationHeaderMessage`, `invalidTokenMessage` — not a single `message` option. Each accepts a string or an object (rendered as JSON).\n- Optional `hashFunction` lets you compare SHA-256 digests instead of plaintext.\n- It only reads the `Authorization: Bearer <t>` header; query-string `?access_token=` is NOT supported."
+    },
+    {
+      "path": "packs/hono/card-l.md",
+      "kind": "doc",
+      "symbol": "app.route('/api', subApp) basePath('/v1') Hono sub-app mount path stripping",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "```ts\nimport { Hono } from 'hono'\nconst users = new Hono().get('/', (c) => c.json([])).get('/:id', (c) => c.json({ id: c.req.param('id') }))\nconst v1 = new Hono().route('/users', users)\nconst app = new Hono().basePath('/v1').route('/api', v1)\n// final paths: /v1/api/users and /v1/api/users/:id\nexport type AppType = typeof app\n```\nRemoved/Deprecated vs Modern:\n- Express `app.use('/api', router)` semantics differ: Hono `app.route(prefix, subApp)` copies the sub-app's routes with the prefix prepended; the sub-app sees paths WITHOUT the prefix, so define `sub.get('/')` not `sub.get('/api')`.\n- `basePath()` must be called BEFORE registering routes; calling it after existing routes does not retroactively rewrite them.\n- Prefix must start with `/` and must NOT end with `/` (`'/api/'` throws).\n- For RPC inference both the sub-app and the parent must be built as chained expressions assigned to a const; statement-style registration erases the route type.\n- Middleware added to the parent AFTER `.route()` does not apply to already-copied sub-routes; register shared middleware first."
+    },
+    {
+      "path": "packs/hono/card-m.md",
+      "kind": "doc",
+      "symbol": "c.executionCtx.waitUntil ExecutionContext FetchEventLike passThroughOnException bindings",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "```ts\ntype Env = { Bindings: { QUEUE: Queue }; Variables: {}; }\nconst app = new Hono<Env>()\napp.post('/ingest', async (c) => {\n  const body = await c.req.json()\n  c.executionCtx.waitUntil(sendAnalytics(body)) // fire-and-forget after response\n  return c.json({ queued: true }, 202)\n})\nexport default app // worker entry: fetch(request, env, ctx)\n```\nRemoved/Deprecated vs Modern:\n- Un-awaited background promises (`sendAnalytics(body)` alone) get killed when the isolate freezes -> `c.executionCtx.waitUntil(promise)` extends lifetime on Cloudflare Workers.\n- `c.executionCtx` is only present when the runtime supplies an ExecutionContext. Under `@hono/node-server` it is a stub and `waitUntil` may be a no-op; guard with `try { c.executionCtx.waitUntil(p) } catch { await p }`.\n- In tests supply it explicitly: `app.request('/ingest', init, env, { waitUntil: (p) => p, passThroughOnException: () => {} })`.\n- `c.event` (FetchEvent) is legacy Service-Worker syntax; prefer `c.executionCtx`.\n- Do not `await` the background task before returning if you want the fast 202 — that defeats waitUntil."
+    },
+    {
+      "path": "packs/hono/card-n.md",
+      "kind": "doc",
+      "symbol": "hono/jsx c.html jsxRenderer FC PropsWithChildren renderToReadableStream Suspense",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Imports: `import type { FC } from 'hono/jsx'`, `import { jsxRenderer } from 'hono/jsx-renderer'`, `import { renderToReadableStream, Suspense } from 'hono/jsx/streaming'`.\n```tsx\n/** @jsxImportSource hono/jsx */\nconst Card: FC<{ title: string }> = (props) => <div class=\"card\">{props.title}</div>\napp.use(jsxRenderer(({ children }) => <html><body>{children}</body></html>))\napp.get('/page', (c) => c.html(<Card title=\"hi\" />))\napp.get('/slow', (c) => c.html(renderToReadableStream(\n  <Suspense fallback={<p>loading</p>}><Async /></Suspense>\n)))\n```\nRemoved/Deprecated vs Modern:\n- React DOM attribute `className` -> Hono JSX uses `class` (and `for`, not `htmlFor`).\n- tsconfig must set `\"jsx\": \"react-jsx\", \"jsxImportSource\": \"hono/jsx\"` (or a per-file `@jsxImportSource` pragma); importing `React` is wrong and breaks the build.\n- `c.html()` accepts a JSX element or string and sets `text/html; charset=UTF-8`; returning JSX directly from a handler without `c.html()` is not valid.\n- `renderToReadableStream` returns a ReadableStream for streaming SSR — wrap it in `c.html(...)`, don't `await` it into a string.\n- Async components are only supported inside `Suspense` with the streaming renderer."
+    },
+    {
+      "path": "packs/hono/card-o.md",
+      "kind": "doc",
+      "symbol": "@hono/node-server serve({ fetch: app.fetch, port }) getRequestListener createAdaptorServer",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { serve } from '@hono/node-server'` (plus `import { getRequestListener } from '@hono/node-server'` for http integration).\n```ts\nimport { Hono } from 'hono'\nconst app = new Hono().get('/', (c) => c.text('hi'))\nconst server = serve({ fetch: app.fetch, port: 3000, hostname: '0.0.0.0' }, (info) => {\n  console.log(`listening ${info.port}`)\n})\n// graceful shutdown\nprocess.on('SIGTERM', () => server.close())\n```\nRemoved/Deprecated vs Modern:\n- Legacy positional `serve(app, { port })` / `createAdaptorServer(app)` -> modern options object `serve({ fetch: app.fetch, port })`. Passing the Hono instance itself instead of `app.fetch` fails.\n- `app.fetch` must be passed unbound as `app.fetch` (Hono binds internally); wrapping in an arrow that drops the second/third args loses `env`/`executionCtx`.\n- `serve()` returns a Node `http.Server` (or http2 when `createServer` supplied) — call `.close()`, there is no `server.stop()`.\n- Node adapter does NOT populate `c.env` from `process.env`; read `process.env` directly or inject via `app.request`.\n- Requires Node >= 18 for global `Request`/`Response`/`fetch`."
+    },
+    {
+      "path": "packs/hono/card-p.md",
+      "kind": "doc",
+      "symbol": "c.req.param c.req.query c.req.queries c.req.parseBody all option multipart File",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "// Hono v4 Context request accessors\nconst sku = c.req.param('sku')            // single path param string\nconst params = c.req.param()              // Record<string,string> of all path params\nconst q = c.req.query('q')                // string | undefined\nconst allQ = c.req.query()                // Record<string,string>\nconst tags = c.req.queries('tag')         // string[] | undefined (repeated keys)\nconst body = await c.req.parseBody()      // Record<string, string | File>\nconst multi = await c.req.parseBody({ all: true }) // repeated fields -> (string|File)[]\nconst raw = await c.req.json()\n\nRemoved/Deprecated vs Modern:\n- parseBody WITHOUT `{ all: true }` keeps only the LAST value for a repeated form field name; pass `{ all: true }` to get arrays. There is no automatic bracket/dot key expansion — `tags[]` stays a literal key, so read `multi['tags[]']` yourself.\n- c.req.query() returns strings only; numeric coercion belongs in a validator middleware, not here.\n- c.req.queries(name) is the plural accessor for multi-value query keys; calling c.req.query(name) silently drops duplicates.\n- Uploaded parts are Web `File` objects (not Node buffers); non-multipart bodies must use c.req.json()/c.req.text(), parseBody only handles multipart/form-data and application/x-www-form-urlencoded."
+    },
+    {
+      "path": "packs/hono/card-q.md",
+      "kind": "doc",
+      "symbol": "standardValidate @hono/standard-validator StandardSchemaV1 zod valibot arktype hook",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "import { standardValidate } from '@hono/standard-validator'\nimport * as z from 'zod'          // >= 3.24 implements Standard Schema V1\nimport * as v from 'valibot'      // >= 1.0\n\nconst schema = z.object({ email: z.string().email(), seats: z.number().int().min(1) })\n\napp.post('/enroll',\n  standardValidate('json', schema, (result, c) => {\n    if (!result.success) return c.json({ issues: result.error }, 422)\n  }),\n  (c) => {\n    const data = c.req.valid('json')   // fully typed, parsed\n    return c.json(data, 201)\n  }\n)\n\nSignature: standardValidate(target, schema, hook?) where target is 'json'|'form'|'query'|'param'|'header'|'cookie'; schema is any StandardSchemaV1 object (`~standard.validate`). Hook receives StandardSchemaV1.Result: `{ success: true, value }` or `{ success: false, error: issues }`.\n\nRemoved/Deprecated vs Modern:\n- Per-library adapters (@hono/zod-validator zValidator, @hono/valibot-validator vValidator, @hono/arktype-validator) -> ONE standardValidate works with every Standard Schema V1 library unchanged.\n- The failure payload is `result.error` (an issues array with message/path), NOT a ZodError instance; do not call .flatten()/.format() on it.\n- Without a hook the default failure response is 400; return your own status from the hook for 422."
+    }
+  ]
+}

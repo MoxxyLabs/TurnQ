@@ -1,5 +1,7 @@
 mod bg_tasks;
+mod candidates;
 mod cli_help;
+mod code_nav;
 mod coding_tools;
 mod compaction;
 mod completion_check;
@@ -10,6 +12,7 @@ mod doctor;
 mod eval;
 mod events;
 mod foundry;
+mod foundry_packs;
 mod goal;
 mod hardware;
 mod hex;
@@ -80,13 +83,23 @@ struct Args {
     checks: Vec<String>,
     allow_test_edits: bool,
     check_timeout: Option<u64>,
+    max_steps: Option<usize>,
+    max_generated_tokens: Option<u64>,
+    doc_packs: Option<foundry_packs::DocPacksMode>,
+    nav_mode: Option<code_nav::ReadPolicy>,
+    paired: Option<String>,
+    order: Option<eval::PairedOrder>,
+    require_complete_pairs: bool,
     out: Option<PathBuf>,
+    attempts_out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     export_traces: Option<PathBuf>,
+    export_trajectories: Option<PathBuf>,
     max_trace_chars: Option<usize>,
     min_net: Option<i64>,
     no_regressions: bool,
     goal: bool,
+    candidates: Option<usize>,
     verify: Vec<String>,
     max_iters: Option<usize>,
     max_mins: Option<u64>,
@@ -197,6 +210,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         }
         ["mcp", rest @ ..] => return mcp::run_cli(rest),
         ["foundry", rest @ ..] => return foundry::run_cli(rest),
+        ["pack", rest @ ..] => return run_pack_cli(rest),
         ["logs", rest @ ..] => return logging::run_cli(rest),
         ["sessions", rest @ ..] => return session_store::run_cli(rest),
         _ => {}
@@ -283,6 +297,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
     if !is_run
         && !is_goal
         && (args.goal
+            || args.candidates.is_some()
             || !args.verify.is_empty()
             || args.max_iters.is_some()
             || args.max_mins.is_some()
@@ -291,7 +306,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.no_auto_check)
     {
         return Err(CliError::usage(
-            "--goal, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
+            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
         ));
     }
     if args.context.is_some()
@@ -325,9 +340,16 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || !args.checks.is_empty()
             || args.allow_test_edits
             || args.check_timeout.is_some()
+            || args.max_steps.is_some()
+            || args.max_generated_tokens.is_some()
+            || args.paired.is_some()
+            || args.order.is_some()
+            || args.require_complete_pairs
             || args.out.is_some()
+            || args.attempts_out.is_some()
             || args.baseline.is_some()
             || args.export_traces.is_some()
+            || args.export_trajectories.is_some()
             || args.max_trace_chars.is_some()
             || args.min_net.is_some()
             || args.no_regressions)
@@ -670,8 +692,70 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     })?);
                     continue;
                 }
+                Some("--max-steps") if args.max_steps.is_none() => {
+                    let raw_s = utf8(value("--max-steps")?, "Max steps")?;
+                    let parsed = raw_s
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| (1..=500).contains(&n))
+                        .ok_or_else(|| {
+                            CliError::usage("--max-steps must be an integer from 1 to 500.")
+                        })?;
+                    args.max_steps = Some(parsed);
+                    continue;
+                }
+                Some("--max-generated-tokens") if args.max_generated_tokens.is_none() => {
+                    let raw_t = utf8(value("--max-generated-tokens")?, "Max generated tokens")?;
+                    let parsed =
+                        raw_t
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                CliError::usage(
+                                    "--max-generated-tokens must be a positive integer.",
+                                )
+                            })?;
+                    args.max_generated_tokens = Some(parsed);
+                    continue;
+                }
+                Some("--doc-packs") if args.doc_packs.is_none() => {
+                    let raw_dp = utf8(value("--doc-packs")?, "Doc packs")?;
+                    args.doc_packs = Some(
+                        foundry_packs::DocPacksMode::parse_cli(&raw_dp).map_err(CliError::usage)?,
+                    );
+                    continue;
+                }
+                Some("--nav-mode") if args.nav_mode.is_none() => {
+                    let raw_nav = utf8(value("--nav-mode")?, "Navigation mode")?;
+                    args.nav_mode =
+                        Some(code_nav::ReadPolicy::parse(&raw_nav).ok_or_else(|| {
+                            CliError::usage("--nav-mode must be `legacy` or `smart`.")
+                        })?);
+                    continue;
+                }
+                Some("--paired") if args.paired.is_none() => {
+                    args.paired = Some(utf8(value("--paired")?, "Paired arms")?);
+                    continue;
+                }
+                Some("--order") if args.order.is_none() => {
+                    let raw_o = utf8(value("--order")?, "Paired order")?;
+                    args.order = Some(
+                        eval::PairedOrder::parse(&raw_o)
+                            .ok_or_else(|| CliError::usage("--order must be `abba` or `baab`."))?,
+                    );
+                    continue;
+                }
+                Some("--require-complete-pairs") if !args.require_complete_pairs => {
+                    args.require_complete_pairs = true;
+                    continue;
+                }
                 Some("--out") if args.out.is_none() => {
                     args.out = Some(value("--out")?.into());
+                    continue;
+                }
+                Some("--attempts-out") if args.attempts_out.is_none() => {
+                    args.attempts_out = Some(value("--attempts-out")?.into());
                     continue;
                 }
                 Some("--baseline") if args.baseline.is_none() => {
@@ -680,6 +764,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--export-traces") if args.export_traces.is_none() => {
                     args.export_traces = Some(value("--export-traces")?.into());
+                    continue;
+                }
+                Some("--export-trajectories") if args.export_trajectories.is_none() => {
+                    args.export_trajectories = Some(value("--export-trajectories")?.into());
                     continue;
                 }
                 Some("--max-trace-chars") if args.max_trace_chars.is_none() => {
@@ -704,6 +792,24 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--goal") if !args.goal => {
                     args.goal = true;
+                    continue;
+                }
+                Some("--candidates") if args.candidates.is_none() => {
+                    let raw_c = utf8(value("--candidates")?, "Candidate count")?;
+                    let parsed = raw_c
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| {
+                            (candidates::MIN_CANDIDATES..=candidates::MAX_CANDIDATES).contains(&n)
+                        })
+                        .ok_or_else(|| {
+                            CliError::usage(format!(
+                                "--candidates must be an integer from {} to {}.",
+                                candidates::MIN_CANDIDATES,
+                                candidates::MAX_CANDIDATES
+                            ))
+                        })?;
+                    args.candidates = Some(parsed);
                     continue;
                 }
                 Some("--verify") => {
@@ -780,18 +886,23 @@ fn cancel_token() -> Result<Arc<AtomicBool>, CliError> {
 }
 
 fn run_once(args: Args) -> Result<(), CliError> {
+    let candidate_count = args.candidates.unwrap_or(1);
     let is_goal_cmd = args
         .positionals
         .first()
         .is_some_and(|command| command == "goal");
-    let goal_mode = is_goal_cmd
-        || args.goal
-        || !args.verify.is_empty()
-        || args.max_iters.is_some()
-        || args.max_mins.is_some()
-        || args.review
-        || args.no_review
-        || args.no_auto_check;
+    let goal_mode = if candidate_count > 1 {
+        is_goal_cmd || args.goal || args.max_iters.is_some() || args.review || args.no_review
+    } else {
+        is_goal_cmd
+            || args.goal
+            || !args.verify.is_empty()
+            || args.max_iters.is_some()
+            || args.max_mins.is_some()
+            || args.review
+            || args.no_review
+            || args.no_auto_check
+    };
     let prompt = match args.positionals.as_slice() {
         [_, prompt] => prompt.clone(),
         [_, rest @ ..] if goal_mode && !rest.is_empty() => rest.join(" "),
@@ -818,6 +929,12 @@ fn run_once(args: Args) -> Result<(), CliError> {
         selection
             .set_context_tokens(context)
             .map_err(CliError::usage)?;
+    }
+    if let Some(doc_packs) = args.doc_packs {
+        selection.doc_packs_override = Some(doc_packs);
+    }
+    if let Some(nav_mode) = args.nav_mode {
+        selection.nav_policy_override = Some(nav_mode);
     }
     let prompt = if prompt == "-" {
         let mut bytes = Vec::new();
@@ -858,6 +975,47 @@ fn run_once(args: Args) -> Result<(), CliError> {
         for failure in session.mcp.take_failures() {
             eprintln!("turnq: {}", terminal_text(&failure));
         }
+    }
+    if candidate_count > 1 {
+        let goal_cfg = if goal_mode {
+            let mut g = goal::GoalConfig {
+                verify_commands: args.verify.clone(),
+                ..Default::default()
+            };
+            if let Some(iters) = args.max_iters {
+                g.max_iterations = iters;
+            }
+            if let Some(mins) = args.max_mins {
+                g.max_minutes = mins;
+            }
+            if args.review {
+                g.self_review = true;
+            }
+            if args.no_review {
+                g.self_review = false;
+            }
+            if args.no_auto_check {
+                g.auto_detect_checks = false;
+            }
+            Some(g)
+        } else {
+            None
+        };
+        return candidates::run_candidates(
+            &mut session,
+            &selection,
+            &prompt,
+            candidates::CandidatesConfig {
+                count: candidate_count,
+                goal_cfg,
+                verify_commands: args.verify,
+                no_auto_check: args.no_auto_check,
+                max_minutes: args.max_mins,
+                yolo: args.yolo,
+                jsonl: args.jsonl,
+            },
+            &cancel,
+        );
     }
     if goal_mode {
         let mut goal_cfg = goal::GoalConfig {
@@ -1176,8 +1334,24 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             "Choose either --json or --jsonl for turnq eval, not both.",
         ));
     }
-    if args.scale.is_some() && args.adapter.is_none() {
-        return Err(CliError::usage("--scale requires --adapter NAME."));
+    if args.scale.is_some() && args.adapter.is_none() && args.paired.is_none() {
+        return Err(CliError::usage(
+            "--scale requires --adapter NAME or --paired ARM_A,ARM_B.",
+        ));
+    }
+    if args.adapter.is_some() && args.paired.is_some() {
+        return Err(CliError::usage(
+            "Use either --adapter or --paired, not both.",
+        ));
+    }
+    let paired = args
+        .paired
+        .as_deref()
+        .map(eval::PairedArms::parse)
+        .transpose()
+        .map_err(CliError::usage)?;
+    if args.order.is_some() && paired.is_none() {
+        return Err(CliError::usage("--order requires --paired ARM_A,ARM_B."));
     }
     let config = Config::load(args.config).map_err(CliError::usage)?;
     let name = config
@@ -1191,6 +1365,12 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         selection
             .set_context_tokens(context)
             .map_err(CliError::usage)?;
+    }
+    if let Some(doc_packs) = args.doc_packs {
+        selection.doc_packs_override = Some(doc_packs);
+    }
+    if let Some(nav_mode) = args.nav_mode {
+        selection.nav_policy_override = Some(nav_mode);
     }
     let cancel = cancel_token()?;
     let mut session = Session::new();
@@ -1211,6 +1391,18 @@ fn run_eval(args: Args) -> Result<(), CliError> {
             .map_err(CliError::usage)?;
         }
         selection.manual_adapter = true;
+    } else if paired.is_some() {
+        if let Some(scale) = args.scale {
+            if !scale.is_finite() || !(0.0..=2.0).contains(&scale) {
+                return Err(CliError::usage(
+                    "Adapter scale must be finite and between 0 and 2.",
+                ));
+            }
+            selection.adapter = Some(config::AdapterSelection {
+                alias: String::new(),
+                scale,
+            });
+        }
     }
 
     let options = eval::EvalOptions {
@@ -1222,10 +1414,19 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         check_timeout_secs: args
             .check_timeout
             .unwrap_or(eval::DEFAULT_CHECK_TIMEOUT_SECS),
+        max_steps: args.max_steps,
+        max_generated_tokens: args.max_generated_tokens,
+        doc_packs: selection.doc_packs_override.clone(),
+        nav_policy: selection.nav_policy_override,
+        paired,
+        order: args.order.unwrap_or_default(),
+        require_complete_pairs: args.require_complete_pairs,
         jsonl: args.jsonl,
         out_path: args.out,
+        attempts_out_path: args.attempts_out,
         baseline_path: args.baseline,
         export_traces_path: args.export_traces,
+        export_trajectories_path: args.export_trajectories,
         max_trace_chars: args
             .max_trace_chars
             .unwrap_or(eval::DEFAULT_MAX_TRACE_CHARS),
@@ -1242,8 +1443,13 @@ fn run_eval(args: Args) -> Result<(), CliError> {
         print!("{}", eval::render_summary(&report));
     }
 
-    eval::check_gates(&report, options.min_net, options.no_regressions)
-        .map_err(CliError::runtime)?;
+    eval::check_gates_strict(
+        &report,
+        options.min_net,
+        options.no_regressions,
+        options.require_complete_pairs,
+    )
+    .map_err(CliError::runtime)?;
     Ok(())
 }
 
@@ -1495,6 +1701,284 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
         _ => Err(CliError::usage(
             "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
         )),
+    }
+}
+
+fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
+    if raw
+        .first()
+        .is_some_and(|a| matches!(*a, "-h" | "--help" | "help"))
+        || raw.iter().any(|a| matches!(*a, "-h" | "--help"))
+    {
+        if let Some(help) = cli_help::command_help("pack") {
+            println!("{help}");
+        }
+        return Ok(());
+    }
+    let (sub, rest) = match raw {
+        [] => ("list", &[][..]),
+        [first, ..] if first.starts_with('-') => ("list", raw),
+        [first, tail @ ..] => (*first, tail),
+    };
+    let as_json = rest.iter().any(|a| *a == "--json");
+
+    match sub {
+        "list" => {
+            let mut remote = false;
+            let mut portal_override: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--remote" => remote = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {other:?} for `turnq pack list`."
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if remote {
+                let packs =
+                    portal::pack_list(portal_override.as_deref()).map_err(CliError::runtime)?;
+                if as_json {
+                    write_pretty_json(&packs)?;
+                } else if packs.is_empty() {
+                    println!("No signed Foundry Doc Packs published in the registry catalog.");
+                } else {
+                    println!("Registry Foundry Doc Packs ({} available):", packs.len());
+                    for rel in &packs {
+                        let eco = if rel.ecosystem.is_empty() {
+                            "any"
+                        } else {
+                            rel.ecosystem.as_str()
+                        };
+                        let range = rel
+                            .semver_range
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        println!(
+                            "  - {:<24} {:<10} [{}] {}{}",
+                            rel.slug, rel.version, eco, rel.name, range
+                        );
+                    }
+                }
+            } else {
+                let packs = foundry_packs::list_pack_summaries();
+                if as_json {
+                    write_pretty_json(&packs)?;
+                } else {
+                    println!(
+                        "Installed Foundry Doc Packs ({} available, 0 GPU):",
+                        packs.len()
+                    );
+                    for p in &packs {
+                        let eco = if p.ecosystem.is_empty() {
+                            "any"
+                        } else {
+                            p.ecosystem.as_str()
+                        };
+                        let range = p
+                            .semver_range
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        let lora = p
+                            .recommended_lora
+                            .as_ref()
+                            .map(|l| format!("  lora: {}", l.spec()))
+                            .unwrap_or_default();
+                        let triggers = if !p.packages.is_empty() {
+                            p.packages.join(", ")
+                        } else {
+                            p.files.join(", ")
+                        };
+                        println!(
+                            "  - {:<14} {:<30} {:>2} cards  [{}/{}]  {}{}{}",
+                            p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "pull" => {
+            let mut spec: Option<String> = None;
+            let mut portal_override: Option<String> = None;
+            let mut with_lora = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--with-lora" => with_lora = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack pull`."
+                        )));
+                    }
+                    pos => {
+                        if spec.is_some() {
+                            return Err(CliError::usage(
+                                "Pass a single pack slug to `turnq pack pull <slug[@version]>`.",
+                            ));
+                        }
+                        spec = Some(pos.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let spec = spec.ok_or_else(|| {
+                CliError::usage(
+                    "Use `turnq pack pull <slug[@version]> [--portal URL] [--with-lora] [--json]`.",
+                )
+            })?;
+            let cancel = cancel_token()?;
+            let res = portal::pack_pull(
+                &portal::PackPullOptions {
+                    spec,
+                    portal_override,
+                    with_lora,
+                    json: as_json,
+                },
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if as_json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pack_pull_summary(&res));
+            }
+            Ok(())
+        }
+        "sync" => {
+            let mut workspace: Option<PathBuf> = None;
+            let mut portal_override: Option<String> = None;
+            let mut with_lora = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--with-lora" => with_lora = true,
+                    "--portal" => {
+                        i += 1;
+                        portal_override = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
+                                .to_string(),
+                        );
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack sync`."
+                        )));
+                    }
+                    pos => {
+                        if workspace.is_some() {
+                            return Err(CliError::usage(
+                                "Pass at most one workspace path to `turnq pack sync [PATH]`.",
+                            ));
+                        }
+                        workspace = Some(PathBuf::from(pos));
+                    }
+                }
+                i += 1;
+            }
+            let target = match workspace {
+                Some(p) => p,
+                None => env::current_dir().map_err(|e| CliError::runtime(e.to_string()))?,
+            };
+            let cancel = cancel_token()?;
+            let res = portal::pack_sync(
+                &target,
+                portal_override.as_deref(),
+                with_lora,
+                as_json,
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if as_json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pack_sync_summary(&res));
+            }
+            if !res.errors.is_empty() && res.pulled.is_empty() {
+                return Err(CliError::runtime(res.errors.join("; ")));
+            }
+            Ok(())
+        }
+        "search" => {
+            let mut pack_name: Option<String> = None;
+            let mut top_k = 5usize;
+            let mut query_parts: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--json" => {}
+                    "--pack" | "--index" => {
+                        i += 1;
+                        pack_name = Some(
+                            rest.get(i)
+                                .ok_or_else(|| CliError::usage("--pack requires a value."))?
+                                .to_string(),
+                        );
+                    }
+                    "--top-k" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| CliError::usage("--top-k requires a number."))?;
+                        top_k = val
+                            .parse::<usize>()
+                            .map_err(|_| CliError::usage("--top-k must be a positive integer."))?
+                            .clamp(1, 20);
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "Unknown option {flag:?} for `turnq pack search`."
+                        )));
+                    }
+                    part => query_parts.push(part.to_owned()),
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ");
+            if query.trim().is_empty() {
+                return Err(CliError::usage(
+                    "Use `turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]`.",
+                ));
+            }
+            let scope: Vec<String> = pack_name.into_iter().collect();
+            let hits = foundry_packs::search_packs(&scope, &query, top_k);
+            if as_json {
+                write_pretty_json(&hits)?;
+            } else if hits.is_empty() {
+                println!("No Doc Pack matches found for {query:?}.");
+            } else {
+                println!("{}", foundry::format_context_pack(&hits, 9_000));
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "Unknown pack subcommand {other:?}. Use `turnq pack --help`."
+        ))),
     }
 }
 

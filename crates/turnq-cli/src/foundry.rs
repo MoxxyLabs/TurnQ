@@ -43,7 +43,9 @@ const STOPWORDS: &[&str] = &[
     "when", "where", "which", "into", "only", "also", "then", "than", "make", "add", "use",
     "should", "must", "will", "can", "all", "any", "each", "more", "most", "some", "such", "your",
     "our", "its", "their", "them", "they", "what", "how", "why", "does", "did", "was", "were",
-    "been", "being", "about", "after", "before", "between", "under", "over", "into", "through",
+    "been", "being", "about", "after", "before", "between", "under", "over", "through", "in", "of",
+    "on", "to", "an", "as", "at", "by", "is", "it", "or", "be", "do", "if", "no", "so", "up", "we",
+    "my", "us",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub struct SearchHit {
     pub start_line: usize,
     pub end_line: usize,
     pub score: f64,
+    #[serde(default)]
+    pub matched_terms: usize,
     pub content: String,
 }
 
@@ -902,7 +906,7 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
     let k1 = 1.5_f64;
     let b = 0.75_f64;
 
-    let mut scored: Vec<(usize, f64)> = Vec::new();
+    let mut scored: Vec<(usize, f64, usize)> = Vec::new();
     for (i, (dl, tf)) in doc_tf.iter().enumerate() {
         if tf.is_empty() {
             continue;
@@ -916,16 +920,21 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
             score += idf * (freq * (k1 + 1.0) / denom);
         }
         if score > 0.0 {
-            scored.push((i, score));
+            scored.push((i, score, tf.len()));
         }
     }
 
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut hits = Vec::new();
-    let mut seen_loc: BTreeSet<(&str, usize)> = BTreeSet::new();
-    for (i, score) in scored {
+    let mut seen_loc: BTreeSet<(&str, usize, &str)> = BTreeSet::new();
+    for (i, score, matched_terms) in scored {
         let ch = &idx.chunks[i];
-        if !seen_loc.insert((ch.path.as_str(), ch.start_line)) {
+        let dedup_sym = if ch.start_line == 0 {
+            ch.symbol.as_str()
+        } else {
+            ""
+        };
+        if !seen_loc.insert((ch.path.as_str(), ch.start_line, dedup_sym)) {
             continue;
         }
         hits.push(SearchHit {
@@ -936,6 +945,7 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
             start_line: ch.start_line,
             end_line: ch.end_line,
             score: (score * 1000.0).round() / 1000.0,
+            matched_terms,
             content: ch.content.clone(),
         });
         if hits.len() >= top_k {
@@ -959,6 +969,8 @@ pub fn search_many(
     for name in &names {
         if let Ok(idx) = load_index(name) {
             all.extend(search_index(&idx, query, top_k));
+        } else if let Some(pack_idx) = crate::foundry_packs::load_pack_as_index(name) {
+            all.extend(search_index(&pack_idx, query, top_k));
         }
     }
     all.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -1028,16 +1040,32 @@ pub(crate) fn resolve_active_indexes(workspace: &Path, configured: &[String]) ->
         .collect()
 }
 
-pub(crate) fn prefetch_context_pack(query: &str, active_indexes: &[String]) -> Option<String> {
-    if active_indexes.is_empty() || query.trim().is_empty() {
+pub(crate) fn prefetch_context_pack(
+    query: &str,
+    active_indexes: &[String],
+    active_doc_packs: &[String],
+) -> Option<String> {
+    if query.trim().is_empty() {
         return None;
     }
-    let hits = search_many(active_indexes, query, 5).ok()?;
-    let pack = format_context_pack(&hits, DEFAULT_CONTEXT_PACK_CHARS);
-    if pack.is_empty() {
+    let mut parts = Vec::new();
+    if !active_indexes.is_empty() {
+        if let Ok(hits) = search_many(active_indexes, query, 5) {
+            let pack = format_context_pack(&hits, DEFAULT_CONTEXT_PACK_CHARS);
+            if !pack.is_empty() {
+                parts.push(pack);
+            }
+        }
+    }
+    if !active_doc_packs.is_empty() {
+        if let Some(doc_pack) = crate::foundry_packs::prefetch_doc_pack(query, active_doc_packs) {
+            parts.push(doc_pack);
+        }
+    }
+    if parts.is_empty() {
         None
     } else {
-        Some(pack)
+        Some(parts.join("\n\n"))
     }
 }
 
@@ -1113,6 +1141,7 @@ pub(crate) fn execute_tool(args: &Value, active_indexes: &[String]) -> Result<Va
             "start_line": h.start_line,
             "end_line": h.end_line,
             "score": h.score,
+            "matched_terms": h.matched_terms,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1136,10 +1165,12 @@ pub(crate) fn guidance(active_indexes: &[String]) -> String {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn help_text() -> &'static str {
-    "TurnQ Foundry — account-gated local RAG indexer and hardware-aware knowledge compiler
+    "TurnQ Foundry — local BM25 RAG indexer, curated Doc Packs, and hardware-aware knowledge compiler
 
 Usage:
   turnq foundry status [--json]
+  turnq foundry packs [--json]
+  turnq foundry packs search <QUERY> [--pack NAME] [--top-k N] [--json]
   turnq foundry install [--json]
   turnq foundry uninstall [--purge]
   turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
@@ -1148,8 +1179,8 @@ Usage:
   turnq foundry remove <NAME>
 
 Notes:
-  - Requires a MoxxyLabs account with Foundry access (`turnq login`).
-  - Foundry Index (RAG) runs locally with 0 GPU on any laptop (code repos + Markdown/TXT/PDF docs).
+  - Built-in JS/TS Doc Packs (`turnq foundry packs`) run locally with 0 GPU and auto-activate from package.json.
+  - Custom repository indexing (`index`, `list`, `search`, `remove`) requires Foundry access (`turnq login`).
   - Use `/foundry on|off|index|use|status` inside `turnq` chat to attach indexes to a live session.
 "
 }
@@ -1245,6 +1276,7 @@ pub(crate) fn run_cli(raw: &[&str]) -> Result<(), CliError> {
             }
             Ok(())
         }
+        "packs" => run_packs_cli(&rest, as_json),
         "install" => {
             let (manifest, hw, account) = install().map_err(CliError::runtime)?;
             if as_json {
@@ -1459,6 +1491,109 @@ pub(crate) fn run_cli(raw: &[&str]) -> Result<(), CliError> {
             "Unknown foundry subcommand {other:?}. Use `turnq foundry --help`."
         ))),
     }
+}
+
+fn run_packs_cli(rest: &[String], as_json: bool) -> Result<(), CliError> {
+    if rest.first().map(String::as_str) == Some("search") {
+        let mut pack_name: Option<String> = None;
+        let mut top_k = 5usize;
+        let mut query_parts: Vec<String> = Vec::new();
+        let mut i = 1;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--json" => {}
+                "--pack" | "--index" => {
+                    i += 1;
+                    pack_name = Some(
+                        rest.get(i)
+                            .ok_or_else(|| CliError::usage("--pack requires a value."))?
+                            .clone(),
+                    );
+                }
+                "--top-k" => {
+                    i += 1;
+                    let val = rest
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("--top-k requires a number."))?;
+                    top_k = val
+                        .parse::<usize>()
+                        .map_err(|_| CliError::usage("--top-k must be a positive integer."))?
+                        .clamp(1, 20);
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "Unknown option {flag:?} for `turnq foundry packs search`."
+                    )));
+                }
+                part => query_parts.push(part.to_owned()),
+            }
+            i += 1;
+        }
+        let query = query_parts.join(" ");
+        if query.trim().is_empty() {
+            return Err(CliError::usage(
+                "Use `turnq foundry packs search <QUERY> [--pack NAME] [--top-k N] [--json]`.",
+            ));
+        }
+        let scope: Vec<String> = pack_name.into_iter().collect();
+        let hits = crate::foundry_packs::search_packs(&scope, &query, top_k);
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&hits)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            );
+        } else if hits.is_empty() {
+            println!("No Doc Pack matches found for {query:?}.");
+        } else {
+            println!("{}", format_context_pack(&hits, DEFAULT_TOOL_OUTPUT_CHARS));
+        }
+        return Ok(());
+    }
+
+    for arg in rest {
+        if arg != "--json" && arg != "list" {
+            return Err(CliError::usage(format!(
+                "Unknown option or subcommand {arg:?} for `turnq foundry packs`."
+            )));
+        }
+    }
+    let packs = crate::foundry_packs::list_pack_summaries();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&packs).map_err(|e| CliError::runtime(e.to_string()))?
+        );
+    } else {
+        println!("Foundry Doc Packs ({} available, 0 GPU):", packs.len());
+        for p in &packs {
+            let triggers = if !p.packages.is_empty() {
+                p.packages.join(", ")
+            } else {
+                p.files.join(", ")
+            };
+            let eco = if p.ecosystem.is_empty() {
+                "any"
+            } else {
+                p.ecosystem.as_str()
+            };
+            let range = p
+                .semver_range
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let lora = p
+                .recommended_lora
+                .as_ref()
+                .map(|l| format!("  lora: {}", l.spec()))
+                .unwrap_or_default();
+            println!(
+                "  - {:<14} {:<30} {:>2} cards  [{}/{}]  packages: {}{}{}",
+                p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Summary line for `/foundry status` and `/status` in the interactive TUI.

@@ -38,16 +38,53 @@ const COMPACT_TO: usize = 4;
 const SUMMARY_TOKENS: (usize, usize) = (64, 768);
 // Below this many words a summary is not worth asking the model for.
 const MIN_SUMMARY_WORDS: usize = 40;
-const DROPPED_RESULT: &str =
-    "[Result removed to free context. Call the tool again if you need it.]";
-const DROPPED_WRITE_CONTENT: &str =
-    "[Content removed to free context. Call read_file if you need it.]";
-const DROPPED_EDIT_TEXT: &str =
-    "[Diff text removed to free context. Call read_file if you need it.]";
+const DROPPED_RESULT_PREFIX: &str = "[Result trimmed to free context";
+const DROPPED_WRITE_CONTENT: &str = "[Content trimmed to free context; file was already written.]";
+const DROPPED_EDIT_TEXT: &str = "[Diff text trimmed to free context; edit was already applied.]";
+const COMPACTION_STATE_HEADER: &str = "\n\n## Compaction State (verified before compaction)\n";
 const KEEP_RECENT_STEPS: usize = 3;
 const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
 const MAX_LOOP_STEERS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+struct FitOutcome {
+    report: compaction::Report,
+    summarized: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttemptBudget {
+    pub max_steps: Option<usize>,
+    pub max_generated_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileReadState {
+    OutlineOnly,
+    SourceRead,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttemptStats {
+    pub model_steps: usize,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+    pub tool_calls: usize,
+    pub termination_reason: Option<String>,
+    pub compaction_events: u32,
+    pub mask_events: u32,
+    pub summary_events: u32,
+    pub overflow_retries: u32,
+    pub fresh_prefill_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub prefill_ms: Option<f64>,
+    pub outline_reads: u32,
+    pub symbol_reads: u32,
+    pub range_reads: u32,
+    pub unresolved_symbols: u32,
+    pub guard_steers: u32,
+}
 
 pub struct Selection<'a> {
     pub name: &'a str,
@@ -61,6 +98,9 @@ pub struct Selection<'a> {
     pub computer_control_override: Option<bool>,
     pub foundry_override: Option<bool>,
     pub foundry_indexes_override: Option<Vec<String>>,
+    pub doc_packs_override: Option<crate::foundry_packs::DocPacksMode>,
+    pub nav_policy_override: Option<crate::code_nav::ReadPolicy>,
+    pub attempt_budget: Option<AttemptBudget>,
 }
 
 impl<'a> Selection<'a> {
@@ -69,19 +109,33 @@ impl<'a> Selection<'a> {
             .profiles
             .get(name)
             .ok_or_else(|| format!("Unknown profile {name:?}."))?;
+        let backend = config.backend(profile)?;
+        let model_file = match &backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        let thinking = profile.effective_thinking_for(name, model_file);
         Ok(Self {
             name,
             profile,
-            backend: config.backend(profile)?,
+            backend,
             adapter: None,
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
-            thinking: profile.thinking(),
+            thinking,
             context_tokens_override: None,
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
+            nav_policy_override: None,
+            attempt_budget: None,
         })
+    }
+
+    pub(crate) fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
+        self.nav_policy_override
+            .unwrap_or_else(|| self.profile.effective_nav_policy())
     }
 
     pub(crate) fn computer_control_enabled(&self) -> bool {
@@ -108,6 +162,32 @@ impl<'a> Selection<'a> {
         let fallback = PathBuf::from(".");
         let dir = workspace.unwrap_or(fallback.as_path());
         crate::foundry::resolve_active_indexes(dir, configured)
+    }
+
+    pub(crate) fn active_doc_packs(&self, workspace: Option<&std::path::Path>) -> Vec<String> {
+        let mode = self
+            .doc_packs_override
+            .clone()
+            .unwrap_or_else(|| self.profile.effective_doc_packs());
+        if mode == crate::foundry_packs::DocPacksMode::Off {
+            return Vec::new();
+        }
+        let fallback = PathBuf::from(".");
+        let dir = workspace.unwrap_or(fallback.as_path());
+        crate::foundry_packs::resolve_active_packs(dir, &mode)
+    }
+
+    pub(crate) fn all_active_foundry_sources(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Vec<String> {
+        let mut sources = self.active_foundry_indexes(workspace);
+        for pack in self.active_doc_packs(workspace) {
+            if !sources.contains(&pack) {
+                sources.push(pack);
+            }
+        }
+        sources
     }
 
     pub fn set_context_tokens(&mut self, tokens: u32) -> Result<(), String> {
@@ -195,6 +275,8 @@ pub struct Session {
     history: Vec<Vec<Value>>,
     next_turn: u64,
     pub(crate) last_usage: ReportedUsage,
+    pub(crate) last_attempt_stats: AttemptStats,
+    pub(crate) last_attempt_messages: Vec<Value>,
     applied_adapter: Option<routing::Decision>,
     pub(crate) workspace_root: Option<PathBuf>,
     project_instructions: Option<(PathBuf, Option<instructions::ProjectInstructions>)>,
@@ -218,6 +300,8 @@ pub struct Session {
     pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
     pub(crate) workspace_index: std::sync::Arc<crate::workspace_index::WorkspaceIndexHandle>,
     pub(crate) rewind: crate::rewind::Timeline,
+    pub(super) nav_cache: crate::code_nav::NavCache,
+    pub(super) nav_read_states: BTreeMap<PathBuf, FileReadState>,
 }
 
 /// The engine's own count for the first messages of the conversation.
@@ -375,7 +459,7 @@ impl Session {
         let thinking = selection.thinking;
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
         self.provider.prewarm_async(
@@ -536,7 +620,7 @@ impl Session {
                 .as_ref()
                 .and_then(|(_, loaded)| loaded.as_ref());
             let workspace = self.workspace_dir().ok();
-            let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+            let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
             let workspace_indexed =
                 selection.profile.coding_tools && self.workspace_index.is_active();
             if let Some(system) = system_message(
@@ -572,7 +656,7 @@ impl Session {
         let project = self.project_instructions().cloned();
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let workspace_indexed = selection.profile.coding_tools && self.workspace_index.is_active();
         let system = system_message(
             selection.profile,
@@ -640,6 +724,8 @@ impl Session {
         self.todo.clear();
         self.queue.clear();
         self.rewind.clear();
+        self.nav_cache.clear();
+        self.nav_read_states.clear();
     }
 
     /// Returns to the state after the turn before the last `count` turns, also when
@@ -820,6 +906,7 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking: selection.thinking.quiet(),
+                reasoning_budget_tokens: None,
                 loop_guard: true,
             },
             cancel,
@@ -844,6 +931,65 @@ impl Session {
                 ))
             }
         }
+    }
+
+    /// Run a single fresh-context pairwise candidate judge call (Verifier v2: 4,096 output /
+    /// 256 reasoning budget, temperature 0.0, seed 42, no tools).
+    pub(crate) fn run_pairwise_judge(
+        &mut self,
+        selection: &Selection<'_>,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+        reasoning_budget: i64,
+        cancel: &AtomicBool,
+    ) -> Result<(String, String), Failure> {
+        check_cancel(cancel)?;
+        let messages = vec![
+            json!({"role": "system", "content": system_prompt}),
+            json!({"role": "user", "content": user_prompt}),
+        ];
+        let adapter = self
+            .applied_adapter
+            .as_ref()
+            .and_then(|d| d.adapter.as_ref())
+            .or(selection.adapter.as_ref());
+        let ctx_cap = (effective_context_tokens(selection) / 2).max(128);
+        let bounded_max_tokens = max_tokens.min(ctx_cap);
+        let mut text = String::new();
+        let completion = self.provider.generate_with_status(
+            &selection.backend,
+            &selection.profile.model,
+            Request {
+                messages: &messages,
+                tools: &[],
+                adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
+                max_tokens: Some(bounded_max_tokens),
+                temperature: Some(0.0),
+                presence_penalty: None,
+                dry_multiplier: None,
+                seed: Some(42),
+                include_usage: false,
+                include_reasoning: false,
+                thinking: Thinking::On,
+                reasoning_budget_tokens: Some(reasoning_budget),
+                loop_guard: true,
+            },
+            cancel,
+            None,
+            |delta| {
+                if let StreamDelta::Text(chunk) = delta {
+                    text.push_str(chunk);
+                }
+                Ok(())
+            },
+        )?;
+        let finish_reason = if completion.truncated {
+            "length".to_owned()
+        } else {
+            "stop".to_owned()
+        };
+        Ok((text, finish_reason))
     }
 
     pub fn history(&self) -> &[Vec<Value>] {
@@ -990,17 +1136,59 @@ impl Session {
         });
         let computer_control = selection.computer_control_enabled();
         let foundry_indexes = selection.active_foundry_indexes(workspace_dir.as_deref());
+        let active_doc_packs = selection.active_doc_packs(workspace_dir.as_deref());
+        let pack_recs = crate::foundry_packs::pack_recommendations(&active_doc_packs);
+        if !active_doc_packs.is_empty() {
+            out.event(
+                "foundry.packs_active",
+                json!({
+                    "packs": &active_doc_packs,
+                    "recommended_loras": pack_recs.loras.iter().map(|(pack, lora)| json!({
+                        "pack": pack,
+                        "slug": lora.slug,
+                        "version": lora.version,
+                        "scale": lora.scale,
+                        "when_thinking_off_only": lora.when_thinking_off_only,
+                    })).collect::<Vec<_>>(),
+                    "recommended_checks": &pack_recs.checks,
+                }),
+            )?;
+            if !selection.manual_adapter && selection.adapter.is_none() {
+                if let Some((_pack, adapter)) = crate::foundry_packs::resolve_pack_recommended_lora(
+                    &active_doc_packs,
+                    &enabled_adapters,
+                    selection.thinking == Thinking::Off,
+                ) {
+                    if let Some(r) = routing.as_mut() {
+                        r.apply_pack_recommendation(adapter);
+                    } else {
+                        routing = Some(routing::Turn::from_pack_recommendation(
+                            enabled_adapters.clone(),
+                            adapter,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut foundry_sources = foundry_indexes.clone();
+        for pack in &active_doc_packs {
+            if !foundry_sources.contains(pack) {
+                foundry_sources.push(pack.clone());
+            }
+        }
         let goal_active = self.is_goal_running();
         let workspace_indexed = profile.coding_tools && self.workspace_index.is_active();
         let selectable_adapters = routing
             .as_ref()
             .map_or(enabled_adapters.as_slice(), routing::Turn::selectable);
-        let mut registry = tools::discover_with_adapters(
+        let nav_policy = selection.effective_nav_policy();
+        let mut registry = tools::discover_with_adapters_and_nav(
             profile,
             selectable_adapters,
             computer_control,
-            &foundry_indexes,
+            &foundry_sources,
             goal_active,
+            nav_policy,
             &self.mcp,
             Some(cancel),
         )?;
@@ -1019,7 +1207,7 @@ impl Session {
             profile,
             project.as_ref(),
             computer_control,
-            &foundry_indexes,
+            &foundry_sources,
             workspace_indexed,
             goal_active,
         );
@@ -1031,27 +1219,31 @@ impl Session {
             self.memory.record_initial_context(&input.text);
         }
         let mut injected_foundry_pack = false;
-        let first_user_msg = if let Some(pack) =
-            crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes)
+        let turn_system = if let Some(pack) =
+            crate::foundry::prefetch_context_pack(&input.text, &foundry_indexes, &active_doc_packs)
         {
             injected_foundry_pack = true;
-            attach_foundry_pack(&clean_user_msg, &pack)
+            Some(attach_foundry_pack_to_system(system, &pack))
         } else {
-            clean_user_msg.clone()
+            system
         };
-        let mut current = vec![first_user_msg];
+        self.last_attempt_stats = AttemptStats::default();
+        self.last_attempt_messages.clear();
+        self.nav_read_states.clear();
+        let mut current = vec![clean_user_msg];
         let outcome = self.steps(
             selection,
             &mut routing,
             &registry,
             definitions,
-            system.as_ref(),
+            turn_system.as_ref(),
+            &active_doc_packs,
+            &pack_recs.checks,
             &mut current,
             cancel,
             out,
         );
-        if injected_foundry_pack && !current.is_empty() {
-            current[0] = clean_user_msg;
+        if injected_foundry_pack {
             self.anchor = None;
         }
         if let Some(routing) = &routing {
@@ -1062,8 +1254,21 @@ impl Session {
                 self.anchor = None;
             }
         }
+        // Snapshot the full multi-turn trajectory (including system prompt,
+        // reasoning_content, tool_calls, tool results, and completion-check repairs)
+        // before reasoning is stripped for future turns.
+        let mut full_messages =
+            Vec::with_capacity(current.len() + usize::from(turn_system.is_some()));
+        if let Some(sys) = &turn_system {
+            full_messages.push(sys.clone());
+        }
+        full_messages.extend(current.iter().cloned());
+        self.last_attempt_messages = full_messages;
         match outcome {
             Ok(turn) => {
+                if self.last_attempt_stats.termination_reason.is_none() {
+                    self.last_attempt_stats.termination_reason = Some("completed".to_owned());
+                }
                 if strip_reasoning(&mut current) {
                     self.anchor = None;
                 }
@@ -1072,6 +1277,9 @@ impl Session {
                 Ok(turn)
             }
             Err(error) => {
+                if self.last_attempt_stats.termination_reason.is_none() {
+                    self.last_attempt_stats.termination_reason = Some(error.code.to_owned());
+                }
                 self.keep_interrupted(current, &error);
                 Err(error)
             }
@@ -1088,6 +1296,8 @@ impl Session {
         registry: &BTreeMap<String, tools::RegisteredTool>,
         mut definitions: Vec<Value>,
         system: Option<&Value>,
+        active_doc_packs: &[String],
+        recommended_checks: &[String],
         current: &mut Vec<Value>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
@@ -1095,6 +1305,7 @@ impl Session {
         let profile = selection.profile;
         let has_adapter_tool = registry.contains_key(routing::TOOL_NAME);
         let mut ids = BTreeSet::new();
+        let mut hinted_doc_cards: BTreeSet<(String, String)> = BTreeSet::new();
         let mut usage = None;
         let mut tokens_per_second = None;
         let mut timings = None;
@@ -1115,11 +1326,43 @@ impl Session {
         let check_settings = if self.is_goal_running() {
             completion_check::Settings::default()
         } else {
-            completion_check::Settings::of(profile)
+            let mut settings = completion_check::Settings::of(profile);
+            settings.apply_recommended_checks(profile, recommended_checks);
+            settings
         };
         self.checks.begin_turn(check_settings);
+        let attempt_budget = selection.attempt_budget;
         loop {
             check_cancel(cancel)?;
+            if let Some(max_steps) = attempt_budget.and_then(|b| b.max_steps) {
+                if self.last_attempt_stats.model_steps >= max_steps {
+                    self.last_attempt_stats.termination_reason = Some("max_steps".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+            }
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                if self.last_attempt_stats.generated_tokens >= max_gen {
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+            }
             if has_adapter_tool && !routing.as_ref().is_some_and(routing::Turn::can_select) {
                 definitions
                     .retain(|definition| definition["function"]["name"] != routing::TOOL_NAME);
@@ -1131,7 +1374,7 @@ impl Session {
             let adapter = routing
                 .as_ref()
                 .map_or_else(|| selection.adapter.as_ref(), routing::Turn::adapter);
-            let compacted = self.fit(
+            let fit = self.fit(
                 selection,
                 system,
                 &definitions,
@@ -1140,8 +1383,38 @@ impl Session {
                 cancel,
                 out,
             )?;
+            let compacted = fit.map(|outcome| outcome.report);
+            if let Some(outcome) = fit {
+                self.last_attempt_stats.compaction_events += 1;
+                if outcome.summarized {
+                    self.last_attempt_stats.summary_events += 1;
+                } else {
+                    self.last_attempt_stats.mask_events += 1;
+                }
+                tool_loop.on_compaction(outcome.summarized);
+                self.nav_cache.reset_navigation_cursors();
+            }
             self.compacted = compacted.or(self.compacted);
-            let step_max_tokens = selection.effective_max_output_tokens().max(1);
+            let mut step_max_tokens = selection.effective_max_output_tokens().max(1);
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                let remaining = max_gen.saturating_sub(self.last_attempt_stats.generated_tokens);
+                if remaining == 0 {
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
+                step_max_tokens = step_max_tokens
+                    .min(remaining.min(u32::MAX as u64) as u32)
+                    .max(1);
+            }
             let messages = build_messages(system, &self.history, current, carries_reasoning);
             let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
@@ -1164,6 +1437,7 @@ impl Session {
                         include_usage,
                         include_reasoning: carries_reasoning || shows_reasoning,
                         thinking: selection.thinking,
+                        reasoning_budget_tokens: None,
                         loop_guard: true,
                     },
                     cancel,
@@ -1230,6 +1504,7 @@ impl Session {
                 // it turned down settles it. Without one, or when that was not
                 // enough, count every byte as a token.
                 Err(error) if error.code == "context_limit" && overflows < 2 && text.is_empty() => {
+                    self.last_attempt_stats.overflow_retries += 1;
                     let counted = error.prompt_tokens.filter(|_| overflows == 0);
                     overflows = if counted.is_some() { 1 } else { 2 };
                     match counted {
@@ -1296,12 +1571,81 @@ impl Session {
                     tokens: tokens as usize,
                 });
             }
+            self.last_attempt_stats.model_steps += 1;
+            if let Some(pt) = completion
+                .usage
+                .as_ref()
+                .and_then(|u| u["prompt_tokens"].as_u64())
+            {
+                self.last_attempt_stats.prompt_tokens =
+                    self.last_attempt_stats.prompt_tokens.saturating_add(pt);
+            }
+            if let Some(t) = completion.timings {
+                if let Some(pn) = t.prompt_n {
+                    let prev = self.last_attempt_stats.fresh_prefill_tokens.unwrap_or(0);
+                    self.last_attempt_stats.fresh_prefill_tokens = Some(prev.saturating_add(pn));
+                }
+                if let Some(cn) = t.cache_n {
+                    let prev = self.last_attempt_stats.cached_tokens.unwrap_or(0);
+                    self.last_attempt_stats.cached_tokens = Some(prev.saturating_add(cn));
+                }
+                if let Some(pms) = t.prompt_ms {
+                    let prev = self.last_attempt_stats.prefill_ms.unwrap_or(0.0);
+                    self.last_attempt_stats.prefill_ms = Some(prev + pms);
+                }
+            }
+            let step_generated = completion
+                .usage
+                .as_ref()
+                .and_then(|u| u["completion_tokens"].as_u64())
+                .or_else(|| completion.timings.and_then(|t| t.predicted_n))
+                .unwrap_or_else(|| {
+                    let chars = text.len()
+                        + reasoning.len()
+                        + completion
+                            .tool_calls
+                            .iter()
+                            .map(|c| c.to_string().len())
+                            .sum::<usize>();
+                    ((chars + 3) / 4).max(1) as u64
+                });
+            self.last_attempt_stats.generated_tokens = self
+                .last_attempt_stats
+                .generated_tokens
+                .saturating_add(step_generated);
+            self.last_attempt_stats.tool_calls = self
+                .last_attempt_stats
+                .tool_calls
+                .saturating_add(completion.tool_calls.len());
             usage = completion.usage.or(usage);
             tokens_per_second = completion.tokens_per_second.or(tokens_per_second);
             timings = completion.timings.or(timings);
             let mut reply = json!({"role": "assistant", "content": text});
             if !reasoning.is_empty() {
                 reply["reasoning_content"] = json!(reasoning);
+            }
+            if let Some(max_gen) = attempt_budget.and_then(|b| b.max_generated_tokens) {
+                if self.last_attempt_stats.generated_tokens >= max_gen {
+                    if !completion.tool_calls.is_empty() {
+                        if reply["content"] == "" {
+                            reply["content"] = Value::Null;
+                        }
+                        reply["tool_calls"] =
+                            completion.tool_calls.iter().map(replayable).collect();
+                    }
+                    current.push(reply);
+                    self.last_attempt_stats.termination_reason =
+                        Some("max_generated_tokens".to_owned());
+                    return Ok(Turn {
+                        usage,
+                        tokens_per_second,
+                        timings,
+                        report: TurnReport {
+                            compaction: self.compacted.take(),
+                            truncated: true,
+                        },
+                    });
+                }
             }
             if completion.tool_calls.is_empty() {
                 current.push(reply);
@@ -1340,6 +1684,7 @@ impl Session {
             reply["tool_calls"] = tool_calls.iter().map(replayable).collect();
             current.push(reply);
             if let Some(message) = steer {
+                self.last_attempt_stats.guard_steers += 1;
                 let _ = out.status("Repeated tool call detected, steering model");
                 for call in &tool_calls {
                     check_cancel(cancel)?;
@@ -1360,7 +1705,7 @@ impl Session {
                         .before_tool(workspace, call, cancel, out)
                         .map_err(|completion_check::Cancelled| Failure::cancelled())?;
                 }
-                let result = self.run_tool(
+                let mut result = self.run_tool(
                     selection,
                     call,
                     registry,
@@ -1372,6 +1717,16 @@ impl Session {
                 )?;
                 if let Some(workspace) = &workspace {
                     self.checks.after_tool(workspace, call, &result.message);
+                }
+                if call["function"]["name"].as_str() == Some("run_command")
+                    && !active_doc_packs.is_empty()
+                {
+                    maybe_inject_error_doc_hint(
+                        &mut result.message,
+                        active_doc_packs,
+                        &mut hinted_doc_cards,
+                        out,
+                    )?;
                 }
                 flags.push((result.ok, result.hard_error));
                 tool_images.extend(result.images);
@@ -1491,7 +1846,7 @@ impl Session {
         current: &mut Vec<Value>,
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
-    ) -> Result<Option<compaction::Report>, Failure> {
+    ) -> Result<Option<FitOutcome>, Failure> {
         let window = Window::of(selection);
         let fixed = fixed_cost(system, definitions);
         let mut before = self.prompt_tokens(fixed, &self.history, current);
@@ -1547,11 +1902,12 @@ impl Session {
         //    few turns/steps raw so the KV prefix stays valid on normal steps.
         let history_recent_cutoff = self.history.len().saturating_sub(KEEP_RECENT_TURNS);
         for turn_idx in 0..history_recent_cutoff {
+            let call_meta = collect_tool_call_meta(&self.history[turn_idx]);
             for msg_idx in 0..self.history[turn_idx].len() {
                 if now <= window.target {
                     break;
                 }
-                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx], &call_meta)
                     || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
                 if masked {
                     self.anchor = None;
@@ -1560,11 +1916,12 @@ impl Session {
                 }
             }
         }
+        let current_call_meta = collect_tool_call_meta(current);
         for index in 0..step_cutoff {
             if now <= window.target {
                 break;
             }
-            let masked = mask_tool_payload(&mut current[index])
+            let masked = mask_tool_payload(&mut current[index], &current_call_meta)
                 || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
             if masked {
                 self.anchor = None;
@@ -1576,11 +1933,12 @@ impl Session {
         // 3. If still above target, mask large tool payloads in recent history turns
         //    and remaining steps before the newest unanswered tool result.
         for turn_idx in history_recent_cutoff..self.history.len() {
+            let call_meta = collect_tool_call_meta(&self.history[turn_idx]);
             for msg_idx in 0..self.history[turn_idx].len() {
                 if now <= window.target {
                     break;
                 }
-                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx])
+                let masked = mask_tool_payload(&mut self.history[turn_idx][msg_idx], &call_meta)
                     || crate::images::strip_images_in_place(&mut self.history[turn_idx][msg_idx]);
                 if masked {
                     self.anchor = None;
@@ -1593,7 +1951,7 @@ impl Session {
             if now <= window.target {
                 break;
             }
-            let masked = mask_tool_payload(&mut current[index])
+            let masked = mask_tool_payload(&mut current[index], &current_call_meta)
                 || (index > 0 && crate::images::strip_images_in_place(&mut current[index]));
             if masked {
                 self.anchor = None;
@@ -1744,7 +2102,7 @@ impl Session {
             event["summary"] = self.history[0][0]["content"].clone();
         }
         out.event("context.compacted", event)?;
-        Ok(Some(report))
+        Ok(Some(FitOutcome { report, summarized }))
     }
 
     /// The engine's own count for a request with these messages, `None` when
@@ -1780,6 +2138,7 @@ impl Session {
                     include_usage: false,
                     include_reasoning: false,
                     thinking: selection.thinking,
+                    reasoning_budget_tokens: None,
                     loop_guard: false,
                 },
                 cancel,
@@ -1948,6 +2307,12 @@ impl Session {
             self.memory.record_compaction_snapshot(clean);
             self.memory_nudged = false;
         }
+        let mut summary = strip_session_indexes(&summary).to_owned();
+        if selection.profile.coding_tools {
+            if let Some(ledger) = build_compaction_state_ledger(&current[..split_idx]) {
+                summary.push_str(&ledger);
+            }
+        }
         let summary = self.append_memory_index(summary);
         Ok(Some((split_idx, summary)))
     }
@@ -2025,6 +2390,7 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking,
+                reasoning_budget_tokens: None,
                 loop_guard: true,
             },
             cancel,
@@ -2108,6 +2474,7 @@ fn first_user_prompt(turns: &[Vec<Value>]) -> Option<String> {
 fn strip_session_indexes(text: &str) -> &str {
     let mut trimmed = text.trim_end();
     for marker in [
+        COMPACTION_STATE_HEADER,
         crate::todo::COMPACTION_HEADER,
         crate::bg_tasks::COMPACTION_HEADER,
         crate::memory::COMPACTION_HEADER,
@@ -2275,13 +2642,264 @@ fn strip_reasoning(messages: &mut [Value]) -> bool {
     changed
 }
 
-fn mask_tool_payload(message: &mut Value) -> bool {
+fn clip_single_line(text: &str, max_bytes: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() <= max_bytes {
+        return compact;
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !compact.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &compact[..end])
+}
+
+fn collect_tool_call_meta(
+    messages: &[Value],
+) -> std::collections::HashMap<String, (String, Option<String>)> {
+    let mut map = std::collections::HashMap::new();
+    for message in messages {
+        let Some(calls) = message["tool_calls"].as_array() else {
+            continue;
+        };
+        for call in calls {
+            let Some(id) = call["id"].as_str() else {
+                continue;
+            };
+            let name = call["function"]["name"].as_str().unwrap_or("").to_owned();
+            let target = call["function"]["arguments"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|args| {
+                    args.get("path")
+                        .or_else(|| args.get("command"))
+                        .or_else(|| args.get("pattern"))
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .map(|s| clip_single_line(s, 72))
+                })
+                .filter(|s| !s.is_empty());
+            map.insert(id.to_owned(), (name, target));
+        }
+    }
+    map
+}
+
+fn format_trimmed_tool_result(raw: &str, meta: Option<&(String, Option<String>)>) -> String {
+    let bytes = raw.len();
+    let parsed = serde_json::from_str::<Value>(raw).ok();
+    let tool_name = meta.map(|(n, _)| n.as_str()).unwrap_or("");
+    let target = meta.and_then(|(_, t)| t.as_deref());
+
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        if let Some(err) = obj.get("error").and_then(Value::as_str) {
+            let snippet = clip_single_line(err, 80);
+            let label = match (tool_name.is_empty(), target) {
+                (false, Some(t)) => format!("{tool_name} {t}"),
+                (false, None) => tool_name.to_owned(),
+                (true, _) => "tool".to_owned(),
+            };
+            return format!(
+                "{DROPPED_RESULT_PREFIX} ({label}, error: {snippet}, {bytes}B). Fix the cause before retrying.]"
+            );
+        }
+        if let Some(exit) = obj.get("exit_code").and_then(Value::as_i64) {
+            let cmd = target.unwrap_or("command");
+            let mut tail = String::new();
+            if exit != 0 {
+                let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+                let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+                let sample = if !stderr.trim().is_empty() {
+                    stderr
+                } else {
+                    stdout
+                };
+                if let Some(line) = sample.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    tail = format!(", last line: {}", clip_single_line(line, 72));
+                }
+            }
+            return format!(
+                "{DROPPED_RESULT_PREFIX} (run_command `{cmd}`, exit={exit}, {bytes}B{tail}). Do not re-run unchanged; edit code or change arguments first.]"
+            );
+        }
+        if tool_name == "read_file"
+            || obj.contains_key("returned_lines")
+            || obj.get("kind").and_then(Value::as_str).is_some_and(|k| {
+                matches!(k, "outline" | "source" | "ambiguous" | "symbol_not_found")
+            })
+        {
+            let path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .or(target)
+                .unwrap_or("file");
+            let kind = obj.get("kind").and_then(Value::as_str);
+            let rev = obj
+                .get("rev")
+                .and_then(Value::as_str)
+                .map(|r| format!(" rev={r}"))
+                .unwrap_or_default();
+            if kind == Some("outline") || kind == Some("symbol_not_found") {
+                return format!(
+                    "{DROPPED_RESULT_PREFIX} (outline {path}{rev}, {bytes}B). Call read_file(path, symbol=...) or offset/limit if needed.]"
+                );
+            }
+            if let Some(symbol) = obj.get("symbol").and_then(Value::as_str) {
+                let range = match (
+                    obj.get("offset").and_then(Value::as_u64),
+                    obj.get("end_line").and_then(Value::as_u64),
+                ) {
+                    (Some(a), Some(b)) => format!(" L{a}-{b}"),
+                    _ => String::new(),
+                };
+                return format!(
+                    "{DROPPED_RESULT_PREFIX} (read {path}#{symbol}{range}{rev}, {bytes}B). Re-read with symbol or offset/limit only if needed.]"
+                );
+            }
+            let range = match (
+                obj.get("offset").and_then(Value::as_u64),
+                obj.get("returned_lines").and_then(Value::as_u64),
+            ) {
+                (Some(off), Some(n)) if n > 0 => format!(" L{off}-{}", off.saturating_add(n - 1)),
+                _ => String::new(),
+            };
+            return format!(
+                "{DROPPED_RESULT_PREFIX} (read {path}{range}{rev}, {bytes}B). Re-read only specific symbols or line ranges if needed.]"
+            );
+        }
+    }
+
+    match (tool_name.is_empty(), target) {
+        (false, Some(t)) => format!(
+            "{DROPPED_RESULT_PREFIX} ({tool_name} {t}, {bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+        (false, None) => format!(
+            "{DROPPED_RESULT_PREFIX} ({tool_name}, {bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+        (true, _) => format!(
+            "{DROPPED_RESULT_PREFIX} ({bytes}B). Do not repeat identical calls without a new goal.]"
+        ),
+    }
+}
+
+fn build_compaction_state_ledger(messages: &[Value]) -> Option<String> {
+    let call_meta = collect_tool_call_meta(messages);
+    let mut edited: Vec<String> = Vec::new();
+    let mut read_files: Vec<String> = Vec::new();
+    let mut last_command: Option<(String, Option<i64>)> = None;
+
+    for message in messages {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                let name = call["function"]["name"].as_str().unwrap_or("");
+                let id = call["id"].as_str().unwrap_or("");
+                let target = call_meta.get(id).and_then(|(_, t)| t.as_deref());
+                match name {
+                    "edit_file" | "write_file" => {
+                        if let Some(path) = target {
+                            if !edited.iter().any(|p| p == path) {
+                                edited.push(path.to_owned());
+                            }
+                        }
+                    }
+                    "read_file" => {
+                        if let Some(path) = target {
+                            let symbol = call["function"]["arguments"]
+                                .as_str()
+                                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                                .and_then(|args| {
+                                    args.get("symbol")
+                                        .and_then(Value::as_str)
+                                        .map(|s| clip_single_line(s, 48))
+                                })
+                                .filter(|s| !s.is_empty());
+                            let entry = match symbol {
+                                Some(sym) => format!("{path}#{sym}"),
+                                None => path.to_owned(),
+                            };
+                            if !read_files.iter().any(|p| p == &entry) {
+                                read_files.push(entry);
+                            }
+                        }
+                    }
+                    "run_command" => {
+                        if let Some(cmd) = target {
+                            last_command = Some((cmd.to_owned(), None));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if message["role"] == "tool" {
+            let id = message["tool_call_id"].as_str().unwrap_or("");
+            if call_meta.get(id).is_some_and(|(n, _)| n == "run_command") {
+                if let Some(raw) = message["content"].as_str() {
+                    let parsed_exit = serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("exit_code").and_then(Value::as_i64))
+                        .or_else(|| {
+                            raw.split("exit=")
+                                .nth(1)
+                                .and_then(|rest| {
+                                    rest.split(|c: char| !c.is_ascii_digit() && c != '-').next()
+                                })
+                                .and_then(|num| num.parse::<i64>().ok())
+                        });
+                    if let Some(exit) = parsed_exit {
+                        if let Some((_, code)) = &mut last_command {
+                            *code = Some(exit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if edited.is_empty() && read_files.is_empty() && last_command.is_none() {
+        return None;
+    }
+
+    let mut out = String::from(COMPACTION_STATE_HEADER);
+    if !edited.is_empty() {
+        let shown: Vec<&str> = edited.iter().rev().take(8).map(String::as_str).collect();
+        out.push_str(&format!("- Modified files: {}\n", shown.join(", ")));
+    }
+    if let Some((cmd, exit)) = last_command {
+        match exit {
+            Some(code) => out.push_str(&format!("- Last command: `{cmd}` (exit={code})\n")),
+            None => out.push_str(&format!("- Last command: `{cmd}`\n")),
+        }
+    }
+    if !read_files.is_empty() {
+        let shown: Vec<&str> = read_files
+            .iter()
+            .rev()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("- Recently read: {}\n", shown.join(", ")));
+    }
+    out.push_str("- Continue from this state; do not re-read unchanged files or re-run the same failing command verbatim without editing code first.");
+    Some(out)
+}
+
+fn mask_tool_payload(
+    message: &mut Value,
+    call_meta: &std::collections::HashMap<String, (String, Option<String>)>,
+) -> bool {
     if message["role"] == "tool" {
-        let large = message["content"]
+        let Some(text) = message["content"].as_str() else {
+            return false;
+        };
+        if text.starts_with(DROPPED_RESULT_PREFIX) {
+            return false;
+        }
+        let meta = message["tool_call_id"]
             .as_str()
-            .is_some_and(|text| text.len() > DROPPED_RESULT.len());
-        if large {
-            message["content"] = json!(DROPPED_RESULT);
+            .and_then(|id| call_meta.get(id));
+        let replacement = format_trimmed_tool_result(text, meta);
+        if text.len() > replacement.len() {
+            message["content"] = json!(replacement);
             return true;
         }
         return false;
@@ -2374,21 +2992,73 @@ fn outgoing(message: &Value, carries_reasoning: bool) -> Value {
     message
 }
 
-fn attach_foundry_pack(user_msg: &Value, pack: &str) -> Value {
-    let mut msg = user_msg.clone();
-    match msg.get("content") {
-        Some(Value::String(text)) => {
-            msg["content"] = json!(format!("{pack}\n\n{text}"));
+const FOUNDRY_PACK_SYSTEM_GUARD: &str = "Reference API snippets below are background documentation only. Follow the workspace's actual files, tsconfig/import paths, and conventions, and use your coding tools to inspect and edit files directly.";
+
+fn attach_foundry_pack_to_system(system: Option<Value>, pack: &str) -> Value {
+    let block = format!("{FOUNDRY_PACK_SYSTEM_GUARD}\n\n{pack}");
+    match system {
+        Some(mut msg) => {
+            if let Some(existing) = msg["content"].as_str() {
+                if existing.trim().is_empty() {
+                    msg["content"] = json!(block);
+                } else {
+                    msg["content"] = json!(format!("{existing}\n\n{block}"));
+                }
+            } else {
+                msg["content"] = json!(block);
+            }
+            msg
         }
-        Some(Value::Array(parts)) => {
-            let mut next = Vec::with_capacity(parts.len() + 1);
-            next.push(json!({"type": "text", "text": format!("{pack}\n\n")}));
-            next.extend(parts.iter().cloned());
-            msg["content"] = Value::Array(next);
-        }
-        _ => {}
+        None => json!({"role": "system", "content": block}),
     }
-    msg
+}
+
+/// Inspects a completed `run_command` tool result and, when the command exited
+/// non-zero, runs a fast BM25 lookup over active Foundry Doc Packs against
+/// `stderr` (falling back to `stdout`) to inject at most one high-confidence
+/// `_turnq_doc_hint` field directly into the tool result JSON.
+fn maybe_inject_error_doc_hint(
+    tool_message: &mut Value,
+    active_doc_packs: &[String],
+    hinted_cards: &mut BTreeSet<(String, String)>,
+    out: &mut TurnOutput<'_>,
+) -> Result<bool, Failure> {
+    let Some(raw) = tool_message["content"].as_str() else {
+        return Ok(false);
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+        return Ok(false);
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return Ok(false);
+    };
+    let timed_out = obj
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exit_code = obj.get("exit_code").and_then(Value::as_i64);
+    if timed_out || matches!(exit_code, None | Some(0)) {
+        return Ok(false);
+    }
+    let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let Some(doc_hint) =
+        crate::foundry_packs::error_driven_doc_hint(stderr, stdout, active_doc_packs, hinted_cards)
+    else {
+        return Ok(false);
+    };
+    obj.insert("_turnq_doc_hint".to_owned(), json!(doc_hint.hint));
+    tool_message["content"] = json!(parsed.to_string());
+    out.event(
+        "foundry.doc_hint",
+        json!({
+            "pack": doc_hint.pack,
+            "symbol": doc_hint.symbol,
+            "score": doc_hint.score,
+            "matched_terms": doc_hint.matched_terms,
+        }),
+    )?;
+    Ok(true)
 }
 
 fn system_message(
@@ -2481,6 +3151,9 @@ mod tests {
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
+            nav_policy_override: None,
+            attempt_budget: None,
         }
     }
 
@@ -2555,6 +3228,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             ..selection(&profile)
         };
@@ -2667,8 +3341,12 @@ system_prompt = "Instructions"
             .fit(&selection, None, &[], None, &mut current, &cancel, &mut out)
             .unwrap();
         assert!(report.is_some());
-        assert_eq!(current[2]["content"], DROPPED_RESULT);
-        assert_eq!(current[4]["content"], DROPPED_RESULT);
+        assert!(current[2]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
+        assert!(current[4]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
         assert_eq!(current[6]["content"], result);
         assert_eq!(session.history, earlier);
         assert!(session.prompt_tokens(8, &earlier, &current) <= 2000);
@@ -2925,7 +3603,9 @@ system_prompt = "Instructions"
         .unwrap();
         assert_eq!(masked_step0_args["path"], "src/main.rs");
         assert_eq!(masked_step0_args["content"], DROPPED_WRITE_CONTENT);
-        assert_eq!(current[2]["content"], DROPPED_RESULT);
+        assert!(current[2]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(DROPPED_RESULT_PREFIX)));
         assert!(current
             .last()
             .unwrap()
@@ -3071,6 +3751,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3080,6 +3761,9 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
+            nav_policy_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         let cancel = AtomicBool::new(false);
@@ -3380,6 +4064,7 @@ system_prompt = "Instructions"
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: Some(vision),
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3389,6 +4074,9 @@ system_prompt = "Instructions"
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
+            nav_policy_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
@@ -3590,27 +4278,22 @@ coding_tools = true
         assert!(sys_text.contains("my-repo"));
         assert!(sys_text.contains("foundry_search"));
 
-        let plain = json!({"role": "user", "content": "How does quota work?"});
-        let packed_plain = attach_foundry_pack(&plain, "[Foundry Context Pack]\nsrc/quota.rs");
-        assert_eq!(
-            packed_plain["content"].as_str().unwrap(),
-            "[Foundry Context Pack]\nsrc/quota.rs\n\nHow does quota work?"
+        let packed_existing = attach_foundry_pack_to_system(
+            Some(sys.clone()),
+            "[Foundry Context Pack]\nsrc/quota.rs",
         );
+        let packed_text = packed_existing["content"].as_str().unwrap();
+        assert!(packed_text.contains("TurnQ Foundry Index (RAG)"));
+        assert!(packed_text.contains("use your coding tools to inspect and edit files directly"));
+        assert!(packed_text.contains("[Foundry Context Pack]\nsrc/quota.rs"));
 
-        let multimodal = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Inspect this"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
-            ]
-        });
-        let packed_mm = attach_foundry_pack(&multimodal, "[Foundry Context Pack]\ndocs/ui.md");
-        let parts = packed_mm["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 3);
-        assert!(parts[0]["text"]
+        let packed_empty =
+            attach_foundry_pack_to_system(None, "[Foundry Context Pack]\ndocs/ui.md");
+        assert_eq!(packed_empty["role"], "system");
+        assert!(packed_empty["content"]
             .as_str()
             .unwrap()
-            .starts_with("[Foundry Context Pack]"));
+            .contains("[Foundry Context Pack]\ndocs/ui.md"));
     }
 
     #[test]
@@ -3885,6 +4568,7 @@ computer_control = true
                 api_key_env: None,
                 reasoning_effort: false,
                 vision: None,
+                adapters: Vec::new(),
             },
             adapter: None,
             manual_adapter: false,
@@ -3894,6 +4578,9 @@ computer_control = true
             computer_control_override: None,
             foundry_override: None,
             foundry_indexes_override: None,
+            doc_packs_override: None,
+            nav_policy_override: None,
+            attempt_budget: None,
         };
         let mut session = Session::new();
         session.workspace_root = Some(dir.clone());
@@ -4258,5 +4945,156 @@ max_output_tokens = 1024
         assert_eq!(session.rewind_turns(5).unwrap().dropped, 1);
         assert!(session.history().is_empty());
         assert_eq!(session.rewind_turns(1).unwrap().dropped, 0);
+    }
+
+    #[test]
+    fn masked_tool_breadcrumbs_preserve_exit_code_and_ledger_survives_masking() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "Fix the failing parser test"}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": r#"{"path":"src/parser.ts"}"#}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": json!({"path": "src/parser.ts", "returned_lines": 50, "content": "x".repeat(1200)}).to_string()
+            }),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "edit_file", "arguments": r#"{"path":"src/parser.ts","old_string":"a","new_string":"b"}"#}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": r#"{"ok":true}"#}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "c3",
+                    "type": "function",
+                    "function": {"name": "run_command", "arguments": r#"{"command":"npx vitest run"}"#}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c3",
+                "content": json!({"exit_code": 1, "stdout": "", "stderr": format!("{}\nAssertionError: expected 3 to be 4", "noise\n".repeat(120))}).to_string()
+            }),
+        ];
+
+        let meta = collect_tool_call_meta(&msgs);
+        assert!(mask_tool_payload(&mut msgs[2], &meta));
+        assert!(mask_tool_payload(&mut msgs[6], &meta));
+        // Idempotent on second pass.
+        assert!(!mask_tool_payload(&mut msgs[2], &meta));
+        assert!(!mask_tool_payload(&mut msgs[6], &meta));
+
+        let read_trimmed = msgs[2]["content"].as_str().unwrap();
+        assert!(
+            read_trimmed.contains("read src/parser.ts"),
+            "{read_trimmed}"
+        );
+        assert!(!read_trimmed.contains("Call the tool again"));
+
+        let cmd_trimmed = msgs[6]["content"].as_str().unwrap();
+        assert!(cmd_trimmed.contains("exit=1"), "{cmd_trimmed}");
+        assert!(
+            cmd_trimmed.contains("AssertionError: expected 3 to be 4"),
+            "{cmd_trimmed}"
+        );
+        assert!(
+            cmd_trimmed.contains("Do not re-run unchanged"),
+            "{cmd_trimmed}"
+        );
+
+        let ledger = build_compaction_state_ledger(&msgs).expect("ledger");
+        assert!(ledger.contains("Modified files: src/parser.ts"), "{ledger}");
+        assert!(
+            ledger.contains("Last command: `npx vitest run` (exit=1)"),
+            "{ledger}"
+        );
+        assert!(ledger.contains("Recently read: src/parser.ts"), "{ledger}");
+    }
+
+    #[test]
+    fn run_command_failure_injects_turnq_doc_hint_once_and_skips_success() {
+        let active = vec!["zod4".to_owned()];
+        let mut hinted = BTreeSet::new();
+        let mut events_buf: Vec<u8> = Vec::new();
+        let mut out = TurnOutput::new(&mut events_buf, OutputMode::Jsonl, 1);
+
+        // Exit 0 must NOT inject a hint.
+        let mut ok_msg = json!({
+            "role": "tool",
+            "tool_call_id": "t0",
+            "content": json!({"exit_code": 0, "timed_out": false, "stdout": "ok", "stderr": ""}).to_string()
+        });
+        assert!(!maybe_inject_error_doc_hint(&mut ok_msg, &active, &mut hinted, &mut out).unwrap());
+
+        // Non-zero exit with a Zod v4 breaking-API error MUST inject `_turnq_doc_hint`.
+        let mut fail_msg = json!({
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": json!({
+                "exit_code": 1,
+                "timed_out": false,
+                "stdout": "",
+                "stderr": "error TS2339: Property 'format' does not exist on ZodError. Use z.treeifyError / z.flattenError."
+            }).to_string()
+        });
+        assert!(
+            maybe_inject_error_doc_hint(&mut fail_msg, &active, &mut hinted, &mut out).unwrap()
+        );
+        let parsed: Value = serde_json::from_str(fail_msg["content"].as_str().unwrap()).unwrap();
+        let hint = parsed["_turnq_doc_hint"]
+            .as_str()
+            .expect("missing _turnq_doc_hint");
+        assert!(hint.contains("Foundry Doc Hint [zod4]"), "{hint}");
+
+        let event_log = String::from_utf8(events_buf).unwrap();
+        assert!(event_log.contains("foundry.doc_hint"), "{event_log}");
+    }
+
+    #[test]
+    fn trimmed_tool_result_preserves_symbol_range_and_rev_breadcrumbs() {
+        let meta = ("read_file".to_owned(), Some("src/client.rs".to_owned()));
+        let sym_raw = json!({
+            "path": "src/client.rs",
+            "kind": "source",
+            "symbol": "Client::send",
+            "rev": "af1834b2",
+            "offset": 411,
+            "end_line": 413,
+            "returned_lines": 3,
+            "content": "411: fn send(&self) -> bool { self.ready }\n"
+        })
+        .to_string();
+        let sym_trimmed = format_trimmed_tool_result(&sym_raw, Some(&meta));
+        assert!(
+            sym_trimmed.contains("read src/client.rs#Client::send L411-413 rev=af1834b2"),
+            "{sym_trimmed}"
+        );
+
+        let outline_raw = json!({
+            "path": "src/client.rs",
+            "kind": "outline",
+            "rev": "af1834b2",
+            "content": "L14-L22 struct Client"
+        })
+        .to_string();
+        let outline_trimmed = format_trimmed_tool_result(&outline_raw, Some(&meta));
+        assert!(
+            outline_trimmed.contains("outline src/client.rs rev=af1834b2"),
+            "{outline_trimmed}"
+        );
     }
 }

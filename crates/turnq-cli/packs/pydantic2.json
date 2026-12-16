@@ -1,0 +1,142 @@
+{
+  "name": "pydantic2",
+  "title": "Pydantic v2",
+  "version": "2.x",
+  "ecosystem": "pypi",
+  "semver_range": ">=2.0.0 <3.0.0",
+  "packages": [
+    "pydantic",
+    "pydantic-settings"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/pydantic2/card-a.md",
+      "kind": "doc",
+      "symbol": "model_config = ConfigDict(from_attributes=True, extra='forbid', populate_by_name=True, frozen=True) (replaces class Config orm_mode)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, ConfigDict, Field\n\nclass User(BaseModel):\n    model_config = ConfigDict(from_attributes=True, extra='forbid', populate_by_name=True, frozen=True)\n    id: int\n    name: str = Field(alias='fullName')\n\n- Removed/Deprecated vs Modern: inner `class Config` with `orm_mode`, `allow_mutation=False`, `allow_population_by_field_name`, and `extra=Extra.forbid` is replaced by `model_config = ConfigDict(...)`.\n- Gotcha: `orm_mode=True` becomes `from_attributes=True`; `frozen=True` makes instances hashable and blocks attribute assignment. `populate_by_name=True` permits both field names and aliases during validation."
+    },
+    {
+      "path": "packs/pydantic2/card-b.md",
+      "kind": "doc",
+      "symbol": "BaseModel.model_dump(mode='python'|'json', exclude_none=True, by_alias=True) (replaces dict())",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, Field\n\nclass Invoice(BaseModel):\n    total: float\n    note: str | None = None\n    customer_id: int = Field(serialization_alias='customerId')\n\npayload = Invoice(total=12.5).model_dump(mode='json', exclude_none=True, by_alias=True)\n\n- Removed/Deprecated vs Modern: `dict()`, `.dict(include=..., exclude=...)`, and `Config.fields` serialization aliases are replaced by `model_dump(...)` plus `Field(serialization_alias=...)`.\n- Gotcha: default `mode='python'` preserves Python objects; use `mode='json'` for JSON-compatible values. `exclude_unset`, `exclude_defaults`, `exclude_none`, `include`, `exclude`, `by_alias`, and `round_trip` are keyword options on `model_dump`."
+    },
+    {
+      "path": "packs/pydantic2/card-c.md",
+      "kind": "doc",
+      "symbol": "BaseModel.model_dump_json(indent=2, exclude_none=True, by_alias=True) (replaces json(), json_encoders)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel\n\nclass Receipt(BaseModel):\n    amount: int\n    memo: str | None = None\n\ntext = Receipt(amount=7).model_dump_json(indent=2, exclude_none=True)\n\n- Removed/Deprecated vs Modern: `BaseModel.json()` and `Config.json_encoders` are replaced by `model_dump_json(...)` plus `@field_serializer` / `@model_serializer` for custom encoding.\n- Gotcha: `model_dump_json()` returns `str`, not bytes. It accepts `indent`, `include`, `exclude`, `by_alias`, `exclude_unset`, `exclude_defaults`, `exclude_none`, and `round_trip`; arbitrary encoder callables in config are not the v2 customization path."
+    },
+    {
+      "path": "packs/pydantic2/card-d.md",
+      "kind": "doc",
+      "symbol": "BaseModel.model_validate(obj, strict=True, from_attributes=True) (replaces parse_obj(), from_orm())",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel\n\nclass Account(BaseModel):\n    id: int\n    active: bool\n\nrow = type('Row', (), {'id': 4, 'active': True})()\na = Account.model_validate(row, from_attributes=True)\nb = Account.model_validate({'id': '4', 'active': True}, strict=False)\n\n- Removed/Deprecated vs Modern: `parse_obj()` and `from_orm()` are replaced by `model_validate(obj, ...)`.\n- Gotcha: `from_attributes=True` reads attributes instead of mapping keys; it does not make ORM loading automatic unless configured. `strict=True` rejects coercions such as numeric strings for `int` fields."
+    },
+    {
+      "path": "packs/pydantic2/card-e.md",
+      "kind": "doc",
+      "symbol": "BaseModel.model_validate_json(json_data, strict=True) (replaces parse_raw(), parse_file())",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel\n\nclass SensorReading(BaseModel):\n    device: str\n    celsius: float\n\nr = SensorReading.model_validate_json('{\"device\":\"a1\",\"celsius\":21.5}')\nraw_bytes = b'{\"device\":\"a1\",\"celsius\":21.5}'\nr2 = SensorReading.model_validate_json(raw_bytes)\n\n- Removed/Deprecated vs Modern: `parse_raw()` and `parse_file()` are replaced by `model_validate_json(json_data, ...)`; read files yourself with `Path.read_text()` or `read_bytes()`.\n- Gotcha: accepts `str`, `bytes`, or `bytearray` containing JSON. Non-JSON formats such as pickle protocol inputs from old `parse_raw(..., content_type=...)` are not supported by this method."
+    },
+    {
+      "path": "packs/pydantic2/card-f.md",
+      "kind": "doc",
+      "symbol": "BaseModel.model_copy(update={'field': value}, deep=True) (replaces copy(update=..., deep=...))",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel\n\nclass Draft(BaseModel):\n    title: str\n    tags: list[str]\n\nd = Draft(title='old', tags=['x'])\ne = d.model_copy(update={'title': 'new'}, deep=True)\n\n- Removed/Deprecated vs Modern: `copy(update=..., deep=...)` is replaced by `model_copy(update=..., deep=...)`.\n- Gotcha: `update` is applied without validating the supplied values; invalid types can be inserted into the copied model. `deep=False` shallow-copies nested containers, so use `deep=True` when nested mutable data must not be shared."
+    },
+    {
+      "path": "packs/pydantic2/card-g.md",
+      "kind": "doc",
+      "symbol": "@field_validator('name', mode='before'|'after'|'wrap'|'plain') @classmethod (replaces @validator)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, field_validator, ValidationInfo, ValidatorFunctionWrapHandler\n\nclass Product(BaseModel):\n    sku: str\n\n    @field_validator('sku', mode='before')\n    @classmethod\n    def strip_sku(cls, v: object) -> object:\n        return v.strip() if isinstance(v, str) else v\n\n    @field_validator('sku', mode='wrap')\n    @classmethod\n    def check(cls, v: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo) -> str:\n        return handler(v)\n\n- Removed/Deprecated vs Modern: `@validator('field', pre=True, always=True, each_item=True)` is replaced by `@field_validator(..., mode=...)` with `@classmethod`.\n- Gotcha: `pre=True` maps to `mode='before'`; normal validators are `mode='after'`. `always` and `each_item` were removed; validate defaults explicitly via config/type design and iterate collections inside the validator."
+    },
+    {
+      "path": "packs/pydantic2/card-h.md",
+      "kind": "doc",
+      "symbol": "@model_validator(mode='before'|'after'|'wrap') (replaces @root_validator(pre=True, skip_on_failure=True))",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Any, Self\nfrom pydantic import BaseModel, model_validator, ValidationInfo, ValidatorFunctionWrapHandler\n\nclass Range(BaseModel):\n    low: int\n    high: int\n\n    @model_validator(mode='after')\n    def ordered(self) -> Self:\n        if self.low > self.high:\n            raise ValueError('low exceeds high')\n        return self\n\n    @model_validator(mode='before')\n    @classmethod\n    def normalize(cls, data: Any) -> Any:\n        return data\n\n- Removed/Deprecated vs Modern: `@root_validator(pre=True, skip_on_failure=True)` is replaced by `@model_validator(mode='before'|'after'|'wrap')`.\n- Gotcha: before validators receive raw input and are classmethods; after validators receive a model instance and return `self`. `skip_on_failure` was removed; wrap mode receives `(data, handler, info)` and must call `handler(data)` to run core validation."
+    },
+    {
+      "path": "packs/pydantic2/card-i.md",
+      "kind": "doc",
+      "symbol": "TypeAdapter(list[MyModel]).validate_python / dump_json (replaces parse_obj_as, schema_of)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, TypeAdapter\n\nclass Item(BaseModel):\n    sku: str\n\nadapter = TypeAdapter(list[Item])\nitems = adapter.validate_python([{'sku': 'A'}])\ntext = adapter.dump_json(items).decode()\nschema = adapter.json_schema()\n\n- Removed/Deprecated vs Modern: `parse_obj_as(list[Item], data)` and `schema_of(list[Item])` are replaced by a reusable `TypeAdapter(list[Item])`.\n- Gotcha: `TypeAdapter` validates and serializes non-`BaseModel` types including lists, unions, dataclasses, and primitives. Use `validate_json` for JSON input, `dump_python` for Python-compatible output, and build adapters once when reused."
+    },
+    {
+      "path": "packs/pydantic2/card-j.md",
+      "kind": "doc",
+      "symbol": "Annotated[int, Field(gt=0), BeforeValidator(...), AfterValidator(...), PlainSerializer(...)] (replaces conint/constr/conlist)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom pydantic import BaseModel, Field, BeforeValidator, AfterValidator, PlainSerializer\n\ndef _strip(v: object) -> object:\n    return v.strip() if isinstance(v, str) else v\n\ndef _even(v: int) -> int:\n    if v % 2:\n        raise ValueError('must be even')\n    return v\n\nEvenCount = Annotated[\n    int,\n    BeforeValidator(_strip),\n    Field(gt=0),\n    AfterValidator(_even),\n    PlainSerializer(lambda v: f'{v} units', return_type=str, when_used='json'),\n]\n\nclass Batch(BaseModel):\n    count: EvenCount\n\nBatch(count=' 4 ').count == 4; Batch(count='3') raises ValidationError.\n\nRemoved/Deprecated vs Modern:\n- v1 conint(gt=0)/constr(regex=..., min_length=...)/conlist(item_type, min_items=...) -> v2 Annotated[int, Field(gt=0)], Annotated[str, Field(pattern=..., min_length=...)], Annotated[list[T], Field(min_length=...)].\n- constr(strip_whitespace=True, to_lower=True) removed -> BeforeValidator(str.strip) / BeforeValidator(str.lower).\n- regex= renamed pattern=; min_items/max_items renamed min_length/max_length; unique_items removed -> AfterValidator.\n- condecimal still exists but prefer Annotated[Decimal, Field(max_digits=..., decimal_places=...)].\n- Custom JSON output via Config.json_encoders -> PlainSerializer(..., when_used='json')."
+    },
+    {
+      "path": "packs/pydantic2/card-k.md",
+      "kind": "doc",
+      "symbol": "@computed_field(return_type=int) @property serialized derived value (replaces dict()/json() property hacks)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, computed_field\n\nclass Rectangle(BaseModel):\n    width: int\n    height: int\n\n    @computed_field(return_type=int)\n    @property\n    def area(self) -> int:\n        return self.width * self.height\n\nRectangle(width=3, height=4).model_dump()  # {'width': 3, 'height': 4, 'area': 12}\n\n- Removed/Deprecated vs Modern: overriding `dict()`/`json()` or adding ad-hoc properties after serialization to expose derived values is replaced by `@computed_field` above `@property`.\n- Gotcha: computed fields are included in dumps and JSON schema but are not validation inputs. Use `@computed_field(alias='...')` for serialized naming and `return_type=` when inference is insufficient."
+    },
+    {
+      "path": "packs/pydantic2/card-l.md",
+      "kind": "doc",
+      "symbol": "@field_serializer('when', when_used='json') / @model_serializer(mode='wrap') (replaces Config.json_encoders)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from datetime import datetime\nfrom pydantic import BaseModel, SerializerFunctionWrapHandler, field_serializer, model_serializer\n\nclass Event(BaseModel):\n    when: datetime\n\n    @field_serializer('when', when_used='json')\n    def encode_when(self, v: datetime) -> str:\n        return v.isoformat(timespec='seconds')\n\n    @model_serializer(mode='wrap')\n    def envelope(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:\n        return {'event': handler(self)}\n\n- Removed/Deprecated vs Modern: `Config.json_encoders = {datetime: ...}` is replaced by `@field_serializer` for named fields or `@model_serializer` for whole-model output.\n- Gotcha: `when_used='json'` affects JSON serialization only; `mode='wrap'` must call the handler to include normal serialization. Field serializers receive the already validated field value."
+    },
+    {
+      "path": "packs/pydantic2/card-m.md",
+      "kind": "doc",
+      "symbol": "pydantic_settings.BaseSettings SettingsConfigDict(env_file='.env', env_nested_delimiter='__') (replaces pydantic.BaseSettings)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel\nfrom pydantic_settings import BaseSettings, SettingsConfigDict\n\nclass Db(BaseModel):\n    host: str = 'localhost'\n    port: int = 5432\n\nclass Settings(BaseSettings):\n    model_config = SettingsConfigDict(env_file='.env', env_nested_delimiter='__')\n    db: Db = Db()\n\ns = Settings()  # DB__HOST=example.test is parsed into s.db.host\n\n- Removed/Deprecated vs Modern: `from pydantic import BaseSettings` and inner `class Config: env_file = '.env'` are replaced by installing/importing `pydantic-settings`: `from pydantic_settings import BaseSettings, SettingsConfigDict`.\n- Gotcha: nested environment variables require `env_nested_delimiter='__'`; without it, `DB__HOST` will not populate nested model fields. `pydantic-settings` is a separate distribution from `pydantic`."
+    },
+    {
+      "path": "packs/pydantic2/card-n.md",
+      "kind": "doc",
+      "symbol": "Annotated[Union[Cat, Dog], Field(discriminator='kind')] tagged union (replaces undiscriminated Union parsing)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated, Literal, Union\nfrom pydantic import BaseModel, Field\n\nclass Cat(BaseModel):\n    kind: Literal['cat']\n    meow_volume: int\n\nclass Dog(BaseModel):\n    kind: Literal['dog']\n    bark_volume: int\n\nclass PetOwner(BaseModel):\n    pet: Annotated[Union[Cat, Dog], Field(discriminator='kind')]\n\nPetOwner.model_validate({'pet': {'kind': 'dog', 'bark_volume': 3}})\n\n- Removed/Deprecated vs Modern: relying on plain `Union[Cat, Dog]` left-to-right coercion is replaced for tagged payloads by `Annotated[Union[...], Field(discriminator='kind')]`.\n- Gotcha: every union member needs the discriminator field with distinct literal values. Invalid/missing tags produce `union_tag_invalid` or `union_tag_not_found` errors instead of trying every model ambiguously."
+    },
+    {
+      "path": "packs/pydantic2/card-o.md",
+      "kind": "doc",
+      "symbol": "StrictInt / ConfigDict(strict=True) disables coercion (replaces permissive int parsing defaults)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, ConfigDict, StrictInt\n\nclass Count(BaseModel):\n    n: StrictInt\n\nclass ExactPayload(BaseModel):\n    model_config = ConfigDict(strict=True)\n    n: int\n    enabled: bool\n\nCount(n=1)\nExactPayload(n=1, enabled=True)\n\n- Removed/Deprecated vs Modern: depending on permissive coercion from strings like `'1'` or `'true'` is replaced by `StrictInt` for one field or `ConfigDict(strict=True)` for the model.\n- Gotcha: strict mode is not just JSON schema formatting; validation rejects coercions. `StrictInt` rejects `'1'`, floats, and bools where an exact integer is required; model-level strictness applies recursively unless overridden."
+    },
+    {
+      "path": "packs/pydantic2/card-p.md",
+      "kind": "doc",
+      "symbol": "ValidationError.errors(include_url=False, include_context=False) structured error dicts (replaces str(exc) parsing)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from pydantic import BaseModel, ValidationError\n\nclass Order(BaseModel):\n    quantity: int\n\ntry:\n    Order.model_validate({'quantity': 'bad'})\nexcept ValidationError as exc:\n    rows = exc.errors(include_url=False, include_context=False)\n    # [{'type': 'int_parsing', 'loc': ('quantity',), 'msg': ..., 'input': 'bad'}]\n\n- Removed/Deprecated vs Modern: parsing `str(exc)` or old error text formats is replaced by `ValidationError.errors(...)` structured dictionaries.\n- Gotcha: v2 error entries contain `type`, `loc`, `msg`, and `input`; `ctx` is present only for some errors. Use `include_url=False` to omit documentation URLs and `include_context=False` to omit potentially non-serializable context. `loc` is a tuple, not a dotted string."
+    }
+  ]
+}

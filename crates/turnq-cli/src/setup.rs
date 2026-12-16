@@ -416,7 +416,7 @@ fn guide(
                         "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
                     ],
                     Some(gb) if gb <= 34 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (32K ctx, bounded thinking 1024) is recommended."),
+                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended."),
                         "Engram shard stays CPU-mmap (-ot per_layer_token_embd=CPU); UD-Q3_K_XL saves +1 GB wired RAM.".into(),
                     ],
                     Some(gb) if gb <= 44 => vec![
@@ -786,6 +786,7 @@ fn validate_url(value: &str) -> Result<String, String> {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        adapters: Vec::new(),
     })
     .map_err(|error| error.message)?;
     Ok(value.to_owned())

@@ -61,6 +61,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Enable, disable, index, or inspect TurnQ Foundry RAG: on, off, index, use, list, status",
     ),
     (
+        "/packs",
+        "Inspect, pin, search, pull, or sync Foundry Doc Packs: status, list, auto, off, use, search, pull, sync",
+    ),
+    (
         "/mcp",
         "Show MCP servers, /mcp load|unload NAME, /mcp login NAME, or /mcp reload",
     ),
@@ -799,6 +803,40 @@ fn handle_command<'a>(
         ("foundry", _) => {
             console.notice(
                 "Use /foundry on, /foundry off, /foundry index [PATH], /foundry use NAME, /foundry list, or /foundry status.",
+            )?;
+        }
+        ("packs", []) if console.is_screen() => {
+            select_packs(current, session, console, cancel)?;
+        }
+        ("packs", [] | ["status"]) => {
+            packs_status(current, session, console)?;
+        }
+        ("packs", ["list"]) => {
+            packs_list(console)?;
+        }
+        ("packs", ["auto" | "on" | "enable"]) => {
+            packs_set_auto(current, session, console)?;
+        }
+        ("packs", ["off" | "none" | "disable"]) => {
+            packs_set_off(current, session, console)?;
+        }
+        ("packs", ["use", names @ ..]) if !names.is_empty() => {
+            packs_use(current, session, console, names)?;
+        }
+        ("packs", ["search", query @ ..]) if !query.is_empty() => {
+            packs_search(current, session, console, query)?;
+        }
+        ("packs", ["pull", spec, rest @ ..]) => {
+            let with_lora = rest.contains(&"--with-lora");
+            packs_pull(current, session, console, spec, with_lora, cancel)?;
+        }
+        ("packs", ["sync", rest @ ..]) => {
+            let with_lora = rest.contains(&"--with-lora");
+            packs_sync(current, session, console, with_lora, cancel)?;
+        }
+        ("packs", _) => {
+            console.notice(
+                "Use /packs [status], /packs list, /packs auto, /packs off, /packs use NAME[,NAME], /packs search QUERY, /packs pull SLUG[@VER] [--with-lora], or /packs sync [--with-lora].",
             )?;
         }
         ("mcp", []) if console.is_screen() && !config.mcp_servers.is_empty() => {
@@ -1861,6 +1899,275 @@ fn foundry_use(
             ))
         }
         Err(err) => console.notice(&format!("Cannot load Foundry index {name:?}: {err}")),
+    }
+}
+
+fn effective_packs_mode(current: &Selection<'_>) -> crate::foundry_packs::DocPacksMode {
+    current
+        .doc_packs_override
+        .clone()
+        .unwrap_or_else(|| current.profile.effective_doc_packs())
+}
+
+fn packs_status_line(current: &Selection<'_>, workspace: Option<&Path>) -> String {
+    let mode = effective_packs_mode(current);
+    match mode {
+        crate::foundry_packs::DocPacksMode::Off => "off (/packs auto to enable)".to_owned(),
+        crate::foundry_packs::DocPacksMode::Auto => {
+            let dir = workspace.unwrap_or_else(|| Path::new("."));
+            let active = crate::foundry_packs::resolve_active_packs(dir, &mode);
+            if active.is_empty() {
+                "auto (no workspace dependencies matched)".to_owned()
+            } else {
+                format!("auto ({})", active.join(", "))
+            }
+        }
+        crate::foundry_packs::DocPacksMode::Explicit(ref names) => {
+            format!("pinned ({})", names.join(", "))
+        }
+    }
+}
+
+fn select_packs(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let packs = crate::foundry_packs::list_pack_summaries();
+    let mut choices = vec![
+        Choice::new(
+            "auto",
+            "Auto-match packs from workspace dependencies (semver-aware)",
+        ),
+        Choice::new("off", "Disable Foundry Doc Packs for this chat"),
+        Choice::new("list", "List installed built-in and signed custom packs"),
+        Choice::new("sync", "Sync matching signed packs from MoxxyLabs Registry"),
+        Choice::new(
+            "status",
+            "Show active packs, match reasons, and paired LoRAs",
+        ),
+    ];
+    for p in &packs {
+        let eco = if p.ecosystem.is_empty() {
+            "any"
+        } else {
+            p.ecosystem.as_str()
+        };
+        choices.push(Choice::new(
+            format!("use {}", p.name),
+            format!(
+                "{} ({} cards · {}/{})",
+                p.title, p.cards_count, p.source, eco
+            ),
+        ));
+    }
+    let Some(picked) = console.select("Foundry Doc Packs", &choices, 0)? else {
+        return Ok(());
+    };
+    match picked {
+        0 => packs_set_auto(current, session, console),
+        1 => packs_set_off(current, session, console),
+        2 => packs_list(console),
+        3 => packs_sync(current, session, console, false, cancel),
+        4 => packs_status(current, session, console),
+        n => {
+            if let Some(p) = packs.get(n - 5) {
+                packs_use(current, session, console, &[p.name.as_str()])?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn packs_status(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    let workspace = session.workspace_dir().ok();
+    let dir = workspace.as_deref().unwrap_or_else(|| Path::new("."));
+    let mode = effective_packs_mode(current);
+    let matches = crate::foundry_packs::resolve_active_pack_matches(dir, &mode);
+    let active_names: Vec<String> = matches.iter().map(|m| m.name.clone()).collect();
+    let recs = crate::foundry_packs::pack_recommendations(&active_names);
+    let mut out = format!(
+        "Foundry Doc Packs\n  Mode:   {}\n",
+        packs_status_line(current, workspace.as_deref())
+    );
+    if matches.is_empty() {
+        out.push_str("  Active: none\n");
+    } else {
+        out.push_str(&format!("  Active ({}):\n", matches.len()));
+        for m in &matches {
+            out.push_str(&format!("    - {:<14} ({})\n", m.name, m.reason));
+        }
+    }
+    if !recs.loras.is_empty() {
+        let lora_list: Vec<String> = recs
+            .loras
+            .iter()
+            .map(|(pack, lora)| format!("{pack} -> {}", lora.spec()))
+            .collect();
+        out.push_str(&format!("  Paired LoRAs:  {}\n", lora_list.join(", ")));
+    }
+    if !recs.checks.is_empty() {
+        out.push_str(&format!("  Pack checks:   {}\n", recs.checks.join(", ")));
+    }
+    console.notice(out.trim_end())
+}
+
+fn packs_list(console: &mut Console) -> io::Result<()> {
+    let packs = crate::foundry_packs::list_pack_summaries();
+    let mut lines = vec![format!(
+        "Foundry Doc Packs ({} installed, 0 GPU):",
+        packs.len()
+    )];
+    for p in &packs {
+        let eco = if p.ecosystem.is_empty() {
+            "any"
+        } else {
+            p.ecosystem.as_str()
+        };
+        let range = p
+            .semver_range
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let lora = p
+            .recommended_lora
+            .as_ref()
+            .map(|l| format!(" · lora: {}", l.spec()))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - {:<14} {:<28} {:>2} cards [{}/{}]{}{}",
+            p.name, p.title, p.cards_count, p.source, eco, range, lora
+        ));
+    }
+    console.notice(&lines.join("\n"))
+}
+
+fn packs_set_auto(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    current.doc_packs_override = Some(crate::foundry_packs::DocPacksMode::Auto);
+    console.update(current, session);
+    let workspace = session.workspace_dir().ok();
+    let active = current.active_doc_packs(workspace.as_deref());
+    if active.is_empty() {
+        console.notice("Foundry Doc Packs set to auto (no dependencies matched in this workspace).")
+    } else {
+        console.notice(&format!(
+            "Foundry Doc Packs set to auto (active: {}).",
+            active.join(", ")
+        ))
+    }
+}
+
+fn packs_set_off(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+) -> io::Result<()> {
+    current.doc_packs_override = Some(crate::foundry_packs::DocPacksMode::Off);
+    console.update(current, session);
+    console.notice("Foundry Doc Packs disabled for this chat. Use /packs auto to re-enable.")
+}
+
+fn packs_use(
+    current: &mut Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    raw_names: &[&str],
+) -> io::Result<()> {
+    let joined = raw_names.join(",");
+    let parsed = match crate::foundry_packs::DocPacksMode::parse_cli(&joined) {
+        Ok(crate::foundry_packs::DocPacksMode::Explicit(names)) => names,
+        Ok(crate::foundry_packs::DocPacksMode::Auto) => {
+            return packs_set_auto(current, session, console);
+        }
+        Ok(crate::foundry_packs::DocPacksMode::Off) => {
+            return packs_set_off(current, session, console);
+        }
+        Err(err) => return console.notice(&format!("Invalid pack name: {err}")),
+    };
+    let available: std::collections::BTreeSet<String> = crate::foundry_packs::all_packs()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let missing: Vec<&String> = parsed.iter().filter(|n| !available.contains(*n)).collect();
+    if !missing.is_empty() {
+        let missing_list: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+        return console.notice(&format!(
+            "Unknown pack(s): {}. Run /packs list to see installed packs, or /packs pull SLUG to download one.",
+            missing_list.join(", ")
+        ));
+    }
+    current.doc_packs_override = Some(crate::foundry_packs::DocPacksMode::Explicit(parsed.clone()));
+    console.update(current, session);
+    console.notice(&format!(
+        "Pinned Foundry Doc Packs for this chat: {}.",
+        parsed.join(", ")
+    ))
+}
+
+fn packs_search(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    query_parts: &[&str],
+) -> io::Result<()> {
+    let query = query_parts.join(" ");
+    let workspace = session.workspace_dir().ok();
+    let active = current.active_doc_packs(workspace.as_deref());
+    let hits = crate::foundry_packs::search_packs(&active, &query, 3);
+    if hits.is_empty() {
+        return console.notice(&format!("No Doc Pack matches found for {query:?}."));
+    }
+    console.notice(&crate::foundry::format_context_pack(&hits, 4_000))
+}
+
+fn packs_pull(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    spec: &str,
+    with_lora: bool,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let opts = crate::portal::PackPullOptions {
+        spec: spec.to_owned(),
+        portal_override: None,
+        with_lora,
+        json: false,
+    };
+    match crate::portal::pack_pull(&opts, cancel) {
+        Ok(res) => {
+            console.update(current, session);
+            console.notice(crate::portal::render_pack_pull_summary(&res).trim_end())
+        }
+        Err(err) => console.notice(&format!("Failed pulling pack {spec:?}: {err}")),
+    }
+}
+
+fn packs_sync(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    with_lora: bool,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let workspace = session
+        .workspace_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    match crate::portal::pack_sync(&workspace, None, with_lora, false, cancel) {
+        Ok(res) => {
+            console.update(current, session);
+            console.notice(crate::portal::render_pack_sync_summary(&res).trim_end())
+        }
+        Err(err) => console.notice(&format!("Failed syncing packs: {err}")),
     }
 }
 
@@ -4260,6 +4567,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let workspace = session.workspace_dir().ok();
     let foundry_indexes = current.active_foundry_indexes(workspace.as_deref());
     let foundry = crate::foundry::session_status_line(current.foundry_enabled(), &foundry_indexes);
+    let packs = packs_status_line(current, workspace.as_deref());
     let goal_line = session
         .goal_badge()
         .map_or_else(String::new, |badge| format!("\n  Goal     {badge}"));
@@ -4300,7 +4608,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         }
     };
     format!(
-        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{index_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
+        "{} ({})\n  Model    {}\n  Engine   {}{engine}\n  Thinking {}\n  Vision   {vision}\n  Computer {computer}\n  YOLO     {yolo}\n  Foundry  {foundry}\n  Packs    {packs}\n  LoRA     {}\n  Context  {}/{} tokens{estimate} · {} messages{goal_line}{queue_line}{tasks_line}{memory_line}{index_line}{processes_line}{scratch_line}{project}{speed}{prefill}",
         current.name,
         profile.provider.label(),
         profile.model,
@@ -4727,6 +5035,26 @@ impl Console {
         choices.push(Choice::new(
             "/foundry status",
             "Show Foundry RAG status and active indexes",
+        ));
+        choices.push(Choice::new(
+            "/packs status",
+            "Show active Foundry Doc Packs, match reasons, and paired LoRAs",
+        ));
+        choices.push(Choice::new(
+            "/packs list",
+            "List installed built-in and signed custom Foundry Doc Packs",
+        ));
+        choices.push(Choice::new(
+            "/packs auto",
+            "Auto-match Foundry Doc Packs from workspace dependencies",
+        ));
+        choices.push(Choice::new(
+            "/packs off",
+            "Disable Foundry Doc Packs for this chat",
+        ));
+        choices.push(Choice::new(
+            "/packs sync",
+            "Pull matching Ed25519-signed Foundry Doc Packs from the registry",
         ));
         choices.push(Choice::new(
             "/index on",

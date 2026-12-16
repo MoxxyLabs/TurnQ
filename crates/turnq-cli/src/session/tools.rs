@@ -1,5 +1,6 @@
 //! Tools the model may call: workspace coding tools, LoRA adapter selection and MCP servers.
-use super::{check_cancel, Failure, Selection, Session};
+use super::{check_cancel, Failure, FileReadState, Selection, Session};
+use crate::code_nav::{NavReadKind, ReadPolicy};
 use crate::coding_tools::{self, BuiltinTool};
 use crate::computer_control::{self, ComputerTool};
 use crate::config::Profile;
@@ -136,6 +137,7 @@ pub(crate) fn discover(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_with_adapters(
     profile: &Profile,
     enabled_adapters: &[String],
@@ -145,13 +147,36 @@ pub(crate) fn discover_with_adapters(
     servers: &Mcp,
     wait: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
+    discover_with_adapters_and_nav(
+        profile,
+        enabled_adapters,
+        computer_control,
+        foundry_indexes,
+        goal_active,
+        profile.effective_nav_policy(),
+        servers,
+        wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_with_adapters_and_nav(
+    profile: &Profile,
+    enabled_adapters: &[String],
+    computer_control: bool,
+    foundry_indexes: &[String],
+    goal_active: bool,
+    nav_policy: ReadPolicy,
+    servers: &Mcp,
+    wait: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
     let mut tools = BTreeMap::new();
     if profile.coding_tools {
         for tool in BuiltinTool::ALL {
             tools.insert(
                 tool.name().to_owned(),
                 RegisteredTool {
-                    definition: tool.definition(),
+                    definition: tool.definition_for(nav_policy),
                     host: Host::Builtin(*tool),
                 },
             );
@@ -295,7 +320,7 @@ impl Session {
     /// Names of the tools this profile offers to the model now.
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
         let workspace = self.workspace_dir().ok();
-        let foundry_indexes = selection.active_foundry_indexes(workspace.as_deref());
+        let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mut reg = discover(
             selection.profile,
             selection.computer_control_enabled(),
@@ -578,6 +603,7 @@ impl Session {
             };
         out.event("tool.started", started_fields)?;
         let started_at = std::time::Instant::now();
+        let mut prebounded_json = false;
         let (mut result, mut images) = match &tool.host {
             Host::Builtin(builtin) => {
                 let workspace = self.workspace_dir().map_err(|error| {
@@ -606,32 +632,98 @@ impl Session {
                         Err(message) => (json!({"error": message}), Vec::new()),
                     }
                 } else {
-                    if let (BuiltinTool::EditFile | BuiltinTool::WriteFile, Some(raw)) =
-                        (builtin, arguments.get("path").and_then(Value::as_str))
-                    {
-                        let must_exist = matches!(builtin, BuiltinTool::EditFile);
-                        if let Ok(path) =
-                            coding_tools::resolve_workspace_path(&workspace, raw, must_exist)
+                    let resolved_edit_path =
+                        if let (BuiltinTool::EditFile | BuiltinTool::WriteFile, Some(raw)) =
+                            (builtin, arguments.get("path").and_then(Value::as_str))
                         {
-                            self.rewind.capture(&path);
-                        }
-                    }
-                    match coding_tools::execute_with_images(
-                        *builtin, &workspace, &arguments, max_bytes, cancel,
+                            let must_exist = matches!(builtin, BuiltinTool::EditFile);
+                            if let Ok(path) =
+                                coding_tools::resolve_workspace_path(&workspace, raw, must_exist)
+                            {
+                                self.rewind.capture(&path);
+                                Some(path)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let nav_policy = selection.effective_nav_policy();
+                    let nav_ctx = coding_tools::SmartNavContext {
+                        policy: nav_policy,
+                        cache: &mut self.nav_cache,
+                        workspace_index: Some(&self.workspace_index),
+                    };
+                    match coding_tools::execute_with_nav(
+                        *builtin,
+                        &workspace,
+                        &arguments,
+                        max_bytes,
+                        cancel,
+                        Some(nav_ctx),
                     ) {
                         Ok(output) => {
+                            prebounded_json = output.prebounded_json;
                             let ok = output.payload.get("error").is_none()
                                 && output
                                     .payload
                                     .get("exit_code")
                                     .and_then(Value::as_i64)
                                     .is_none_or(|c| c == 0);
+                            if let Some(read_kind) = output.nav_read_kind {
+                                match read_kind {
+                                    NavReadKind::Outline => {
+                                        self.last_attempt_stats.outline_reads += 1;
+                                    }
+                                    NavReadKind::Symbol => {
+                                        self.last_attempt_stats.symbol_reads += 1;
+                                    }
+                                    NavReadKind::Range => {
+                                        self.last_attempt_stats.range_reads += 1;
+                                    }
+                                    NavReadKind::Ambiguous | NavReadKind::UnresolvedSymbol => {
+                                        self.last_attempt_stats.unresolved_symbols += 1;
+                                    }
+                                }
+                                if let Some(raw_p) = arguments.get("path").and_then(Value::as_str) {
+                                    if let Ok(canon) = coding_tools::resolve_workspace_path(
+                                        &workspace, raw_p, true,
+                                    ) {
+                                        let next_state = match read_kind {
+                                            NavReadKind::Symbol | NavReadKind::Range => {
+                                                FileReadState::SourceRead
+                                            }
+                                            NavReadKind::Outline
+                                            | NavReadKind::Ambiguous
+                                            | NavReadKind::UnresolvedSymbol => {
+                                                FileReadState::OutlineOnly
+                                            }
+                                        };
+                                        let entry =
+                                            self.nav_read_states.entry(canon).or_insert(next_state);
+                                        if next_state == FileReadState::SourceRead {
+                                            *entry = FileReadState::SourceRead;
+                                        }
+                                    }
+                                }
+                            }
                             match builtin {
                                 BuiltinTool::EditFile | BuiltinTool::WriteFile if ok => {
                                     if let Some(path) =
                                         arguments.get("path").and_then(Value::as_str)
                                     {
                                         self.memory.record_verified_edit(path);
+                                        self.nav_cache.invalidate_path(path);
+                                        if let Some(canon) = &resolved_edit_path {
+                                            if let Ok(root) = workspace.canonicalize() {
+                                                if let Ok(rel) = canon.strip_prefix(&root) {
+                                                    self.nav_cache
+                                                        .invalidate_path(&rel.to_string_lossy());
+                                                }
+                                            }
+                                            self.nav_read_states
+                                                .insert(canon.clone(), FileReadState::SourceRead);
+                                        }
                                     }
                                 }
                                 BuiltinTool::RunCommand => {
@@ -650,7 +742,20 @@ impl Session {
                         Err(message) if message.starts_with("cancelled:") => {
                             return Err(Failure::cancelled());
                         }
-                        Err(message) => (json!({"error": message}), Vec::new()),
+                        Err(mut message) => {
+                            if matches!(builtin, BuiltinTool::EditFile)
+                                && message.contains("was not found")
+                            {
+                                if let Some(canon) = &resolved_edit_path {
+                                    if self.nav_read_states.get(canon)
+                                        == Some(&FileReadState::OutlineOnly)
+                                    {
+                                        message.push_str(" Note: you only viewed an outline of this file. Call read_file with a symbol or offset/limit to read the exact source lines before editing.");
+                                    }
+                                }
+                            }
+                            (json!({"error": message}), Vec::new())
+                        }
                     }
                 }
             }
@@ -674,7 +779,7 @@ impl Session {
             }
             Host::Foundry => {
                 let workspace = self.workspace_dir().ok();
-                let active = selection.active_foundry_indexes(workspace.as_deref());
+                let active = selection.all_active_foundry_sources(workspace.as_deref());
                 match crate::foundry::execute_tool(&arguments, &active) {
                     Ok(payload) => (payload, Vec::new()),
                     Err(message) => (json!({"error": message}), Vec::new()),
@@ -862,7 +967,9 @@ impl Session {
         }
         out.event("tool.completed", completed_fields)?;
         let raw_content = result.to_string();
-        let content = if let Some(limit) = selection.profile.max_tool_output_bytes {
+        let content = if prebounded_json {
+            raw_content
+        } else if let Some(limit) = selection.profile.max_tool_output_bytes {
             coding_tools::truncate_output(&raw_content, limit).0
         } else {
             raw_content
@@ -904,7 +1011,9 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
     let raw = match name {
         "read_file" | "edit_file" | "write_file" => {
             let path = pick("path")?;
-            if let (Some(off), Some(lim)) = (
+            if let Some(sym) = pick("symbol") {
+                format!("{path}#{sym}")
+            } else if let (Some(off), Some(lim)) = (
                 obj.get("offset").and_then(Value::as_u64),
                 obj.get("limit").and_then(Value::as_u64),
             ) {
@@ -1191,6 +1300,19 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
         }
     }
     if name == "read_file" {
+        if result.get("kind").and_then(Value::as_str) == Some("outline") {
+            let decls = result
+                .get("declarations")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            return (true, Some(format!("outline · {decls} symbols")));
+        }
+        if result.get("kind").and_then(Value::as_str) == Some("ambiguous") {
+            return (true, Some("ambiguous symbol".to_owned()));
+        }
+        if result.get("kind").and_then(Value::as_str) == Some("symbol_not_found") {
+            return (false, Some("symbol not found".to_owned()));
+        }
         if result.get("kind").and_then(Value::as_str) == Some("image") {
             let mime = result
                 .get("mime_type")

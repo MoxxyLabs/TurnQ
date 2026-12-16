@@ -2,6 +2,8 @@ use crate::hardware::ModelFamily;
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 
 pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
+/// Locked SWE / agent-turn reasoning budget (confirmed by P1.M21 think-sweep `KEEP_1024`).
+pub(crate) const KERN_QWEN4_DEFAULT_SWE_REASONING_BUDGET: i64 = 1_024;
 /// Gentle anti-repetition defaults for Qwen4 / `kern@35B` at low temperature.
 pub(crate) const KERN_QWEN4_DEFAULT_PRESENCE_PENALTY: f64 = 0.4;
 pub(crate) const KERN_QWEN4_DEFAULT_DRY_MULTIPLIER: f64 = 0.5;
@@ -193,7 +195,7 @@ impl Thinking {
         let budget = match self {
             Self::Auto => return None,
             Self::Off => return Some(0),
-            Self::On if has_tools => 1_024_i64,
+            Self::On if has_tools => KERN_QWEN4_DEFAULT_SWE_REASONING_BUDGET,
             Self::On => 4_096_i64,
             Self::Low => 1_024_i64,
             Self::Medium => 2_048_i64,
@@ -319,6 +321,10 @@ pub struct Profile {
     pub foundry: bool,
     #[serde(default)]
     pub foundry_indexes: Vec<String>,
+    #[serde(default)]
+    pub doc_packs: Option<crate::foundry_packs::DocPacksMode>,
+    #[serde(default)]
+    pub nav_mode: Option<crate::code_nav::ReadPolicy>,
     pub max_tool_output_bytes: Option<usize>,
     /// Ignored. Kept so older config.toml files written by `turnq install` still load.
     #[allow(dead_code)]
@@ -455,13 +461,13 @@ impl Config {
         let backend = match profile.provider {
             ProviderKind::Llama => match (&profile.engine, &profile.base_url) {
                 (Some(engine), None) => self.managed_backend(profile, engine)?,
-                (None, Some(base_url)) if profile.adapters.is_empty() => Backend::LocalEndpoint {
+                (None, Some(base_url)) => Backend::LocalEndpoint {
                     base_url: base_url.clone(),
-                    api_key_env: None,
+                    api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: false,
                     vision: profile.vision,
+                    adapters: self.endpoint_adapters(profile)?,
                 },
-                (None, Some(_)) => return Err("LoRA requires a managed llama.cpp profile with engine and a registered GGUF model.".into()),
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
             },
             ProviderKind::OpenAi | ProviderKind::LocalCompatible => {
@@ -469,15 +475,23 @@ impl Config {
                     return Err("OpenAI-compatible profiles support base_url and api_key_env. Local engines and LoRA require a llama.cpp profile.".into());
                 }
                 Backend::LocalEndpoint {
-                    base_url: profile.base_url.clone().ok_or("Set base_url on the OpenAI-compatible profile.")?,
+                    base_url: profile
+                        .base_url
+                        .clone()
+                        .ok_or("Set base_url on the OpenAI-compatible profile.")?,
                     api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: profile.provider == ProviderKind::OpenAi,
                     vision: profile.vision,
+                    adapters: Vec::new(),
                 }
             }
             ProviderKind::Demo => {
-                if profile.engine.is_some() || profile.base_url.is_some() || profile.api_key_env.is_some()
-                    || !profile.adapters.is_empty() || profile.tools {
+                if profile.engine.is_some()
+                    || profile.base_url.is_some()
+                    || profile.api_key_env.is_some()
+                    || !profile.adapters.is_empty()
+                    || profile.tools
+                {
                     return Err("The offline demo uses the built-in provider without an engine, endpoint, adapters, or tools.".into());
                 }
                 Backend::Demo
@@ -526,6 +540,37 @@ impl Config {
             paths.extend(profile.shard_paths());
         }
         paths
+    }
+
+    fn endpoint_adapters(
+        &self,
+        profile: &Profile,
+    ) -> Result<Vec<provider::EndpointAdapter>, String> {
+        let mut adapters = Vec::new();
+        for alias in &profile.adapters {
+            if adapters
+                .iter()
+                .any(|entry: &provider::EndpointAdapter| &entry.alias == alias)
+            {
+                return Err(format!("Duplicate adapter {alias:?}."));
+            }
+            let file = if let Some(registered) = self.adapters.get(alias) {
+                if registered.base != profile.model {
+                    return Err(format!(
+                        "Adapter {alias:?} targets {:?}, profile model is {:?}.",
+                        registered.base, profile.model
+                    ));
+                }
+                Some(registered.file.clone())
+            } else {
+                None
+            };
+            adapters.push(provider::EndpointAdapter {
+                alias: alias.clone(),
+                file,
+            });
+        }
+        Ok(adapters)
     }
 
     fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
@@ -859,11 +904,49 @@ impl Profile {
     }
 
     /// The thinking level this profile starts with.
+    pub fn effective_doc_packs(&self) -> crate::foundry_packs::DocPacksMode {
+        if let Some(mode) = &self.doc_packs {
+            return mode.clone();
+        }
+        if self.coding_tools {
+            crate::foundry_packs::DocPacksMode::Auto
+        } else {
+            crate::foundry_packs::DocPacksMode::Off
+        }
+    }
+
+    pub fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
+        if let Some(mode) = self.nav_mode {
+            return mode;
+        }
+        if self.coding_tools {
+            crate::code_nav::ReadPolicy::SmartV1
+        } else {
+            crate::code_nav::ReadPolicy::Legacy
+        }
+    }
+
     pub fn thinking(&self) -> Thinking {
         self.reasoning
             .as_deref()
             .and_then(Thinking::parse)
             .unwrap_or(Thinking::Auto)
+    }
+
+    /// Default thinking level for a session, locking `Thinking::On` (`reasoning_budget = 1024`
+    /// on tool/SWE turns) for Qwen4 / `kern@35B` coding profiles when `reasoning` is unset.
+    pub fn effective_thinking_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Thinking {
+        if self.reasoning.is_some() {
+            return self.thinking();
+        }
+        if self.coding_tools && self.is_kern_qwen4(profile_name, model_file) {
+            return Thinking::On;
+        }
+        self.thinking()
     }
 
     pub fn destination(&self) -> String {
@@ -1044,6 +1127,37 @@ mod tests {
         assert_eq!(
             llama_qwen4.effective_dry_multiplier_for("kern@35B", None),
             Some(KERN_QWEN4_DEFAULT_DRY_MULTIPLIER)
+        );
+
+        let swe_qwen4: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=65536",
+        )
+        .unwrap();
+        assert_eq!(
+            swe_qwen4.effective_thinking_for("kern-qwen4", None),
+            Thinking::On
+        );
+        assert_eq!(
+            swe_qwen4
+                .effective_thinking_for("kern-qwen4", None)
+                .reasoning_budget_tokens(Some(16_384), true),
+            Some(1_024)
+        );
+        let swe_qwen4_off: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\nreasoning='off'\ncontext_tokens=65536",
+        )
+        .unwrap();
+        assert_eq!(
+            swe_qwen4_off.effective_thinking_for("kern-qwen4", None),
+            Thinking::Off
+        );
+        let generic_swe: Profile = toml::from_str(
+            "provider='llama.cpp'\nmodel='local-model'\ncoding_tools=true\ncontext_tokens=32768",
+        )
+        .unwrap();
+        assert_eq!(
+            generic_swe.effective_thinking_for("local", None),
+            Thinking::Auto
         );
     }
 

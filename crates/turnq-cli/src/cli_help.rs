@@ -22,8 +22,10 @@ Models:
 Tools:
   turnq mcp add NAME -- COMMAND      Connect an MCP server (--url URL for a remote one)
   turnq mcp [list | get | login]     Check MCP servers or sign in to one
-  turnq foundry [status | install | index | search]
-                                     Account-gated local RAG indexer (0 GPU)
+  turnq foundry [status | packs | install | index | search]
+                                     Local BM25 RAG indexer & curated Doc Packs (0 GPU)
+  turnq pack [list | pull | sync | search]
+                                     Manage signed Foundry Doc Packs (0 GPU)
 
 Account:
   turnq login | logout | whoami      Sign in to the MoxxyLabs registry
@@ -53,8 +55,8 @@ Chat:
   turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
-  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
+  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
@@ -74,10 +76,11 @@ Tools:
   turnq mcp get NAME [--config FILE] [--json]
   turnq mcp login | logout NAME [--config FILE]
   turnq mcp remove NAME [--config FILE]
-  turnq foundry status | install | uninstall [--purge] [--json]
+  turnq foundry status | packs [search <QUERY>] | install | uninstall [--purge] [--json]
   turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
   turnq foundry search <QUERY> [--index NAME] [--top-k N] [--json]
   turnq foundry list | remove NAME [--json]
+  turnq pack [list [--remote]] | pull SLUG[@VERSION] [--with-lora] | sync [PATH] [--with-lora] | search <QUERY> [--pack NAME] [--json]
 
 Account:
   turnq login [--portal URL] [--no-open] [--json]
@@ -147,6 +150,25 @@ Options:
   --json                           Machine-readable output for list and get",
         ),
         "foundry" => Some(crate::foundry::help_text()),
+        "pack" => Some(
+            "\
+Usage: turnq pack [list] [--remote] [--portal URL] [--json]
+       turnq pack pull SLUG[@VERSION] [--portal URL] [--with-lora] [--json]
+       turnq pack sync [PATH] [--portal URL] [--with-lora] [--json]
+       turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]
+
+Manage zero-GPU Foundry Doc Packs (built-in and Ed25519-signed registry packs).
+Packs auto-match workspace dependencies across package.json, pyproject.toml,
+requirements.txt, Cargo.toml, and go.mod with semver awareness.
+
+Options:
+  --remote            For `list`: query signed Doc Packs published in the registry
+  --with-lora         For `pull` / `sync`: also pull each pack's recommended LoRA adapter
+  --pack NAME         For `search`: restrict search to one pack
+  --top-k N           For `search`: maximum cards to return (default 5)
+  --portal URL        Override MoxxyLabs Registry portal URL
+  --json              Machine-readable JSON output",
+        ),
         "setup" => Some(
             "\
 Usage: turnq setup [--config FILE] [--profile NAME]
@@ -191,6 +213,10 @@ Options:
                       profile for this run
   --adapter NAME      Activate a registered LoRA adapter for this turn
   --scale N           Adapter scale (0..2, default 1)
+  --doc-packs MODE    Foundry Doc Packs: auto, off, or comma-separated names (e.g. vitest3,zod4)
+  --nav-mode MODE     Code navigation mode for read_file/grep_files: smart (default) or legacy
+  --candidates N      Run N isolated git-worktree candidates (1..8, default 1) and pick the
+                      winner with Verifier v2 (4,096/256 sanitized pairwise judge)
   --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
   --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
@@ -215,6 +241,8 @@ Options:
   --think MODE        off, low, medium, high, on or auto
   --adapter NAME      Activate a registered LoRA adapter
   --scale N           Adapter scale (0..2, default 1)
+  --candidates N      Run N isolated git-worktree candidates (1..8, default 1) and pick the
+                      winner with Verifier v2 (4,096/256 sanitized pairwise judge)
   --verify CMD        Shell command that must exit 0 before completion (repeatable)
   --max-iters N       Maximum autonomous iterations (default 100, max 1000)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)
@@ -236,21 +264,30 @@ Options:
   --k N                 Attempts per task (1..8, default 1); picks smallest passing diff
   --check CMD           Extra shell check command to run after each attempt (repeatable)
   --allow-test-edits    Allow patches that modify test files
-  --check-timeout SECS  Timeout per check command in seconds (default 180)
-  --config FILE         Configuration file path
-  --profile NAME        Profile name
-  --context TOKENS      Override context window size (e.g. 16k, 32768; alias --ctx)
-  --think MODE          off, low, medium, high, on or auto
-  --adapter NAME        Pin a LoRA adapter or `off` for base-only evaluation
-  --scale N             Adapter scale (0..2, default 1)
-  --baseline FILE       Previous EvalReport JSON for paired McNemar comparison
-  --min-net N           Fail if paired net delta (wins - losses) is below N
-  --no-regressions      Fail if any task passed in --baseline fails here
-  --out FILE            Write full JSON EvalReport to FILE
-  --export-traces FILE  Export verified passing patches as chat JSONL for adapter training
-  --max-trace-chars N   Max prompt+diff chars per exported trace (default 48000)
-  --json                Print full EvalReport JSON to stdout
-  --jsonl               Stream one EvalTaskOutcome JSON line per task",
+  --check-timeout SECS        Timeout per check command in seconds (default 180)
+  --max-steps N               Cumulative model-step cap per attempt (1..500)
+  --max-generated-tokens N    Cumulative generated-token cap per attempt
+  --doc-packs MODE            Foundry Doc Packs: off (eval default), auto, or comma-separated names
+  --nav-mode MODE             Code navigation mode: smart (default) or legacy (AST outlines + symbol reads)
+  --paired ARM_A,ARM_B        Run counterbalanced paired ABBA evaluation (LoRA aliases, docpacks:off,docpacks:auto, or nav:legacy,nav:smart)
+  --order abba|baab           Interleaving schedule for --paired (default abba)
+  --require-complete-pairs    Fail if task sets differ or any paired attempt hits an infra error
+  --config FILE               Configuration file path
+  --profile NAME              Profile name
+  --context TOKENS            Override context window size (e.g. 16k, 32768; alias --ctx)
+  --think MODE                off, low, medium, high, on or auto
+  --adapter NAME              Pin a LoRA adapter or `off` for base-only evaluation
+  --scale N                   Adapter scale (0..2, default 1)
+  --baseline FILE             Previous EvalReport JSON for paired McNemar comparison
+  --min-net N                 Fail if paired net delta (wins - losses) is below N
+  --no-regressions            Fail if any task passed in --baseline fails here
+  --out FILE                  Write full JSON EvalReport to FILE
+  --attempts-out FILE         Write every attempt outcome (pass and fail) as JSONL
+  --export-traces FILE        Export verified passing multi-turn traces as JSONL
+  --export-trajectories FILE  Export ALL attempts (pass and fail) with full multi-turn messages
+  --max-trace-chars N         Max serialized chars per exported trace (default 48000)
+  --json                      Print full EvalReport JSON to stdout
+  --jsonl                     Stream one EvalTaskOutcome JSON line per task",
         ),
         "engine" => Some(
             "\

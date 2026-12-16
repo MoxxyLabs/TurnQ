@@ -74,7 +74,7 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
             spec: "kern@35B",
             quant: "UD-IQ4_XS",
             label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
-            default_context_tokens: 32_768,
+            default_context_tokens: 65_536,
         };
     };
     let ram_gb = ram / GIB;
@@ -176,7 +176,11 @@ pub(crate) fn recommended_context_tokens(
     family: ModelFamily,
 ) -> u32 {
     let Some(ram) = ram_bytes else {
-        return 32_768_u32.min(family.native_max_context());
+        let fallback = match family {
+            ModelFamily::KernQwen4 => 65_536,
+            _ => 32_768,
+        };
+        return fallback.min(family.native_max_context());
     };
     let ram_gb = ram / GIB;
     let is_compact = model_size_bytes.is_some_and(|sz| sz <= COMPACT_WEIGHT_THRESHOLD_BYTES);
@@ -187,9 +191,11 @@ pub(crate) fn recommended_context_tokens(
                 return qwen4_context_cap(ram, core, family.native_max_context(), 1, Some("q8_0"));
             }
             // Qwen4-35B-A3B has only 10 Sparse Attention layers x 2 KV heads (~0.33 GiB @ 32K, ~0.66 GiB @ 64K).
+            // 32 GB+ Macs fit 64K comfortably (verified up to 128K on M1 Max 32 GB) and avoid
+            // 32K high-compaction tool_loop collapse.
             if ram_gb <= 18 {
                 16_384
-            } else if ram_gb <= 34 {
+            } else if ram_gb <= 26 {
                 32_768
             } else {
                 65_536
@@ -504,6 +510,11 @@ mod tests {
             recommended_context_tokens(Some(32 * GIB), Some(19 * GIB), ModelFamily::KernQwen4),
             131_072
         );
+        assert_eq!(
+            recommended_context_tokens(None, None, ModelFamily::KernQwen4),
+            65_536
+        );
+        assert_eq!(recommend_for_ram(None).default_context_tokens, 65_536);
         assert_eq!(
             recommended_context_tokens(Some(32 * GIB), Some(13 * GIB), ModelFamily::Kern27B),
             65_536
