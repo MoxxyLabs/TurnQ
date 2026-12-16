@@ -3111,6 +3111,7 @@ pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
         Backend::Llama {
             model_file,
             context_tokens,
+            options,
             ..
         } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
@@ -3119,6 +3120,7 @@ pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
                 provider::daemon::host_ram_bytes(),
                 model_bytes,
                 &selection.profile.model,
+                options,
             )
         }
         _ => selection.configured_context_tokens(),

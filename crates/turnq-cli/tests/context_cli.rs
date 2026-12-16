@@ -440,6 +440,40 @@ fn slash_context_resizes_engine_persists_config_and_keeps_history() {
 }
 
 #[test]
+fn slash_context_auto_sizes_the_engine_for_this_machine_and_saves_auto() {
+    let fixture = Fixture::new("");
+    let (output, requests) = fixture.session(&[
+        "First message".to_owned(),
+        "/context auto".to_owned(),
+        "Second message".to_owned(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let notice = stderr
+        .lines()
+        .find(|line| line.contains("Context set to auto: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let tokens: u64 = notice
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{notice}"));
+    assert!(tokens >= 16_384, "{notice}");
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["ctx_size"], 8192);
+    assert_eq!(requests[1]["ctx_size"], tokens);
+
+    let saved = fs::read_to_string(fixture.0.join("config.toml")).unwrap();
+    assert!(saved.contains(r#"context_tokens = "auto""#), "{saved}");
+
+    let (output, _) = fixture.session(&["/context auto".to_owned()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Context is already auto: "), "{stderr}");
+}
+
+#[test]
 fn slash_context_session_only_leaves_config_untouched_and_survives_think_reload() {
     let fixture = Fixture::new("");
     let (output, requests) = fixture.session(&[

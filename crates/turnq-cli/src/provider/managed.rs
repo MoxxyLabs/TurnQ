@@ -416,13 +416,17 @@ impl Managed {
             daemon::host_ram_bytes(),
             Some(artifacts[0].stamp.size),
             model,
+            options,
         );
         effective_options.parallel_sessions =
             Some(options.parallel_sessions.unwrap_or_else(|| {
-                crate::hardware::default_parallel_sessions(crate::hardware::ModelFamily::from_hint(
-                    model,
+                crate::hardware::default_parallel_sessions(
+                    crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size)),
+                    daemon::host_ram_bytes(),
                     Some(artifacts[0].stamp.size),
-                ))
+                    effective_ctx,
+                    options.kv_cache_type.as_deref(),
+                )
             }));
         let persist = daemon::should_persist_engine(engine);
         let fingerprint = daemon::compute_fingerprint(

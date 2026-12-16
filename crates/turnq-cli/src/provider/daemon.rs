@@ -262,6 +262,22 @@ pub(crate) fn should_use_dflash_for_ram(
     false
 }
 
+/// What `context_tokens = "auto"` resolves to for this model on this host.
+pub(crate) fn auto_context_tokens_for_model(
+    model_file: &Path,
+    model_hint: &str,
+    options: &LlamaOptions,
+) -> u32 {
+    let model_bytes = model_file.metadata().ok().map(|m| m.len());
+    crate::hardware::auto_context_tokens(
+        host_ram_bytes(),
+        model_bytes,
+        crate::hardware::ModelFamily::from_hint(model_hint, model_bytes),
+        options.kv_cache_type.as_deref(),
+        options.parallel_sessions,
+    )
+}
+
 /// Clamp overly large configured contexts (e.g. legacy 131072 or unscaled 64K 14B configs)
 /// to hardware-safe and model-native limits. Set `TURNQ_ALLOW_UNSAFE_CTX=1` to bypass explicitly.
 pub(crate) fn effective_context_tokens_for_model(
@@ -269,9 +285,17 @@ pub(crate) fn effective_context_tokens_for_model(
     ram_bytes: Option<u64>,
     model_size_bytes: Option<u64>,
     model_hint: &str,
+    options: &LlamaOptions,
 ) -> u32 {
     let family = crate::hardware::ModelFamily::from_hint(model_hint, model_size_bytes);
-    crate::hardware::effective_context_tokens(configured, ram_bytes, model_size_bytes, family)
+    crate::hardware::effective_context_tokens(
+        configured,
+        ram_bytes,
+        model_size_bytes,
+        family,
+        options.kv_cache_type.as_deref(),
+        options.parallel_sessions,
+    )
 }
 
 pub(crate) fn idle_timeout_secs() -> u64 {

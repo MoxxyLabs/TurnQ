@@ -245,6 +245,38 @@ impl ProviderKind {
     }
 }
 
+/// A profile's `context_tokens`: a token count, or `"auto"` for the largest context
+/// that fits this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawContextSetting")]
+enum ContextSetting {
+    Auto,
+    Tokens(u32),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawContextSetting {
+    Tokens(u32),
+    Word(String),
+}
+
+impl TryFrom<RawContextSetting> for ContextSetting {
+    type Error = String;
+
+    fn try_from(raw: RawContextSetting) -> Result<Self, String> {
+        match raw {
+            RawContextSetting::Tokens(tokens) => Ok(Self::Tokens(tokens)),
+            RawContextSetting::Word(word) if word.trim().eq_ignore_ascii_case("auto") => {
+                Ok(Self::Auto)
+            }
+            RawContextSetting::Word(word) => Err(format!(
+                "Set context_tokens to a token count or \"auto\", not {word:?}."
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -257,7 +289,7 @@ pub struct Profile {
     pub adapters: Vec<String>,
     #[serde(default)]
     pub lora_routing: Option<crate::routing::Routing>,
-    context_tokens: Option<u32>,
+    context_tokens: Option<ContextSetting>,
     max_output_tokens: Option<u32>,
     #[serde(default)]
     pub tools: bool,
@@ -573,22 +605,28 @@ impl Config {
                 base_digest: adapter.base_sha256.clone(),
             });
         }
+        let options = LlamaOptions {
+            cache_prompt: profile.cache_prompt.unwrap_or(true),
+            kv_cache_type: profile.kv_cache_type.clone(),
+            spec_type: profile.spec_type.clone(),
+            spec_draft_model: profile.spec_draft_model.clone(),
+            spec_draft_sha256: profile.spec_draft_sha256.clone(),
+            spec_draft_n_max: profile.spec_draft_n_max,
+            parallel_sessions: profile.parallel_sessions,
+            extra_args: profile.extra_args.clone(),
+        };
+        let context_tokens = if profile.context_is_auto() {
+            provider::daemon::auto_context_tokens_for_model(&model.file, &profile.model, &options)
+        } else {
+            profile.context_tokens()
+        };
         Ok(Backend::Llama {
             engine: engine.to_path_buf(),
             model_file: model.file.clone(),
             model_digest: model.sha256.clone(),
-            context_tokens: profile.context_tokens(),
+            context_tokens,
             adapters,
-            options: LlamaOptions {
-                cache_prompt: profile.cache_prompt.unwrap_or(true),
-                kv_cache_type: profile.kv_cache_type.clone(),
-                spec_type: profile.spec_type.clone(),
-                spec_draft_model: profile.spec_draft_model.clone(),
-                spec_draft_sha256: profile.spec_draft_sha256.clone(),
-                spec_draft_n_max: profile.spec_draft_n_max,
-                parallel_sessions: profile.parallel_sessions,
-                extra_args: profile.extra_args.clone(),
-            },
+            options,
         })
     }
 }
@@ -624,8 +662,9 @@ impl Profile {
         if self.model.trim().is_empty() {
             return Err("A profile needs a nonempty model alias or deployment ID.".into());
         }
-        if self.context_tokens() < 128
-            || self.max_output_tokens() >= self.context_tokens()
+        // An auto context is sized at startup; output beyond it is halved at runtime.
+        if (!self.context_is_auto()
+            && (self.context_tokens() < 128 || self.max_output_tokens() >= self.context_tokens()))
             || self.max_output_tokens() == 0
         {
             return Err("Set context_tokens to at least 128 and max_output_tokens between 1 and context_tokens minus one.".into());
@@ -788,11 +827,20 @@ impl Profile {
         Ok(())
     }
 
+    /// The configured token count. An auto context only resolves for a managed engine,
+    /// through `Config::backend`; elsewhere it counts as unset.
     pub fn context_tokens(&self) -> u32 {
-        self.context_tokens.unwrap_or(match self.provider {
-            ProviderKind::Llama | ProviderKind::Demo => 4096,
-            _ => 32768,
-        })
+        match self.context_tokens {
+            Some(ContextSetting::Tokens(tokens)) => tokens,
+            Some(ContextSetting::Auto) | None => match self.provider {
+                ProviderKind::Llama | ProviderKind::Demo => 4096,
+                _ => 32768,
+            },
+        }
+    }
+
+    pub fn context_is_auto(&self) -> bool {
+        self.context_tokens == Some(ContextSetting::Auto)
     }
 
     pub fn max_output_tokens(&self) -> u32 {
@@ -1111,6 +1159,23 @@ mod tests {
             generic_swe.effective_thinking_for("local", None),
             Thinking::Auto
         );
+    }
+
+    #[test]
+    fn context_tokens_takes_a_count_or_auto() {
+        let parse = |value: &str| {
+            toml::from_str::<Profile>(&format!(
+                "provider='llama.cpp'\nmodel='kern-qwen4'\ncontext_tokens={value}"
+            ))
+        };
+        let auto = parse("'auto'").unwrap();
+        assert!(auto.context_is_auto());
+        assert!(auto.validate().is_ok());
+        let fixed = parse("16384").unwrap();
+        assert!(!fixed.context_is_auto());
+        assert_eq!(fixed.context_tokens(), 16384);
+        let error = parse("'big'").unwrap_err().to_string();
+        assert!(error.contains(r#"a token count or "auto""#), "{error}");
     }
 
     #[test]

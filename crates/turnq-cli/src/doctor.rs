@@ -312,15 +312,21 @@ fn inspect_backend(
                 ),
             ));
 
-            let eff_ctx =
-                hardware::effective_context_tokens(*context_tokens, ram_bytes, Some(bytes), family);
+            let eff_ctx = hardware::effective_context_tokens(
+                *context_tokens,
+                ram_bytes,
+                Some(bytes),
+                family,
+                options.kv_cache_type.as_deref(),
+                options.parallel_sessions,
+            );
             if eff_ctx < *context_tokens {
                 checks.push(warn(
                     "context_sizing",
                     format!(
                         "Profile '{profile_name}' configures context_tokens={context_tokens}, clamped to {eff_ctx} for host RAM / native model limit."
                     ),
-                    format!("Update context_tokens = {eff_ctx} in config.toml to match effective runtime context."),
+                    "Set context_tokens = \"auto\" in config.toml (or run /context auto) to size it for this machine.".to_owned(),
                 ));
             } else {
                 checks.push(ok(

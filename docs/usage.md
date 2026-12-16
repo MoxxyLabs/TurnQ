@@ -45,7 +45,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/mcp [load NAME \| unload NAME \| login NAME \| reload]` | Show MCP servers, connect or disconnect one on demand, sign in, or reload after editing the config. |
 | `/compact` | Summarize earlier turns to free context. |
 | `/rewind [N] [both\|chat\|code]` | Go back to the state after an earlier turn. `chat` drops the last N turns from the conversation, also turns a compaction has summarized since, `code` puts back the files those turns changed with `edit_file` and `write_file`, `both` does both. Without a word TurnQ asks when the turns changed files. Changes made by `run_command` are not tracked. Snapshots are kept with the session, so a resumed session can rewind too. |
-| `/context [SIZE] [--session]` | View or resize the context window (for example `/context 32k`). Saves to the profile unless `--session` is passed. |
+| `/context [SIZE\|auto] [--session]` | View or resize the context window (for example `/context 32k`, or `/context auto` for the largest that fits this machine). Saves to the profile unless `--session` is passed. |
 | `/resume [ID\|last\|rm ID]` | Pick or resume a saved conversation session (alias `/sessions`). |
 | `/new` | Start an empty conversation. The model stays loaded and the previous session stays saved. |
 | `/clear` | Clear the screen. The model keeps the conversation. |
@@ -115,7 +115,7 @@ turnq engine status
 turnq engine stop
 ```
 
-`turnq install` sets the context size from the memory the machine has. A larger `context_tokens` in the configuration is reduced to what fits. `turnq doctor` shows the value in use.
+`turnq install` writes `context_tokens = "auto"` for KERN-35B: each start picks the largest context that fits the machine's memory, the model core and its KV cache, up to 128K. On a 32 GB Mac that is 128K for one session at a time; the second engine slot is kept only where 128K fits twice. Profiles installed earlier keep their number until you run `/context auto` once. A larger `context_tokens` in the configuration is reduced to what fits. `turnq doctor` shows the value in use.
 
 ## Coding tools
 
@@ -294,7 +294,7 @@ coding_tools = true
 | `base_url` | The loopback URL of a server that is already running. Use it in place of `engine`. |
 | `api_key_env` | The name of an environment variable that holds the server's key. |
 | `vision` | Profiles with `base_url`: `true` or `false` to say whether the server takes images. Unset, TurnQ asks a `llama-server` (`GET /props`, again once the answer is 10 seconds old) and assumes `true` if the server does not say. With `false`, `read_file` on an image tells the model the image was left out. |
-| `context_tokens`, `max_output_tokens` | Context window and the room kept for a reply. |
+| `context_tokens`, `max_output_tokens` | Context window (a token count, or `"auto"` to size it for the machine) and the room kept for a reply. |
 | `reasoning` | `off`, `low`, `medium`, `high`, `on` or `auto`. See [Thinking](#thinking). |
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
@@ -303,7 +303,7 @@ coding_tools = true
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |
-| `parallel_sessions` | How many TurnQ sessions the shared `llama-server` serves at once, 1 to 8. Each one keeps the full `context_tokens` and its own KV cache. Defaults to 2 for KERN-35B and 1 for other models. A session over the limit waits for a free one. |
+| `parallel_sessions` | How many TurnQ sessions the shared `llama-server` serves at once, 1 to 8. Each one keeps the full `context_tokens` and its own KV cache. Defaults to 2 for KERN-35B, or 1 when the context does not fit twice, and 1 for other models. A session over the limit waits for a free one. |
 | `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
 | `extra_args` | More arguments for `llama-server`. |
 

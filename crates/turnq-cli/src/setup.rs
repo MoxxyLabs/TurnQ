@@ -536,7 +536,11 @@ fn guide(
                         kern.spec, kern.quant
                     ),
                 };
-                let safe_ctx = provider::daemon::recommended_context_tokens(Some(kern.approx_bytes));
+                let safe_ctx = crate::hardware::recommended_context_tokens(
+                    provider::daemon::host_ram_bytes(),
+                    Some(kern.approx_bytes),
+                    crate::hardware::ModelFamily::from_hint(kern.spec, Some(kern.approx_bytes)),
+                );
                 let ram_ctx_line = match host_ram_gb() {
                     Some(gb) => format!(
                         "Memory tuning: {gb} GB RAM -> {safe_ctx} token safe context (prevents macOS swap)"
@@ -1093,23 +1097,23 @@ mod tests {
         assert!(choices_24[5].contains("32K ctx"));
         assert!(choices_24[5].contains("[Recommended]"));
         assert!(choices_24[4].contains("UD-IQ2_M"));
-        assert!(choices_24[4].contains("32K ctx"));
+        assert!(choices_24[4].contains("64K ctx"));
         assert!(!choices_24[4].contains("[Recommended]"));
 
         let choices_32 = format_kern_model_choices(Some(32));
         assert!(choices_32[2].contains("UD-IQ4_XS"));
-        assert!(choices_32[2].contains("64K ctx"));
+        assert!(choices_32[2].contains("128K ctx"));
         assert!(choices_32[2].contains("[Recommended]"));
         assert!(!choices_32[1].contains("[Recommended]"));
 
         let choices_36 = format_kern_model_choices(Some(36));
         assert!(choices_36[1].contains("UD-Q4_K_M"));
-        assert!(choices_36[1].contains("64K ctx"));
+        assert!(choices_36[1].contains("128K ctx"));
         assert!(choices_36[1].contains("[Recommended]"));
 
         let choices_64 = format_kern_model_choices(Some(64));
         assert!(choices_64[0].contains("UD-Q5_K_M"));
-        assert!(choices_64[0].contains("64K ctx"));
+        assert!(choices_64[0].contains("128K ctx"));
         assert!(choices_64[0].contains("[Recommended]"));
         assert!(choices_64[6].contains("32K ctx"));
     }

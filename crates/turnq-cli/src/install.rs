@@ -1419,7 +1419,11 @@ fn register_in_config(
                 prof["provider"] = value("llama.cpp");
                 prof["engine"] = value(engine.to_owned());
                 prof["model"] = value(id.clone());
-                prof["context_tokens"] = value(safe_ctx as i64);
+                prof["context_tokens"] = if is_qwen4 {
+                    value("auto")
+                } else {
+                    value(safe_ctx as i64)
+                };
                 prof["max_output_tokens"] = value((*max_output_tokens).min(safe_ctx / 2) as i64);
                 prof["tools"] = value(true);
                 prof["coding_tools"] = value(true);
@@ -1904,7 +1908,7 @@ mod tests {
         let loaded = Config::load(Some(cfg_pull.clone())).unwrap();
         let prof = &loaded.profiles["kern-qwen4"];
         assert_eq!(prof.model, "kern-qwen4");
-        assert_eq!(prof.context_tokens(), 65_536);
+        assert!(prof.context_is_auto());
         assert_eq!(prof.temperature, Some(0.2));
         assert_eq!(prof.reasoning.as_deref(), Some("on"));
         assert_eq!(prof.adapters, vec!["nextjs16-qwen4"]);
