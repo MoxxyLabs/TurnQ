@@ -181,6 +181,7 @@ impl Scratchpad {
         };
         let script_path = dir.join(&name);
 
+        let mut evicted: Vec<String> = Vec::new();
         let wrote = if let Some(code) = code {
             if code.len() > MAX_CODE_BYTES {
                 return Err(format!(
@@ -191,11 +192,7 @@ impl Scratchpad {
             if !script_path.exists() {
                 let existing = list_in(&dir);
                 if existing.len() >= MAX_SCRIPTS_PER_CHAT {
-                    let names: Vec<&str> = existing.iter().map(|e| e.name.as_str()).collect();
-                    return Err(format!(
-                        "Scratchpad limit reached ({MAX_SCRIPTS_PER_CHAT} scripts). Save this code under one of the existing names to replace that script: {}.",
-                        names.join(", ")
-                    ));
+                    evicted = evict_oldest_in(&dir, MAX_SCRIPTS_PER_CHAT - 1)?;
                 }
             }
             write_private_script(&script_path, code)?;
@@ -278,7 +275,7 @@ impl Scratchpad {
         let exit_code = status.and_then(|s| s.code());
         let ok = !timed_out && exit_code == Some(0);
 
-        Ok(json!({
+        let mut payload = json!({
             "ok": ok,
             "name": name,
             "path": script_path.to_string_lossy(),
@@ -289,7 +286,15 @@ impl Scratchpad {
             "truncated": out_trunc || err_trunc,
             "stdout": stdout,
             "stderr": stderr,
-        }))
+        });
+        if !evicted.is_empty() {
+            payload["evicted"] = json!(evicted);
+            payload["note"] = json!(format!(
+                "Scratchpad reached {MAX_SCRIPTS_PER_CHAT}-script cap; automatically evicted oldest script(s) ({}) to make room. Reuse existing script names when iterating.",
+                evicted.join(", ")
+            ));
+        }
+        Ok(payload)
     }
 }
 
@@ -445,6 +450,36 @@ pub fn read_script_for_session(
     let dir = scratch_dir_for_session(session_id)
         .ok_or_else(|| "Could not resolve ~/.turnq/sessions.".to_owned())?;
     read_script_in(&dir, &name)
+}
+
+fn evict_oldest_in(dir: &Path, keep_max: usize) -> Result<Vec<String>, String> {
+    let entries = list_in(dir);
+    if entries.len() <= keep_max {
+        return Ok(Vec::new());
+    }
+    let mut ranked: Vec<(std::time::SystemTime, ScratchEntry)> = entries
+        .into_iter()
+        .map(|entry| {
+            let mtime = fs::metadata(&entry.path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (mtime, entry)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+    let remove_count = ranked.len().saturating_sub(keep_max);
+    let mut evicted = Vec::with_capacity(remove_count);
+    for (_, entry) in ranked.into_iter().take(remove_count) {
+        fs::remove_file(&entry.path).map_err(|error| {
+            format!(
+                "Scratchpad limit reached ({MAX_SCRIPTS_PER_CHAT} scripts) and failed to evict oldest script {:?}: {error}.",
+                entry.name
+            )
+        })?;
+        evicted.push(entry.name);
+    }
+    Ok(evicted)
 }
 
 fn list_in(dir: &Path) -> Vec<ScratchEntry> {
@@ -661,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn full_scratchpad_names_the_scripts_to_reuse() {
+    fn full_scratchpad_evicts_oldest_script_and_recovers_cleanly() {
         let workspace = std::env::temp_dir();
         let cancel = AtomicBool::new(false);
         let mut pad = Scratchpad::default();
@@ -673,34 +708,46 @@ mod tests {
         for n in 0..MAX_SCRIPTS_PER_CHAT {
             pad.execute(
                 &workspace,
-                &json!({"name": format!("s{n}{ext}"), "runtime": runtime, "code": code}),
+                &json!({"name": format!("s{n:02}{ext}"), "runtime": runtime, "code": code}),
                 4096,
                 &cancel,
             )
             .expect("room left");
         }
-        let err = pad
+        assert_eq!(pad.count(), MAX_SCRIPTS_PER_CHAT);
+
+        // Overwriting an existing script at cap does not evict anything.
+        let reused = pad
+            .execute(
+                &workspace,
+                &json!({"name": format!("s01{ext}"), "runtime": runtime, "code": code}),
+                4096,
+                &cancel,
+            )
+            .expect("overwriting an existing name still works");
+        assert_eq!(reused["ok"], json!(true));
+        assert!(reused.get("evicted").is_none());
+        assert_eq!(pad.count(), MAX_SCRIPTS_PER_CHAT);
+
+        // Creating a 33rd distinct script automatically evicts the oldest script and succeeds.
+        let overflow = pad
             .execute(
                 &workspace,
                 &json!({"name": format!("one_more{ext}"), "runtime": runtime, "code": code}),
                 4096,
                 &cancel,
             )
-            .unwrap_err();
-        assert!(
-            err.contains(&format!("s0{ext}, s1{ext}, s10{ext}")),
-            "{err}"
-        );
-        assert!(!err.contains("/scratch"), "{err}");
-        let reused = pad
-            .execute(
-                &workspace,
-                &json!({"name": format!("s0{ext}"), "runtime": runtime, "code": code}),
-                4096,
-                &cancel,
-            )
-            .expect("overwriting an existing name still works");
-        assert_eq!(reused["ok"], json!(true));
+            .expect("auto-eviction recovers cleanly at 32-script cap");
+        assert_eq!(overflow["ok"], json!(true));
+        assert_eq!(pad.count(), MAX_SCRIPTS_PER_CHAT);
+        let evicted = overflow["evicted"]
+            .as_array()
+            .expect("evicted array present");
+        assert_eq!(evicted.len(), 1);
+        let note = overflow["note"].as_str().unwrap_or("");
+        assert!(!note.contains("/scratch"), "{note}");
+        assert!(note.contains("evicted oldest"), "{note}");
+        assert!(pad.read_script(&format!("one_more{ext}")).is_ok());
     }
 
     #[test]

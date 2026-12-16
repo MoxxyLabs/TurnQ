@@ -1295,6 +1295,18 @@ fn summarize_tool_result(name: &str, result: &Value) -> (bool, Option<String>) {
             };
             return (exit_ok, Some(summary));
         }
+        if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            let msg = if result
+                .get("idle_after_test_summary")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                "timed out (idle after test summary)"
+            } else {
+                "timed out"
+            };
+            return (false, Some(msg.to_owned()));
+        }
         if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
             return (code == 0, Some(format!("exit {code}")));
         }
@@ -1601,4 +1613,43 @@ fn looks_like_verification_command(command: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_run_command_reports_timeouts_as_failed() {
+        assert_eq!(
+            summarize_tool_result(
+                "run_command",
+                &json!({"exit_code": null, "timed_out": true, "stdout": "", "stderr": ""})
+            ),
+            (false, Some("timed out".to_owned()))
+        );
+        assert_eq!(
+            summarize_tool_result(
+                "run_command",
+                &json!({
+                    "exit_code": null,
+                    "timed_out": true,
+                    "idle_after_test_summary": true,
+                    "stdout": "  12 passing (1s)\n",
+                    "stderr": ""
+                })
+            ),
+            (
+                false,
+                Some("timed out (idle after test summary)".to_owned())
+            )
+        );
+        assert_eq!(
+            summarize_tool_result(
+                "run_command",
+                &json!({"exit_code": 0, "timed_out": false, "stdout": "ok", "stderr": ""})
+            ),
+            (true, Some("exit 0".to_owned()))
+        );
+    }
 }

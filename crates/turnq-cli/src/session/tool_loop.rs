@@ -23,6 +23,7 @@ const EMPTY_SEARCH_STREAK_LIMIT: usize = 10;
 const MAX_CONSECUTIVE_SEARCH_STEPS: usize = 24;
 const SAME_READ_CONTENT_REPEATS: usize = 6;
 const SAME_OUTLINE_REPEATS: usize = 2;
+const SAME_FILE_MISSING_SYMBOL_STREAK: usize = 2;
 const MAX_STEERS: usize = 4;
 const PRODUCTIVE_STEPS_TO_RESET_STEERS: usize = 3;
 const MAX_CONSECUTIVE_HARD_ERROR_STEPS: usize = 10;
@@ -74,6 +75,9 @@ pub(super) struct ToolLoopGuard {
     steered_outline_path: Option<Fingerprint>,
     last_missing_symbol: Option<(Fingerprint, Fingerprint)>,
     steered_missing_symbol: Option<(Fingerprint, Fingerprint)>,
+    last_missing_symbol_file: Option<Fingerprint>,
+    same_file_missing_symbol_streak: usize,
+    steered_missing_symbol_file: Option<Fingerprint>,
     compaction_resets: usize,
 }
 
@@ -99,6 +103,9 @@ impl ToolLoopGuard {
         self.steered_outline_path = None;
         self.last_missing_symbol = None;
         self.steered_missing_symbol = None;
+        self.last_missing_symbol_file = None;
+        self.same_file_missing_symbol_streak = 0;
+        self.steered_missing_symbol_file = None;
         if summarized {
             self.recent.clear();
             self.search_streak = 0;
@@ -135,6 +142,7 @@ impl ToolLoopGuard {
             || self.steered_read_path.is_some()
             || self.steered_outline_path.is_some()
             || self.steered_missing_symbol.is_some()
+            || self.steered_missing_symbol_file.is_some()
         {
             if self.steered_hashes.contains(&next) {
                 return Action::Stop(
@@ -174,12 +182,22 @@ impl ToolLoopGuard {
                     );
                 }
             }
+            if let (Some(steered_file), Some((proposed_file, _))) =
+                (self.steered_missing_symbol_file, symbol_read_key)
+            {
+                if steered_file == proposed_file {
+                    return Action::Stop(
+                        "The model kept guessing missing symbols in the same file instead of using offset/limit or grep_files.",
+                    );
+                }
+            }
             self.steered_hashes.clear();
             self.steered_intents.clear();
             self.steered_search_spin = false;
             self.steered_read_path = None;
             self.steered_outline_path = None;
             self.steered_missing_symbol = None;
+            self.steered_missing_symbol_file = None;
         }
 
         let is_polling = is_polling_step(calls);
@@ -252,6 +270,27 @@ impl ToolLoopGuard {
                 self.last_missing_symbol = None;
                 return Action::Steer(
                     "Skipped repeated missing symbol: this symbol is not in the file's AST outline. Use read_file with offset/limit or grep_files instead.",
+                );
+            }
+        }
+
+        if let (Some((proposed_file, _)), Some(last_file)) =
+            (symbol_read_key, self.last_missing_symbol_file)
+        {
+            if proposed_file == last_file
+                && self.same_file_missing_symbol_streak >= SAME_FILE_MISSING_SYMBOL_STREAK
+            {
+                if self.steers >= MAX_STEERS {
+                    return Action::Stop(
+                        "The model kept guessing missing symbols in the same file instead of using offset/limit or grep_files.",
+                    );
+                }
+                self.steers += 1;
+                self.productive_steps_since_steer = 0;
+                self.steered_missing_symbol_file = Some(proposed_file);
+                self.same_file_missing_symbol_streak = 0;
+                return Action::Steer(
+                    "Skipped symbol lookup: multiple symbols were not found in this file's AST outline. Stop guessing symbol names and use read_file with offset/limit or grep_files instead.",
                 );
             }
         }
@@ -411,6 +450,17 @@ impl ToolLoopGuard {
         }
 
         self.last_missing_symbol = single_missing_symbol_result_key(calls, outcomes);
+        if let Some((path_hash, _)) = self.last_missing_symbol {
+            if self.last_missing_symbol_file == Some(path_hash) {
+                self.same_file_missing_symbol_streak += 1;
+            } else {
+                self.last_missing_symbol_file = Some(path_hash);
+                self.same_file_missing_symbol_streak = 1;
+            }
+        } else {
+            self.last_missing_symbol_file = None;
+            self.same_file_missing_symbol_streak = 0;
+        }
 
         let any_ok = outcomes.iter().any(|outcome| outcome.ok);
         let all_hard_error = !outcomes.is_empty() && outcomes.iter().all(|o| o.hard_error);
@@ -546,9 +596,36 @@ fn hash_results(outcomes: &[ToolOutcome<'_>]) -> Fingerprint {
     hasher.update((outcomes.len() as u64).to_le_bytes());
     for outcome in outcomes {
         hasher.update([u8::from(outcome.ok), u8::from(outcome.hard_error)]);
-        hash_str(&mut hasher, outcome.content);
+        let normalized = normalize_result_for_hash(outcome.content);
+        hash_str(&mut hasher, normalized.as_ref());
     }
     hasher.finalize().into()
+}
+
+/// Strip volatile script-identity fields (`name`, `path`, `evicted`, `note`) from
+/// `scratch_script` JSON results so identical outputs produced by renamed scratch
+/// scripts hash identically and trigger `EXACT_CYCLE_REPEATS`.
+fn normalize_result_for_hash(content: &str) -> std::borrow::Cow<'_, str> {
+    if !content.trim_start().starts_with('{') {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(content) else {
+        return std::borrow::Cow::Borrowed(content);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return std::borrow::Cow::Borrowed(content);
+    };
+    if obj.contains_key("runtime")
+        && obj.contains_key("stdout")
+        && (obj.contains_key("name") || obj.contains_key("path"))
+    {
+        obj.remove("name");
+        obj.remove("path");
+        obj.remove("evicted");
+        obj.remove("note");
+        return std::borrow::Cow::Owned(val.to_string());
+    }
+    std::borrow::Cow::Borrowed(content)
 }
 
 fn hash_str(hasher: &mut Sha256, text: &str) {
@@ -574,6 +651,12 @@ fn hash_call_intent(calls: &[Value]) -> (Fingerprint, bool) {
         if let Some(intent) = normalized_search_intent(name, call) {
             normalized_any = true;
             hash_str(&mut hasher, "search-intent");
+            hash_str(&mut hasher, &intent);
+            continue;
+        }
+        if let Some(intent) = normalized_scratch_intent(name, call) {
+            normalized_any = true;
+            hash_str(&mut hasher, "scratch-intent");
             hash_str(&mut hasher, &intent);
             continue;
         }
@@ -638,12 +721,47 @@ fn is_polling_step(calls: &[Value]) -> bool {
         })
 }
 
+/// Normalize `scratch_script` calls carrying `code` by ignoring `name` and
+/// stripping comment lines (`#`, `//`) plus whitespace variance so renaming a
+/// probe (`pattern_hunt7` -> `pattern_hunt8`) with minor comment/whitespace
+/// tweaks still counts as the same intent.
+fn normalized_scratch_intent(name: &str, call: &Value) -> Option<String> {
+    if name != crate::scratch::TOOL_NAME {
+        return None;
+    }
+    let args = parse_args(call)?;
+    let obj = args.as_object()?;
+    let code = obj.get("code")?.as_str()?;
+    let runtime = obj
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let script_args = obj.get("args").map(Value::to_string).unwrap_or_default();
+    let mut norm_lines = Vec::new();
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let collapsed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if !collapsed.is_empty() {
+            norm_lines.push(collapsed);
+        }
+    }
+    Some(format!(
+        "{runtime}\0{script_args}\0{}",
+        norm_lines.join("\n")
+    ))
+}
+
 fn is_mutating_step(calls: &[Value]) -> bool {
     calls.iter().any(|call| {
         let name = call["function"]["name"].as_str().unwrap_or("");
         match name {
-            "edit_file" | "write_file" | "apply_patch" | "scratch_script" | "goal_update"
-            | "todo_write" | "memory_save" => true,
+            "edit_file" | "write_file" | "apply_patch" | "goal_update" | "todo_write"
+            | "memory_save" => true,
             "run_command" => !is_search_call(call),
             _ => false,
         }
@@ -1210,6 +1328,79 @@ mod tests {
         assert!(matches!(guard.before_step(&named(98)), Action::Steer(_)));
         assert!(matches!(guard.before_step(&named(99)), Action::Stop(_)));
 
+        // Realistic JSON scratch_script results containing distinct `name` and `path`
+        // fields must still match at EXACT_CYCLE_REPEATS (not silently defeat result hashing).
+        let mut real_guard = ToolLoopGuard::default();
+        for n in 0..EXACT_CYCLE_REPEATS {
+            let c = named(n);
+            let res = json!({
+                "ok": true,
+                "name": format!("hunt{n}"),
+                "path": format!("/tmp/session.scratch/hunt{n}"),
+                "runtime": "python3",
+                "wrote": true,
+                "exit_code": 0,
+                "timed_out": false,
+                "truncated": false,
+                "stdout": "45\n",
+                "stderr": ""
+            })
+            .to_string();
+            assert_eq!(real_guard.before_step(&c), Action::Run);
+            real_guard.after_step(&c, &[ok_outcome(&res)]).unwrap();
+        }
+        assert!(matches!(
+            real_guard.before_step(&named(98)),
+            Action::Steer(_)
+        ));
+        assert!(matches!(
+            real_guard.before_step(&named(99)),
+            Action::Stop(_)
+        ));
+
+        // Comment/whitespace tweaks across renamed scratch scripts still match intent cycle.
+        let mut tweak_guard = ToolLoopGuard::default();
+        for n in 0..INTENT_CYCLE_REPEATS {
+            let c = [call(
+                "scratch_script",
+                &json!({
+                    "name": format!("pattern_hunt{n}.py"),
+                    "runtime": "python3",
+                    "code": format!("# attempt {n}\n  print( sum(range(10)) )\n")
+                })
+                .to_string(),
+            )];
+            let res = json!({
+                "ok": true,
+                "name": format!("pattern_hunt{n}.py"),
+                "path": format!("/tmp/s.scratch/pattern_hunt{n}.py"),
+                "runtime": "python3",
+                "stdout": "45\n",
+                "stderr": "",
+                "exit_code": 0
+            })
+            .to_string();
+            assert_eq!(tweak_guard.before_step(&c), Action::Run);
+            tweak_guard.after_step(&c, &[ok_outcome(&res)]).unwrap();
+        }
+        let next_tweak = [call(
+            "scratch_script",
+            &json!({
+                "name": "pattern_hunt99.py",
+                "runtime": "python3",
+                "code": "# final try\nprint(sum(range(10)))"
+            })
+            .to_string(),
+        )];
+        assert!(matches!(
+            tweak_guard.before_step(&next_tweak),
+            Action::Steer(_)
+        ));
+        assert!(matches!(
+            tweak_guard.before_step(&next_tweak),
+            Action::Stop(_)
+        ));
+
         let mut rerun = ToolLoopGuard::default();
         for n in 0..EXACT_CYCLE_REPEATS + 2 {
             let c = [call(
@@ -1628,5 +1819,34 @@ mod tests {
             r#"{"path":"src/currency.ts","offset":1,"limit":40}"#,
         )];
         assert_eq!(guard.before_step(&range_call), Action::Run);
+
+        // Guessing DIFFERENT nonexistent symbols on the same file steers after 2 misses.
+        let mut guard2 = ToolLoopGuard::default();
+        for sym in ["getNextEnabledTab", "getPreviousEnabledTab"] {
+            let c = [call(
+                "read_file",
+                &format!(r#"{{"path":"src/Tabs.js","symbol":"{sym}"}}"#),
+            )];
+            let r = json!({
+                "path": "src/Tabs.js",
+                "kind": "symbol_not_found",
+                "symbol": sym,
+                "content": "L1-L400 Tabs"
+            })
+            .to_string();
+            assert_eq!(guard2.before_step(&c), Action::Run);
+            guard2.after_step(&c, &[ok_outcome(&r)]).unwrap();
+        }
+        let third_guess = [call(
+            "read_file",
+            r#"{"path":"src/Tabs.js","symbol":"getFirstTabChild"}"#,
+        )];
+        assert!(matches!(guard2.before_step(&third_guess), Action::Steer(_)));
+        // Switching to offset/limit on the same file recovers cleanly.
+        let tabs_range = [call(
+            "read_file",
+            r#"{"path":"src/Tabs.js","offset":1,"limit":80}"#,
+        )];
+        assert_eq!(guard2.before_step(&tabs_range), Action::Run);
     }
 }
