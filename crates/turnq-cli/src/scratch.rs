@@ -30,6 +30,63 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 300;
 const LEFT_RUNNING_WAIT: Duration = Duration::from_millis(200);
 
+/// Explicit safe environment allowlist forwarded to `scratch_script` child processes.
+///
+/// Everything outside this list (API keys, cloud tokens, `TURNQ_*`, `LLAMA_API_KEY`,
+/// `SSH_AUTH_SOCK`, proxy credentials, `BASH_ENV`, `LD_PRELOAD`, etc.) is cleared
+/// before spawning so model-written scripts cannot read host secrets.
+const SCRATCH_ENV_ALLOWLIST: &[&str] = &[
+    // Core POSIX / cross-platform execution & temp dirs
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    // Locale, timezone, and terminal formatting
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "NO_COLOR",
+    // Non-secret runtime paths for Python/Node/native shared libraries
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "NODE_PATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    // Windows OS / shell / runtime essentials
+    "SystemRoot",
+    "SystemDrive",
+    "WINDIR",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+];
+
+fn apply_scrubbed_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for &name in SCRATCH_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScratchEntry {
     pub name: String,
@@ -212,6 +269,7 @@ impl Scratchpad {
 
         let (program, prefix_args) = runtime.command_spec();
         let mut cmd = Command::new(&program);
+        apply_scrubbed_env(&mut cmd);
         cmd.args(prefix_args);
         if cfg!(windows) && matches!(runtime, Runtime::Bash | Runtime::Sh) {
             cmd.arg(script_path.to_string_lossy().replace('\\', "/"));
@@ -764,5 +822,185 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("does not exist"));
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn allowlist_excludes_secret_and_injection_variables() {
+        let mut seen = std::collections::HashSet::new();
+        for &name in SCRATCH_ENV_ALLOWLIST {
+            assert!(seen.insert(name), "duplicate allowlist entry: {name}");
+        }
+        for required in ["PATH", "HOME", "SystemRoot"] {
+            assert!(
+                SCRATCH_ENV_ALLOWLIST.contains(&required),
+                "missing essential allowlist entry: {required}"
+            );
+        }
+        for forbidden in [
+            "HF_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "LLAMA_API_KEY",
+            "SSH_AUTH_SOCK",
+            "BASH_ENV",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !SCRATCH_ENV_ALLOWLIST.contains(&forbidden),
+                "forbidden secret/injection var in allowlist: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrubs_host_secrets_from_child_environment() {
+        const SECRET_KEY: &str = "TURNQ_TEST_SCRATCH_HOST_SECRET";
+        const SECRET_VAL: &str = "top-secret-host-value-9f8e7d";
+        const CANARY_KEY: &str = "TURNQ_TEST_OPENAI_API_KEY_CANARY";
+        const CANARY_VAL: &str = "sk-test-canary-secret-42";
+
+        let _g1 = EnvVarGuard::set(SECRET_KEY, SECRET_VAL);
+        let _g2 = EnvVarGuard::set(CANARY_KEY, CANARY_VAL);
+
+        let workspace = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let mut pad = Scratchpad::default();
+
+        // 1. Shell runtime (bash on Unix, cmd on Windows)
+        let (name, runtime, code) = if cfg!(windows) {
+            (
+                "env_check.cmd",
+                "cmd",
+                format!(
+                    "@echo off\r\nif defined {SECRET_KEY} (echo LEAK_SECRET=%{SECRET_KEY}%) else (echo SECRET=ABSENT)\r\nif defined {CANARY_KEY} (echo LEAK_CANARY=%{CANARY_KEY}%) else (echo CANARY=ABSENT)\r\nif defined PATH (echo PATH=PRESENT) else (echo PATH=MISSING)\r\n"
+                ),
+            )
+        } else {
+            (
+                "env_check.sh",
+                "bash",
+                format!(
+                    "printf 'SECRET=%s\\n' \"${{{SECRET_KEY}-ABSENT}}\"\nprintf 'CANARY=%s\\n' \"${{{CANARY_KEY}-ABSENT}}\"\n[ -n \"${{PATH-}}\" ] && echo 'PATH=PRESENT' || echo 'PATH=MISSING'\n"
+                ),
+            )
+        };
+
+        let res = pad
+            .execute(
+                &workspace,
+                &json!({"name": name, "runtime": runtime, "code": code}),
+                4096,
+                &cancel,
+            )
+            .expect("shell env check runs cleanly");
+        assert_eq!(res["ok"], json!(true), "payload: {res}");
+        let stdout = res["stdout"].as_str().unwrap_or("");
+        let stderr = res["stderr"].as_str().unwrap_or("");
+        assert!(
+            !stdout.contains(SECRET_VAL) && !stderr.contains(SECRET_VAL),
+            "leaked secret: {stdout}"
+        );
+        assert!(
+            !stdout.contains(CANARY_VAL) && !stderr.contains(CANARY_VAL),
+            "leaked canary: {stdout}"
+        );
+        assert!(stdout.contains("SECRET=ABSENT"), "stdout: {stdout}");
+        assert!(stdout.contains("CANARY=ABSENT"), "stdout: {stdout}");
+        assert!(stdout.contains("PATH=PRESENT"), "stdout: {stdout}");
+
+        // 2. Python3 runtime (when available on host)
+        let py_bin = if cfg!(windows) { "python" } else { "python3" };
+        if Command::new(py_bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            let py_code = format!(
+                "import os\nprint('SECRET=' + os.environ.get({SECRET_KEY:?}, 'ABSENT'))\nprint('CANARY=' + os.environ.get({CANARY_KEY:?}, 'ABSENT'))\nprint('PATH=' + ('PRESENT' if os.environ.get('PATH') else 'MISSING'))\n"
+            );
+            let py_res = pad
+                .execute(
+                    &workspace,
+                    &json!({"name": "env_check.py", "runtime": "python3", "code": py_code}),
+                    4096,
+                    &cancel,
+                )
+                .expect("python3 env check runs cleanly");
+            assert_eq!(py_res["ok"], json!(true), "payload: {py_res}");
+            let py_out = py_res["stdout"].as_str().unwrap_or("");
+            assert!(
+                !py_out.contains(SECRET_VAL),
+                "python3 leaked secret: {py_out}"
+            );
+            assert!(
+                !py_out.contains(CANARY_VAL),
+                "python3 leaked canary: {py_out}"
+            );
+            assert!(py_out.contains("SECRET=ABSENT"), "py_out: {py_out}");
+            assert!(py_out.contains("CANARY=ABSENT"), "py_out: {py_out}");
+            assert!(py_out.contains("PATH=PRESENT"), "py_out: {py_out}");
+        }
+
+        // 3. Node runtime (when available on host)
+        if Command::new("node")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            let node_code = format!(
+                "console.log('SECRET=' + (process.env[{SECRET_KEY:?}] ?? 'ABSENT'));\nconsole.log('CANARY=' + (process.env[{CANARY_KEY:?}] ?? 'ABSENT'));\nconsole.log('PATH=' + (process.env.PATH ? 'PRESENT' : 'MISSING'));\n"
+            );
+            let node_res = pad
+                .execute(
+                    &workspace,
+                    &json!({"name": "env_check.js", "runtime": "node", "code": node_code}),
+                    4096,
+                    &cancel,
+                )
+                .expect("node env check runs cleanly");
+            assert_eq!(node_res["ok"], json!(true), "payload: {node_res}");
+            let node_out = node_res["stdout"].as_str().unwrap_or("");
+            assert!(
+                !node_out.contains(SECRET_VAL),
+                "node leaked secret: {node_out}"
+            );
+            assert!(
+                !node_out.contains(CANARY_VAL),
+                "node leaked canary: {node_out}"
+            );
+            assert!(node_out.contains("SECRET=ABSENT"), "node_out: {node_out}");
+            assert!(node_out.contains("CANARY=ABSENT"), "node_out: {node_out}");
+            assert!(node_out.contains("PATH=PRESENT"), "node_out: {node_out}");
+        }
     }
 }
