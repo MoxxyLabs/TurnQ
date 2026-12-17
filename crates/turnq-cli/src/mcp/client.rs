@@ -177,11 +177,13 @@ impl Client {
                 if !input_schema.is_object() {
                     input_schema = json!({"type": "object", "properties": {}});
                 }
+                let read_only = tool["annotations"]["readOnlyHint"].as_bool() == Some(true)
+                    && tool["annotations"]["destructiveHint"].as_bool() != Some(true);
                 tools.push(RemoteTool {
                     name: name.to_owned(),
                     description: tool["description"].as_str().unwrap_or_default().to_owned(),
                     input_schema,
-                    read_only: tool["annotations"]["readOnlyHint"].as_bool() == Some(true),
+                    read_only,
                 });
                 if tools.len() > MAX_TOOLS {
                     return Err(Error::failed(format!(

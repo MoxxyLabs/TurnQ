@@ -1227,10 +1227,12 @@ pub(crate) fn run_candidates(
 
     let mut executed: Vec<ExecutedCandidate> = Vec::with_capacity(cfg.count);
     let prev_workspace_root = session.workspace_root.clone();
+    let prev_mcp_read_only = session.mcp_read_only;
 
     for idx in 0..cfg.count {
         if cancel.load(Ordering::Relaxed) {
             session.workspace_root = prev_workspace_root;
+            session.mcp_read_only = prev_mcp_read_only;
             return Err(CliError::runtime("Candidate run cancelled."));
         }
         if let Some(deadline) = outer_deadline {
@@ -1286,6 +1288,10 @@ pub(crate) fn run_candidates(
         session.goal = None;
         session.workspace_root = Some(wt.path().to_path_buf());
         session.yolo_mode = cfg.yolo || cfg.goal_cfg.is_some();
+        // Speculative batch candidates run in isolated worktrees on disk, but MCP
+        // servers are live external systems: enforce read-only MCP regardless of
+        // `approval = "auto"` or YOLO/Goal mode.
+        session.mcp_read_only = true;
 
         let started = Instant::now();
         let (clean_stop, reply_text) = if let Some(ref goal_cfg) = cfg.goal_cfg {
@@ -1309,6 +1315,7 @@ pub(crate) fn run_candidates(
                 }
                 Err(err) if err.code == "cancelled" => {
                     session.workspace_root = prev_workspace_root;
+                    session.mcp_read_only = prev_mcp_read_only;
                     return Err(CliError::runtime("Candidate run cancelled."));
                 }
                 Err(_) => false,
@@ -1390,6 +1397,7 @@ pub(crate) fn run_candidates(
     }
 
     session.workspace_root = prev_workspace_root;
+    session.mcp_read_only = prev_mcp_read_only;
     session.goal = None;
 
     let inputs: Vec<CandidateInput> = executed

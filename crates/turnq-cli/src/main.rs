@@ -1374,6 +1374,7 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     }
     let cancel = cancel_token()?;
     let mut session = Session::new();
+    session.mcp_read_only = true;
     if let Some(adapter) = args.adapter {
         if adapter == "off" {
             if args.scale.is_some_and(|scale| scale != 0.0) {
