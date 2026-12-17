@@ -488,6 +488,29 @@ impl Session {
             (Host::McpCall, Some((remote, call_args))) => Some((remote, call_args)),
             _ => None,
         };
+        if self.mcp_read_only {
+            if let Some((remote, _)) = mcp_target {
+                if let Err(message) = self.mcp.check_read_only_allowed(remote) {
+                    out.event("tool.started", started_fields.clone())?;
+                    let mut completed =
+                        json!({"name": name, "ok": false, "summary": "read-only blocked"});
+                    if let Some(d) = &detail {
+                        completed["detail"] = json!(d);
+                    }
+                    if out.is_observed() {
+                        completed["output"] = json!(truncate_detail_text(&message));
+                    }
+                    out.event("tool.completed", completed)?;
+                    return Ok(ToolResult::new(
+                        id,
+                        json!({"error": format!("{message} Do not call it again. Answer the user instead.")})
+                            .to_string(),
+                        false,
+                        true,
+                    ));
+                }
+            }
+        }
         if let Some(request) = mcp_target.and_then(|(remote, args)| self.mcp.approval(remote, args))
         {
             let decision = if self.auto_approve_active() {
@@ -883,7 +906,7 @@ impl Session {
                     .max_tool_output_bytes
                     .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
                 self.mcp
-                    .call(tool, arguments, max_bytes, cancel)
+                    .call_in_mode(tool, arguments, max_bytes, self.mcp_read_only, cancel)
                     .map_err(|mcp::Cancelled| Failure::cancelled())?
             }
             Host::McpLoad => {
@@ -921,7 +944,7 @@ impl Session {
                     .max_tool_output_bytes
                     .unwrap_or(coding_tools::DEFAULT_MAX_OUTPUT_BYTES);
                 self.mcp
-                    .call(&remote, call_args, max_bytes, cancel)
+                    .call_in_mode(&remote, call_args, max_bytes, self.mcp_read_only, cancel)
                     .map_err(|mcp::Cancelled| Failure::cancelled())?
             }
         };

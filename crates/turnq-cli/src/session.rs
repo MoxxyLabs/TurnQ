@@ -289,6 +289,10 @@ pub struct Session {
     // A compaction the user has not been told about yet.
     compacted: Option<compaction::Report>,
     pub(crate) mcp: crate::mcp::Mcp,
+    /// When true (e.g. batch `--candidates` or `eval` runs), only explicitly read-only
+    /// MCP tools are permitted; mutating/write MCP tools are hard-blocked regardless of
+    /// `approval = "auto"` or YOLO/Goal auto-approval.
+    pub(crate) mcp_read_only: bool,
     pub(crate) computer: crate::computer_control::ComputerState,
     pub(crate) yolo_mode: bool,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
@@ -4471,6 +4475,135 @@ computer_control = true
             .unwrap();
         assert!(!res3.ok);
         assert_eq!(prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn mcp_read_only_mode_blocks_write_tool_even_with_auto_server_and_yolo() {
+        let profile: Profile = toml::from_str("provider = 'demo'\nmodel = 'demo'\n").unwrap();
+        let sel = selection(&profile);
+        let cfg: crate::mcp::ServerConfig = toml::from_str(
+            "command = 'srv'\neager = true\napproval = 'auto'\nread_only_tools = ['get_issue']",
+        )
+        .unwrap();
+        let (mcp, mcp_tools) = crate::mcp::Mcp::for_test_server(
+            "gh",
+            cfg,
+            vec![("get_issue", true), ("delete_issue", false)],
+        );
+        let write_tool_name = mcp_tools[1].name.clone();
+        let read_tool_name = mcp_tools[0].name.clone();
+        let registry = tools::discover(&profile, false, &[], false, &mcp, None).unwrap();
+
+        let mut session = Session::new();
+        session.mcp = mcp;
+        session.yolo_mode = true;
+        session.mcp_read_only = true;
+        assert!(session.auto_approve_active());
+
+        let cancel = AtomicBool::new(false);
+        let mut sink = Vec::new();
+        let mut out = TurnOutput::new(&mut sink, OutputMode::Plain, 1);
+        let mut ids = BTreeSet::new();
+
+        // 1. Write MCP tool on approval = "auto" server is hard-blocked in read-only/automated mode,
+        //    even when session.yolo_mode is true.
+        let write_call = json!({
+            "id": "call_mcp_write_1",
+            "type": "function",
+            "function": {
+                "name": write_tool_name,
+                "arguments": "{}",
+            }
+        });
+        let write_res = session
+            .run_tool(
+                &sel,
+                &write_call,
+                &registry,
+                &mut ids,
+                None,
+                None,
+                &cancel,
+                &mut out,
+            )
+            .unwrap();
+        assert!(!write_res.ok, "write MCP tool must fail in read-only mode");
+        let write_content = write_res.message["content"].as_str().unwrap_or("");
+        assert!(
+            write_content.contains("Blocked mutating MCP tool delete_issue"),
+            "unexpected result: {write_content}"
+        );
+
+        // 2. Explicitly allowlisted read-only tool passes the read-only guard (reaches disconnected test client).
+        let read_call = json!({
+            "id": "call_mcp_read_1",
+            "type": "function",
+            "function": {
+                "name": read_tool_name,
+                "arguments": "{}",
+            }
+        });
+        let read_res = session
+            .run_tool(
+                &sel, &read_call, &registry, &mut ids, None, None, &cancel, &mut out,
+            )
+            .unwrap();
+        let read_content = read_res.message["content"].as_str().unwrap_or("");
+        assert!(
+            !read_content.contains("Blocked mutating MCP tool"),
+            "allowlisted read-only tool should not be blocked: {read_content}"
+        );
+        assert!(
+            read_content.contains("not connected"),
+            "allowlisted read-only tool should reach transport layer: {read_content}"
+        );
+
+        // 3. Lazy `mcp_call` path (non-eager server) also blocks write tools on
+        //    approval = "auto" servers in read-only mode even with yolo_mode = true.
+        let lazy_cfg: crate::mcp::ServerConfig = toml::from_str(
+            "command = 'srv'\neager = false\napproval = 'auto'\nread_only_tools = ['get_issue']",
+        )
+        .unwrap();
+        let (lazy_mcp, _) = crate::mcp::Mcp::for_test_server(
+            "gh_lazy",
+            lazy_cfg,
+            vec![("get_issue", true), ("delete_issue", false)],
+        );
+        let lazy_registry = tools::discover(&profile, false, &[], false, &lazy_mcp, None).unwrap();
+        session.mcp = lazy_mcp;
+        let lazy_write_call = json!({
+            "id": "call_mcp_lazy_write_1",
+            "type": "function",
+            "function": {
+                "name": crate::mcp::CALL_TOOL_NAME,
+                "arguments": json!({
+                    "server": "gh_lazy",
+                    "tool": "delete_issue",
+                    "arguments": {}
+                }).to_string(),
+            }
+        });
+        let lazy_res = session
+            .run_tool(
+                &sel,
+                &lazy_write_call,
+                &lazy_registry,
+                &mut ids,
+                None,
+                None,
+                &cancel,
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            !lazy_res.ok,
+            "lazy mcp_call write tool must fail in read-only mode"
+        );
+        let lazy_content = lazy_res.message["content"].as_str().unwrap_or("");
+        assert!(
+            lazy_content.contains("Blocked mutating MCP tool delete_issue"),
+            "unexpected lazy result: {lazy_content}"
+        );
     }
 
     #[test]

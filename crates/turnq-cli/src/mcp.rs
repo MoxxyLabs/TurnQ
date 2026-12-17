@@ -55,6 +55,11 @@ pub struct ServerConfig {
     #[serde(default)]
     pub eager: bool,
     pub enabled_tools: Option<Vec<String>>,
+    /// Explicit allowlist of remote tool names treated as read-only for this server,
+    /// evaluated independently of `approval = "auto"`. When set, only listed tools
+    /// count as read-only (overriding remote `readOnlyHint` annotations).
+    #[serde(default)]
+    pub read_only_tools: Option<Vec<String>>,
     pub startup_timeout_sec: Option<u64>,
     pub tool_timeout_sec: Option<u64>,
     #[serde(default)]
@@ -121,6 +126,11 @@ impl ServerConfig {
         }
         if self.startup_timeout_sec == Some(0) || self.tool_timeout_sec == Some(0) {
             return Err(invalid("timeouts must be at least 1 second"));
+        }
+        if let Some(read_only_tools) = &self.read_only_tools {
+            if read_only_tools.iter().any(|tool| tool.trim().is_empty()) {
+                return Err(invalid("read_only_tools entries must be non-empty"));
+            }
         }
         if let Some(oauth) = &self.oauth {
             if self.url.is_none() {
@@ -797,11 +807,56 @@ impl Mcp {
         }
     }
 
+    /// True ONLY when `tool` is explicitly read-only, completely independent of
+    /// `approval = "auto"`, per-chat approvals, or YOLO/Goal auto-approval.
+    ///
+    /// When `[mcp_servers.<name>]` defines `read_only_tools`, that explicit allowlist
+    /// is authoritative (fail-closed: unlisted tools are treated as mutating even if
+    /// the remote server sets `readOnlyHint = true`). Otherwise falls back to the
+    /// server's non-destructive `readOnlyHint = true` annotation.
+    pub(crate) fn is_tool_read_only(&self, tool: &Tool) -> bool {
+        let server = &self.servers[tool.server];
+        server.is_remote_tool_read_only(&tool.remote, tool.read_only)
+    }
+
+    /// Guard for read-only, batch, and automated MCP execution paths.
+    /// Rejects any mutating/write tool regardless of `approval = "auto"` or
+    /// per-chat approvals.
+    pub(crate) fn check_read_only_allowed(&self, tool: &Tool) -> Result<(), String> {
+        if self.is_tool_read_only(tool) {
+            return Ok(());
+        }
+        let server = &self.servers[tool.server];
+        Err(format!(
+            "Blocked mutating MCP tool {} on server {} in read-only/automated mode. \
+             approval = \"auto\" does not authorize write tools here; add read-only tools to \
+             [mcp_servers.{}].read_only_tools (or mark the tool readOnlyHint = true when no allowlist is set).",
+            tool.remote, server.name, server.name
+        ))
+    }
+
+    /// Approval check aware of read-only/automated execution mode.
+    /// In `read_only_mode`, mutating tools return `Err(...)` even when `approval = "auto"`
+    /// is enabled on the server.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn approval_for_mode(
+        &self,
+        tool: &Tool,
+        arguments: &Value,
+        read_only_mode: bool,
+    ) -> Result<Option<ApprovalRequest>, String> {
+        if read_only_mode {
+            self.check_read_only_allowed(tool)?;
+            return Ok(None);
+        }
+        Ok(self.approval(tool, arguments))
+    }
+
     /// What to ask the user before calling `tool`, or `None` when no approval is needed.
     pub(crate) fn approval(&self, tool: &Tool, arguments: &Value) -> Option<ApprovalRequest> {
         let server = &self.servers[tool.server];
         if server.auto.load(Ordering::Relaxed)
-            || tool.read_only
+            || self.is_tool_read_only(tool)
             || lock(&server.approved).contains(&tool.remote)
         {
             return None;
@@ -839,6 +894,65 @@ impl Mcp {
                 server.name
             ));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_server(
+        name: &str,
+        config: ServerConfig,
+        listed_tools: Vec<(&str, bool)>,
+    ) -> (Self, Vec<Tool>) {
+        let auto = config.approval == ApprovalMode::Auto;
+        let server = Arc::new(Server {
+            name: name.to_owned(),
+            index: 0,
+            config,
+            catalog_description: String::new(),
+            state: Mutex::new(State::Idle),
+            changed: Condvar::new(),
+            client: Mutex::new(None),
+            reported: AtomicBool::new(true),
+            attempt: AtomicU64::new(0),
+            approved: Mutex::new(BTreeSet::new()),
+            auto: AtomicBool::new(auto),
+        });
+        let remote_tools: Vec<RemoteTool> = listed_tools
+            .into_iter()
+            .map(|(remote, read_only)| RemoteTool {
+                name: remote.to_owned(),
+                description: format!("Test tool {remote}"),
+                input_schema: json!({"type": "object", "properties": {}}),
+                read_only,
+            })
+            .collect();
+        let (tools, hidden) = server.offer(remote_tools);
+        *lock(&server.state) = State::Ready {
+            tools: tools.clone(),
+            hidden,
+            instructions: None,
+        };
+        let mcp = Self {
+            servers: Arc::new(vec![server]),
+            config: None,
+            notices: Arc::new(Mutex::new(Vec::new())),
+        };
+        (mcp, tools)
+    }
+
+    pub(crate) fn call_in_mode(
+        &self,
+        tool: &Tool,
+        arguments: Value,
+        max_output_bytes: usize,
+        read_only_mode: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(Value, Vec<crate::images::ToolImage>), Cancelled> {
+        if read_only_mode {
+            if let Err(message) = self.check_read_only_allowed(tool) {
+                return Ok((json!({"error": message}), Vec::new()));
+            }
+        }
+        self.call(tool, arguments, max_output_bytes, cancel)
     }
 
     pub(crate) fn call(
@@ -1264,6 +1378,13 @@ impl Server {
         drop(slot);
     }
 
+    fn is_remote_tool_read_only(&self, remote_name: &str, remote_read_only_hint: bool) -> bool {
+        match &self.config.read_only_tools {
+            Some(allowlist) => allowlist.iter().any(|name| name == remote_name),
+            None => remote_read_only_hint,
+        }
+    }
+
     fn offer(&self, listed: Vec<RemoteTool>) -> (Vec<Tool>, usize) {
         let total = listed.len();
         let mut names = BTreeSet::new();
@@ -1284,6 +1405,7 @@ impl Server {
                 if let Some(schema) = parameters.as_object_mut() {
                     schema.remove("$schema");
                 }
+                let read_only = self.is_remote_tool_read_only(&tool.name, tool.read_only);
                 Some(Tool {
                     definition: json!({
                         "type": "function",
@@ -1296,7 +1418,7 @@ impl Server {
                     name,
                     remote: tool.name,
                     server: self.index,
-                    read_only: tool.read_only,
+                    read_only,
                 })
             })
             .collect();
@@ -1735,5 +1857,120 @@ mod tests {
             mcp.unload_server("missing"),
             UnloadOutcome::Unknown
         ));
+    }
+
+    #[test]
+    fn read_only_tools_config_validates_non_empty_entries() {
+        let dir = Path::new("/config");
+        let valid: ServerConfig = toml::from_str(
+            "command = 'srv'\napproval = 'auto'\nread_only_tools = ['get_issue', 'list_repos']",
+        )
+        .unwrap();
+        assert!(valid.clone().resolve("gh", dir).is_ok());
+        assert_eq!(
+            valid.read_only_tools.as_deref(),
+            Some(&["get_issue".to_owned(), "list_repos".to_owned()][..])
+        );
+
+        let mut invalid: ServerConfig =
+            toml::from_str("command = 'srv'\nread_only_tools = ['get_issue', '   ']").unwrap();
+        let err = invalid.resolve("gh", dir).unwrap_err();
+        assert!(err.contains("read_only_tools"), "{err}");
+    }
+
+    #[test]
+    fn auto_approved_server_still_blocks_write_tools_in_read_only_mode() {
+        // Server has approval = "auto" and NO explicit read_only_tools allowlist.
+        let cfg: ServerConfig = toml::from_str("command = 'srv'\napproval = 'auto'").unwrap();
+        let (mcp, tools) = Mcp::for_test_server(
+            "gh",
+            cfg,
+            vec![("get_issue", true), ("delete_issue", false)],
+        );
+        let get_issue = &tools[0];
+        let delete_issue = &tools[1];
+
+        // Even with per-chat approval + approval = "auto", write tools stay non-read-only.
+        mcp.approve_for_chat(delete_issue);
+        assert!(mcp.is_tool_read_only(get_issue));
+        assert!(!mcp.is_tool_read_only(delete_issue));
+
+        // Interactive mode honors approval = "auto" (no prompt).
+        assert!(mcp.approval(delete_issue, &json!({})).is_none());
+        assert!(mcp
+            .approval_for_mode(delete_issue, &json!({}), false)
+            .unwrap()
+            .is_none());
+
+        // Read-only / automated mode allows read-only tool and hard-blocks write tool.
+        assert!(mcp.check_read_only_allowed(get_issue).is_ok());
+        assert!(mcp
+            .approval_for_mode(get_issue, &json!({}), true)
+            .unwrap()
+            .is_none());
+
+        let err = mcp.check_read_only_allowed(delete_issue).unwrap_err();
+        assert!(
+            err.contains("Blocked mutating MCP tool delete_issue"),
+            "{err}"
+        );
+        assert!(mcp
+            .approval_for_mode(delete_issue, &json!({}), true)
+            .is_err());
+
+        // Defense-in-depth: call_in_mode(..., read_only_mode = true) also blocks before transport.
+        let cancel = AtomicBool::new(false);
+        let (payload, _) = mcp
+            .call_in_mode(delete_issue, json!({}), 4096, true, &cancel)
+            .unwrap();
+        let call_err = payload["error"].as_str().unwrap_or("");
+        assert!(
+            call_err.contains("Blocked mutating MCP tool delete_issue"),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn explicit_read_only_allowlist_overrides_remote_hint_and_is_independent_of_auto() {
+        // Server has approval = "auto" AND explicit read_only_tools allowlist.
+        let cfg: ServerConfig =
+            toml::from_str("command = 'srv'\napproval = 'auto'\nread_only_tools = ['get_issue']")
+                .unwrap();
+        // `spoofed_write` claims readOnlyHint = true remotely, but is NOT in read_only_tools.
+        // `get_issue` has readOnlyHint = false remotely, but IS in read_only_tools.
+        let (mcp, tools) = Mcp::for_test_server(
+            "gh",
+            cfg,
+            vec![
+                ("get_issue", false),
+                ("spoofed_write", true),
+                ("create_pr", false),
+            ],
+        );
+        let get_issue = &tools[0];
+        let spoofed_write = &tools[1];
+        let create_pr = &tools[2];
+
+        assert!(mcp.is_tool_read_only(get_issue));
+        assert!(!mcp.is_tool_read_only(spoofed_write));
+        assert!(!mcp.is_tool_read_only(create_pr));
+
+        // Explicit allowlist passes in read-only mode; both unlisted tools are blocked
+        // regardless of approval = "auto" or spoofed remote readOnlyHint = true.
+        assert!(mcp.check_read_only_allowed(get_issue).is_ok());
+        assert!(mcp.check_read_only_allowed(spoofed_write).is_err());
+        assert!(mcp.check_read_only_allowed(create_pr).is_err());
+
+        // Under approval = "prompt", spoofed_write still prompts because allowlist is authoritative.
+        let prompt_cfg: ServerConfig =
+            toml::from_str("command = 'srv'\napproval = 'prompt'\nread_only_tools = ['get_issue']")
+                .unwrap();
+        let (prompt_mcp, prompt_tools) = Mcp::for_test_server(
+            "gh",
+            prompt_cfg,
+            vec![("get_issue", false), ("spoofed_write", true)],
+        );
+        assert!(prompt_mcp.approval(&prompt_tools[0], &json!({})).is_none());
+        assert!(prompt_mcp.approval(&prompt_tools[1], &json!({})).is_some());
     }
 }
