@@ -190,9 +190,6 @@ pub(crate) fn run(
     if let Some(notice) = resumed_notice {
         console.notice(&notice)?;
     }
-    if let Some(notice) = crate::update::startup_update_notice() {
-        console.notice(&notice)?;
-    }
     if current.computer_control_enabled() {
         console.notice(
             "Computer control is enabled for this profile (use /computer off to disable or /computer status to check permissions).",
@@ -343,7 +340,6 @@ fn handle_command<'a>(
             handle_goal(arguments, current, session, meta, console, cancel)?;
             return Ok(CommandResult::Continue);
         }
-        ("update", []) => console.notice(&crate::update::check_for_repl())?,
         ("think", []) => return select_or_toggle_thinking(config, current, session, console),
         ("think", [choice]) if Thinking::parse(choice).is_some() => {
             return set_thinking(config, current, session, console, Thinking::parse(choice))
@@ -826,17 +822,9 @@ fn handle_command<'a>(
         ("packs", ["search", query @ ..]) if !query.is_empty() => {
             packs_search(current, session, console, query)?;
         }
-        ("packs", ["pull", spec, rest @ ..]) => {
-            let with_lora = rest.contains(&"--with-lora");
-            packs_pull(current, session, console, spec, with_lora, cancel)?;
-        }
-        ("packs", ["sync", rest @ ..]) => {
-            let with_lora = rest.contains(&"--with-lora");
-            packs_sync(current, session, console, with_lora, cancel)?;
-        }
         ("packs", _) => {
             console.notice(
-                "Use /packs [status], /packs list, /packs auto, /packs off, /packs use NAME[,NAME], /packs search QUERY, /packs pull SLUG[@VER] [--with-lora], or /packs sync [--with-lora].",
+                "Use /packs [status], /packs list, /packs auto, /packs off, /packs use NAME[,NAME], or /packs search QUERY.",
             )?;
         }
         ("mcp", []) if console.is_screen() && !config.mcp_servers.is_empty() => {
@@ -1932,7 +1920,7 @@ fn select_packs(
     current: &mut Selection<'_>,
     session: &Session,
     console: &mut Console,
-    cancel: &AtomicBool,
+    _cancel: &AtomicBool,
 ) -> io::Result<()> {
     let packs = crate::foundry_packs::list_pack_summaries();
     let mut choices = vec![
@@ -1941,8 +1929,7 @@ fn select_packs(
             "Auto-match packs from workspace dependencies (semver-aware)",
         ),
         Choice::new("off", "Disable Foundry Doc Packs for this chat"),
-        Choice::new("list", "List installed built-in and signed custom packs"),
-        Choice::new("sync", "Sync matching signed packs from MoxxyLabs Registry"),
+        Choice::new("list", "List installed built-in and local custom packs"),
         Choice::new(
             "status",
             "Show active packs, match reasons, and paired LoRAs",
@@ -1969,10 +1956,9 @@ fn select_packs(
         0 => packs_set_auto(current, session, console),
         1 => packs_set_off(current, session, console),
         2 => packs_list(console),
-        3 => packs_sync(current, session, console, false, cancel),
-        4 => packs_status(current, session, console),
+        3 => packs_status(current, session, console),
         n => {
-            if let Some(p) = packs.get(n - 5) {
+            if let Some(p) = packs.get(n - 4) {
                 packs_use(current, session, console, &[p.name.as_str()])?;
             }
             Ok(())
@@ -2127,48 +2113,6 @@ fn packs_search(
         return console.notice(&format!("No Doc Pack matches found for {query:?}."));
     }
     console.notice(&crate::foundry::format_context_pack(&hits, 4_000))
-}
-
-fn packs_pull(
-    current: &Selection<'_>,
-    session: &Session,
-    console: &mut Console,
-    spec: &str,
-    with_lora: bool,
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let opts = crate::portal::PackPullOptions {
-        spec: spec.to_owned(),
-        portal_override: None,
-        with_lora,
-        json: false,
-    };
-    match crate::portal::pack_pull(&opts, cancel) {
-        Ok(res) => {
-            console.update(current, session);
-            console.notice(crate::portal::render_pack_pull_summary(&res).trim_end())
-        }
-        Err(err) => console.notice(&format!("Failed pulling pack {spec:?}: {err}")),
-    }
-}
-
-fn packs_sync(
-    current: &Selection<'_>,
-    session: &Session,
-    console: &mut Console,
-    with_lora: bool,
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let workspace = session
-        .workspace_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    match crate::portal::pack_sync(&workspace, None, with_lora, false, cancel) {
-        Ok(res) => {
-            console.update(current, session);
-            console.notice(crate::portal::render_pack_sync_summary(&res).trim_end())
-        }
-        Err(err) => console.notice(&format!("Failed syncing packs: {err}")),
-    }
 }
 
 fn select_mcp(
@@ -2358,8 +2302,8 @@ fn mcp_login(
         "Sign in to {name} in your browser. If it does not open, use this link:\n{}",
         pending.url()
     ))?;
-    if !crate::portal::no_browser_env() {
-        let _ = crate::portal::open_browser(pending.url());
+    if !crate::local_env::no_browser_env() {
+        let _ = crate::local_env::open_browser(pending.url());
     }
     match console.task(cancel, || pending.finish(cancel))? {
         Ok(()) => {

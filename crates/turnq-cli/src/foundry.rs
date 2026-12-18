@@ -8,7 +8,6 @@
 //! (48 GB+ CUDA VRAM or 128 GB+ unified RAM) with an explicit disclaimer.
 
 use crate::hardware::GIB;
-use crate::portal::{self, WhoamiResult};
 use crate::provider::daemon::host_ram_bytes;
 use crate::CliError;
 use ignore::WalkBuilder;
@@ -238,8 +237,7 @@ pub fn hardware_capabilities_from(
     }
 }
 
-pub fn install() -> Result<(FoundryManifest, HardwareCapabilities, WhoamiResult), String> {
-    let account = portal::require_foundry_access()?;
+pub fn install() -> Result<(FoundryManifest, HardwareCapabilities), String> {
     let hw = hardware_probe();
     let dir = foundry_dir()?;
     fs::create_dir_all(dir.join("indexes"))
@@ -253,13 +251,13 @@ pub fn install() -> Result<(FoundryManifest, HardwareCapabilities, WhoamiResult)
         schema_version: FOUNDRY_SCHEMA_VERSION,
         turnq_version: env!("CARGO_PKG_VERSION").to_owned(),
         installed_at_unix: now_unix(),
-        email: account.email.clone(),
-        org_slug: account.org_slug.clone(),
+        email: None,
+        org_slug: None,
         modes_available: modes,
     };
     let path = manifest_path()?;
     write_json_atomic(&path, &manifest)?;
-    Ok((manifest, hw, account))
+    Ok((manifest, hw))
 }
 
 pub fn uninstall(purge: bool) -> Result<bool, String> {
@@ -278,33 +276,22 @@ pub fn uninstall(purge: bool) -> Result<bool, String> {
     Ok(existed)
 }
 
-fn require_installed_and_entitled() -> Result<WhoamiResult, String> {
-    let account = portal::require_foundry_access()?;
+fn require_installed_and_entitled() -> Result<(), String> {
     if !is_installed() {
         return Err(
             "TurnQ Foundry is not installed yet. Run `turnq foundry install` first.".to_owned(),
         );
     }
-    Ok(account)
+    Ok(())
 }
 
 /// Checks silently whether Foundry can be activated inside an interactive session or `turnq run`.
 pub(crate) fn session_entitlement_check() -> Result<(), String> {
-    require_installed_and_entitled().map(|_| ())
+    require_installed_and_entitled()
 }
 
 pub fn status() -> FoundryStatus {
-    let (has_access, access_detail) = match portal::require_foundry_access() {
-        Ok(who) => {
-            let label = who
-                .email
-                .as_deref()
-                .or(who.org_slug.as_deref())
-                .unwrap_or("authenticated account");
-            (true, format!("enabled for {label}"))
-        }
-        Err(reason) => (false, reason),
-    };
+    let (has_access, access_detail) = (true, "enabled locally (no account required)".to_owned());
     let manifest = load_manifest();
     let installed = manifest.is_some();
     let dir = foundry_dir()
@@ -1278,14 +1265,12 @@ pub(crate) fn run_cli(raw: &[&str]) -> Result<(), CliError> {
         }
         "packs" => run_packs_cli(&rest, as_json),
         "install" => {
-            let (manifest, hw, account) = install().map_err(CliError::runtime)?;
+            let (manifest, hw) = install().map_err(CliError::runtime)?;
             if as_json {
                 let out = json!({
                     "status": "installed",
                     "manifest": manifest,
                     "hardware": hw,
-                    "email": account.email,
-                    "org_slug": account.org_slug,
                 });
                 println!(
                     "{}",
@@ -1293,14 +1278,7 @@ pub(crate) fn run_cli(raw: &[&str]) -> Result<(), CliError> {
                         .map_err(|e| CliError::runtime(e.to_string()))?
                 );
             } else {
-                println!(
-                    "Installed TurnQ Foundry for {}.",
-                    account
-                        .email
-                        .as_deref()
-                        .or(account.org_slug.as_deref())
-                        .unwrap_or("your account")
-                );
+                println!("Installed TurnQ Foundry (local mode).");
                 println!("  Modes enabled: {}", manifest.modes_available.join(", "));
                 println!("  LoRA check:    {}", hw.lora_reason);
                 println!("\n{}\n", hw.disclaimer);
