@@ -1,4 +1,6 @@
-use serde_json::Value;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -34,6 +36,29 @@ impl FoundrySandbox {
         }
     }
 
+    fn write_credentials(&self, claims: Value, has_foundry_access: bool) {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let jwt = format!("{header}.{payload}.sig");
+        let creds_json = json!({
+            "schema_version": 1,
+            "portal_url": "https://portal.moxxylabs.com",
+            "token_type": "Bearer",
+            "entitlement_jwt": jwt,
+            "refresh_token": "rt_test",
+            "expires_at_unix": 4_102_444_800u64,
+            "saved_at_unix": 1_700_000_000u64,
+            "org_slug": claims["org_slug"],
+            "has_dev_seat": true,
+            "has_foundry_access": has_foundry_access,
+        });
+        fs::write(
+            &self.creds,
+            serde_json::to_string_pretty(&creds_json).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(turnq_bin());
         c.env("TURNQ_CREDENTIALS_PATH", &self.creds)
@@ -50,13 +75,50 @@ impl Drop for FoundrySandbox {
 }
 
 #[test]
-fn foundry_works_locally_without_login() {
-    let sb = FoundrySandbox::new("local");
+fn foundry_is_gated_without_login_and_without_foundry_entitlement() {
+    let sb = FoundrySandbox::new("gated");
 
+    // 1. Unauthenticated user cannot install Foundry.
+    let out = sb.cmd(&["foundry", "install"]).output().unwrap();
+    assert!(!out.status.success(), "expected failure without login");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("turnq login") || stderr.contains("Not signed in"),
+        "stderr was: {stderr}"
+    );
+    assert!(!sb.foundry_dir.join("manifest.json").exists());
+
+    // 2. Signed-in user WITHOUT foundry entitlement cannot install Foundry.
+    sb.write_credentials(
+        json!({
+            "sub": "usr_free",
+            "email": "free@example.com",
+            "org_slug": "starter",
+            "plan_tier": "pro",
+            "entitlements": ["registry"],
+            "foundry_access": false,
+            "exp": 4_102_444_800u64
+        }),
+        false,
+    );
+
+    let denied = sb.cmd(&["foundry", "install"]).output().unwrap();
+    assert!(
+        !denied.status.success(),
+        "expected failure without foundry entitlement"
+    );
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("Foundry access"),
+        "stderr was: {denied_err}"
+    );
+    assert!(!sb.foundry_dir.join("manifest.json").exists());
+
+    // Status remains readable and reports has_access=false, installed=false, plus disclaimer.
     let status_out = sb.cmd(&["foundry", "status", "--json"]).output().unwrap();
     assert!(status_out.status.success(), "{status_out:?}");
     let status: Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    assert_eq!(status["has_access"], true);
+    assert_eq!(status["has_access"], false);
     assert_eq!(status["installed"], false);
     assert_eq!(status["hardware"]["rag_supported"], true);
     assert!(status["hardware"]["disclaimer"]
@@ -96,11 +158,26 @@ Customers may request a full SLA refund within 14 calendar days when uptime drop
     )
     .unwrap();
 
-    // 1. Install Foundry (no login required).
+    // Grant Foundry entitlement on the account JWT.
+    sb.write_credentials(
+        json!({
+            "sub": "usr_foundry",
+            "email": "founder@moxxylabs.com",
+            "org_slug": "moxxy",
+            "plan_tier": "foundry",
+            "entitlements": ["foundry"],
+            "foundry_access": true,
+            "exp": 4_102_444_800u64
+        }),
+        true,
+    );
+
+    // 1. Install Foundry.
     let install = sb.cmd(&["foundry", "install", "--json"]).output().unwrap();
     assert!(install.status.success(), "{install:?}");
     let install_json: Value = serde_json::from_slice(&install.stdout).unwrap();
     assert_eq!(install_json["status"], "installed");
+    assert_eq!(install_json["manifest"]["email"], "founder@moxxylabs.com");
     assert_eq!(install_json["hardware"]["rag_supported"], true);
     assert!(sb.foundry_dir.join("manifest.json").is_file());
 
@@ -110,6 +187,7 @@ Customers may request a full SLA refund within 14 calendar days when uptime drop
     let status: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status["has_access"], true);
     assert_eq!(status["installed"], true);
+    assert_eq!(status["manifest"]["org_slug"], "moxxy");
 
     // 3. Index the sample repository (0 GPU BM25).
     let index_out = sb
@@ -257,8 +335,8 @@ fn turnq_pack_cli_list_search_and_bundle_metadata_work() {
     let help = sb.cmd(&["pack", "--help"]).output().unwrap();
     assert!(help.status.success(), "{help:?}");
     let help_str = String::from_utf8_lossy(&help.stdout);
-    assert!(help_str.contains("turnq pack [list]"), "{help_str}");
-    assert!(help_str.contains("turnq pack search"), "{help_str}");
+    assert!(help_str.contains("turnq pack pull"), "{help_str}");
+    assert!(help_str.contains("turnq pack sync"), "{help_str}");
 
     let list = sb.cmd(&["pack", "list", "--json"]).output().unwrap();
     assert!(list.status.success(), "{list:?}");

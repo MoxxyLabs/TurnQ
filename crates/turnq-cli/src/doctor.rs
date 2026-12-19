@@ -2,7 +2,8 @@
 
 use crate::config::{self, Config};
 use crate::hardware::{self, ModelFamily, GIB};
-use crate::local_env;
+use crate::install;
+use crate::portal;
 use crate::provider::{daemon, Backend};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -201,6 +202,42 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
         ));
     }
 
+    // 4. Offline MoxxyLabs Portal credentials check (zero network calls)
+    match portal::whoami() {
+        Ok(who) if who.authenticated => {
+            let seat = if who.has_dev_seat {
+                "dev seat active"
+            } else {
+                "no dev seat"
+            };
+            if who.expired {
+                checks.push(warn(
+                    "auth",
+                    format!(
+                        "Cached MoxxyLabs token expired ({}, {seat}); offline local inference still works.",
+                        who.email.as_deref().unwrap_or("signed-in user")
+                    ),
+                    "Run `turnq login` before pulling new registry updates.",
+                ));
+            } else {
+                checks.push(ok(
+                    "auth",
+                    format!(
+                        "Authenticated offline token for {} (org={}, {seat}).",
+                        who.email.as_deref().unwrap_or("user"),
+                        who.org_slug.as_deref().unwrap_or("-")
+                    ),
+                ));
+            }
+        }
+        _ => {
+            checks.push(ok(
+                "auth",
+                "Not logged in to MoxxyLabs Portal (offline BYO / local models work without login).",
+            ));
+        }
+    }
+
     let ok_all = checks.iter().all(|c| c.status != "fail");
     DoctorReport {
         schema_version: 1,
@@ -233,7 +270,7 @@ fn inspect_backend(
 
     // Engine binary presence & version probe
     let engine_str = engine.to_string_lossy();
-    if local_env::is_engine_on_path(&engine_str) {
+    if install::is_engine_on_path(&engine_str) {
         let ver = Command::new(engine)
             .arg("--version")
             .stdin(Stdio::null())

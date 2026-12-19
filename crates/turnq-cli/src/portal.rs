@@ -436,7 +436,7 @@ pub fn default_adapters_dir() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".turnq").join("adapters"))
 }
 
-fn home_dir() -> Result<PathBuf, String> {
+pub(crate) fn home_dir() -> Result<PathBuf, String> {
     if cfg!(windows) {
         env::var_os("USERPROFILE")
             .or_else(|| env::var_os("HOME"))
@@ -1833,7 +1833,7 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
                 final_path.display()
             ));
         }
-        let _ = (&final_path, &actual_sha256);
+        crate::provider::record_verified_artifact(&final_path, &actual_sha256);
 
         Ok(PullResult {
             slug: resolved_slug,

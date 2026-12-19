@@ -33,14 +33,14 @@ impl AttachedFile {
 pub(crate) fn expand_user_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
-        if let Ok(home) = crate::local_env::home_dir() {
+        if let Ok(home) = crate::portal::home_dir() {
             return home;
         }
     } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        if let Ok(home) = crate::local_env::home_dir() {
+        if let Ok(home) = crate::portal::home_dir() {
             return home.join(rest);
         }
     }

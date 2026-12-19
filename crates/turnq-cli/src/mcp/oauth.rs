@@ -51,7 +51,7 @@ fn now() -> u64 {
 }
 
 fn store_path() -> Result<PathBuf, String> {
-    Ok(crate::local_env::credentials_path()?.with_file_name("mcp-oauth.json"))
+    Ok(crate::portal::credentials_path()?.with_file_name("mcp-oauth.json"))
 }
 
 fn load() -> Result<(PathBuf, Option<String>, Store), String> {

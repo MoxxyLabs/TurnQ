@@ -211,6 +211,8 @@ fn has_mmproj_flag(extra_args: &[String]) -> bool {
     enabled
 }
 
+pub(crate) use managed::record_verified_artifact;
+
 pub struct Request<'a> {
     pub messages: &'a [Value],
     pub tools: &'a [Value],

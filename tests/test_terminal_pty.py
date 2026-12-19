@@ -260,7 +260,9 @@ class TerminalTests(unittest.TestCase):
             root = Path(temporary)
             with Terminal(root) as terminal:
                 terminal.expect("1 · Choose a model", "Local or LAN server", "Enter continue")
-                self.assertIn("›  Local or LAN server", terminal.screen.text())
+                self.assertIn("›  KERN", terminal.screen.text())
+                terminal.send(b"\x1b[B\x1b[B")
+                terminal.expect("›  Local or LAN server")
                 terminal.send(b"\r")
                 terminal.expect("2 · Server URL")
                 terminal.send("https://models.example.com/v1\r")

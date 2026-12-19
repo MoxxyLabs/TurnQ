@@ -3,7 +3,13 @@
 //! Matches Moxxy's `TreeBuilder`, `IndexRegistry`, and `diffTrees` format so `[N]` element
 //! references remain stable across observations and unchanged subtrees do not waste tokens.
 
-#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#![cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-computer-control")
+    )),
+    allow(dead_code)
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

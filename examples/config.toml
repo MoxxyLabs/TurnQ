@@ -1,59 +1,52 @@
 schema = 1
-default_profile = "lmstudio"
+default_profile = "local"
 
-# LM Studio running on Windows (Vulkan), reachable from WSL2 mirrored networking.
-[profiles.lmstudio]
-provider = "local-openai-compatible"
-base_url = "http://127.0.0.1:1234/v1"
-model = "qwen/qwen4-35b-a3b"
-coding_tools = true
-context_tokens = 32768
-max_output_tokens = 4096
-
-# Unsloth Studio / local server (Ubuntu KDE / localhost:8888).
-# Replace `model` with the exact model ID returned by http://localhost:8888/v1/models.
-[profiles.unsloth]
-provider = "local-openai-compatible"
-base_url = "http://localhost:8888/v1"
-model = "default"
-coding_tools = true
-context_tokens = 32768
-max_output_tokens = 4096
-
-# MacBook Pro M4 Pro 48 GB on the same LAN running `llama-server` (Metal).
-# Start on the MacBook with:
-#   llama-server -m model.gguf --host 0.0.0.0 --port 8080 --api-key "$MACBOOK_LLAMA_KEY"
-# [profiles.macbook]
-# provider = "llama.cpp"
-# base_url = "http://macbook-pro.local:8080/v1"
-# api_key_env = "MACBOOK_LLAMA_KEY"
-# model = "qwen4-35b-a3b"
+[profiles.local]
+provider = "llama.cpp"
+engine = "llama-server"
+model = "local-model"
+context_tokens = 4096
+max_output_tokens = 512
+# Thinking: "off", "low", "medium", "high", "on" or "auto" (the model's chat
+# template decides).
+# reasoning = "off"
+# Let the model read, search and edit files in the working directory.
 # coding_tools = true
-# context_tokens = 65536
-# max_output_tokens = 4096
 
-# Managed local llama-server with a GGUF file on this machine (supports LoRA hot-swap).
-# [profiles.local-gguf]
-# provider = "llama.cpp"
-# engine = "llama-server"
-# model = "local-model"
-# context_tokens = 8192
-# max_output_tokens = 1024
-# coding_tools = true
-#
-# [models.local-model]
-# file = "./model.gguf"
-# # sha256 = "<64 hex digits for the model file>"
-#
+[models.local-model]
+file = "./model.gguf"
+# sha256 = "<64 hex digits for the model file>"
+
 # To attach a compatible GGUF LoRA adapter, add adapters = ["frontend"]
-# to [profiles.local-gguf], then set the file and digests here:
+# to [profiles.local], then set the file and digests here.
 # [adapters.frontend]
 # file = "./frontend.gguf"
 # base = "local-model"
 # sha256 = "<64 hex digits for the adapter file>"
 # base_sha256 = "<64 hex digits for the exact base model>"
 
-# Optional remote HTTPS endpoint (explicit opt-in; plaintext http:// is rejected for non-LAN hosts).
+# An existing llama-server instance on the same machine is also supported.
+# [profiles.loopback]
+# provider = "llama.cpp"
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "local-model"
+
+# Another OpenAI-compatible server on this machine, such as Ollama or LM Studio.
+# [profiles.ollama]
+# provider = "local-openai-compatible"
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen3:14b"
+
+# A llama-server on another machine in your network. Start it there with
+#   llama-server -m model.gguf --host 0.0.0.0 --port 8080 --api-key "$LAN_LLAMA_KEY"
+# Loopback, private and link-local addresses and .local hostnames are accepted.
+# [profiles.lan]
+# provider = "llama.cpp"
+# base_url = "http://macbook.local:8080/v1"
+# api_key_env = "LAN_LLAMA_KEY"
+# model = "local-model"
+
+# Any other host needs allow_remote and an https:// URL.
 # [profiles.remote]
 # provider = "openai-compatible"
 # base_url = "https://api.example.com/v1"

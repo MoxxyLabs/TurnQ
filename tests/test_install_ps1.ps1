@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.IO.Compression
 $installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
 $turnqTestRoot = Join-Path ([IO.Path]::GetTempPath()) ('TurnQ installer test ' + [Guid]::NewGuid().ToString('N'))
 $turnqTestAssets = Join-Path $turnqTestRoot 'release assets'
-$turnqTestReleases = 'https://github.com/SuperJaba/TurnQ/releases'
+$turnqTestReleases = 'https://github.com/MoxxyLabs/TurnQ/releases'
 $turnqTestLatest = ''
 $previousLocalAppData = $env:LOCALAPPDATA
 $previousExitCode = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
