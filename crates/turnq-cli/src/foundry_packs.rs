@@ -1785,6 +1785,13 @@ const EMBEDDED_WAVE1B_WAVE2_PACKS: &[(&str, &str)] = &[
     ("ruff", include_str!("../packs/ruff.json")),
     ("sqlalchemy2", include_str!("../packs/sqlalchemy2.json")),
     ("uv", include_str!("../packs/uv.json")),
+    // Wave 3 JS/TS (6 packs)
+    ("eslint9", include_str!("../packs/eslint9.json")),
+    ("fastify5", include_str!("../packs/fastify5.json")),
+    ("node22", include_str!("../packs/node22.json")),
+    ("react-router7", include_str!("../packs/react-router7.json")),
+    ("typescript58", include_str!("../packs/typescript58.json")),
+    ("zustand5", include_str!("../packs/zustand5.json")),
 ];
 
 fn builtin_packs() -> Vec<DocPack> {
@@ -2791,9 +2798,9 @@ tokio = { version = "1.42", features = ["full"] }
     }
 
     #[test]
-    fn all_28_builtin_packs_load_and_retrieve_cleanly() {
+    fn all_34_builtin_packs_load_and_retrieve_cleanly() {
         let packs = builtin_packs();
-        assert_eq!(packs.len(), 28);
+        assert_eq!(packs.len(), 34);
         let mut names = BTreeSet::new();
         for pack in &packs {
             assert!(

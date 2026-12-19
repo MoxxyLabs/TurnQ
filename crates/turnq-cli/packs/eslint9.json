@@ -1,0 +1,132 @@
+{
+  "name": "eslint9",
+  "title": "ESLint v9 Flat Config",
+  "version": "9.x",
+  "ecosystem": "npm",
+  "semver_range": ">=9.0.0 <10.0.0",
+  "packages": [
+    "eslint",
+    "@eslint/js",
+    "typescript-eslint",
+    "globals"
+  ],
+  "files": [
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.ts"
+  ],
+  "chunks": [
+    {
+      "path": "packs/eslint9/card-a.md",
+      "kind": "doc",
+      "symbol": "eslint.config.mjs defineConfig globalIgnores eslint/config flat config",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { defineConfig, globalIgnores } from 'eslint/config'` (ESLint 9.22+) and `import js from '@eslint/js'`.\n```js\nimport { defineConfig, globalIgnores } from 'eslint/config';\nimport js from '@eslint/js';\nexport default defineConfig([\n  globalIgnores(['dist/**', 'coverage/**']),\n  {\n    name: 'app/js-recommended',\n    files: ['**/*.{js,mjs}'],\n    plugins: { js },\n    extends: ['js/recommended'],\n    rules: { 'no-unused-vars': ['error', { argsIgnorePattern: '^_' }] },\n  },\n]);\n```\nRemoved/Deprecated vs Modern:\n- Old `.eslintrc.*`, `.eslintignore`, `root: true`, and `env: { node: true }` are REMOVED in ESLint v9 flat config (unless `ESLINT_USE_FLAT_CONFIG=false` legacy escape hatch is set).\n- `defineConfig([...])` from `'eslint/config'` adds `extends` support back into flat config objects cleanly and flattens nested arrays.\n- `globalIgnores(['dist/**'])` replaces standalone `{ ignores: [...] }` footguns and guarantees global ignore semantics."
+    },
+    {
+      "path": "packs/eslint9/card-b.md",
+      "kind": "doc",
+      "symbol": "ignores global vs file-scoped block semantics flat config pitfall",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Flat config `ignores` behavior depends strictly on what other keys exist in the object.\n```js\nexport default [\n  // GLOBAL ignore: ONLY `ignores` (and optionally `name`) may be present!\n  { name: 'repo/global-ignores', ignores: ['dist/', '.next/', 'vendor/**'] },\n  // SCOPED ignore: because `files`/`rules` are present, only excludes from THIS config object\n  {\n    files: ['src/**/*.ts'],\n    ignores: ['src/**/*.generated.ts'],\n    rules: { 'no-console': 'error' },\n  },\n];\n```\nRemoved/Deprecated vs Modern:\n- `.eslintignore` is completely ignored in ESLint v9 flat config.\n- Classic v9 trap: putting `ignores: ['dist/**']` inside the same object as `rules` or `languageOptions` turns it into a **local** ignore rather than a global ignore, so other config objects still lint `dist/**`.\n- Always use `globalIgnores([...])` or an object containing ONLY `ignores` (plus optional `name`) for global exclusions."
+    },
+    {
+      "path": "packs/eslint9/card-c.md",
+      "kind": "doc",
+      "symbol": "languageOptions globals ecmaVersion sourceType parserOptions flat config",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import globals from 'globals'`.\n```js\nimport globals from 'globals';\nexport default [\n  {\n    files: ['**/*.{js,mjs,cjs}'],\n    languageOptions: {\n      ecmaVersion: 2024,\n      sourceType: 'module',\n      globals: { ...globals.node, ...globals.es2024 },\n      parserOptions: { ecmaFeatures: { jsx: true } },\n    },\n  },\n];\n```\nRemoved/Deprecated vs Modern:\n- Old `env: { browser: true, node: true, es2022: true }` is REMOVED in ESLint v9 and throws a config schema error.\n- Replace `env` with `languageOptions.globals` spreading presets from the `globals` package (`globals.browser`, `globals.node`, `globals.vitest`).\n- `parser` and `parserOptions` now live INSIDE `languageOptions` (top-level `parser:` / `parserOptions:` are invalid in flat config).\n- Default `sourceType` for `.js` and `.mjs` in v9 is `'module'`; explicitly set `sourceType: 'commonjs'` for `.cjs` files."
+    },
+    {
+      "path": "packs/eslint9/card-d.md",
+      "kind": "doc",
+      "symbol": "typescript-eslint v8 tseslint.configs projectService defineConfig",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import tseslint from 'typescript-eslint'` and `import { defineConfig } from 'eslint/config'`.\n```js\nimport { defineConfig } from 'eslint/config';\nimport js from '@eslint/js';\nimport tseslint from 'typescript-eslint';\n\nexport default defineConfig(\n  js.configs.recommended,\n  tseslint.configs.recommendedTypeChecked,\n  {\n    languageOptions: {\n      parserOptions: {\n        projectService: true,\n        tsconfigRootDir: import.meta.dirname,\n      },\n    },\n  },\n);\n```\nRemoved/Deprecated vs Modern:\n- Replaces separate `@typescript-eslint/parser` + `@typescript-eslint/eslint-plugin` + `parserOptions.project: ['./tsconfig.json']`.\n- Use `parserOptions.projectService: true` (TS-ESLint v8) instead of `project: true` for faster typed linting and automatic handling of unreferenced files via `allowDefaultProject`.\n- `tseslint.config(...)` is deprecated in favor of ESLint 9.22+ `defineConfig(...)` from `'eslint/config'`."
+    },
+    {
+      "path": "packs/eslint9/card-e.md",
+      "kind": "doc",
+      "symbol": "linterOptions reportUnusedDisableDirectives reportUnusedInlineConfigs noInlineConfig",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Configure inline directive handling under `linterOptions` in flat config.\n```js\nexport default [\n  {\n    linterOptions: {\n      noInlineConfig: false,\n      reportUnusedDisableDirectives: 'error', // default in v9 is 'warn'\n      reportUnusedInlineConfigs: 'error',     // ESLint 9.19+\n    },\n  },\n];\n```\nRemoved/Deprecated vs Modern:\n- In ESLint v9, `reportUnusedDisableDirectives` defaults to `'warn'` (in v8 it defaulted to `false` / off) and accepts `'off' | 'warn' | 'error'` (or boolean).\n- `reportUnusedInlineConfigs` (v9.19+) catches redundant `/* eslint rule: \"error\" */` comments that match the active config.\n- `linterOptions` applies per matched file block, not only globally."
+    },
+    {
+      "path": "packs/eslint9/card-f.md",
+      "kind": "doc",
+      "symbol": "plugins object map custom inline plugin flat config rule prefix",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "In flat config, `plugins` is an object mapping namespace names to plugin objects (NOT a string array).\n```js\nconst internalPlugin = {\n  meta: { name: 'eslint-plugin-internal', version: '1.0.0' },\n  rules: {\n    'no-raw-fetch': {\n      meta: { type: 'problem', schema: [], messages: { avoid: 'Use apiClient instead of raw fetch.' } },\n      create(context) {\n        return {\n          CallExpression(node) {\n            if (node.callee.type === 'Identifier' && node.callee.name === 'fetch') {\n              context.report({ node, messageId: 'avoid' });\n            }\n          },\n        };\n      },\n    },\n  },\n};\nexport default [{ plugins: { internal: internalPlugin }, rules: { 'internal/no-raw-fetch': 'error' } }];\n```\nRemoved/Deprecated vs Modern:\n- Old `plugins: ['import', '@typescript-eslint']` string arrays throw `Key \"plugins\": Expected an object` in ESLint v9.\n- Inline plugins require zero npm package registration — pass the object directly under any namespace key and reference rules as `<namespace>/<ruleName>`."
+    },
+    {
+      "path": "packs/eslint9/card-g.md",
+      "kind": "doc",
+      "symbol": "RuleContext v9 context.sourceCode context.filename context.cwd removed getSourceCode",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Custom rule `context` methods removed in ESLint v9 in favor of properties.\n```js\nexport const myRule = {\n  meta: { type: 'suggestion', schema: [] },\n  create(context) {\n    const sourceCode = context.sourceCode;\n    const filename = context.filename;\n    const cwd = context.cwd;\n    return {\n      Program(node) {\n        const scope = sourceCode.getScope(node);\n        const text = sourceCode.getText(node);\n        const comments = sourceCode.getAllComments();\n        if (filename.endsWith('.spec.ts') && text.includes('TODO')) {\n          context.report({ node, message: `Remove TODO in ${cwd}` });\n        }\n      },\n    };\n  },\n};\n```\nRemoved/Deprecated vs Modern:\n- REMOVED in ESLint v9: `context.getSourceCode()`, `context.getFilename()`, `context.getPhysicalFilename()`, `context.getCwd()`, `context.getScope()`, `context.getAncestors()`, `context.markVariableAsUsed()`.\n- Calling `context.getSourceCode()` throws `TypeError: context.getSourceCode is not a function` in v9!\n- Use `context.sourceCode`, `context.filename`, `context.physicalFilename`, `context.cwd`, `sourceCode.getScope(node)`, `sourceCode.getAncestors(node)`, and `sourceCode.markVariableAsUsed(name, node)`."
+    },
+    {
+      "path": "packs/eslint9/card-h.md",
+      "kind": "doc",
+      "symbol": "meta.schema required for rule options meta.fixable fixer replaceText",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "ESLint v9 strictly validates `meta.schema` whenever a rule receives options.\n```js\nexport const banPrefixRule = {\n  meta: {\n    type: 'problem',\n    fixable: 'code',\n    schema: [{ type: 'object', properties: { prefix: { type: 'string' } }, additionalProperties: false }],\n    messages: { badPrefix: 'Rename identifier starting with {{prefix}}.' },\n  },\n  create(context) {\n    const prefix = context.options[0]?.prefix ?? 'tmp_';\n    return {\n      Identifier(node) {\n        if (node.name.startsWith(prefix)) {\n          context.report({\n            node,\n            messageId: 'badPrefix',\n            data: { prefix },\n            fix: (fixer) => fixer.replaceText(node, node.name.slice(prefix.length)),\n          });\n        }\n      },\n    };\n  },\n};\n```\nRemoved/Deprecated vs Modern:\n- In ESLint v9, if a rule has options configured (`['error', { prefix: 'x' }]`) and omits `meta.schema`, ESLint throws an options validation error instead of silently ignoring options!\n- Set `meta.schema: []` for optionless rules or provide a valid JSON Schema array (or `schema: false` only to explicitly opt out).\n- Autofixable rules MUST declare `meta.fixable: 'code' | 'whitespace'` or `fix()` throws."
+    },
+    {
+      "path": "packs/eslint9/card-i.md",
+      "kind": "doc",
+      "symbol": "ESLint programmatic Node API overrideConfigFile overrideConfig lintText calculateConfigForFile",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { ESLint } from 'eslint'` (v9 defaults to flat config).\n```js\nimport { ESLint } from 'eslint';\nconst eslint = new ESLint({\n  overrideConfigFile: true, // ignore on-disk eslint.config.* completely!\n  overrideConfig: [{ rules: { 'prefer-const': 'error' } }],\n  fix: false,\n});\nconst results = await eslint.lintText('let x = 1; console.log(x);', { filePath: 'a.js' });\nconst cfg = await eslint.calculateConfigForFile('a.js');\n```\nRemoved/Deprecated vs Modern:\n- Removed v8 options: `useEslintrc`, `extensions`, `resolvePluginsRelativeTo`, `rulePaths`, `reportUnusedDisableDirectives` (use `overrideConfig` `linterOptions`).\n- Passing `overrideConfigFile: null` is REMOVED — in v9 pass `overrideConfigFile: true` (boolean `true`) to disable loading any config file from disk!\n- `overrideConfig` must be a flat config object or array of flat config objects."
+    },
+    {
+      "path": "packs/eslint9/card-j.md",
+      "kind": "doc",
+      "symbol": "Linter programmatic API verify verifyAndFix flat configType default",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { Linter } from 'eslint'`.\n```js\nimport { Linter } from 'eslint';\nconst linter = new Linter(); // configType defaults to 'flat' in ESLint v9\nconst messages = linter.verify('let a = 1; console.log(a);', [\n  { languageOptions: { ecmaVersion: 2024 }, rules: { 'prefer-const': 'error' } },\n], { filename: 'sample.js' });\nconst fixed = linter.verifyAndFix('let a = 1; console.log(a);', [{ rules: { 'prefer-const': 'error' } }]);\n```\nRemoved/Deprecated vs Modern:\n- In ESLint v9, `new Linter()` defaults to `configType: 'flat'` (NOT `'eslintrc'`), so passing legacy `{ env: { es6: true } }` throws an invalid key error.\n- `linter.defineRule()` and `linter.defineParser()` are NOT allowed in flat mode — pass custom plugins and parsers inside the flat config array (`plugins: { ... }`, `languageOptions: { parser }`)."
+    },
+    {
+      "path": "packs/eslint9/card-k.md",
+      "kind": "doc",
+      "symbol": "RuleTester v9 flat config strictness filename suggestions data checks",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { RuleTester } from 'eslint'`.\n```js\nimport { RuleTester } from 'eslint';\nconst ruleTester = new RuleTester({\n  languageOptions: { ecmaVersion: 2024, sourceType: 'module' },\n});\nruleTester.run('my-rule', myRule, {\n  valid: [{ code: 'const ok = 1;' }],\n  invalid: [{\n    code: 'const bad = 1;',\n    errors: [{ messageId: 'avoid', data: { name: 'bad' } }],\n    output: 'const good = 1;',\n  }],\n});\n```\nRemoved/Deprecated vs Modern:\n- `RuleTester` in v9 uses flat config (`languageOptions`), NOT `{ parserOptions, env }`.\n- v9 `RuleTester` strictly rejects: missing `output` when a rule produces autofixes, duplicate `code` test cases, unused `data` placeholders, or string-only error assertions when `messageId` is present without matching fields."
+    },
+    {
+      "path": "packs/eslint9/card-l.md",
+      "kind": "doc",
+      "symbol": "FlatCompat @eslint/eslintrc fixupPluginRules fixupConfigRules @eslint/compat legacy v8 plugin migration",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { FlatCompat } from '@eslint/eslintrc'` and `import { fixupPluginRules, fixupConfigRules } from '@eslint/compat'`.\n```js\nimport { FlatCompat } from '@eslint/eslintrc';\nimport { fixupPluginRules, fixupConfigRules } from '@eslint/compat';\nimport legacyPlugin from 'eslint-plugin-legacy';\n\nconst compat = new FlatCompat({ baseDirectory: import.meta.dirname });\nexport default [\n  ...fixupConfigRules(compat.extends('plugin:some-legacy/recommended')),\n  { plugins: { legacy: fixupPluginRules(legacyPlugin) } },\n];\n```\nRemoved/Deprecated vs Modern:\n- Unmaintained ESLint v8 third-party plugins calling removed v8 `RuleContext` methods (`context.getSourceCode()`, `context.getFilename()`) crash under ESLint v9 flat config.\n- Wrap incompatible third-party v8 plugins with `fixupPluginRules(plugin)` (and legacy shareable configs converted via `FlatCompat` with `fixupConfigRules(...)`) from `@eslint/compat` to polyfill removed v8 methods cleanly without setting `ESLINT_USE_FLAT_CONFIG=false`.\n- Avoid mutating legacy plugin objects directly; `fixupPluginRules` returns a wrapped v9-compatible plugin object."
+    },
+    {
+      "path": "packs/eslint9/card-m.md",
+      "kind": "doc",
+      "symbol": "ESLint v9 CLI flags --flag unstable_ts_config --ext removed --inspect-config",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "ESLint v9 CLI changes and TypeScript config support (`eslint.config.ts`).\n```bash\n# ESLint v9 CLI (no --ext flag!)\nnpx eslint . --max-warnings 0 --concurrency=auto\n# Inspect resolved flat config interactively\nnpx eslint --inspect-config\n# TypeScript config (eslint.config.ts requires jiti installed as devDep)\n```\nRemoved/Deprecated vs Modern:\n- `--ext .ts,.tsx` is REMOVED in ESLint v9 flat config (causes CLI error); specify file extensions via `files: ['**/*.{ts,tsx}']` inside `eslint.config.mjs`.\n- `--no-eslintrc` and `--rulesdir` are REMOVED; use `--no-config-lookup` and inline `plugins` instead.\n- `eslint.config.ts` is supported natively (install `jiti` in devDependencies; `--flag unstable_ts_config` only needed on 9.9-9.17)."
+    },
+    {
+      "path": "packs/eslint9/card-n.md",
+      "kind": "doc",
+      "symbol": "ESLint v9 custom processor preprocess postprocess supportsAutofix",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Custom processors in flat config attach directly via the `processor` property.\n```js\nconst fencedJsProcessor = {\n  meta: { name: 'fenced-js', version: '1.0.0' },\n  supportsAutofix: true,\n  preprocess(text, filename) {\n    return [{ text: extractJs(text), filename: '0.js' }];\n  },\n  postprocess(messages, filename) {\n    return messages.flat();\n  },\n};\nexport default [{ files: ['**/*.md'], processor: fencedJsProcessor }];\n```\nRemoved/Deprecated vs Modern:\n- `processor` accepts either a processor object directly or a string `'pluginName/processorName'` referencing a plugin declared in the same config object's `plugins`.\n- `preprocess` can return `{ text, filename }` blocks so virtual filenames match file-scoped rules (`files: ['**/*.md/*.js']`).\n- `supportsAutofix: true` is required for ESLint to apply fixes from virtual blocks back to the host file."
+    }
+  ]
+}
