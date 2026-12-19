@@ -22,6 +22,8 @@ mod logging;
 mod mcp;
 mod memory;
 mod models;
+#[cfg(feature = "portal")]
+mod portal;
 mod provider;
 mod queue;
 mod repl;
@@ -171,6 +173,13 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
                 return Ok(());
             }
         }
+        #[cfg(feature = "portal")]
+        ["adapter", "list" | "pull", "-h" | "--help"] => {
+            if let Some(help) = cli_help::command_help("adapter") {
+                println!("{help}");
+                return Ok(());
+            }
+        }
         ["engine", "status" | "stop", "-h" | "--help"] => {
             if let Some(help) = cli_help::command_help("engine") {
                 println!("{help}");
@@ -242,10 +251,29 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "models");
+    #[cfg(feature = "portal")]
+    let is_login = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "login");
+    #[cfg(feature = "portal")]
+    let is_pull = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "pull");
+    #[cfg(feature = "portal")]
+    let is_adapter = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "adapter");
     let is_json_cmd = matches!(
         args.positionals.first().map(String::as_str),
         Some("engine" | "doctor" | "models" | "eval")
-    );
+    ) || (cfg!(feature = "portal")
+        && matches!(
+            args.positionals.first().map(String::as_str),
+            Some("login" | "logout" | "whoami" | "pull" | "adapter")
+        ));
     if !is_run
         && !is_goal
         && !is_eval
@@ -324,6 +352,27 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--keep-files and --yes require turnq models.",
         ));
     }
+    #[cfg(feature = "portal")]
+    {
+        if args.dir.is_some() && !is_adapter && !is_pull {
+            return Err(CliError::usage(
+                "--dir requires turnq pull or turnq adapter pull.",
+            ));
+        }
+        if args.portal.is_some() && !is_login && !is_adapter && !is_pull {
+            return Err(CliError::usage(
+                "--portal requires turnq login, turnq pull, or turnq adapter.",
+            ));
+        }
+        if args.no_open && !is_login {
+            return Err(CliError::usage("--no-open requires turnq login."));
+        }
+        if args.no_base && !is_pull && !is_adapter {
+            return Err(CliError::usage(
+                "--no-base requires turnq pull or turnq adapter pull.",
+            ));
+        }
+    }
     if args.dry_run && !is_models {
         return Err(CliError::usage("--dry-run requires turnq models prune."));
     }
@@ -341,6 +390,22 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         }
         [command, ..] if command == "run" || command == "goal" => run_once(args),
         [command, ..] if command == "eval" => run_eval(args),
+        #[cfg(feature = "portal")]
+        [command, ..] if command == "login" => run_login(args),
+        #[cfg(feature = "portal")]
+        [command, ..] if command == "logout" => run_logout(args),
+        #[cfg(feature = "portal")]
+        [command, ..] if command == "whoami" => run_whoami(args),
+        #[cfg(feature = "portal")]
+        [command, ..] if command == "pull" => run_pull(args),
+        #[cfg(feature = "portal")]
+        [command, ..] if command == "adapter" => run_adapter(args),
+        #[cfg(not(feature = "portal"))]
+        [command, ..] if matches!(command.as_str(), "login" | "logout" | "whoami" | "pull" | "adapter") => {
+            Err(CliError::usage(
+                "Portal/registry support is disabled in this build. Rebuild with `--features portal`.",
+            ))
+        }
         [command, ..] if command == "engine" => run_engine(args),
         [command, ..] if command == "doctor" => run_doctor(args),
         [command, ..] if command == "models" => run_models(args),
@@ -1370,6 +1435,140 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     )
     .map_err(CliError::runtime)?;
     Ok(())
+}
+
+#[cfg(feature = "portal")]
+fn run_login(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage(
+            "Use turnq login [--portal URL] [--no-open] [--json].",
+        ));
+    }
+    let cancel = cancel_token()?;
+    let res = portal::login(
+        &portal::LoginOptions {
+            portal_override: args.portal,
+            no_open: args.no_open,
+            json: args.json,
+        },
+        &cancel,
+    )
+    .map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", portal::render_login_summary(&res));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "portal")]
+fn run_logout(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage("Use turnq logout [--json]."));
+    }
+    let res = portal::logout().map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else if res.was_logged_in {
+        println!(
+            "Logged out from MoxxyLabs (removed {}).",
+            res.credentials_path
+        );
+    } else {
+        println!("Already logged out.");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "portal")]
+fn run_whoami(args: Args) -> Result<(), CliError> {
+    if args.positionals.len() > 1 {
+        return Err(CliError::usage("Use turnq whoami [--json]."));
+    }
+    let res = portal::whoami().map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", portal::render_whoami(&res));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "portal")]
+fn run_pull(args: Args) -> Result<(), CliError> {
+    let [_, spec] = args.positionals.as_slice() else {
+        return Err(CliError::usage(
+            "Use `turnq pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
+        ));
+    };
+    let cancel = cancel_token()?;
+    let res = portal::adapter_pull(
+        &portal::PullOptions {
+            spec: spec.clone(),
+            portal_override: args.portal,
+            dir: args.dir,
+            pull_base: !args.no_base,
+            json: args.json,
+        },
+        &cancel,
+    )
+    .map_err(CliError::runtime)?;
+    if args.json {
+        write_pretty_json(&res)?;
+    } else {
+        print!("{}", portal::render_pull_summary(&res));
+        println!("Artifact saved locally. Add it to config.toml or run `turnq setup` for a GGUF profile.");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "portal")]
+fn run_adapter(args: Args) -> Result<(), CliError> {
+    match args.positionals.as_slice() {
+        [_, action] if action == "list" => {
+            if args.dir.is_some() {
+                return Err(CliError::usage("--dir is only valid with turnq adapter pull."));
+            }
+            if args.no_base {
+                return Err(CliError::usage(
+                    "--no-base is only valid with turnq pull or turnq adapter pull.",
+                ));
+            }
+            let catalog =
+                portal::adapter_list(args.portal.as_deref()).map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&catalog)?;
+            } else {
+                print!("{}", portal::render_catalog_table(&catalog));
+            }
+            Ok(())
+        }
+        [_, action, spec] if action == "pull" => {
+            let cancel = cancel_token()?;
+            let res = portal::adapter_pull(
+                &portal::PullOptions {
+                    spec: spec.clone(),
+                    portal_override: args.portal,
+                    dir: args.dir,
+                    pull_base: !args.no_base,
+                    json: args.json,
+                },
+                &cancel,
+            )
+            .map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&res)?;
+            } else {
+                print!("{}", portal::render_pull_summary(&res));
+                println!("Adapter saved locally. Register it under [adapters.*] in config.toml.");
+            }
+            Ok(())
+        }
+        _ => Err(CliError::usage(
+            "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
+        )),
+    }
 }
 
 fn write_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {

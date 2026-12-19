@@ -20,6 +20,14 @@ cargo build --release --locked
 ./target/release/turnq --help
 ```
 
+Linux builds include native desktop-control support. On Debian or Ubuntu, check and install the required development libraries with:
+
+```sh
+./scripts/install-linux-computer-control-deps.sh
+```
+
+The script reports missing packages and asks before using `sudo`. Wayland may also request screen-capture and input access through the desktop portal at runtime.
+
 ## Configure a local or LAN model
 
 Run the guided setup:
