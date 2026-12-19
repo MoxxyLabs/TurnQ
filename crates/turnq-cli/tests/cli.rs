@@ -950,10 +950,11 @@ fn grouped_help_subcommand_help_and_doctor_json_work_offline() {
     let full = binary().arg("--help-all").output().unwrap();
     assert!(full.status.success());
     let full_text = String::from_utf8_lossy(&full.stdout);
-    assert!(full_text.contains("turnq setup"));
-    assert!(full_text.contains("turnq pack"));
+    assert!(full_text.contains("engine dflash"));
+    assert!(full_text.contains("turnq pull"));
 
     for (cmd, expected) in [
+        ("install", "Usage: turnq install"),
         ("doctor", "Usage: turnq doctor"),
         ("engine", "Usage: turnq engine"),
         ("run", "--think MODE"),

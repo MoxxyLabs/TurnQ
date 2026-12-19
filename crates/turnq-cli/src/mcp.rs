@@ -309,7 +309,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn catalog_path() -> Option<PathBuf> {
-    crate::local_env::credentials_path()
+    crate::portal::credentials_path()
         .ok()
         .map(|path| path.with_file_name("mcp-catalog.json"))
 }
@@ -1524,7 +1524,7 @@ fn decode_mcp_image(data: &Value, mime: &Value) -> Option<crate::images::ImageAt
 }
 
 fn files_dir() -> Option<PathBuf> {
-    crate::local_env::credentials_path()
+    crate::portal::credentials_path()
         .ok()
         .map(|path| path.with_file_name("mcp-files"))
 }

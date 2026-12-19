@@ -212,12 +212,10 @@ pub(crate) fn free_memory_note() -> Option<String> {
 
 /// Whether this host should automatically prefer the compact ~13.1 GB `Q3_K_M`
 /// base quant (proven parity 54/135 vs BF16 53/135) over 16.7 GB `Q4_K_M`.
-#[cfg_attr(not(feature = "portal"), allow(dead_code))]
 pub(crate) fn prefers_compact_q3_for_ram(ram_bytes: Option<u64>) -> bool {
     crate::hardware::prefers_compact_q3(ram_bytes)
 }
 
-#[cfg_attr(not(feature = "portal"), allow(dead_code))]
 pub(crate) fn prefers_compact_q3() -> bool {
     prefers_compact_q3_for_ram(host_ram_bytes())
 }

@@ -41,7 +41,7 @@ TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-o
 turnq
 ```
 
-The first run opens a short setup. Choose **KERN** to sign in and download the model that fits this machine's memory, **GGUF file** to use a model you already have, or **Local server** for Ollama, LM Studio or another OpenAI-compatible server on this computer. The chat opens when setup is saved. [Setup guide](docs/setup.md)
+The first run opens a short setup. Choose **KERN** to sign in and download the model that fits this machine's memory, **GGUF file** to use a model you already have, or **Local or LAN server** for Ollama, LM Studio or another OpenAI-compatible server on this computer or your network. The chat opens when setup is saved. [Setup guide](docs/setup.md)
 
 The same steps from the shell:
 
@@ -99,4 +99,4 @@ cargo build --release --locked
 ./target/release/turnq
 ```
 
-Build with Rust 1.85 or newer from the TurnQ checkout. On Windows the executable is `target\release\turnq.exe`. The public build and tests run independently of the private `toolkit/` submodule. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)
+Build with Rust 1.85 or newer from the TurnQ checkout. Desktop control on Linux is an optional feature, because it links desktop libraries that servers do not have: run `scripts/install-linux-computer-control-deps.sh`, then build with `--features linux-computer-control`. On Windows the executable is `target\release\turnq.exe`. The public build and tests run independently of the private `toolkit/` submodule. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)

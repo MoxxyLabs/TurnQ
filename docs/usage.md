@@ -43,6 +43,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/logs [engine\|clear]` | Show recent lines from `~/.turnq/turnq.log` (or `engine.log`), or clear TurnQ's log. |
 | `/tools` | List the tools the model can call. |
 | `/mcp [load NAME \| unload NAME \| login NAME \| reload]` | Show MCP servers, connect or disconnect one on demand, sign in, or reload after editing the config. |
+| `/file [PATH\|list\|rm N\|clear]` | Attach a local text file to your next message (up to 256 KiB a file, 512 KiB a message). |
 | `/compact` | Summarize earlier turns to free context. |
 | `/rewind [N] [both\|chat\|code]` | Go back to the state after an earlier turn. `chat` drops the last N turns from the conversation, also turns a compaction has summarized since, `code` puts back the files those turns changed with `edit_file` and `write_file`, `both` does both. Without a word TurnQ asks when the turns changed files. Changes made by `run_command` are not tracked. Snapshots are kept with the session, so a resumed session can rewind too. |
 | `/context [SIZE\|auto] [--session]` | View or resize the context window (for example `/context 32k`, or `/context auto` for the largest that fits this machine). Saves to the profile unless `--session` is passed. |
@@ -221,9 +222,10 @@ url = "https://mcp.example.com/mcp"
 turnq run 'Explain this code'
 turnq run --profile kern-14b --think off - < prompt.txt
 turnq run --jsonl 'List the files here'
+turnq run --file notes.md 'Summarize these notes'
 ```
 
-`turnq run` answers one prompt and exits. Pass `-` to read the prompt from standard input. The reply goes to standard output and errors go to standard error. The exit code is 0 on success, 1 when the turn failed, 2 for a wrong option or configuration and 130 when it was interrupted.
+`turnq run` answers one prompt and exits. Pass `-` to read the prompt from standard input. `--file FILE` puts a text file in front of the prompt and can be repeated. The reply goes to standard output and errors go to standard error. The exit code is 0 on success, 1 when the turn failed, 2 for a wrong option or configuration and 130 when it was interrupted.
 
 `--jsonl` prints one JSON object per line. Every event has `v`, `turn_id`, `seq` and `type`.
 
@@ -288,10 +290,11 @@ coding_tools = true
 
 | Profile option | Meaning |
 | --- | --- |
-| `provider` | `llama.cpp` for a model TurnQ runs itself or a `llama-server` you started, `local-openai-compatible` for another server on this machine. |
+| `provider` | `llama.cpp` for a model TurnQ runs itself or a `llama-server` you started, `local-openai-compatible` for another server on this machine or your network. |
 | `model` | A name from `[models]`, or the model name a server expects. |
 | `engine` | The `llama-server` command or path. A bare name is found on `PATH`. |
-| `base_url` | The loopback URL of a server that is already running. Use it in place of `engine`. |
+| `base_url` | The URL of a server that is already running on this machine or your private network (loopback, private and link-local addresses, `.local` hostnames). Use it in place of `engine`. |
+| `allow_remote` | Set `true` to allow a `base_url` on any other host. It must use `https://`. |
 | `api_key_env` | The name of an environment variable that holds the server's key. |
 | `vision` | Profiles with `base_url`: `true` or `false` to say whether the server takes images. Unset, TurnQ asks a `llama-server` (`GET /props`, again once the answer is 10 seconds old) and assumes `true` if the server does not say. With `false`, `read_file` on an image tells the model the image was left out. |
 | `context_tokens`, `max_output_tokens` | Context window (a token count, or `"auto"` to size it for the machine) and the room kept for a reply. |

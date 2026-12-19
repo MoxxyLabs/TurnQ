@@ -9,7 +9,7 @@
 
 mod access;
 mod keys;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-computer-control"))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;

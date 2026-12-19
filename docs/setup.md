@@ -36,9 +36,9 @@ turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`. If it is missing, setup asks for its location. Install it with `brew install llama.cpp` or from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases).
 
-## Local server
+## Local or LAN server
 
-Choose **Local server** to use a server that is already running on this computer. Enter its URL and the model name it uses. Ollama listens on `http://127.0.0.1:11434/v1` and LM Studio on `http://127.0.0.1:1234/v1`. TurnQ accepts loopback addresses only.
+Choose **Local or LAN server** to use a server that is already running on this computer or on another machine in your network. Enter its URL and the model name it uses. Ollama listens on `http://127.0.0.1:11434/v1` and LM Studio on `http://127.0.0.1:1234/v1`. A `llama-server` on another machine is reached at an address such as `http://192.168.1.20:8080/v1` or `http://macbook.local:8080/v1`. TurnQ accepts loopback and private network addresses and `.local` hostnames. Any other host needs `allow_remote = true` in the profile and an `https://` URL.
 
 Most local servers need no key. If yours does, enter the name of an environment variable that holds it. The key itself is never written to the configuration.
 

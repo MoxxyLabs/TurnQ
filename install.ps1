@@ -52,7 +52,7 @@ function Invoke-ReleaseDownload {
     }
 }
 
-$releases = 'https://github.com/SuperJaba/TurnQ/releases'
+$releases = 'https://github.com/MoxxyLabs/TurnQ/releases'
 if (-not $Version) {
     $noStable = 'Could not find a stable TurnQ release. To use a prerelease, pass -Version TAG.'
     $releaseUrl = Invoke-ReleaseDownload -Arguments @(

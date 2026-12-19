@@ -316,8 +316,8 @@ fn login(config: &Config, name: &str) -> Result<(), CliError> {
         "Sign in to {name} in your browser. If it does not open, use this link:\n  {}",
         pending.url()
     );
-    if !crate::local_env::no_browser_env() {
-        if let Err(error) = crate::local_env::open_browser(pending.url()) {
+    if !crate::portal::no_browser_env() {
+        if let Err(error) = crate::portal::open_browser(pending.url()) {
             println!("{error}");
         }
     }
