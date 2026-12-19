@@ -47,7 +47,7 @@ Chat:
   turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--file FILE]... [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
   turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 

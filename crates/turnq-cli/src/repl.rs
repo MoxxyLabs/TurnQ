@@ -81,6 +81,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/scratch",
         "Inspect or clear this chat's temporary scratchpad scripts (/scratch, view NAME, clear)",
     ),
+    (
+        "/file",
+        "Attach a local text file to your next message (/file PATH, list, rm N, clear)",
+    ),
     ("/context", "View or change the context window size"),
     ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
@@ -207,6 +211,7 @@ pub(crate) fn run(
         resume_picker(&mut meta, &current, &mut session, &mut console)?;
     }
     maybe_init_workspace_index(&current, &mut session, &mut console)?;
+    let mut attached_files: Vec<crate::attachments::AttachedFile> = Vec::new();
     loop {
         cancel.store(false, Ordering::Relaxed);
         let Some(input) = console.read()? else {
@@ -220,8 +225,27 @@ pub(crate) fn run(
             .then(|| input.text.strip_prefix('/'))
             .flatten();
         let Some(command) = command else {
+            let effective_input = if attached_files.is_empty() {
+                input
+            } else {
+                let text = crate::attachments::format_prompt_with_attachments(
+                    &attached_files,
+                    &input.text,
+                );
+                let prefix_len = text.len().saturating_sub(input.text.len());
+                let images = input
+                    .images
+                    .into_iter()
+                    .map(|mut img| {
+                        img.range = (img.range.start + prefix_len)..(img.range.end + prefix_len);
+                        img
+                    })
+                    .collect();
+                attached_files.clear();
+                PromptInput { text, images }
+            };
             let before_turns = session.history().len();
-            console.generate(&mut session, &current, &meta.id, &input, &cancel)?;
+            console.generate(&mut session, &current, &meta.id, &effective_input, &cancel)?;
             persist_after_turn(&mut meta, &current, &session, before_turns);
             for failure in session.mcp.take_failures() {
                 crate::logging::warn("mcp", &failure);
@@ -237,6 +261,7 @@ pub(crate) fn run(
             &mut meta,
             &mut console,
             &cancel,
+            &mut attached_files,
         )? {
             CommandResult::Exit => return Ok(()),
             CommandResult::Continue => continue,
@@ -327,6 +352,7 @@ fn handle_command<'a>(
     meta: &mut SessionMeta,
     console: &mut Console,
     cancel: &AtomicBool,
+    attached_files: &mut Vec<crate::attachments::AttachedFile>,
 ) -> io::Result<CommandResult> {
     let (name, arguments) = split_argument(command);
     let words: Vec<_> = arguments.split_whitespace().collect();
@@ -336,6 +362,39 @@ fn handle_command<'a>(
             console.notice(&help_text())?;
         }
         ("status", []) => console.notice(&status(current, session))?,
+        ("file", [] | ["list"]) => {
+            console.notice(&crate::attachments::format_attachment_list(attached_files))?;
+        }
+        ("file", ["clear"]) => {
+            attached_files.clear();
+            console.notice("Cleared attached files.")?;
+        }
+        ("file", ["rm" | "remove", raw_idx]) => match raw_idx.parse::<usize>() {
+            Ok(idx) if idx >= 1 && idx <= attached_files.len() => {
+                let removed = attached_files.remove(idx - 1);
+                console.notice(&format!("Removed attachment: {}", removed.display_path()))?;
+            }
+            _ => {
+                console.notice("Use /file rm <N> with a 1-based index from /file list.")?;
+            }
+        },
+        ("file", _) => {
+            let existing: usize = attached_files.iter().map(|f| f.bytes).sum();
+            match crate::attachments::load_attached_file(arguments, existing) {
+                Ok(file) => {
+                    let path = file.display_path();
+                    let bytes = file.bytes;
+                    attached_files.push(file);
+                    console.notice(&format!(
+                        "Attached {path} ({bytes} bytes). It will be included in your next message ({} attached; /file list to view).",
+                        attached_files.len()
+                    ))?;
+                }
+                Err(err) => {
+                    console.notice(&err)?;
+                }
+            }
+        }
         ("goal", _) => {
             handle_goal(arguments, current, session, meta, console, cancel)?;
             return Ok(CommandResult::Continue);
@@ -370,6 +429,7 @@ fn handle_command<'a>(
         ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
             session.clear_history();
+            attached_files.clear();
             session.project_instructions();
             session.clear_applied_adapter();
             *meta = SessionMeta::fresh();

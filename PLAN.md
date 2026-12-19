@@ -1,7 +1,8 @@
 # Plan: TurnQ-Seba (lokalny i LAN fork TurnQ)
 
 Bazowy commit upstream: `MoxxyLabs/TurnQ` `v0.1.0-alpha.68` (`1fc782f`)
-Branch roboczy: `feat/seba-local-lan`
+Stan `development`: `d561069` (zmergowane PR #1 `feat/linux-computer-control`, PR #2 `feat/seba-local-lan`, PR #4 `chore/ci-review`)
+Branch roboczy: `feat/local-file-access` (wcześniej `feat/seba-local-lan`)
 Remoty: `origin` = `https://github.com/SuperJaba/TurnQ.git`, `upstream` = `https://github.com/MoxxyLabs/TurnQ.git`
 
 ## Decyzje projektowe
@@ -30,12 +31,12 @@ Remoty: `origin` = `https://github.com/SuperJaba/TurnQ.git`, `upstream` = `https
   - Nowy moduł `crates/turnq-cli/src/local_env.rs`: `home_dir`, `credentials_path`, `default_adapters_dir`, `default_models_dir`, `is_engine_on_path`, `open_browser`, `no_browser_env`.
   - Przepięte importy w `mcp.rs`, `mcp/cli.rs`, `mcp/oauth.rs`, `models.rs`, `doctor.rs`, `setup.rs`, `repl.rs`.
 - [x] **5. Wycięcie MoxxyLabs Registry, `login`, `update` i gate'a Foundry**
-  - Usunięte pliki: `portal.rs`, `install.rs`, `update.rs`, `tests/portal_auth_cli.rs`.
+  - Usunięte pliki: `install.rs`, `update.rs`, `tests/portal_auth_cli.rs` (`portal.rs` przywrócony w PR #1 jako opcjonalny za featurem `portal`).
   - `foundry.rs`: usunięte wywołania `portal::require_foundry_access()` — działa w pełni lokalnie.
   - `main.rs`, `repl.rs`, `setup.rs`, `doctor.rs`, `cli_help.rs`: usunięte komendy `install`, `login`, `logout`, `whoami`, `pull`, `adapter`, `update`, `engine dflash`, `pack pull`, `pack sync`, `pack list --remote` oraz krok KERN w kreatorze `setup`.
   - `crates/turnq-cli/tests/cli.rs` & `foundry_cli.rs`: dostosowane do nowej powierzchni CLI.
 - [x] **6. Konfiguracja i zależności**
-  - `crates/turnq-cli/Cargo.toml`: usunięta nieużywana zależność `ed25519-dalek`, zaktualizowany opis.
+  - `crates/turnq-cli/Cargo.toml`: `ed25519-dalek` oznaczony jako opcjonalna zależność pod featurem `portal` (`portal = ["dep:ed25519-dalek"]`, domyślnie wyłączony), zaktualizowany opis.
   - `examples/config.toml`: szablony profili pod:
     - `lmstudio` (`http://127.0.0.1:1234/v1` — LM Studio Vulkan przez WSL2 `mirrored`),
     - `macbook` (`http://macbook-pro.local:8080/v1` + `api_key_env` — `llama-server` Metal na M4 Pro 48 GB),
@@ -43,13 +44,14 @@ Remoty: `origin` = `https://github.com/SuperJaba/TurnQ.git`, `upstream` = `https
     - `remote` (zakomentowany przykład `allow_remote = true` po `https://`).
 - [x] **7. Weryfikacja**
   - `cargo test --no-fail-fast` — wszystkie testy jednostkowe i integracyjne zielone (po poprawce 2 asercji na nowe teksty pomocy/błędów w `cli.rs` i `foundry_cli.rs`).
-  - `cargo build --release --locked` — binarka `target/release/turnq` (16 MB).
+  - `cargo build --release --locked` — binarka `target/release/turnq` (16 MB bez zależności Linux computer control; ~22 MB po PR #1).
   - Smoke test `turnq doctor` (`lmstudio` + `macbook-lan`), `turnq foundry status` (`enabled locally`), usunięte komendy `login`/`install` zwracają `Unknown command`.
 
 ## TODO
 
-- [ ] **Dostęp do lokalnych plików przez TurnQ**
+- [x] **Dostęp do lokalnych plików przez TurnQ**
   - Dodać sposób jawnego udostępniania wybranych plików aplikacji TurnQ i przekazywania ich treści do modelu. Samą ścieżkę model widzi tylko jako tekst; nie ma bezpośredniego dostępu do systemu plików hosta.
+  - Zaimplementowane przez `/file` w REPL oraz powtarzalny `--file` dla `turnq run` / `turnq goal` (`crates/turnq-cli/src/attachments.rs`).
 
 ## Przydatne komendy
 
