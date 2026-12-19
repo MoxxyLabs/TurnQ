@@ -609,7 +609,7 @@ pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, St
             updated: false,
             method: "manual-windows".into(),
             message: format!(
-                "TurnQ {latest_tag} is available. On Windows, run:\n  irm https://github.com/{GITHUB_REPO}/releases/latest/download/turnq-installer.ps1 | iex"
+                "TurnQ {latest_tag} is available. On Windows, run:\n  curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 \"https://raw.githubusercontent.com/{GITHUB_REPO}/{latest_tag}/install.ps1\"\n  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\\install.ps1 -Version {latest_tag}"
             ),
         });
     }
