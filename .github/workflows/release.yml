@@ -129,6 +129,7 @@ jobs:
         with:
           key: rust-1.85.1-${{ matrix.target }}
           cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch locked dependencies
         run: cargo fetch --locked --target "$RUST_TARGET"
       - name: Test and build locked sources
@@ -176,6 +177,7 @@ jobs:
     needs: [select, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: write
     concurrency:
