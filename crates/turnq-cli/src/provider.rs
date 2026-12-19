@@ -86,6 +86,8 @@ pub enum Backend {
         reasoning_effort: bool,
         /// Profile override for image input. `None` asks llama-server's `/props`.
         vision: Option<bool>,
+        /// Allow non-LAN HTTPS endpoints (explicit opt-in; default allows loopback and private LAN).
+        allow_remote: bool,
         /// Optional declared adapters served by a local llama-server endpoint.
         adapters: Vec<EndpointAdapter>,
     },
@@ -208,8 +210,6 @@ fn has_mmproj_flag(extra_args: &[String]) -> bool {
     }
     enabled
 }
-
-pub(crate) use managed::record_verified_artifact;
 
 pub struct Request<'a> {
     pub messages: &'a [Value],
@@ -770,10 +770,11 @@ impl Connection {
             Backend::LocalEndpoint {
                 base_url,
                 api_key_env,
+                allow_remote,
                 adapters,
                 ..
             } => {
-                let endpoint = Endpoint::new(base_url)?;
+                let endpoint = Endpoint::new_with_policy(base_url, *allow_remote)?;
                 let key = api_key_env.as_deref().map(api_key_from_env).transpose()?;
                 let scales = if adapters.is_empty() {
                     None
@@ -903,9 +904,10 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
         Backend::LocalEndpoint {
             base_url,
             api_key_env,
+            allow_remote,
             ..
         } => {
-            Endpoint::new(base_url)?;
+            Endpoint::new_with_policy(base_url, *allow_remote)?;
             if api_key_env
                 .as_ref()
                 .is_some_and(|name| !valid_env_name(name))
@@ -927,6 +929,33 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_private_lan_ip(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+    }
+}
+
+fn is_local_or_lan_host(host: &str) -> bool {
+    let bare = host.trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(addr) = bare.parse::<IpAddr>() {
+        return is_private_lan_ip(addr);
+    }
+    let lower = bare.to_ascii_lowercase();
+    lower.len() > ".local".len() && lower.ends_with(".local") && !lower.ends_with("..local")
+}
+
 #[derive(Clone)]
 struct Endpoint {
     url: Url,
@@ -934,15 +963,13 @@ struct Endpoint {
 
 impl Endpoint {
     fn new(base_url: &str) -> Result<Self, Error> {
+        Self::new_with_policy(base_url, false)
+    }
+
+    fn new_with_policy(base_url: &str, allow_remote: bool) -> Result<Self, Error> {
         let mut url = Url::parse(base_url)
             .map_err(|_| Error::new("configuration", "Invalid provider base URL."))?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        });
+        let local_or_lan = url.host_str().is_some_and(is_local_or_lan_host);
         if !url.has_host()
             || url.query().is_some()
             || url.fragment().is_some()
@@ -954,10 +981,16 @@ impl Endpoint {
                 "Provider base URL must include a host and omit credentials, query, and fragment.",
             ));
         }
-        if !loopback || !matches!(url.scheme(), "http" | "https") {
+        if !matches!(url.scheme(), "http" | "https") {
             return Err(Error::new(
                 "configuration",
-                "TurnQ runs local models only. Use a loopback URL such as http://127.0.0.1:8080/v1.",
+                "Provider base URL must use http:// or https://.",
+            ));
+        }
+        if !local_or_lan && !(allow_remote && url.scheme() == "https") {
+            return Err(Error::new(
+                "configuration",
+                "Only loopback and private LAN URLs are allowed by default (e.g. http://127.0.0.1:1234/v1, http://192.168.1.20:8080/v1, or http://macbook.local:8080/v1). Set allow_remote = true for a remote https:// endpoint.",
             ));
         }
         let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));

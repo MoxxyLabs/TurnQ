@@ -17,11 +17,12 @@ mod goal;
 mod hardware;
 mod hex;
 mod images;
-mod install;
+mod local_env;
 mod logging;
 mod mcp;
 mod memory;
 mod models;
+#[cfg(feature = "portal")]
 mod portal;
 mod provider;
 mod queue;
@@ -35,7 +36,6 @@ mod session_store;
 mod setup;
 mod terminal;
 mod todo;
-mod update;
 mod workspace_index;
 
 use config::{AdapterSelection, Config};
@@ -173,13 +173,14 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
                 return Ok(());
             }
         }
+        #[cfg(feature = "portal")]
         ["adapter", "list" | "pull", "-h" | "--help"] => {
             if let Some(help) = cli_help::command_help("adapter") {
                 println!("{help}");
                 return Ok(());
             }
         }
-        ["engine", "status" | "stop" | "dflash", "-h" | "--help"] => {
+        ["engine", "status" | "stop", "-h" | "--help"] => {
             if let Some(help) = cli_help::command_help("engine") {
                 println!("{help}");
                 return Ok(());
@@ -246,45 +247,33 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         .positionals
         .first()
         .is_some_and(|command| command == "resume");
-    let is_install = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "install");
-    let is_login = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "login");
-    let is_pull = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "pull");
-    let is_adapter = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "adapter");
-    let is_update = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "update");
     let is_models = args
         .positionals
         .first()
         .is_some_and(|command| command == "models");
+    #[cfg(feature = "portal")]
+    let is_login = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "login");
+    #[cfg(feature = "portal")]
+    let is_pull = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "pull");
+    #[cfg(feature = "portal")]
+    let is_adapter = args
+        .positionals
+        .first()
+        .is_some_and(|command| command == "adapter");
     let is_json_cmd = matches!(
         args.positionals.first().map(String::as_str),
-        Some(
-            "login"
-                | "logout"
-                | "whoami"
-                | "pull"
-                | "adapter"
-                | "update"
-                | "engine"
-                | "doctor"
-                | "models"
-                | "eval"
-        )
-    );
+        Some("engine" | "doctor" | "models" | "eval")
+    ) || (cfg!(feature = "portal")
+        && matches!(
+            args.positionals.first().map(String::as_str),
+            Some("login" | "logout" | "whoami" | "pull" | "adapter")
+        ));
     if !is_run
         && !is_goal
         && !is_eval
@@ -358,53 +347,38 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval.",
         ));
     }
-    if !is_install
-        && (args.list
-            || args.quant.is_some()
-            || args.from_file.is_some()
-            || args.engine.is_some()
-            || args.no_default)
-    {
-        return Err(CliError::usage(
-            "--list, --quant, --from-file, --engine and --no-default require turnq install.",
-        ));
-    }
-    let is_engine = args
-        .positionals
-        .first()
-        .is_some_and(|command| command == "engine");
-    if args.dir.is_some() && !is_install && !is_adapter && !is_pull && !is_engine {
-        return Err(CliError::usage(
-            "--dir requires turnq install, turnq pull, turnq adapter pull, or turnq engine dflash.",
-        ));
-    }
-    if args.portal.is_some() && !is_login && !is_adapter && !is_pull {
-        return Err(CliError::usage(
-            "--portal requires turnq login, turnq pull, or turnq adapter.",
-        ));
-    }
-    if args.no_open && !is_login {
-        return Err(CliError::usage("--no-open requires turnq login."));
-    }
-    if args.no_base && !is_pull && !is_adapter {
-        return Err(CliError::usage(
-            "--no-base requires turnq pull or turnq adapter pull.",
-        ));
-    }
-    if args.check_only && !is_update {
-        return Err(CliError::usage("--check-only requires turnq update."));
-    }
     if (args.keep_files || args.yes) && !is_models {
         return Err(CliError::usage(
             "--keep-files and --yes require turnq models.",
         ));
+    }
+    #[cfg(feature = "portal")]
+    {
+        if args.dir.is_some() && !is_adapter && !is_pull {
+            return Err(CliError::usage(
+                "--dir requires turnq pull or turnq adapter pull.",
+            ));
+        }
+        if args.portal.is_some() && !is_login && !is_adapter && !is_pull {
+            return Err(CliError::usage(
+                "--portal requires turnq login, turnq pull, or turnq adapter.",
+            ));
+        }
+        if args.no_open && !is_login {
+            return Err(CliError::usage("--no-open requires turnq login."));
+        }
+        if args.no_base && !is_pull && !is_adapter {
+            return Err(CliError::usage(
+                "--no-base requires turnq pull or turnq adapter pull.",
+            ));
+        }
     }
     if args.dry_run && !is_models {
         return Err(CliError::usage("--dry-run requires turnq models prune."));
     }
     if args.json && !is_json_cmd {
         return Err(CliError::usage(
-            "--json requires turnq eval, turnq models, turnq doctor, turnq engine, turnq login, turnq logout, turnq whoami, turnq pull, turnq adapter, or turnq update.",
+            "--json requires turnq eval, turnq models, turnq doctor, or turnq engine.",
         ));
     }
     match args.positionals.as_slice() {
@@ -414,15 +388,24 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             let path = config::resolve_path(args.config).map_err(CliError::usage)?;
             setup_and_chat(path, args.profile.as_deref(), None, false)
         }
-        [command, ..] if command == "install" => run_install(args),
         [command, ..] if command == "run" || command == "goal" => run_once(args),
         [command, ..] if command == "eval" => run_eval(args),
+        #[cfg(feature = "portal")]
         [command, ..] if command == "login" => run_login(args),
+        #[cfg(feature = "portal")]
         [command, ..] if command == "logout" => run_logout(args),
+        #[cfg(feature = "portal")]
         [command, ..] if command == "whoami" => run_whoami(args),
+        #[cfg(feature = "portal")]
         [command, ..] if command == "pull" => run_pull(args),
+        #[cfg(feature = "portal")]
         [command, ..] if command == "adapter" => run_adapter(args),
-        [command, ..] if command == "update" => run_update(args),
+        #[cfg(not(feature = "portal"))]
+        [command, ..] if matches!(command.as_str(), "login" | "logout" | "whoami" | "pull" | "adapter") => {
+            Err(CliError::usage(
+                "Portal/registry support is disabled in this build. Rebuild with `--features portal`.",
+            ))
+        }
         [command, ..] if command == "engine" => run_engine(args),
         [command, ..] if command == "doctor" => run_doctor(args),
         [command, ..] if command == "models" => run_models(args),
@@ -1454,85 +1437,7 @@ fn run_eval(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_install(args: Args) -> Result<(), CliError> {
-    if args.list {
-        print!("{}", install::render_catalog());
-        return Ok(());
-    }
-    let [_, spec] = args.positionals.as_slice() else {
-        return Err(CliError::usage(
-            "Use `turnq install kern@35B`, `turnq install kern@27B`, or `turnq install --list`.",
-        ));
-    };
-    let config_path = config::resolve_path(args.config).map_err(CliError::usage)?;
-    let cancel = cancel_token()?;
-    let res = install::run(
-        &install::InstallOptions {
-            spec: spec.clone(),
-            config_path,
-            profile_override: args.profile,
-            quant: args.quant,
-            dir: args.dir,
-            from_file: args.from_file,
-            engine: args.engine,
-            set_default: !args.no_default,
-        },
-        &cancel,
-    )
-    .map_err(CliError::runtime)?;
-    if res.is_adapter {
-        println!(
-            "Installed VELM adapter '{}' for profile '{}'\n  file:   {}\n  sha256: {}\n  config: {}",
-            res.model_or_adapter,
-            res.profile_name,
-            res.artifact_path.display(),
-            res.sha256,
-            res.config_path.display()
-        );
-    } else if res.core_release.is_some() || !res.installed_adapters.is_empty() {
-        println!(
-            "Installed bundle '{}' as profile '{}'",
-            res.model_or_adapter, res.profile_name
-        );
-        if let Some(core_rel) = &res.core_release {
-            println!("  core:     {} ({})", core_rel, res.artifact_path.display());
-        } else {
-            println!("  core:     {}", res.artifact_path.display());
-        }
-        if let Some(engram) = &res.engram_path {
-            println!("  engram:   {}", engram.display());
-        }
-        if !res.installed_adapters.is_empty() {
-            println!("  adapters: {}", res.installed_adapters.join(", "));
-        }
-        println!(
-            "  sha256:   {}\n  config:   {}\n\nStart chatting with:\n  turnq --profile {}",
-            res.sha256,
-            res.config_path.display(),
-            res.profile_name
-        );
-    } else {
-        println!(
-            "Installed model '{}' as profile '{}'\n  file:   {}\n  sha256: {}\n  config: {}\n\nStart chatting with:\n  turnq --profile {}",
-            res.model_or_adapter,
-            res.profile_name,
-            res.artifact_path.display(),
-            res.sha256,
-            res.config_path.display(),
-            res.profile_name
-        );
-    }
-    Ok(())
-}
-
-fn write_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {
-    let mut out = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, value)
-        .map_err(|error| CliError::runtime(error.to_string()))?;
-    out.write_all(b"\n")?;
-    Ok(())
-}
-
+#[cfg(feature = "portal")]
 fn run_login(args: Args) -> Result<(), CliError> {
     if args.positionals.len() > 1 {
         return Err(CliError::usage(
@@ -1557,6 +1462,7 @@ fn run_login(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(feature = "portal")]
 fn run_logout(args: Args) -> Result<(), CliError> {
     if args.positionals.len() > 1 {
         return Err(CliError::usage("Use turnq logout [--json]."));
@@ -1575,6 +1481,7 @@ fn run_logout(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(feature = "portal")]
 fn run_whoami(args: Args) -> Result<(), CliError> {
     if args.positionals.len() > 1 {
         return Err(CliError::usage("Use turnq whoami [--json]."));
@@ -1588,30 +1495,7 @@ fn run_whoami(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
-fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>) {
-    if let Some(prof) = profile {
-        println!(
-            "\nConfigured TurnQ profile '{}' in {}",
-            prof,
-            config_path.display()
-        );
-        if install::is_engine_on_path("llama-server") {
-            println!("Ready! Start coding locally with:\n  turnq");
-        } else {
-            println!(
-                "One last step: install llama.cpp once:\n  brew install llama.cpp\nThen start coding locally with:\n  turnq"
-            );
-        }
-        println!(
-            "\nHow your local engine runs:\n  • Pre-warms in background on open (live progress shown in chat).\n  • Context is auto-sized for your laptop RAM to prevent swap.\n  • Stops when the last TurnQ window closes, and after 30m idle.\n  • Manage anytime with `turnq engine status`, `turnq engine stop`, or `/engine stop`."
-        );
-    } else {
-        println!(
-            "\nAdapter saved. Pull a matching base model (`turnq pull kern-27b-v0.1`) or run `turnq` to chat."
-        );
-    }
-}
-
+#[cfg(feature = "portal")]
 fn run_pull(args: Args) -> Result<(), CliError> {
     let [_, spec] = args.positionals.as_slice() else {
         return Err(CliError::usage(
@@ -1630,24 +1514,16 @@ fn run_pull(args: Args) -> Result<(), CliError> {
         &cancel,
     )
     .map_err(CliError::runtime)?;
-    let configured_profile = config::resolve_path(args.config).ok().and_then(|cfg_path| {
-        install::register_pulled_result(&cfg_path, &res)
-            .ok()
-            .flatten()
-            .map(|p| (cfg_path, p))
-    });
     if args.json {
         write_pretty_json(&res)?;
     } else {
         print!("{}", portal::render_pull_summary(&res));
-        match configured_profile {
-            Some((cfg_path, prof)) => print_pull_ready_footer(&cfg_path, Some(&prof)),
-            None => print_pull_ready_footer(std::path::Path::new(""), None),
-        }
+        println!("Artifact saved locally. Add it to config.toml or run `turnq setup` for a GGUF profile.");
     }
     Ok(())
 }
 
+#[cfg(feature = "portal")]
 fn run_adapter(args: Args) -> Result<(), CliError> {
     match args.positionals.as_slice() {
         [_, action] if action == "list" => {
@@ -1681,21 +1557,11 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
                 &cancel,
             )
             .map_err(CliError::runtime)?;
-            let configured_profile = config::resolve_path(args.config)
-                .ok()
-                .and_then(|cfg_path| {
-                    install::register_pulled_result(&cfg_path, &res)
-                        .ok()
-                        .flatten()
-                        .map(|p| (cfg_path, p))
-                });
             if args.json {
                 write_pretty_json(&res)?;
             } else {
                 print!("{}", portal::render_pull_summary(&res));
-                if let Some((cfg_path, prof)) = configured_profile {
-                    print_pull_ready_footer(&cfg_path, Some(&prof));
-                }
+                println!("Adapter saved locally. Register it under [adapters.*] in config.toml.");
             }
             Ok(())
         }
@@ -1703,6 +1569,14 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
             "Use `turnq adapter list [--portal URL] [--json]` or `turnq adapter pull <slug[@version]> [--portal URL] [--dir PATH] [--no-base] [--json]`.",
         )),
     }
+}
+
+fn write_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, value)
+        .map_err(|error| CliError::runtime(error.to_string()))?;
+    out.write_all(b"\n")?;
+    Ok(())
 }
 
 fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
@@ -1725,203 +1599,47 @@ fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
 
     match sub {
         "list" => {
-            let mut remote = false;
-            let mut portal_override: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i] {
-                    "--json" => {}
-                    "--remote" => remote = true,
-                    "--portal" => {
-                        i += 1;
-                        portal_override = Some(
-                            rest.get(i)
-                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
-                                .to_string(),
-                        );
-                    }
-                    other => {
-                        return Err(CliError::usage(format!(
-                            "Unknown option {other:?} for `turnq pack list`."
-                        )));
-                    }
+            for flag in rest {
+                if *flag != "--json" {
+                    return Err(CliError::usage(format!(
+                        "Unknown option {flag:?} for `turnq pack list`."
+                    )));
                 }
-                i += 1;
             }
-            if remote {
-                let packs =
-                    portal::pack_list(portal_override.as_deref()).map_err(CliError::runtime)?;
-                if as_json {
-                    write_pretty_json(&packs)?;
-                } else if packs.is_empty() {
-                    println!("No signed Foundry Doc Packs published in the registry catalog.");
-                } else {
-                    println!("Registry Foundry Doc Packs ({} available):", packs.len());
-                    for rel in &packs {
-                        let eco = if rel.ecosystem.is_empty() {
-                            "any"
-                        } else {
-                            rel.ecosystem.as_str()
-                        };
-                        let range = rel
-                            .semver_range
-                            .as_deref()
-                            .map(|r| format!(" ({r})"))
-                            .unwrap_or_default();
-                        println!(
-                            "  - {:<24} {:<10} [{}] {}{}",
-                            rel.slug, rel.version, eco, rel.name, range
-                        );
-                    }
-                }
+            let packs = foundry_packs::list_pack_summaries();
+            if as_json {
+                write_pretty_json(&packs)?;
             } else {
-                let packs = foundry_packs::list_pack_summaries();
-                if as_json {
-                    write_pretty_json(&packs)?;
-                } else {
+                println!(
+                    "Installed Foundry Doc Packs ({} available, 0 GPU):",
+                    packs.len()
+                );
+                for p in &packs {
+                    let eco = if p.ecosystem.is_empty() {
+                        "any"
+                    } else {
+                        p.ecosystem.as_str()
+                    };
+                    let range = p
+                        .semver_range
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    let lora = p
+                        .recommended_lora
+                        .as_ref()
+                        .map(|l| format!("  lora: {}", l.spec()))
+                        .unwrap_or_default();
+                    let triggers = if !p.packages.is_empty() {
+                        p.packages.join(", ")
+                    } else {
+                        p.files.join(", ")
+                    };
                     println!(
-                        "Installed Foundry Doc Packs ({} available, 0 GPU):",
-                        packs.len()
+                        "  - {:<14} {:<30} {:>2} cards  [{}/{}]  {}{}{}",
+                        p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
                     );
-                    for p in &packs {
-                        let eco = if p.ecosystem.is_empty() {
-                            "any"
-                        } else {
-                            p.ecosystem.as_str()
-                        };
-                        let range = p
-                            .semver_range
-                            .as_deref()
-                            .map(|r| format!(" ({r})"))
-                            .unwrap_or_default();
-                        let lora = p
-                            .recommended_lora
-                            .as_ref()
-                            .map(|l| format!("  lora: {}", l.spec()))
-                            .unwrap_or_default();
-                        let triggers = if !p.packages.is_empty() {
-                            p.packages.join(", ")
-                        } else {
-                            p.files.join(", ")
-                        };
-                        println!(
-                            "  - {:<14} {:<30} {:>2} cards  [{}/{}]  {}{}{}",
-                            p.name, p.title, p.cards_count, p.source, eco, triggers, range, lora
-                        );
-                    }
                 }
-            }
-            Ok(())
-        }
-        "pull" => {
-            let mut spec: Option<String> = None;
-            let mut portal_override: Option<String> = None;
-            let mut with_lora = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i] {
-                    "--json" => {}
-                    "--with-lora" => with_lora = true,
-                    "--portal" => {
-                        i += 1;
-                        portal_override = Some(
-                            rest.get(i)
-                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
-                                .to_string(),
-                        );
-                    }
-                    flag if flag.starts_with('-') => {
-                        return Err(CliError::usage(format!(
-                            "Unknown option {flag:?} for `turnq pack pull`."
-                        )));
-                    }
-                    pos => {
-                        if spec.is_some() {
-                            return Err(CliError::usage(
-                                "Pass a single pack slug to `turnq pack pull <slug[@version]>`.",
-                            ));
-                        }
-                        spec = Some(pos.to_owned());
-                    }
-                }
-                i += 1;
-            }
-            let spec = spec.ok_or_else(|| {
-                CliError::usage(
-                    "Use `turnq pack pull <slug[@version]> [--portal URL] [--with-lora] [--json]`.",
-                )
-            })?;
-            let cancel = cancel_token()?;
-            let res = portal::pack_pull(
-                &portal::PackPullOptions {
-                    spec,
-                    portal_override,
-                    with_lora,
-                    json: as_json,
-                },
-                &cancel,
-            )
-            .map_err(CliError::runtime)?;
-            if as_json {
-                write_pretty_json(&res)?;
-            } else {
-                print!("{}", portal::render_pack_pull_summary(&res));
-            }
-            Ok(())
-        }
-        "sync" => {
-            let mut workspace: Option<PathBuf> = None;
-            let mut portal_override: Option<String> = None;
-            let mut with_lora = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i] {
-                    "--json" => {}
-                    "--with-lora" => with_lora = true,
-                    "--portal" => {
-                        i += 1;
-                        portal_override = Some(
-                            rest.get(i)
-                                .ok_or_else(|| CliError::usage("--portal requires a URL."))?
-                                .to_string(),
-                        );
-                    }
-                    flag if flag.starts_with('-') => {
-                        return Err(CliError::usage(format!(
-                            "Unknown option {flag:?} for `turnq pack sync`."
-                        )));
-                    }
-                    pos => {
-                        if workspace.is_some() {
-                            return Err(CliError::usage(
-                                "Pass at most one workspace path to `turnq pack sync [PATH]`.",
-                            ));
-                        }
-                        workspace = Some(PathBuf::from(pos));
-                    }
-                }
-                i += 1;
-            }
-            let target = match workspace {
-                Some(p) => p,
-                None => env::current_dir().map_err(|e| CliError::runtime(e.to_string()))?,
-            };
-            let cancel = cancel_token()?;
-            let res = portal::pack_sync(
-                &target,
-                portal_override.as_deref(),
-                with_lora,
-                as_json,
-                &cancel,
-            )
-            .map_err(CliError::runtime)?;
-            if as_json {
-                write_pretty_json(&res)?;
-            } else {
-                print!("{}", portal::render_pack_sync_summary(&res));
-            }
-            if !res.errors.is_empty() && res.pulled.is_empty() {
-                return Err(CliError::runtime(res.errors.join("; ")));
             }
             Ok(())
         }
@@ -2003,39 +1721,7 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             }
             Ok(())
         }
-        [_, action] if action == "dflash" => {
-            let cfg_path = config::resolve_path(args.config).map_err(CliError::usage)?;
-            let loaded = Config::load(Some(cfg_path.clone())).map_err(CliError::usage)?;
-            let profile_name = loaded
-                .initial_profile(args.profile.as_deref())
-                .map_err(CliError::usage)?
-                .to_owned();
-            let cancel = cancel_token()?;
-            let res = install::enable_dflash2_on_profile(
-                &cfg_path,
-                &profile_name,
-                args.dir.as_deref(),
-                &cancel,
-            )
-            .map_err(CliError::runtime)?;
-            // Stop any running resident daemon so the next turn starts with DFlash 2 immediately.
-            let _ = provider::daemon::stop();
-            if args.json {
-                write_pretty_json(&res)?;
-            } else {
-                println!(
-                    "Enabled DFlash 2 speculative decoding on profile '{}' ({}).",
-                    res.profile, res.draft_path
-                );
-                println!(
-                    "Restarted local engine state. Run `turnq` to chat with ~2x faster decode."
-                );
-            }
-            Ok(())
-        }
-        _ => Err(CliError::usage(
-            "Use `turnq engine status|stop|dflash [--profile NAME] [--json]`.",
-        )),
+        _ => Err(CliError::usage("Use `turnq engine status|stop [--json]`.")),
     }
 }
 
@@ -2153,33 +1839,6 @@ fn run_models(args: Args) -> Result<(), CliError> {
             "Use `turnq models [list]`, `turnq models rm NAME [--keep-files]`, or `turnq models prune [--dry-run] [--yes]`.",
         )),
     }
-}
-
-fn run_update(args: Args) -> Result<(), CliError> {
-    let check_subcmd = match args.positionals.as_slice() {
-        [_] => false,
-        [_, sub] if sub == "check" => true,
-        _ => {
-            return Err(CliError::usage(
-                "Use `turnq update [check] [--check-only] [--json]`.",
-            ));
-        }
-    };
-    let cancel = cancel_token()?;
-    let res = update::run(
-        &update::UpdateOptions {
-            check_only: args.check_only || check_subcmd,
-            json: args.json,
-        },
-        &cancel,
-    )
-    .map_err(CliError::runtime)?;
-    if args.json {
-        write_pretty_json(&res)?;
-    } else {
-        print!("{}", update::render_update_result(&res));
-    }
-    Ok(())
 }
 
 fn select_adapter(

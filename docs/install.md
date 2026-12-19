@@ -2,13 +2,13 @@
 
 TurnQ's release installers put a single executable in your user directory. They verify the release archive against `SHA256SUMS` before replacing a previous installation. You can run them without administrator privileges.
 
-The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples pin `v0.1.0-alpha.5` and download the installer from the matching source tag.
+The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. In the examples, replace `vX.Y.Z` with a published fork release tag.
 
 After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. With the shell installer or on Windows, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
 
 ## Homebrew (macOS and Linux)
 
-Install TurnQ directly from the official MoxxyLabs Homebrew tap (pre-built binaries for Apple Silicon, Intel macOS, ARM64 Linux, and x86-64 Linux):
+The official MoxxyLabs Homebrew tap installs upstream TurnQ, not the SuperJaba fork (pre-built binaries for Apple Silicon, Intel macOS, ARM64 Linux, and x86-64 Linux):
 
 ```sh
 brew install moxxylabs/tap/turnq
@@ -27,9 +27,9 @@ Upgrade later with `brew upgrade moxxylabs/tap/turnq` and uninstall with `brew u
 TurnQ provides binaries for x86-64 and ARM64 macOS and glibc-based Linux. The installer uses `curl`, `tar`, and either `sha256sum` or `shasum`.
 
 ```sh
-version=v0.1.0-alpha.5
+version=vX.Y.Z
 curl -q --proto '=https' --proto-redir '=https' --fail --location \
-  --output install.sh "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.sh"
+  --output install.sh "https://raw.githubusercontent.com/SuperJaba/TurnQ/$version/install.sh"
 ```
 
 Review `install.sh`, then run it.
@@ -46,8 +46,8 @@ To choose a different location, add `--install-dir "path/to/bin"`. Add your inst
 TurnQ provides an x64 Windows binary. Run the installer in PowerShell with `curl.exe` available.
 
 ```powershell
-$version = 'v0.1.0-alpha.5'
-curl.exe -q --proto '=https' --proto-redir '=https' --fail --location --output install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
+$version = 'vX.Y.Z'
+curl.exe -q --proto '=https' --proto-redir '=https' --fail --location --output install.ps1 "https://raw.githubusercontent.com/SuperJaba/TurnQ/$version/install.ps1"
 ```
 
 Review `install.ps1`, then run it.
