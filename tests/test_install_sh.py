@@ -22,7 +22,7 @@ args = sys.argv[1:]
 assert args[0] == "-q"
 for option in ("--proto", "--proto-redir"):
     assert args[args.index(option) + 1] == "=https"
-root = "https://github.com/MoxxyLabs/TurnQ/releases"
+root = "https://github.com/SuperJaba/TurnQ/releases"
 url = args[-1]
 if url == root + "/latest":
     assert args[args.index("--write-out") + 1] == "%{url_effective}"
