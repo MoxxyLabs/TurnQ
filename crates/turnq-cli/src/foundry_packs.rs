@@ -860,16 +860,28 @@ fn truncate_str_chars(text: &str, max_chars: usize) -> String {
 
 pub(crate) fn collect_workspace_deps(workspace: &Path) -> Vec<WorkspaceDep> {
     let mut deps = Vec::new();
+    let mut npm_peers = Vec::new();
     for dir in project_dirs(workspace) {
-        collect_npm_deps(&dir, &mut deps);
+        collect_npm_deps(&dir, &mut deps, &mut npm_peers);
         collect_pypi_deps(&dir, &mut deps);
         collect_cargo_deps(&dir, &mut deps);
         collect_go_deps(&dir, &mut deps);
     }
+    // A peer range states what a published package tolerates, not what the repo runs.
+    // When any manifest declares the package directly, that version wins; a peer-only
+    // package keeps its peer range as the only signal.
+    for peer in npm_peers {
+        if !deps
+            .iter()
+            .any(|d| d.ecosystem == "npm" && d.name == peer.name)
+        {
+            deps.push(peer);
+        }
+    }
     deps
 }
 
-fn collect_npm_deps(dir: &Path, out: &mut Vec<WorkspaceDep>) {
+fn collect_npm_deps(dir: &Path, out: &mut Vec<WorkspaceDep>, peers: &mut Vec<WorkspaceDep>) {
     let Ok(file) = fs::File::open(dir.join("package.json")) else {
         return;
     };
@@ -902,11 +914,16 @@ fn collect_npm_deps(dir: &Path, out: &mut Vec<WorkspaceDep>) {
                 } else {
                     (key.clone(), raw_spec.to_owned())
                 };
-                out.push(WorkspaceDep {
+                let dep = WorkspaceDep {
                     ecosystem: "npm".to_owned(),
                     name,
                     version_spec: spec,
-                });
+                };
+                if field == "peerDependencies" {
+                    peers.push(dep);
+                } else {
+                    out.push(dep);
+                }
             }
         }
     }
@@ -2807,5 +2824,49 @@ tokio = { version = "1.42", features = ["full"] }
             prefetch_doc_pack("fix typo in changelog", &["fastapi".to_owned()]).is_none(),
             "neutral prompt must not false-positive on fastapi pack"
         );
+    }
+
+    #[test]
+    fn peer_dependency_range_yields_to_a_direct_declaration_in_the_workspace() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("turnq-docpacks-peers-{}", u64::from_ne_bytes(rand)));
+        fs::create_dir_all(root.join("packages/zod-plugin")).unwrap();
+        fs::create_dir_all(root.join("packages/test-utils")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"devDependencies":{"zod":"^3.23.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/zod-plugin/package.json"),
+            r#"{"peerDependencies":{"zod":">=3"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/test-utils/package.json"),
+            r#"{"peerDependencies":{"vitest":">=3"}}"#,
+        )
+        .unwrap();
+
+        let deps = collect_workspace_deps(&root);
+        let zod: Vec<_> = deps.iter().filter(|d| d.name == "zod").collect();
+        assert_eq!(zod.len(), 1, "deps={deps:?}");
+        assert_eq!(zod[0].version_spec, "^3.23.0");
+        assert!(deps
+            .iter()
+            .any(|d| d.name == "vitest" && d.version_spec == ">=3"));
+
+        let active = resolve_active_packs(&root, &DocPacksMode::Auto);
+        assert!(
+            !active.contains(&"zod4".to_owned()),
+            "peer zod >=3 must not override the direct zod ^3.23.0: {active:?}"
+        );
+        assert!(
+            active.contains(&"vitest3".to_owned()),
+            "a peer-only vitest >=3 still activates vitest3: {active:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
