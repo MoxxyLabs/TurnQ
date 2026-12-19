@@ -3,8 +3,7 @@
 
 use crate::config::{self, Config, ProviderKind};
 use crate::config_store;
-use crate::install;
-use crate::portal;
+use crate::local_env;
 use crate::provider::daemon;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -97,10 +96,10 @@ pub struct PruneResult {
 
 pub fn managed_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(p) = install::default_models_dir() {
+    if let Ok(p) = local_env::default_models_dir() {
         roots.push(p);
     }
-    if let Ok(p) = portal::default_adapters_dir() {
+    if let Ok(p) = local_env::default_adapters_dir() {
         if !roots.contains(&p) {
             roots.push(p);
         }
@@ -162,10 +161,10 @@ fn load_config_for_inspection(
 
 fn scan_orphans(roots: &[PathBuf], referenced: &BTreeSet<PathBuf>) -> Vec<OrphanFile> {
     let mut orphans = Vec::new();
-    let models_dir = install::default_models_dir()
+    let models_dir = local_env::default_models_dir()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok());
-    let adapters_dir = portal::default_adapters_dir()
+    let adapters_dir = local_env::default_adapters_dir()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok());
 
@@ -625,7 +624,7 @@ pub fn remove(
     let mut kept_files = Vec::new();
     let mut freed_bytes = 0u64;
     let mut seen_candidates: BTreeSet<PathBuf> = BTreeSet::new();
-    let adapters_canon = portal::default_adapters_dir()
+    let adapters_canon = local_env::default_adapters_dir()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok());
 
@@ -707,7 +706,7 @@ pub fn prune(explicit_config: Option<PathBuf>, dry_run: bool) -> Result<PruneRes
         });
     }
 
-    let adapters_canon = portal::default_adapters_dir()
+    let adapters_canon = local_env::default_adapters_dir()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok());
 
