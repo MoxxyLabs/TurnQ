@@ -276,7 +276,10 @@ impl ComputerError {
 #[cfg(target_os = "macos")]
 pub(crate) type LiveHandles = super::macos::MacHandles;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) type LiveHandles = super::linux::LinuxHandles;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[derive(Default)]
 pub(crate) struct LiveHandles;
 
@@ -295,7 +298,11 @@ pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
     {
         super::macos::status(open_settings)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::status(open_settings)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = open_settings;
         let platform = if cfg!(target_os = "windows") {
@@ -311,7 +318,7 @@ pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
                 screen_recording: false,
             },
             limitations: vec![
-                "Native computer control is currently implemented for macOS; Linux and Windows backends are not built yet."
+                "Native computer control is currently implemented for macOS and Linux; the Windows backend is not built yet."
                     .to_owned(),
             ],
             settings_opened: None,
@@ -324,7 +331,11 @@ pub(crate) fn request_missing_permissions() -> (bool, bool) {
     {
         super::macos::request_missing_permissions()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::request_missing_permissions()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         (false, false)
     }
@@ -336,7 +347,11 @@ pub(crate) fn list_apps(query: Option<&str>, limit: usize) -> (Vec<AppRecord>, b
         let apps = super::macos::scan_apps();
         page_apps(&apps, query, limit)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::list_apps(query, limit)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (query, limit);
         (Vec::new(), false)
@@ -352,7 +367,11 @@ pub(crate) fn resolve_apps(names: &[String]) -> Vec<(String, Resolution)> {
             .map(|req| (req.clone(), resolve_in_catalog(req, &apps)))
             .collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::resolve_apps(names)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         names
             .iter()
@@ -371,12 +390,16 @@ pub(crate) fn observe(
     {
         super::macos::observe(app_id, app_name, capture_screenshot, registry)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::observe(app_id, app_name, capture_screenshot, registry)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (app_id, app_name, capture_screenshot, registry);
         Err(ComputerError::new(
             "platform_unsupported",
-            "Native computer control is currently implemented for macOS only.",
+            "Native computer control is currently implemented for macOS and Linux only.",
         ))
     }
 }
@@ -392,12 +415,16 @@ pub(crate) fn perform_action(
     {
         super::macos::perform_action(app_id, app_name, action, previous, cancel)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::perform_action(app_id, app_name, action, previous, cancel)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (app_id, app_name, action, previous, cancel);
         Err(ComputerError::new(
             "platform_unsupported",
-            "Native computer control is currently implemented for macOS only.",
+            "Native computer control is currently implemented for macOS and Linux only.",
         ))
     }
 }
@@ -410,12 +437,16 @@ pub(crate) fn zoom_region(
     {
         super::macos::zoom_region(previous, region)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::zoom_region(previous, region)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (previous, region);
         Err(ComputerError::new(
             "platform_unsupported",
-            "Native computer control is currently implemented for macOS only.",
+            "Native computer control is currently implemented for macOS and Linux only.",
         ))
     }
 }
@@ -429,12 +460,16 @@ pub(crate) fn capture_screenshot(
     {
         super::macos::capture_screenshot(app, display, region)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::capture_screenshot(app, display, region)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (app, display, region);
         Err(ComputerError::new(
             "platform_unsupported",
-            "Native screenshots are currently implemented for macOS only.",
+            "Native screenshots are currently implemented for macOS and Linux only.",
         ))
     }
 }
@@ -444,7 +479,11 @@ pub(crate) fn sample_window_luma_thumb(app_id: &str) -> Option<Vec<u8>> {
     {
         super::macos::sample_window_luma_thumb(app_id)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::sample_window_luma_thumb(app_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = app_id;
         None
@@ -456,12 +495,16 @@ pub(crate) fn capture_app_checkpoint(app_id: &str) -> Result<CapturedImage, Comp
     {
         super::macos::capture_app_checkpoint(app_id)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::capture_app_checkpoint(app_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = app_id;
         Err(ComputerError::new(
             "platform_unsupported",
-            "Native screenshots are currently implemented for macOS only.",
+            "Native screenshots are currently implemented for macOS and Linux only.",
         ))
     }
 }

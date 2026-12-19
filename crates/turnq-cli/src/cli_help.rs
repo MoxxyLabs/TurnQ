@@ -291,6 +291,25 @@ Options:
   --config FILE       Configuration file path (or TURNQ_CONFIG)
   --json              Emit structured versioned JSON report",
         ),
+        #[cfg(feature = "portal")]
+        "login" | "logout" | "whoami" => Some(
+            "\
+Usage: turnq login [--portal URL] [--no-open] [--json]
+       turnq logout [--json]
+       turnq whoami [--json]
+
+Authenticate with MoxxyLabs Portal via RFC 8628 Device Flow.
+Local inference never phones home once artifacts are downloaded.",
+        ),
+        #[cfg(feature = "portal")]
+        "pull" | "adapter" => Some(
+            "\
+Usage: turnq pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
+       turnq adapter list [--portal URL] [--json]
+       turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
+
+Pull signed KERN base models or VELM LoRA adapters from MoxxyLabs Registry.",
+        ),
         "logs" => Some(
             "\
 Usage: turnq logs [--engine] [--lines N] [--path] [--clear]

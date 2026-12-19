@@ -13,6 +13,7 @@ publish = false
 
 [features]
 default = ["smart-nav-treesitter"]
+portal = ["dep:ed25519-dalek"]
 smart-nav-treesitter = [
     "dep:tree-sitter",
     "dep:tree-sitter-go",
@@ -22,10 +23,19 @@ smart-nav-treesitter = [
     "dep:tree-sitter-typescript",
 ]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keep these versions within the workspace's Rust 1.85 MSRV.
+async-recursion = "1"
+atspi = { version = "=0.30.0", default-features = false, features = ["connection", "proxies"] }
+enigo = { version = "=0.6.1", default-features = false, features = ["x11rb", "wayland", "libei_tokio"] }
+futures-lite = "2"
+xcap = "=0.8.0"
+
 [dependencies]
 base64 = "0.22"
 ctrlc = "3.4"
 crossterm = "0.29"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"], optional = true }
 getrandom = "0.3"
 # Newer versions require Rust 1.88 / 1.96; keep compatible with MSRV 1.85.1.
 grep-regex = "=0.1.14"

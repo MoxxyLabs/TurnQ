@@ -46,6 +46,11 @@ Remoty: `origin` = `https://github.com/SuperJaba/TurnQ.git`, `upstream` = `https
   - `cargo build --release --locked` — binarka `target/release/turnq` (16 MB).
   - Smoke test `turnq doctor` (`lmstudio` + `macbook-lan`), `turnq foundry status` (`enabled locally`), usunięte komendy `login`/`install` zwracają `Unknown command`.
 
+## TODO
+
+- [ ] **Dostęp do lokalnych plików przez TurnQ**
+  - Dodać sposób jawnego udostępniania wybranych plików aplikacji TurnQ i przekazywania ich treści do modelu. Samą ścieżkę model widzi tylko jako tekst; nie ma bezpośredniego dostępu do systemu plików hosta.
+
 ## Przydatne komendy
 
 ```bash
