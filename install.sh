@@ -86,7 +86,7 @@ fetch() {
         --connect-timeout 15 "$@"
 }
 
-releases=https://github.com/MoxxyLabs/TurnQ/releases
+releases=https://github.com/SuperJaba/TurnQ/releases
 if [ -z "$version" ]; then
     no_stable='could not find a stable TurnQ release. To use a prerelease, pass --version TAG.'
     release_url=$(fetch --output /dev/null --write-out '%{url_effective}' "$releases/latest") \
