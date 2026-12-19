@@ -1721,9 +1721,7 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             }
             Ok(())
         }
-        _ => Err(CliError::usage(
-            "Use `turnq engine status|stop [--json]`.",
-        )),
+        _ => Err(CliError::usage("Use `turnq engine status|stop [--json]`.")),
     }
 }
 

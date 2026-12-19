@@ -7,7 +7,7 @@ use super::platform::{
     ImageBudget, Observation, PermissionsStatus, RawCapture, Resolution, ScrollDirection,
     StatusReport, Target,
 };
-use super::tree::{AppTree, IndexRegistry, NodeSnapshot, Rect, build_tree};
+use super::tree::{build_tree, AppTree, IndexRegistry, NodeSnapshot, Rect};
 use atspi::connection::AccessibilityConnection;
 use atspi::proxy::accessible::ObjectRefExt;
 use atspi::proxy::proxy_ext::ProxyExt;
@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 use xcap::image::codecs::png::PngEncoder;
-use xcap::image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops};
+use xcap::image::{imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 use xcap::{Monitor, Window};
 
 const AX_TREE_LIMIT: usize = 1800;

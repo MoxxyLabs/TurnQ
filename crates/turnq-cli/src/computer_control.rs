@@ -9,10 +9,10 @@
 
 mod access;
 mod keys;
-#[cfg(target_os = "macos")]
-mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod overlay;
 mod platform;
 mod tree;
