@@ -108,6 +108,7 @@ jobs:
     timeout-minutes: 30
     env:
       RUST_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: '1.85.1'
       TAG: ${{ needs.select.outputs.tag }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
@@ -121,12 +122,16 @@ jobs:
           python-version: '3.12'
       - name: Install Rust toolchain
         run: rustup toolchain install 1.85.1 --profile minimal --target "$RUST_TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rust-1.85.1-${{ matrix.target }}
+          cache-on-failure: false
       - name: Fetch locked dependencies
-        run: cargo +1.85.1 fetch --locked --target "$RUST_TARGET"
+        run: cargo fetch --locked --target "$RUST_TARGET"
       - name: Test and build locked sources
         run: |
-          cargo +1.85.1 test --workspace --target "$RUST_TARGET" --locked --offline
-          cargo +1.85.1 build --workspace --target "$RUST_TARGET" --release --locked --offline
+          cargo test --workspace --target "$RUST_TARGET" --locked --offline
+          cargo build --workspace --target "$RUST_TARGET" --release --locked --offline
       - name: Package and run the archived executable
         run: python .github/scripts/release.py package "$TAG" "$RUST_TARGET"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -239,6 +244,7 @@ jobs:
           throw 'Could not install the published release'
 
   homebrew-tap:
+    if: github.repository == 'MoxxyLabs/TurnQ'
     needs: [select, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
