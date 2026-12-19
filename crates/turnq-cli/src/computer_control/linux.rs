@@ -27,6 +27,18 @@ const AX_TREE_LIMIT: usize = 1800;
 const AX_DEPTH_LIMIT: usize = 48;
 const AX_NODE_LIMIT: usize = 5000;
 
+fn block_on_async<F: std::future::Future>(future: F) -> F::Output {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("create Tokio runtime for AT-SPI")
+    });
+    runtime.block_on(future)
+}
+
 pub(crate) struct LinuxHandles {
     connection: AccessibilityConnection,
     elements: Vec<ObjectRefOwned>,
@@ -211,7 +223,7 @@ pub(crate) fn status(open_settings: Option<&str>) -> StatusReport {
     let wayland = is_wayland_session();
     let display_available =
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let accessibility = futures_lite::future::block_on(AccessibilityConnection::new()).is_ok();
+    let accessibility = block_on_async(AccessibilityConnection::new()).is_ok();
     let mut limitations = Vec::new();
     if !accessibility {
         limitations.push(
@@ -858,19 +870,18 @@ pub(crate) fn observe(
     capture_screenshot: bool,
     registry: &mut IndexRegistry,
 ) -> Result<Observation, ComputerError> {
-    let connection =
-        futures_lite::future::block_on(AccessibilityConnection::new()).map_err(|error| {
-            ComputerError::new(
-                "permission_denied",
-                format!("The AT-SPI accessibility bus is unavailable: {error}"),
-            )
-        })?;
-    let (app, _) = futures_lite::future::block_on(matching_app(&connection, app_id, app_name))?;
-    let window = futures_lite::future::block_on(window_ref(&connection, &app))?;
+    let connection = block_on_async(AccessibilityConnection::new()).map_err(|error| {
+        ComputerError::new(
+            "permission_denied",
+            format!("The AT-SPI accessibility bus is unavailable: {error}"),
+        )
+    })?;
+    let (app, _) = block_on_async(matching_app(&connection, app_id, app_name))?;
+    let window = block_on_async(window_ref(&connection, &app))?;
     let mut elements = Vec::new();
     let mut count = 0;
     let (root, window_title, window_frame) = if let Some(window_ref) = window {
-        let node = futures_lite::future::block_on(accessible_node(
+        let node = block_on_async(accessible_node(
             &connection,
             window_ref.clone(),
             &mut elements,
@@ -881,7 +892,7 @@ pub(crate) fn observe(
         let frame = node.frame;
         (node, title, frame)
     } else {
-        let mut node = futures_lite::future::block_on(accessible_node(
+        let mut node = block_on_async(accessible_node(
             &connection,
             app.clone(),
             &mut elements,
@@ -1327,7 +1338,7 @@ fn perform_atspi_action(
     wanted: &str,
 ) -> Result<ActionOutcome, ComputerError> {
     let (_, object) = accessible_element(previous, index)?;
-    futures_lite::future::block_on(async {
+    block_on_async(async {
         let proxy = object
             .as_accessible_proxy(previous.handles.connection.connection())
             .await
@@ -1371,7 +1382,7 @@ fn set_accessible_value(
     value: &str,
 ) -> Result<ActionOutcome, ComputerError> {
     let (_, object) = accessible_element(previous, index)?;
-    futures_lite::future::block_on(async {
+    block_on_async(async {
         let proxy = object
             .as_accessible_proxy(previous.handles.connection.connection())
             .await
