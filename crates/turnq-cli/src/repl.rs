@@ -81,10 +81,6 @@ const COMMANDS: &[(&str, &str)] = &[
         "/scratch",
         "Inspect or clear this chat's temporary scratchpad scripts (/scratch, view NAME, clear)",
     ),
-    (
-        "/file",
-        "Attach a local text file to your next message (/file PATH, list, rm N, clear)",
-    ),
     ("/context", "View or change the context window size"),
     ("/resume", "Resume a saved conversation session"),
     ("/new", "Start an empty conversation"),
@@ -194,6 +190,9 @@ pub(crate) fn run(
     if let Some(notice) = resumed_notice {
         console.notice(&notice)?;
     }
+    if let Some(notice) = crate::update::startup_update_notice() {
+        console.notice(&notice)?;
+    }
     if current.computer_control_enabled() {
         console.notice(
             "Computer control is enabled for this profile (use /computer off to disable or /computer status to check permissions).",
@@ -211,7 +210,6 @@ pub(crate) fn run(
         resume_picker(&mut meta, &current, &mut session, &mut console)?;
     }
     maybe_init_workspace_index(&current, &mut session, &mut console)?;
-    let mut attached_files: Vec<crate::attachments::AttachedFile> = Vec::new();
     loop {
         cancel.store(false, Ordering::Relaxed);
         let Some(input) = console.read()? else {
@@ -225,27 +223,8 @@ pub(crate) fn run(
             .then(|| input.text.strip_prefix('/'))
             .flatten();
         let Some(command) = command else {
-            let effective_input = if attached_files.is_empty() {
-                input
-            } else {
-                let text = crate::attachments::format_prompt_with_attachments(
-                    &attached_files,
-                    &input.text,
-                );
-                let prefix_len = text.len().saturating_sub(input.text.len());
-                let images = input
-                    .images
-                    .into_iter()
-                    .map(|mut img| {
-                        img.range = (img.range.start + prefix_len)..(img.range.end + prefix_len);
-                        img
-                    })
-                    .collect();
-                attached_files.clear();
-                PromptInput { text, images }
-            };
             let before_turns = session.history().len();
-            console.generate(&mut session, &current, &meta.id, &effective_input, &cancel)?;
+            console.generate(&mut session, &current, &meta.id, &input, &cancel)?;
             persist_after_turn(&mut meta, &current, &session, before_turns);
             for failure in session.mcp.take_failures() {
                 crate::logging::warn("mcp", &failure);
@@ -261,7 +240,6 @@ pub(crate) fn run(
             &mut meta,
             &mut console,
             &cancel,
-            &mut attached_files,
         )? {
             CommandResult::Exit => return Ok(()),
             CommandResult::Continue => continue,
@@ -352,7 +330,6 @@ fn handle_command<'a>(
     meta: &mut SessionMeta,
     console: &mut Console,
     cancel: &AtomicBool,
-    attached_files: &mut Vec<crate::attachments::AttachedFile>,
 ) -> io::Result<CommandResult> {
     let (name, arguments) = split_argument(command);
     let words: Vec<_> = arguments.split_whitespace().collect();
@@ -362,43 +339,11 @@ fn handle_command<'a>(
             console.notice(&help_text())?;
         }
         ("status", []) => console.notice(&status(current, session))?,
-        ("file", [] | ["list"]) => {
-            console.notice(&crate::attachments::format_attachment_list(attached_files))?;
-        }
-        ("file", ["clear"]) => {
-            attached_files.clear();
-            console.notice("Cleared attached files.")?;
-        }
-        ("file", ["rm" | "remove", raw_idx]) => match raw_idx.parse::<usize>() {
-            Ok(idx) if idx >= 1 && idx <= attached_files.len() => {
-                let removed = attached_files.remove(idx - 1);
-                console.notice(&format!("Removed attachment: {}", removed.display_path()))?;
-            }
-            _ => {
-                console.notice("Use /file rm <N> with a 1-based index from /file list.")?;
-            }
-        },
-        ("file", _) => {
-            let existing: usize = attached_files.iter().map(|f| f.bytes).sum();
-            match crate::attachments::load_attached_file(arguments, existing) {
-                Ok(file) => {
-                    let path = file.display_path();
-                    let bytes = file.bytes;
-                    attached_files.push(file);
-                    console.notice(&format!(
-                        "Attached {path} ({bytes} bytes). It will be included in your next message ({} attached; /file list to view).",
-                        attached_files.len()
-                    ))?;
-                }
-                Err(err) => {
-                    console.notice(&err)?;
-                }
-            }
-        }
         ("goal", _) => {
             handle_goal(arguments, current, session, meta, console, cancel)?;
             return Ok(CommandResult::Continue);
         }
+        ("update", []) => console.notice(&crate::update::check_for_repl())?,
         ("think", []) => return select_or_toggle_thinking(config, current, session, console),
         ("think", [choice]) if Thinking::parse(choice).is_some() => {
             return set_thinking(config, current, session, console, Thinking::parse(choice))
@@ -429,7 +374,6 @@ fn handle_command<'a>(
         ("logs", _) => console.notice("Use /logs, /logs engine or /logs clear.")?,
         ("new", []) => {
             session.clear_history();
-            attached_files.clear();
             session.project_instructions();
             session.clear_applied_adapter();
             *meta = SessionMeta::fresh();
@@ -882,9 +826,17 @@ fn handle_command<'a>(
         ("packs", ["search", query @ ..]) if !query.is_empty() => {
             packs_search(current, session, console, query)?;
         }
+        ("packs", ["pull", spec, rest @ ..]) => {
+            let with_lora = rest.contains(&"--with-lora");
+            packs_pull(current, session, console, spec, with_lora, cancel)?;
+        }
+        ("packs", ["sync", rest @ ..]) => {
+            let with_lora = rest.contains(&"--with-lora");
+            packs_sync(current, session, console, with_lora, cancel)?;
+        }
         ("packs", _) => {
             console.notice(
-                "Use /packs [status], /packs list, /packs auto, /packs off, /packs use NAME[,NAME], or /packs search QUERY.",
+                "Use /packs [status], /packs list, /packs auto, /packs off, /packs use NAME[,NAME], /packs search QUERY, /packs pull SLUG[@VER] [--with-lora], or /packs sync [--with-lora].",
             )?;
         }
         ("mcp", []) if console.is_screen() && !config.mcp_servers.is_empty() => {
@@ -1980,7 +1932,7 @@ fn select_packs(
     current: &mut Selection<'_>,
     session: &Session,
     console: &mut Console,
-    _cancel: &AtomicBool,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     let packs = crate::foundry_packs::list_pack_summaries();
     let mut choices = vec![
@@ -1989,7 +1941,8 @@ fn select_packs(
             "Auto-match packs from workspace dependencies (semver-aware)",
         ),
         Choice::new("off", "Disable Foundry Doc Packs for this chat"),
-        Choice::new("list", "List installed built-in and local custom packs"),
+        Choice::new("list", "List installed built-in and signed custom packs"),
+        Choice::new("sync", "Sync matching signed packs from MoxxyLabs Registry"),
         Choice::new(
             "status",
             "Show active packs, match reasons, and paired LoRAs",
@@ -2016,9 +1969,10 @@ fn select_packs(
         0 => packs_set_auto(current, session, console),
         1 => packs_set_off(current, session, console),
         2 => packs_list(console),
-        3 => packs_status(current, session, console),
+        3 => packs_sync(current, session, console, false, cancel),
+        4 => packs_status(current, session, console),
         n => {
-            if let Some(p) = packs.get(n - 4) {
+            if let Some(p) = packs.get(n - 5) {
                 packs_use(current, session, console, &[p.name.as_str()])?;
             }
             Ok(())
@@ -2173,6 +2127,48 @@ fn packs_search(
         return console.notice(&format!("No Doc Pack matches found for {query:?}."));
     }
     console.notice(&crate::foundry::format_context_pack(&hits, 4_000))
+}
+
+fn packs_pull(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    spec: &str,
+    with_lora: bool,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let opts = crate::portal::PackPullOptions {
+        spec: spec.to_owned(),
+        portal_override: None,
+        with_lora,
+        json: false,
+    };
+    match crate::portal::pack_pull(&opts, cancel) {
+        Ok(res) => {
+            console.update(current, session);
+            console.notice(crate::portal::render_pack_pull_summary(&res).trim_end())
+        }
+        Err(err) => console.notice(&format!("Failed pulling pack {spec:?}: {err}")),
+    }
+}
+
+fn packs_sync(
+    current: &Selection<'_>,
+    session: &Session,
+    console: &mut Console,
+    with_lora: bool,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let workspace = session
+        .workspace_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    match crate::portal::pack_sync(&workspace, None, with_lora, false, cancel) {
+        Ok(res) => {
+            console.update(current, session);
+            console.notice(crate::portal::render_pack_sync_summary(&res).trim_end())
+        }
+        Err(err) => console.notice(&format!("Failed syncing packs: {err}")),
+    }
 }
 
 fn select_mcp(
@@ -2362,8 +2358,8 @@ fn mcp_login(
         "Sign in to {name} in your browser. If it does not open, use this link:\n{}",
         pending.url()
     ))?;
-    if !crate::local_env::no_browser_env() {
-        let _ = crate::local_env::open_browser(pending.url());
+    if !crate::portal::no_browser_env() {
+        let _ = crate::portal::open_browser(pending.url());
     }
     match console.task(cancel, || pending.finish(cancel))? {
         Ok(()) => {

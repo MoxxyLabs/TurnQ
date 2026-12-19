@@ -1,8 +1,6 @@
 //! Reads and writes text and images on the system clipboard.
 
-#[cfg(unix)]
-use crate::images;
-use crate::images::ImageAttachment;
+use crate::images::{self, ImageAttachment};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::env;

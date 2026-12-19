@@ -286,8 +286,6 @@ pub struct Profile {
     base_url: Option<String>,
     api_key_env: Option<String>,
     #[serde(default)]
-    allow_remote: bool,
-    #[serde(default)]
     pub adapters: Vec<String>,
     #[serde(default)]
     pub lora_routing: Option<crate::routing::Routing>,
@@ -401,7 +399,7 @@ impl Config {
                     "Invalid configuration at {location}: `{name}` was removed in this version of TurnQ. Delete it from the file."
                 ),
                 None if message.contains("unknown variant") && message.contains("`llama.cpp`") => format!(
-                    "Invalid configuration at {location}: this provider was removed. TurnQ runs local and LAN models (llama.cpp or an OpenAI-compatible server). Run turnq setup to add one."
+                    "Invalid configuration at {location}: this provider was removed. TurnQ now runs local models only (llama.cpp or a loopback OpenAI-compatible server). Run turnq setup to add one."
                 ),
                 None => format!("Invalid configuration at {location} ({message})"),
             }
@@ -468,7 +466,6 @@ impl Config {
                     api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: false,
                     vision: profile.vision,
-                    allow_remote: profile.allow_remote,
                     adapters: self.endpoint_adapters(profile)?,
                 },
                 _ => return Err("Set either engine or base_url on a llama.cpp profile.".into()),
@@ -485,7 +482,6 @@ impl Config {
                     api_key_env: profile.api_key_env.clone(),
                     reasoning_effort: profile.provider == ProviderKind::OpenAi,
                     vision: profile.vision,
-                    allow_remote: profile.allow_remote,
                     adapters: Vec::new(),
                 }
             }

@@ -1359,6 +1359,29 @@ pub(super) fn validate_adapter(
     Ok(())
 }
 
+/// Record a freshly-verified GGUF artifact's kernel stamp + SHA-256 so the next
+/// `llama-server` startup verifies integrity in <1 ms instead of re-hashing
+/// multi-gigabyte weights synchronously before spawning.
+pub(crate) fn record_verified_artifact(path: &Path, sha256: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(cache_path) = verified_cache_path() else {
+        return;
+    };
+    let Ok(canonical) = path.canonicalize() else {
+        return;
+    };
+    let Ok(metadata) = canonical.metadata() else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let stamp = FileStamp::new(&metadata);
+    store_cached_digest_at(&cache_path, &canonical, &stamp, sha256);
+}
+
 fn check_base_digest(adapter: &LocalAdapter, model_digest: Option<&str>) -> Result<(), Error> {
     if let Some(expected) = &adapter.base_digest {
         if !model_digest.is_some_and(|actual| digest_matches(expected, actual)) {

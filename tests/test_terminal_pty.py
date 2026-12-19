@@ -259,12 +259,14 @@ class TerminalTests(unittest.TestCase):
                 tempfile.TemporaryDirectory(prefix="turnq-setup-") as temporary:
             root = Path(temporary)
             with Terminal(root) as terminal:
-                terminal.expect("1 · Choose a model", "Local or LAN server", "Enter continue")
-                self.assertIn("›  Local or LAN server", terminal.screen.text())
+                terminal.expect("1 · Choose a model", "Local server", "Enter continue")
+                self.assertIn("›  KERN", terminal.screen.text())
+                terminal.send(b"\x1b[B\x1b[B")
+                terminal.expect("›  Local server")
                 terminal.send(b"\r")
                 terminal.expect("2 · Server URL")
                 terminal.send("https://models.example.com/v1\r")
-                terminal.expect("2 · Server URL", "Only loopback and private LAN URLs")
+                terminal.expect("2 · Server URL", "TurnQ runs local models only.")
                 terminal.send(model.url + "\r")
                 terminal.expect("3 · Model name")
                 terminal.send("fixture\r")

@@ -106,7 +106,6 @@ fn local(base_url: String) -> Backend {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
-        allow_remote: false,
         adapters: Vec::new(),
     }
 }
@@ -368,33 +367,20 @@ fn cancellation_drops_an_open_response() {
 }
 
 #[test]
-fn urls_are_normalized_and_allow_loopback_and_private_lan() {
+fn urls_are_normalized_and_must_stay_on_this_machine() {
     let url = Endpoint::new("http://localhost:8000/encoded%20space/v1///").unwrap();
     assert_eq!(
         url.url.as_str(),
         "http://localhost:8000/encoded%20space/v1/chat/completions"
     );
-    for ok in [
-        "http://[::1]:8000",
-        "https://127.0.0.1:8443/v1",
-        "http://192.168.1.20:8080/v1",
-        "http://10.0.0.5:1234/v1",
-        "http://172.16.0.10:8080/v1",
-        "http://169.254.1.2:8080/v1",
-        "http://[fd00::1]:8080/v1",
-        "http://[fe80::1]:8080/v1",
-        "http://macbook-pro.local:8080/v1",
-    ] {
-        assert!(Endpoint::new(ok).is_ok(), "{ok}");
-    }
+    assert!(Endpoint::new("http://[::1]:8000").is_ok());
+    assert!(Endpoint::new("https://127.0.0.1:8443/v1").is_ok());
     let local_address: SocketAddr = "127.0.0.1:8000".parse().unwrap();
     assert!(Endpoint::new(&format!("http://{local_address}")).is_ok());
     for bad in [
         "http://example.com/v1",
         "https://example.com/v1",
-        "http://100.64.0.1:8080/v1",
-        "http://.local:8080/v1",
-        "http://host..local:8080/v1",
+        "http://192.168.1.20:8080/v1",
         "http://password@localhost:8000",
         "http://localhost:8000?v=1",
         "http://localhost:8000/v1#extra",
@@ -402,8 +388,6 @@ fn urls_are_normalized_and_allow_loopback_and_private_lan() {
     ] {
         assert!(Endpoint::new(bad).is_err(), "{bad}");
     }
-    assert!(Endpoint::new_with_policy("https://example.com/v1", true).is_ok());
-    assert!(Endpoint::new_with_policy("http://example.com/v1", true).is_err());
 }
 
 #[test]
@@ -436,7 +420,6 @@ fn cloud_profiles_send_the_thinking_level_as_reasoning_effort() {
             api_key_env: None,
             reasoning_effort: cloud,
             vision: None,
-            allow_remote: false,
             adapters: Vec::new(),
         };
         let messages = [json!({"role": "user", "content": "hello"})];
@@ -862,7 +845,6 @@ fn endpoint_without_vision_setting_asks_props_once() {
         api_key_env: None,
         reasoning_effort: false,
         vision: Some(true),
-        allow_remote: false,
         adapters: Vec::new(),
     };
     assert!(overridden.supports_vision());

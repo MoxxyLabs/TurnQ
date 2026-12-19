@@ -3,8 +3,6 @@
 //! Matches Moxxy's `TreeBuilder`, `IndexRegistry`, and `diffTrees` format so `[N]` element
 //! references remain stable across observations and unchanged subtrees do not waste tokens.
 
-#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,7 +170,6 @@ fn action_label(raw: &str) -> String {
     raw.to_owned()
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn match_action_name<'a>(wanted: &str, raw_actions: &'a [String]) -> Option<&'a str> {
     raw_actions
         .iter()

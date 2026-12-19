@@ -140,7 +140,6 @@ pub(crate) fn default_parallel_sessions(
 
 /// Explicit `--cache-ram` cap in MiB for Qwen4-35B-A3B so llama-server's 8 GiB default
 /// cannot silently push 24-32 GB Macs into swap alongside CPU-mapped Engram pages.
-#[cfg_attr(not(feature = "portal"), allow(dead_code))]
 pub(crate) fn qwen4_cache_ram_mib(ram_bytes: Option<u64>) -> u32 {
     if cfg!(test) {
         return 2048;
@@ -160,7 +159,6 @@ pub(crate) fn qwen4_cache_ram_mib(ram_bytes: Option<u64>) -> u32 {
 
 /// Whether this host should prefer the compact ~13.1 GB `Q3_K_M` quant for `kern@27B`
 /// (verified BF16 parity 54/135 vs 53/135) over 16.7 GB `Q4_K_M`.
-#[cfg_attr(not(feature = "portal"), allow(dead_code))]
 pub(crate) fn prefers_compact_q3(ram_bytes: Option<u64>) -> bool {
     if std::env::var("TURNQ_PREFER_Q4").ok().as_deref() == Some("1") {
         return false;
@@ -311,7 +309,6 @@ const QWEN4_KV_VALUES_PER_TOKEN: f64 = 10.0 * 2.0 * 256.0 * 2.0;
 const CONTEXT_STEPS: [u32; 4] = [131_072, 65_536, 32_768, 16_384];
 
 /// Memory in GiB a host needs to run a Qwen4 core of this size.
-#[cfg_attr(not(feature = "portal"), allow(dead_code))]
 pub(crate) fn qwen4_memory_needed_gib(core_bytes: u64) -> f64 {
     let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB;
     memory_needed_gib(gpu)
@@ -385,7 +382,6 @@ pub(crate) fn gguf_has_mtp_tensors(path: &Path) -> bool {
 /// Default speculative decoding configuration for a newly installed GGUF artifact:
 /// - Built-in `draft-mtp` (0 extra download, +29 MB, 2.43x verified) when `nextn` tensors exist;
 /// - `ngram-simple` (0 MB extra RAM, 2.02x on code edits) otherwise.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn default_spec_for_artifact(path: &Path) -> (&'static str, Option<u32>) {
     if gguf_has_mtp_tensors(path) {
         ("draft-mtp", None)
