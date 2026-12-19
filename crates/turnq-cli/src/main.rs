@@ -1,3 +1,4 @@
+mod attachments;
 mod bg_tasks;
 mod candidates;
 mod cli_help;
@@ -101,6 +102,7 @@ struct Args {
     goal: bool,
     candidates: Option<usize>,
     verify: Vec<String>,
+    file: Vec<PathBuf>,
     max_iters: Option<usize>,
     max_mins: Option<u64>,
     review: bool,
@@ -308,6 +310,9 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
         return Err(CliError::usage(
             "--context requires turnq, turnq resume, turnq run, turnq goal, or turnq eval.",
         ));
+    }
+    if !is_run && !is_goal && !args.file.is_empty() {
+        return Err(CliError::usage("--file requires turnq run or turnq goal."));
     }
     if args.yolo && !args.positionals.is_empty() && !is_run && !is_goal && !is_resume {
         return Err(CliError::usage(
@@ -709,6 +714,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     );
                     continue;
                 }
+                Some("--file") => {
+                    args.file.push(value("--file")?.into());
+                    continue;
+                }
                 Some("--nav-mode") if args.nav_mode.is_none() => {
                     let raw_nav = utf8(value("--nav-mode")?, "Navigation mode")?;
                     args.nav_mode =
@@ -931,6 +940,23 @@ fn run_once(args: Args) -> Result<(), CliError> {
         String::from_utf8(bytes).map_err(|_| CliError::usage("The stdin prompt must be UTF-8."))?
     } else {
         prompt
+    };
+    let prompt = if args.file.is_empty() {
+        prompt
+    } else {
+        let mut attached = Vec::with_capacity(args.file.len());
+        let mut total_bytes = 0usize;
+        for raw_path in &args.file {
+            let expanded = raw_path
+                .to_str()
+                .map(attachments::expand_user_path)
+                .unwrap_or_else(|| raw_path.clone());
+            let file =
+                attachments::load_attached_path(&expanded, total_bytes).map_err(CliError::usage)?;
+            total_bytes = total_bytes.saturating_add(file.bytes);
+            attached.push(file);
+        }
+        attachments::format_prompt_with_attachments(&attached, &prompt)
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();

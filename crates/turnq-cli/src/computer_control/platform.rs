@@ -11,6 +11,7 @@ pub(crate) struct AppRecord {
     pub(crate) running: bool,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 impl AppRecord {
     pub(crate) fn bundle_name(&self) -> Option<&str> {
         let path = self.path.as_deref()?;
@@ -19,6 +20,7 @@ impl AppRecord {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Resolution {
     Resolved(AppRecord),
@@ -26,6 +28,7 @@ pub(crate) enum Resolution {
     NotFound,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn page_apps(
     apps: &[AppRecord],
     query: Option<&str>,
@@ -53,6 +56,7 @@ pub(crate) fn page_apps(
     (matching.into_iter().take(limit).collect(), truncated)
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn resolve_in_catalog(request: &str, apps: &[AppRecord]) -> Resolution {
     let wanted = request.trim().to_ascii_lowercase();
     if let Some(by_id) = apps.iter().find(|a| a.id.to_ascii_lowercase() == wanted) {
@@ -105,8 +109,10 @@ pub(crate) struct StatusReport {
 
 /// Vision token/resolution budget sized for Qwen4 / KERN-35B vision tiles
 /// (28px tiles, up to 2048px edge / 2400 tiles so Retina UI text stays crisp).
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) struct ImageBudget;
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 impl ImageBudget {
     const PX_PER_TILE: u32 = 28;
     const MAX_EDGE: u32 = 2048;
@@ -151,6 +157,7 @@ impl ImageBudget {
 }
 
 /// Maps screenshot pixel coordinates back into global OS screen points.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CoordinateFrame {
     pub(crate) window: Rect,
@@ -158,6 +165,7 @@ pub(crate) struct CoordinateFrame {
     pub(crate) image_height: u32,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 impl CoordinateFrame {
     pub(crate) fn screen_point(self, x: f64, y: f64) -> Option<(f64, f64)> {
         if self.image_width == 0
@@ -186,7 +194,9 @@ pub(crate) struct CapturedImage {
 #[derive(Clone, Debug)]
 pub(crate) struct RawCapture {
     pub(crate) png_bytes: Vec<u8>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) width: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) height: u32,
 }
 
@@ -205,6 +215,7 @@ pub(crate) enum ScrollDirection {
     Right,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) enum Target {
     Element(usize),
@@ -212,6 +223,7 @@ pub(crate) enum Target {
     Focused,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) enum ComputerAction {
     Click {
@@ -286,10 +298,12 @@ pub(crate) struct LiveHandles;
 pub(crate) struct Observation {
     pub(crate) tree: AppTree,
     pub(crate) screenshot: Option<CapturedImage>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub(crate) raw_capture: Option<RawCapture>,
     pub(crate) screenshot_unavailable: Option<String>,
     pub(crate) frame: Option<CoordinateFrame>,
     pub(crate) file_panel: bool,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub(crate) handles: LiveHandles,
 }
 
