@@ -1,7 +1,7 @@
 //! Top-level CLI help and per-command `--help` pages.
 
 pub const PRIMARY_HELP: &str = "\
-TurnQ | Local chat and coding terminal for KERN models
+TurnQ | Local & LAN chat and coding terminal
 
 Chat:
   turnq                              Start a chat (the first run sets up a model)
@@ -13,10 +13,7 @@ Chat:
   turnq eval --suite FILE            Evaluate a suite in isolated git worktrees
 
 Models:
-  turnq setup                        Add a model with the guided setup
-  turnq install kern@35B             Install the KERN Qwen4 bundle for this machine (--list shows all)
-  turnq pull SLUG[@VERSION]          Download a signed model or adapter from the registry
-  turnq adapter list                 List VELM adapters in the registry
+  turnq setup                        Add a local or LAN model with the guided setup
   turnq models [list | rm NAME | prune]
 
 Tools:
@@ -24,17 +21,12 @@ Tools:
   turnq mcp [list | get | login]     Check MCP servers or sign in to one
   turnq foundry [status | packs | install | index | search]
                                      Local BM25 RAG indexer & curated Doc Packs (0 GPU)
-  turnq pack [list | pull | sync | search]
-                                     Manage signed Foundry Doc Packs (0 GPU)
-
-Account:
-  turnq login | logout | whoami      Sign in to the MoxxyLabs registry
+  turnq pack [list | search]         Browse and search local Foundry Doc Packs (0 GPU)
 
 Engine:
   turnq engine status | stop         Inspect or stop the local llama-server
   turnq logs [--engine] [-n N]       Show TurnQ or engine diagnostic logs
   turnq doctor                       Check the config, model file, engine and memory
-  turnq update                       Install a newer TurnQ release
 
 Options:
   --config FILE       Configuration path (or TURNQ_CONFIG)
@@ -49,22 +41,18 @@ Options:
 In the chat, type / to see the commands. /think switches model thinking, /context resizes the context window.";
 
 pub const FULL_HELP: &str = "\
-TurnQ | Local chat and coding terminal for KERN models (all commands)
+TurnQ | Local & LAN chat and coding terminal (all commands)
 
 Chat:
   turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--file FILE]... [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
   turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
   turnq setup [--config FILE] [--profile NAME]
-  turnq install [--list] [SPEC] [--quant Q] [--from-file FILE] [--dir DIR] [--engine PATH] [--no-default]
-  turnq pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
-  turnq adapter list [--portal URL] [--json]
-  turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
   turnq models [list] [--config FILE] [--json]
   turnq models rm|delete NAME [--keep-files] [--config FILE] [--json]
   turnq models prune [--dry-run] [--yes] [--config FILE] [--json]
@@ -80,19 +68,12 @@ Tools:
   turnq foundry index [PATH] [--name NAME] [--no-git] [--json]
   turnq foundry search <QUERY> [--index NAME] [--top-k N] [--json]
   turnq foundry list | remove NAME [--json]
-  turnq pack [list [--remote]] | pull SLUG[@VERSION] [--with-lora] | sync [PATH] [--with-lora] | search <QUERY> [--pack NAME] [--json]
-
-Account:
-  turnq login [--portal URL] [--no-open] [--json]
-  turnq logout [--json]
-  turnq whoami [--json]
+  turnq pack [list] | search <QUERY> [--pack NAME] [--json]
 
 Engine:
   turnq engine status | stop [--json]
-  turnq engine dflash [--profile NAME] [--dir PATH] [--json]
   turnq logs [--engine] [--lines N] [--path] [--clear]
   turnq doctor [--config FILE] [--profile NAME] [--json]
-  turnq update [check] [--check-only] [--json]
 
 Use `turnq <command> --help` for the options of one command.";
 
@@ -152,52 +133,28 @@ Options:
         "foundry" => Some(crate::foundry::help_text()),
         "pack" => Some(
             "\
-Usage: turnq pack [list] [--remote] [--portal URL] [--json]
-       turnq pack pull SLUG[@VERSION] [--portal URL] [--with-lora] [--json]
-       turnq pack sync [PATH] [--portal URL] [--with-lora] [--json]
+Usage: turnq pack [list] [--json]
        turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]
 
-Manage zero-GPU Foundry Doc Packs (built-in and Ed25519-signed registry packs).
+Browse and search zero-GPU Foundry Doc Packs (built-in and local custom packs).
 Packs auto-match workspace dependencies across package.json, pyproject.toml,
 requirements.txt, Cargo.toml, and go.mod with semver awareness.
 
 Options:
-  --remote            For `list`: query signed Doc Packs published in the registry
-  --with-lora         For `pull` / `sync`: also pull each pack's recommended LoRA adapter
   --pack NAME         For `search`: restrict search to one pack
   --top-k N           For `search`: maximum cards to return (default 5)
-  --portal URL        Override MoxxyLabs Registry portal URL
   --json              Machine-readable JSON output",
         ),
         "setup" => Some(
             "\
 Usage: turnq setup [--config FILE] [--profile NAME]
 
-Guided setup for a KERN model sized for this machine's memory, a GGUF file
-you already have, or a local OpenAI-compatible server.
+Guided setup for a local or LAN OpenAI-compatible server (LM Studio, Ollama,
+MacBook llama-server) or a GGUF file already on this computer.
 
 Options:
   --config FILE       Configuration file path (or TURNQ_CONFIG)
   --profile NAME      Name for the created profile",
-        ),
-        "install" => Some(
-            "\
-Usage: turnq install [--list] [SPEC] [OPTIONS]
-
-Install the recommended KERN bundle (`turnq install kern@35B`: largest published
-Qwen4 core that fits this machine's RAM, its CPU Engram shard, and all available
-Qwen4 VELM adapters), an individual VELM LoRA adapter, or a custom
-`hf:<org>/<repo>:<file.gguf>` artifact and register it atomically in config.toml.
-
-Options:
-  --list              Show built-in KERN bundles, models, and VELM adapters
-  --quant NAME        Override quant (e.g. UD-IQ4_XS, UD-Q4_K_M, UD-Q5_K_M)
-  --from-file PATH    Register a local GGUF file without downloading
-  --dir PATH          Target directory for downloaded weights
-  --engine PATH       Path to llama-server binary (default: llama-server)
-  --profile NAME      Custom profile name
-  --no-default        Do not change default_profile
-  --config FILE       Configuration file path",
         ),
         "run" => Some(
             "\
@@ -291,21 +248,20 @@ Options:
         ),
         "engine" => Some(
             "\
-Usage: turnq engine <status|stop|dflash> [OPTIONS]
+Usage: turnq engine <status|stop> [OPTIONS]
 
 Inspect or control the persistent local llama-server daemon.
 
 Subcommands:
   status [--json]                     Show live PID, port, context, and RAM recommendation
-  stop [--json]                       Stop the resident daemon cleanly
-  dflash [--profile NAME] [--dir DIR] Opt-in: attach Apache-2.0 DFlash 2 drafter (1.06 GB)",
+  stop [--json]                       Stop the resident daemon cleanly",
         ),
         "doctor" => Some(
             "\
 Usage: turnq doctor [--config FILE] [--profile NAME] [--json]
 
 Run read-only, offline diagnostics on config.toml, active profile backend, host RAM
-vs context sizing, GGUF/MTP capabilities, llama-server binary, daemon PID, and cached auth.
+vs context sizing, GGUF/MTP capabilities, llama-server binary, and daemon PID.
 
 Options:
   --config FILE       Configuration file path (or TURNQ_CONFIG)
@@ -335,6 +291,7 @@ Options:
   --config FILE       Configuration file path (or TURNQ_CONFIG)
   --json              Emit structured versioned JSON report",
         ),
+        #[cfg(feature = "portal")]
         "login" | "logout" | "whoami" => Some(
             "\
 Usage: turnq login [--portal URL] [--no-open] [--json]
@@ -344,20 +301,14 @@ Usage: turnq login [--portal URL] [--no-open] [--json]
 Authenticate with MoxxyLabs Portal via RFC 8628 Device Flow.
 Local inference never phones home once artifacts are downloaded.",
         ),
+        #[cfg(feature = "portal")]
         "pull" | "adapter" => Some(
             "\
 Usage: turnq pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
        turnq adapter list [--portal URL] [--json]
        turnq adapter pull SLUG[@VERSION] [--portal URL] [--dir PATH] [--no-base] [--json]
 
-Pull signed KERN base models or VELM LoRA adapters from MoxxyLabs Registry
-and register them automatically in config.toml.",
-        ),
-        "update" => Some(
-            "\
-Usage: turnq update [check] [--check-only] [--json]
-
-Check for or install a newer TurnQ release.",
+Pull signed KERN base models or VELM LoRA adapters from MoxxyLabs Registry.",
         ),
         "logs" => Some(
             "\

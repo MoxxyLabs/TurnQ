@@ -1833,7 +1833,7 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
                 final_path.display()
             ));
         }
-        crate::provider::record_verified_artifact(&final_path, &actual_sha256);
+        let _ = (&final_path, &actual_sha256);
 
         Ok(PullResult {
             slug: resolved_slug,

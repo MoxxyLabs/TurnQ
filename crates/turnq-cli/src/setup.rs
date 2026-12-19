@@ -1,82 +1,23 @@
 use crate::config::{Config, ProviderKind};
 use crate::events::terminal_text;
-use crate::install::{self, InstallOptions};
-use crate::portal;
+use crate::local_env;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 const SOURCES: &[&str] = &[
-    "KERN · Recommended coding model, sized for this machine's memory",
+    "Local or LAN server · LM Studio, Ollama, or MacBook llama-server",
     "GGUF file · A model file already on this computer",
-    "Local server · Ollama, LM Studio or another OpenAI-compatible server",
     "Cancel setup",
-];
-
-const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
-    (
-        "kern@35B",
-        "UD-Q5_K_M",
-        25 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q5_K_M (25.2 GB core + 14.3 GB Engram · 48 GB+ RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-Q4_K_M",
-        22 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q4_K_M (22.0 GB core + 10.7 GB Engram · 36 GB+ RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-IQ4_XS",
-        19 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-IQ4_XS (19.1 GB core + 10.7 GB Engram · 32 GB RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-Q3_K_XL",
-        18 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram · 32 GB compact)",
-    ),
-    (
-        "kern@35B",
-        "UD-IQ2_M",
-        14 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-IQ2_M (14.1 GB core + 10.7 GB Engram · 24 GB experimental)",
-    ),
-    (
-        "kern@27B",
-        "Q3_K_M",
-        13 * 1024 * 1024 * 1024,
-        "KERN-27B · Legacy Compact Q3_K_M (13.1 GB · 24 GB fallback)",
-    ),
-    (
-        "kern@14B",
-        "Q4_K_M",
-        9 * 1024 * 1024 * 1024,
-        "KERN-14B · Fast Q4_K_M (8.4 GB · 16 GB RAM)",
-    ),
 ];
 
 fn host_ram_gb() -> Option<u64> {
     const GIB: u64 = 1024 * 1024 * 1024;
     provider::daemon::host_ram_bytes().map(|b| (b + (GIB / 2)) / GIB)
-}
-
-fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
-    match ram_gb {
-        Some(gb) if gb <= 18 => 6, // KERN-14B Q4_K_M
-        Some(gb) if gb <= 26 => 5, // KERN-27B Q3_K_M (until Stage 3 validates Qwen4 2-bit on 24 GB)
-        Some(gb) if gb <= 34 => 2, // Qwen4-35B-A3B UD-IQ4_XS (32 GB M1/M2/M3 Max)
-        Some(gb) if gb <= 44 => 1, // Qwen4-35B-A3B UD-Q4_K_M (36 GB M3/M4 Pro/Max)
-        Some(_) => 0,              // Qwen4-35B-A3B UD-Q5_K_M (48-64+ GB Macs)
-        None => 2,                 // Qwen4-35B-A3B UD-IQ4_XS flagship default
-    }
 }
 
 fn hardware_readiness_lines(engine: &str) -> Vec<String> {
@@ -89,12 +30,12 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
                 rec.default_context_tokens / 1024
             )
         }
-        None => "Safe default context: auto-sized for your laptop to prevent swapping".into(),
+        None => "Safe default context: auto-sized for your machine to prevent swapping".into(),
     };
-    let engine_note = if install::is_engine_on_path(engine) {
+    let engine_note = if local_env::is_engine_on_path(engine) {
         format!("Local engine: {engine} found on PATH (ready)")
     } else {
-        format!("Local engine: {engine} not found yet (install once: brew install llama.cpp)")
+        format!("Local engine: {engine} not found yet (only needed for GGUF file profiles)")
     };
     vec![
         ram_note,
@@ -104,35 +45,8 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
     ]
 }
 
-fn format_kern_model_choices(ram_gb: Option<u64>) -> Vec<String> {
-    let rec = recommended_kern_index(ram_gb);
-    KERN_MODELS
-        .iter()
-        .enumerate()
-        .map(|(i, (spec, _, size_bytes, base))| {
-            let family = crate::hardware::ModelFamily::from_hint(spec, Some(*size_bytes));
-            let ctx = crate::hardware::recommended_context_tokens(
-                ram_gb.map(|g| g * crate::hardware::GIB),
-                Some(*size_bytes),
-                family,
-            );
-            let ctx_k = ctx / 1024;
-            if i == rec {
-                format!("{base} · {ctx_k}K ctx  [Recommended]")
-            } else {
-                format!("{base} · {ctx_k}K ctx")
-            }
-        })
-        .collect()
-}
-
 enum Step {
     Source,
-    KernModel,
-    KernSource,
-    KernFile,
-    KernEngine,
-    KernReview,
     Engine,
     Gguf,
     Endpoint,
@@ -141,31 +55,8 @@ enum Step {
     Review,
 }
 
-struct KernSetup {
-    spec: &'static str,
-    quant: &'static str,
-    approx_bytes: u64,
-    label: &'static str,
-    from_file: Option<PathBuf>,
-    engine: String,
-}
-
-impl Default for KernSetup {
-    fn default() -> Self {
-        Self {
-            spec: KERN_MODELS[0].0,
-            quant: KERN_MODELS[0].1,
-            approx_bytes: KERN_MODELS[0].2,
-            label: KERN_MODELS[0].3,
-            from_file: None,
-            engine: "llama-server".into(),
-        }
-    }
-}
-
 enum SetupOutcome {
     Standard(Answers),
-    KernInstall(KernSetup),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -294,70 +185,7 @@ fn run_wizard(
             );
             Ok(Some((config, name)))
         }
-        SetupOutcome::KernInstall(kern) => {
-            let cancel = AtomicBool::new(false);
-            let (config, name) = complete_kern_setup(&path, requested, &kern, &cancel)?;
-            eprintln!(
-                "\nInstalled KERN profile {name:?} in {}.",
-                terminal_text(&path.display().to_string())
-            );
-            eprintln!("The model loads when TurnQ opens and leaves memory when TurnQ closes.");
-            eprintln!("Free the memory sooner with /engine stop. Switch thinking with /think.");
-            if !install::is_engine_on_path(&kern.engine) {
-                eprintln!(
-                    "\nOne last step before chatting: `{}` was not found on PATH.\nInstall llama.cpp once with:\n  brew install llama.cpp\nThen start TurnQ with:\n  turnq",
-                    kern.engine
-                );
-                return Ok(None);
-            }
-            Ok(Some((config, name)))
-        }
     }
-}
-
-fn complete_kern_setup(
-    config_path: &Path,
-    requested: Option<&str>,
-    kern: &KernSetup,
-    cancel: &AtomicBool,
-) -> Result<(Config, String), CliError> {
-    if kern.from_file.is_none() {
-        let needs_login = match portal::whoami() {
-            Ok(w) => !w.authenticated || w.expired,
-            Err(_) => true,
-        };
-        if needs_login {
-            eprintln!(
-                "\nAuthenticating with MoxxyLabs Private Registry ({}) ...",
-                portal::DEFAULT_PORTAL_URL
-            );
-            portal::login(
-                &portal::LoginOptions {
-                    portal_override: None,
-                    no_open: false,
-                    json: false,
-                },
-                cancel,
-            )
-            .map_err(CliError::runtime)?;
-        }
-    }
-    let installed = install::run(
-        &InstallOptions {
-            spec: kern.spec.to_owned(),
-            config_path: config_path.to_path_buf(),
-            profile_override: requested.map(str::to_owned),
-            quant: Some(kern.quant.to_owned()),
-            dir: None,
-            from_file: kern.from_file.clone(),
-            engine: Some(kern.engine.clone()),
-            set_default: true,
-        },
-        cancel,
-    )
-    .map_err(CliError::runtime)?;
-    let config = Config::load(Some(config_path.to_path_buf())).map_err(CliError::runtime)?;
-    Ok((config, installed.profile_name))
 }
 
 fn guide(
@@ -366,10 +194,9 @@ fn guide(
     document: &DocumentMut,
     requested: Option<&str>,
 ) -> io::Result<Option<SetupOutcome>> {
-    let mut answers = Answers::new(Source::Gguf);
-    let mut kern = KernSetup::default();
+    let mut answers = Answers::new(Source::Server);
     // An engine found on PATH is used as is. Only a missing one is asked about.
-    let ask_engine = !install::is_engine_on_path(&answers.engine);
+    let ask_engine = !local_env::is_engine_on_path(&answers.engine);
     let mut step = Step::Source;
     loop {
         step = match step {
@@ -378,214 +205,21 @@ fn guide(
                 let source = match choose(
                     view,
                     "1 · Choose a model",
-                    "Everything runs on this machine. Nothing you type leaves it.",
+                    "Runs against loopback or private LAN servers only.",
                     &details,
                     SOURCES,
                 )? {
-                    Some(0) => None,
-                    Some(1) => Some(Source::Gguf),
-                    Some(2) => Some(Source::Server),
+                    Some(0) => Source::Server,
+                    Some(1) => Source::Gguf,
                     _ => return Ok(None),
                 };
+                if answers.source != source {
+                    answers = Answers::new(source);
+                }
                 match source {
-                    None => Step::KernModel,
-                    Some(source) => {
-                        if answers.source != source {
-                            answers = Answers::new(source);
-                        }
-                        match source {
-                            Source::Gguf if ask_engine => Step::Engine,
-                            Source::Gguf => Step::Gguf,
-                            Source::Server => Step::Endpoint,
-                        }
-                    }
-                }
-            }
-            Step::KernModel => {
-                let ram_gb = host_ram_gb();
-                let formatted = format_kern_model_choices(ram_gb);
-                let mut choices: Vec<&str> = formatted.iter().map(String::as_str).collect();
-                choices.push("Back");
-                let details = match ram_gb {
-                    Some(gb) if gb <= 18 => vec![
-                        format!("Detected {gb} GB RAM: KERN-14B Q4_K_M is recommended for smooth zero-swap coding."),
-                        "Context size is automatically sized to your laptop RAM.".into(),
-                    ],
-                    Some(gb) if gb <= 26 => vec![
-                        format!("Detected {gb} GB RAM: KERN-27B Q3_K_M (32K ctx) is safest until Qwen4 2-bit passes 24 GB validation."),
-                        "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
-                    ],
-                    Some(gb) if gb <= 34 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended."),
-                        "Engram shard stays CPU-mmap (-ot per_layer_token_embd=CPU); UD-Q3_K_XL saves +1 GB wired RAM.".into(),
-                    ],
-                    Some(gb) if gb <= 44 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-Q4_K_M (64K ctx, bounded thinking 1024) is recommended."),
-                        "Engram shard stays CPU-mmap with full 64K Sparse Attention context.".into(),
-                    ],
-                    Some(gb) => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-Q5_K_M (64K ctx, bounded thinking 1024) is recommended."),
-                        "Context size and --cache-ram are tuned automatically for your RAM.".into(),
-                    ],
-                    None => vec![
-                        "TurnQ automatically configures KV cache quantization, bounded thinking, and safe context limits."
-                            .into(),
-                    ],
-                };
-                match choose(
-                    view,
-                    "2 · Choose a local KERN model",
-                    "Pick the model that best fits your laptop's unified RAM. You can add VELM adapters later.",
-                    &details,
-                    &choices,
-                )? {
-                    Some(idx) if idx < KERN_MODELS.len() => {
-                        let (spec, quant, approx_bytes, label) = KERN_MODELS[idx];
-                        kern.spec = spec;
-                        kern.quant = quant;
-                        kern.approx_bytes = approx_bytes;
-                        kern.label = label;
-                        Step::KernSource
-                    }
-                    _ => Step::Source,
-                }
-            }
-            Step::KernSource => match choose(
-                view,
-                "3 · Where should TurnQ get the model?",
-                "Download directly from your MoxxyLabs account (opens browser login once), or pick a local GGUF file.",
-                &[],
-                &[
-                    "Download from MoxxyLabs Registry (recommended · verifies integrity automatically)",
-                    "Use a GGUF file already saved on this computer",
-                    "Back",
-                ],
-            )? {
-                Some(0) => {
-                    kern.from_file = None;
-                    if install::is_engine_on_path(&kern.engine) {
-                        Step::KernReview
-                    } else {
-                        Step::KernEngine
-                    }
-                }
-                Some(1) => Step::KernFile,
-                _ => Step::KernModel,
-            },
-            Step::KernFile => {
-                let current = kern
-                    .from_file
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                match field(
-                    view,
-                    "3 · Local KERN GGUF file path",
-                    "Enter the path to an existing GGUF file (integrity is verified once and cached).",
-                    &current,
-                    gguf_path,
-                )? {
-                    Some(file) => {
-                        kern.from_file = Some(PathBuf::from(file));
-                        if install::is_engine_on_path(&kern.engine) {
-                            Step::KernReview
-                        } else {
-                            Step::KernEngine
-                        }
-                    }
-                    None => Step::KernSource,
-                }
-            }
-            Step::KernEngine => {
-                let hint = if install::is_engine_on_path(&kern.engine) {
-                    "llama-server was detected on PATH. Press Enter to keep it or type a custom binary path."
-                } else {
-                    "llama-server was not found on PATH. Install with `brew install llama.cpp`, or press Enter to continue setup first."
-                };
-                match field(view, "4 · Local engine (llama-server)", hint, &kern.engine, |value| {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        return Ok("llama-server".into());
-                    }
-                    engine_path(trimmed).or_else(|_| Ok(trimmed.to_owned()))
-                })? {
-                    Some(engine) => {
-                        kern.engine = engine;
-                        Step::KernReview
-                    }
-                    None => {
-                        if kern.from_file.is_some() {
-                            Step::KernFile
-                        } else {
-                            Step::KernSource
-                        }
-                    }
-                }
-            }
-            Step::KernReview => {
-                let profile_label = requested
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| kern.spec.replace('@', "-").to_ascii_lowercase());
-                let source_line = match &kern.from_file {
-                    Some(file) => format!(
-                        "Source: local file ({})",
-                        terminal_text(&file.display().to_string())
-                    ),
-                    None => format!(
-                        "Source: MoxxyLabs Registry ({} · {})",
-                        kern.spec, kern.quant
-                    ),
-                };
-                let safe_ctx = crate::hardware::recommended_context_tokens(
-                    provider::daemon::host_ram_bytes(),
-                    Some(kern.approx_bytes),
-                    crate::hardware::ModelFamily::from_hint(kern.spec, Some(kern.approx_bytes)),
-                );
-                let ram_ctx_line = match host_ram_gb() {
-                    Some(gb) => format!(
-                        "Memory tuning: {gb} GB RAM -> {safe_ctx} token safe context (prevents macOS swap)"
-                    ),
-                    None => format!("Memory tuning: {safe_ctx} token safe context + q8_0 KV cache"),
-                };
-                let engine_line = if install::is_engine_on_path(&kern.engine) {
-                    format!("Engine: {} (detected on PATH)", terminal_text(&kern.engine))
-                } else {
-                    format!(
-                        "Engine: {} (install with `brew install llama.cpp` before chatting)",
-                        terminal_text(&kern.engine)
-                    )
-                };
-                let details = vec![
-                    format!("Profile: {profile_label} (default) -> {}", terminal_text(&path.display().to_string())),
-                    format!("Model: {}", kern.label),
-                    source_line,
-                    engine_line,
-                    ram_ctx_line,
-                    "Lifecycle: pre-warms in background on open, stops when TurnQ closes or after 30m idle.".into(),
-                    "Tips: use `/engine status` or `/engine stop` to manage RAM; add adapters with `turnq pull mod-nextjs16-27b`.".into(),
-                ];
-                match choose(
-                    view,
-                    "Review KERN setup",
-                    "Everything is tuned automatically for fast local startup (~10-25s cold, <1s warm).",
-                    &details,
-                    &[
-                        "Install and start TurnQ",
-                        "Change llama-server path",
-                        "Back",
-                        "Cancel setup",
-                    ],
-                )? {
-                    Some(0) => return Ok(Some(SetupOutcome::KernInstall(kern))),
-                    Some(1) => Step::KernEngine,
-                    Some(3) => return Ok(None),
-                    _ => {
-                        if kern.from_file.is_some() {
-                            Step::KernFile
-                        } else {
-                            Step::KernSource
-                        }
-                    }
+                    Source::Gguf if ask_engine => Step::Engine,
+                    Source::Gguf => Step::Gguf,
+                    Source::Server => Step::Endpoint,
                 }
             }
             Step::Engine => match field(
@@ -622,7 +256,7 @@ fn guide(
             Step::Endpoint => match field(
                 view,
                 "2 · Server URL",
-                "Use a loopback URL such as http://127.0.0.1:11434/v1 (Ollama) or http://127.0.0.1:1234/v1 (LM Studio).",
+                "Use a loopback or LAN URL such as http://127.0.0.1:1234/v1 (LM Studio), http://127.0.0.1:11434/v1 (Ollama), or http://macbook.local:8080/v1.",
                 &answers.base_url,
                 validate_url,
             )? {
@@ -786,6 +420,7 @@ fn validate_url(value: &str) -> Result<String, String> {
         api_key_env: None,
         reasoning_effort: false,
         vision: None,
+        allow_remote: false,
         adapters: Vec::new(),
     })
     .map_err(|error| error.message)?;
@@ -1017,11 +652,12 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_loopback_servers_and_never_echoes_a_pasted_key() {
+    fn accepts_loopback_and_lan_servers_and_never_echoes_a_pasted_key() {
         assert!(validate_url("http://127.0.0.1:1234/v1").is_ok());
         assert!(validate_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_url("http://192.168.1.20:8080/v1").is_ok());
+        assert!(validate_url("http://macbook.local:8080/v1").is_ok());
         assert!(validate_url("https://api.openai.com/v1").is_err());
-        assert!(validate_url("http://192.168.1.20:8080/v1").is_err());
         assert!(!key_variable("sk-test-secret")
             .unwrap_err()
             .contains("sk-test-secret"));
@@ -1048,73 +684,5 @@ mod tests {
         let current = Config::load(Some(path.clone())).unwrap();
         assert_eq!(current.path(), path);
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn kern_onboarding_installs_and_configures_tuned_profile() {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).unwrap();
-        let directory = env::temp_dir().join(format!(
-            "turnq-kern-onboarding-{:016x}",
-            u64::from_ne_bytes(random)
-        ));
-        fs::create_dir(&directory).unwrap();
-        let gguf = directory.join("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf");
-        fs::write(&gguf, b"GGUF onboarding fixture").unwrap();
-        let cfg = directory.join("config.toml");
-
-        let kern = KernSetup {
-            from_file: Some(gguf),
-            ..KernSetup::default()
-        };
-        let cancel = AtomicBool::new(false);
-        let (config, name) = complete_kern_setup(&cfg, None, &kern, &cancel).unwrap();
-        assert_eq!(name, "kern-qwen4");
-        assert_eq!(config.default_profile.as_deref(), Some("kern-qwen4"));
-        let prof = &config.profiles["kern-qwen4"];
-        assert!(prof.coding_tools);
-        assert_eq!(prof.kv_cache_type.as_deref(), Some("q8_0"));
-        assert_eq!(prof.reasoning.as_deref(), Some("on"));
-        assert_eq!(prof.spec_type.as_deref(), Some("ngram-simple"));
-        assert_eq!(prof.temperature, Some(0.2));
-        assert!(prof
-            .extra_args
-            .windows(2)
-            .any(|w| w == ["--reasoning-budget", "1024"]));
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn recommends_ram_appropriate_kern_model_and_context_labels() {
-        assert_eq!(recommended_kern_index(Some(16)), 6); // KERN-14B Q4
-        assert_eq!(recommended_kern_index(Some(24)), 5); // KERN-27B Q3 fallback until Qwen4 2-bit passes Stage 3
-        assert_eq!(recommended_kern_index(Some(32)), 2); // Qwen4 UD-IQ4_XS (32 GB M1/M2/M3 Max)
-        assert_eq!(recommended_kern_index(Some(36)), 1); // Qwen4 UD-Q4_K_M (36 GB M3/M4 Pro/Max)
-        assert_eq!(recommended_kern_index(Some(48)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
-        assert_eq!(recommended_kern_index(Some(64)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
-
-        let choices_24 = format_kern_model_choices(Some(24));
-        assert!(choices_24[5].contains("32K ctx"));
-        assert!(choices_24[5].contains("[Recommended]"));
-        assert!(choices_24[4].contains("UD-IQ2_M"));
-        assert!(choices_24[4].contains("64K ctx"));
-        assert!(!choices_24[4].contains("[Recommended]"));
-
-        let choices_32 = format_kern_model_choices(Some(32));
-        assert!(choices_32[2].contains("UD-IQ4_XS"));
-        assert!(choices_32[2].contains("128K ctx"));
-        assert!(choices_32[2].contains("[Recommended]"));
-        assert!(!choices_32[1].contains("[Recommended]"));
-
-        let choices_36 = format_kern_model_choices(Some(36));
-        assert!(choices_36[1].contains("UD-Q4_K_M"));
-        assert!(choices_36[1].contains("128K ctx"));
-        assert!(choices_36[1].contains("[Recommended]"));
-
-        let choices_64 = format_kern_model_choices(Some(64));
-        assert!(choices_64[0].contains("UD-Q5_K_M"));
-        assert!(choices_64[0].contains("128K ctx"));
-        assert!(choices_64[0].contains("[Recommended]"));
-        assert!(choices_64[6].contains("32K ctx"));
     }
 }
