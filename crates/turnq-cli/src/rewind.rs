@@ -3,7 +3,7 @@
 //! to the state after an earlier turn. Changes made through `run_command` or MCP
 //! tools are not seen.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,9 @@ use crate::session_store;
 const SCHEMA_VERSION: u32 = 1;
 // A larger file is noted but not copied, and rewinding cannot restore it.
 const MAX_SAVED_BYTES: u64 = 8 * 1024 * 1024;
+// The journal lives in memory, so it holds fewer steps and smaller files.
+const MAX_JOURNAL_STEPS: usize = 32;
+const MAX_JOURNAL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A file as it was before a turn first changed it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +330,105 @@ impl Timeline {
     }
 }
 
+/// A file as it was before a tool step first changed it.
+enum Before {
+    Absent,
+    Content(Vec<u8>),
+    NotSaved,
+}
+
+struct Step {
+    mark: usize,
+    files: BTreeMap<PathBuf, Before>,
+}
+
+/// What `edit_file` and `write_file` replaced in the newest tool steps of the
+/// running turn, so the steps of a loop can be taken back. Kept in memory and
+/// only for the turn.
+#[derive(Default)]
+pub(crate) struct StepJournal {
+    steps: VecDeque<Step>,
+}
+
+impl StepJournal {
+    pub(crate) fn clear(&mut self) {
+        self.steps.clear();
+    }
+
+    /// Starts a step. `mark` is the caller's own position for it.
+    pub(crate) fn begin_step(&mut self, mark: usize) {
+        if self.steps.len() >= MAX_JOURNAL_STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(Step {
+            mark,
+            files: BTreeMap::new(),
+        });
+    }
+
+    /// Notes `path` as it is now, unless the running step has already changed it.
+    pub(crate) fn capture(&mut self, path: &Path) {
+        let Some(step) = self.steps.back_mut() else {
+            return;
+        };
+        if step.files.contains_key(path) {
+            return;
+        }
+        let before = match fs::metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Before::Absent,
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_JOURNAL_FILE_BYTES => {
+                fs::read(path).map_or(Before::NotSaved, Before::Content)
+            }
+            _ => Before::NotSaved,
+        };
+        step.files.insert(path.to_owned(), before);
+    }
+
+    /// Puts every file the newest `count` steps changed back the way it was before
+    /// the first of them and forgets those steps. Returns that step's mark. `None`,
+    /// with nothing changed, when fewer steps are held or a file was not saved.
+    pub(crate) fn undo(&mut self, count: usize) -> Option<(usize, Restored)> {
+        let first = self.steps.len().checked_sub(count).filter(|_| count > 0)?;
+        let dropped = self.steps.range(first..);
+        if dropped
+            .clone()
+            .flat_map(|step| step.files.values())
+            .any(|before| matches!(before, Before::NotSaved))
+        {
+            return None;
+        }
+        let mark = self.steps[first].mark;
+        let mut earliest = BTreeMap::new();
+        for step in self.steps.drain(first..).rev() {
+            earliest.extend(step.files);
+        }
+        let mut restored = Restored::default();
+        for (path, before) in earliest {
+            let result = match &before {
+                Before::Absent => match fs::remove_file(&path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(format!("cannot remove it: {error}")),
+                },
+                Before::Content(bytes) if fs::read(&path).is_ok_and(|now| now == *bytes) => {
+                    Ok(false)
+                }
+                Before::Content(bytes) => fs::write(&path, bytes)
+                    .map(|()| true)
+                    .map_err(|error| format!("cannot write it: {error}")),
+                Before::NotSaved => unreachable!("checked above"),
+            };
+            match result {
+                Ok(true) if matches!(before, Before::Absent) => restored.removed.push(path),
+                Ok(true) => restored.written.push(path),
+                Ok(false) => {}
+                Err(error) => restored.failed.push((path, error)),
+            }
+        }
+        Some((mark, restored))
+    }
+}
+
 fn rewind_dir(session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty()
         || !session_id
@@ -550,6 +652,60 @@ mod tests {
         assert_eq!(timeline.changed_in_last(1), [kept.clone()]);
         assert_eq!(timeline.restore_files(1).written, [kept.clone()]);
         assert_eq!(fs::read_to_string(&kept).unwrap(), "kept v1");
+    }
+
+    #[test]
+    fn the_journal_takes_back_the_newest_steps_and_only_those() {
+        let dir = Dir::new("journal");
+        let kept = dir.0.join("kept.txt");
+        let edited = dir.0.join("edited.txt");
+        let created = dir.0.join("created.txt");
+        fs::write(&edited, "original").unwrap();
+        let step = |journal: &mut StepJournal, mark: usize, path: &Path, content: &str| {
+            journal.begin_step(mark);
+            journal.capture(path);
+            fs::write(path, content).unwrap();
+        };
+
+        let mut journal = StepJournal::default();
+        step(&mut journal, 1, &kept, "from the kept step");
+        step(&mut journal, 3, &edited, "first repeat");
+        step(&mut journal, 5, &edited, "second repeat");
+        step(&mut journal, 7, &created, "new");
+
+        assert!(journal.undo(5).is_none());
+        let (mark, restored) = journal.undo(3).unwrap();
+        assert_eq!(mark, 3);
+        assert_eq!(restored.written, [edited.clone()]);
+        assert_eq!(restored.removed, [created.clone()]);
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "original");
+        assert!(!created.exists());
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "from the kept step");
+
+        let (mark, restored) = journal.undo(1).unwrap();
+        assert_eq!(mark, 1);
+        assert_eq!(restored.removed, [kept.clone()]);
+        assert!(journal.undo(1).is_none());
+    }
+
+    #[test]
+    fn the_journal_refuses_a_step_whose_file_it_could_not_save() {
+        let dir = Dir::new("journal-large");
+        let small = dir.0.join("small.txt");
+        let large = dir.0.join("large.bin");
+        fs::write(&large, vec![0u8; MAX_JOURNAL_FILE_BYTES as usize + 1]).unwrap();
+
+        let mut journal = StepJournal::default();
+        journal.begin_step(1);
+        journal.capture(&small);
+        fs::write(&small, "written").unwrap();
+        journal.begin_step(3);
+        journal.capture(&large);
+        fs::write(&large, "shrunk").unwrap();
+
+        assert!(journal.undo(2).is_none());
+        assert_eq!(fs::read_to_string(&small).unwrap(), "written");
+        assert_eq!(fs::read_to_string(&large).unwrap(), "shrunk");
     }
 
     #[test]

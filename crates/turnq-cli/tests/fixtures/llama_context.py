@@ -109,7 +109,8 @@ class Server(BaseHTTPRequestHandler):
         user = messages[asked]["content"]
         ran = sum(1 for message in messages[asked:] if message["role"] == "tool")
         files = user.split()[1:] if user.startswith("READ ") else []
-        if user.startswith("LOOP"):
+        edits = user.startswith("EDITLOOP")
+        if user.startswith("LOOP") or edits:
             files = ["f1.txt"] * (ran + 1)
         delta = {"content": REPLY}
         reason = "stop"
@@ -118,9 +119,13 @@ class Server(BaseHTTPRequestHandler):
             ports = sorted(set(re.findall(r"port \d+", earlier)))
             delta = {"content": "Model summary. The user chose " + ", ".join(ports) + "."}
         elif ran < len(files):
+            call = {"name": "read_file", "arguments": json.dumps({"path": files[ran]})}
+            if edits:
+                call = {"name": "edit_file", "arguments": json.dumps({
+                    "path": files[ran], "old_string": "the", "new_string": "the same",
+                })}
             delta = {"tool_calls": [{
-                "index": 0, "id": f"call-{ran}", "type": "function",
-                "function": {"name": "read_file", "arguments": json.dumps({"path": files[ran]})},
+                "index": 0, "id": f"call-{ran}", "type": "function", "function": call,
             }]}
             reason = "tool_calls"
         elif files:

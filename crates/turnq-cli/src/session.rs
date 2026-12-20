@@ -12,7 +12,7 @@ use crate::routing;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -315,6 +315,7 @@ pub struct Session {
     pub(crate) queue: std::sync::Arc<crate::queue::MessageQueue>,
     pub(crate) workspace_index: std::sync::Arc<crate::workspace_index::WorkspaceIndexHandle>,
     pub(crate) rewind: crate::rewind::Timeline,
+    pub(super) step_journal: crate::rewind::StepJournal,
     pub(super) nav_cache: crate::code_nav::NavCache,
     pub(super) nav_read_states: BTreeMap<PathBuf, FileReadState>,
 }
@@ -1286,6 +1287,7 @@ impl Session {
             cancel,
             out,
         );
+        self.step_journal.clear();
         if injected_foundry_pack {
             self.anchor = None;
         }
@@ -1435,6 +1437,9 @@ impl Session {
                     self.last_attempt_stats.mask_events += 1;
                 }
                 tool_loop.on_compaction(outcome.summarized);
+                if outcome.summarized {
+                    self.step_journal.clear();
+                }
                 self.nav_cache.reset_navigation_cursors();
             }
             self.compacted = compacted.or(self.compacted);
@@ -1588,6 +1593,7 @@ impl Session {
                         json!({"role": "assistant", "content": "[Stopped repetitive output.]"}),
                     );
                     current.push(json!({"role": "user", "content": nudge}));
+                    self.step_journal.clear();
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -1702,6 +1708,7 @@ impl Session {
                 };
                 if let Some(repair) = repair {
                     current.push(json!({"role": "user", "content": repair}));
+                    self.step_journal.clear();
                     continue;
                 }
                 return Ok(Turn {
@@ -1717,19 +1724,40 @@ impl Session {
 
             let mut tool_calls = completion.tool_calls;
             normalize_tool_call_ids(&mut tool_calls, &ids);
-            let steer = match tool_loop.before_step(&tool_calls) {
-                tool_loop::Action::Run => None,
-                tool_loop::Action::Steer(message) => Some(message),
+            let (steer, repeats) = match tool_loop.before_step(&tool_calls) {
+                tool_loop::Action::Run => (None, 0),
+                tool_loop::Action::Steer(message) => (Some(message), 0),
+                tool_loop::Action::Rewind { steps, message } => (Some(message), steps),
                 tool_loop::Action::Stop(reason) => return Err(Failure::new("tool_loop", reason)),
+            };
+            // Steps that only repeated an earlier one leave the turn, and their
+            // edits with them, so the model does not read its own loop again.
+            let rewound = match self.step_journal.undo(repeats) {
+                Some((start, restored)) => {
+                    current.truncate(start);
+                    tool_loop.rewound(repeats);
+                    self.anchor = None;
+                    let workspace = self.workspace_dir().ok();
+                    out.event(
+                        "tool_loop.rewound",
+                        json!({"steps": repeats, "files_restored": restored.changed()}),
+                    )?;
+                    steer.map(|steer| rewind_note(steer, repeats, &restored, workspace.as_deref()))
+                }
+                None => None,
             };
             if reply["content"] == "" {
                 reply["content"] = Value::Null;
             }
             reply["tool_calls"] = tool_calls.iter().map(replayable).collect();
             current.push(reply);
-            if let Some(message) = steer {
+            if let Some(message) = rewound.as_deref().or(steer) {
                 self.last_attempt_stats.guard_steers += 1;
-                let _ = out.status("Repeated tool call detected, steering model");
+                let _ = out.status(if rewound.is_some() {
+                    "Repeated tool call detected, taking the repeats back"
+                } else {
+                    "Repeated tool call detected, steering model"
+                });
                 for call in &tool_calls {
                     check_cancel(cancel)?;
                     current.push(tools::skip_repeated_call(call, &mut ids, message, out)?);
@@ -1737,6 +1765,7 @@ impl Session {
                 self.inject_queued_steering(current, out)?;
                 continue;
             }
+            self.step_journal.begin_step(current.len() - 1);
             let cut_off_at = completion.truncated.then_some(step_max_tokens);
             let results_start = current.len();
             let mut flags = Vec::with_capacity(tool_calls.len());
@@ -1821,6 +1850,8 @@ impl Session {
             })
             .collect();
         crate::queue::append_steering_message(current, &steers);
+        // A rewind must never drop what the user wrote.
+        self.step_journal.clear();
         out.event(
             "user.injected",
             json!({
@@ -3151,6 +3182,51 @@ fn system_message(
         return None;
     }
     Some(json!({"role": "system", "content": parts.join("\n\n")}))
+}
+
+fn relative_to(workspace: Option<&Path>, path: &Path) -> String {
+    let canonical = workspace.and_then(|root| root.canonicalize().ok());
+    workspace
+        .and_then(|root| path.strip_prefix(root).ok())
+        .or_else(|| {
+            canonical
+                .as_ref()
+                .and_then(|root| path.strip_prefix(root).ok())
+        })
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// What the model is told once the repeats of a loop have left the turn.
+fn rewind_note(
+    steer: &str,
+    steps: usize,
+    restored: &crate::rewind::Restored,
+    workspace: Option<&Path>,
+) -> String {
+    let list = |paths: &mut dyn Iterator<Item = &PathBuf>| {
+        paths
+            .map(|path| relative_to(workspace, path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut note =
+        format!("{steer} TurnQ removed the {steps} repeated step(s) from this conversation");
+    if restored.changed() > 0 {
+        note.push_str(&format!(
+            " and undid their edits to: {}",
+            list(&mut restored.written.iter().chain(&restored.removed))
+        ));
+    }
+    note.push('.');
+    if !restored.failed.is_empty() {
+        note.push_str(&format!(
+            " These files could not be put back and still hold those edits: {}.",
+            list(&mut restored.failed.iter().map(|(path, _)| path))
+        ));
+    }
+    note
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {

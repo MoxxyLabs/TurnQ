@@ -36,6 +36,12 @@ type Fingerprint = [u8; 32];
 pub(super) enum Action {
     Run,
     Steer(&'static str),
+    /// A steer after steps that only repeated an earlier one, calls and results
+    /// alike: the newest `steps` completed steps can be dropped.
+    Rewind {
+        steps: usize,
+        message: &'static str,
+    },
     Stop(&'static str),
 }
 
@@ -127,6 +133,13 @@ impl ToolLoopGuard {
             self.steers = self.steers.saturating_sub(1);
         }
     }
+
+    /// The session dropped the newest `steps` completed steps after a `Rewind`.
+    pub(super) fn rewound(&mut self, steps: usize) {
+        let kept = self.recent.len().saturating_sub(steps);
+        self.recent.truncate(kept);
+    }
+
     /// Inspect the calls a model just proposed before running them.
     pub(super) fn before_step(&mut self, calls: &[Value]) -> Action {
         let next = hash_calls(calls);
@@ -212,20 +225,25 @@ impl ToolLoopGuard {
             EXACT_CYCLE_MAX_PERIOD,
             exact_repeats,
             true,
-        )
-        .or_else(|| {
-            (!is_polling)
-                .then(|| {
-                    detect_cycle(
-                        &self.recent,
-                        next,
-                        CALL_ONLY_CYCLE_MAX_PERIOD,
-                        CALL_ONLY_CYCLE_REPEATS,
-                        false,
-                    )
-                })
-                .flatten()
-        }) {
+        ) {
+            // Every pass after the first repeated it exactly.
+            return rewind(
+                self.steer_cycle(period, false),
+                period * (exact_repeats - 1),
+            );
+        }
+        if let Some(period) = (!is_polling)
+            .then(|| {
+                detect_cycle(
+                    &self.recent,
+                    next,
+                    CALL_ONLY_CYCLE_MAX_PERIOD,
+                    CALL_ONLY_CYCLE_REPEATS,
+                    false,
+                )
+            })
+            .flatten()
+        {
             return self.steer_cycle(period, false);
         }
 
@@ -322,10 +340,12 @@ impl ToolLoopGuard {
                 self.steers += 1;
                 self.productive_steps_since_steer = 0;
                 self.steered_read_path = Some(proposed);
+                let repeats = self.same_read_payload_streak - 1;
                 self.same_read_payload_streak = 0;
-                return Action::Steer(
-                    "Skipped repeated read_file: your recent reads of this file returned the exact same content. Use the lines you already read to edit the file or give your final answer.",
-                );
+                return Action::Rewind {
+                    steps: repeats,
+                    message: "Skipped repeated read_file: your recent reads of this file returned the exact same content. Use the lines you already read to edit the file or give your final answer.",
+                };
             }
         }
 
@@ -495,6 +515,13 @@ impl ToolLoopGuard {
             return Err("Tool calls failed repeatedly without making progress.");
         }
         Ok(())
+    }
+}
+
+fn rewind(action: Action, steps: usize) -> Action {
+    match action {
+        Action::Steer(message) => Action::Rewind { steps, message },
+        other => other,
     }
 }
 
@@ -1307,7 +1334,10 @@ mod tests {
             assert_eq!(guard.before_step(&a1), Action::Run);
             guard.after_step(&a1, &[ok_outcome("same")]).unwrap();
         }
-        assert!(matches!(guard.before_step(&a2), Action::Steer(_)));
+        assert!(matches!(
+            guard.before_step(&a2),
+            Action::Rewind { steps: 3, .. }
+        ));
         assert!(matches!(guard.before_step(&a1), Action::Stop(_)));
     }
 
@@ -1325,7 +1355,10 @@ mod tests {
             assert_eq!(guard.before_step(&named(n)), Action::Run);
             guard.after_step(&named(n), &[ok_outcome("45")]).unwrap();
         }
-        assert!(matches!(guard.before_step(&named(98)), Action::Steer(_)));
+        assert!(matches!(
+            guard.before_step(&named(98)),
+            Action::Rewind { .. }
+        ));
         assert!(matches!(guard.before_step(&named(99)), Action::Stop(_)));
 
         // Realistic JSON scratch_script results containing distinct `name` and `path`
@@ -1351,7 +1384,7 @@ mod tests {
         }
         assert!(matches!(
             real_guard.before_step(&named(98)),
-            Action::Steer(_)
+            Action::Rewind { .. }
         ));
         assert!(matches!(
             real_guard.before_step(&named(99)),
@@ -1413,6 +1446,47 @@ mod tests {
     }
 
     #[test]
+    fn a_rewind_forgets_the_dropped_repeats_so_a_fresh_loop_counts_from_one() {
+        let mut guard = ToolLoopGuard::default();
+        let read_a = [call("read_file", r#"{"path":"a.rs"}"#)];
+        let read_b = [call("read_file", r#"{"path":"b.rs"}"#)];
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read_a), Action::Run);
+            guard.after_step(&read_a, &[ok_outcome("same")]).unwrap();
+        }
+        let Action::Rewind { steps, .. } = guard.before_step(&read_a) else {
+            panic!("an exact repeat should ask for a rewind");
+        };
+        guard.rewound(steps);
+        assert_eq!(guard.recent.len(), 1);
+
+        // One pass is left, so it takes the full count again to be a loop.
+        assert_eq!(guard.before_step(&read_b), Action::Run);
+        guard.after_step(&read_b, &[ok_outcome("B")]).unwrap();
+        for _ in 0..EXACT_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&read_a), Action::Run);
+            guard.after_step(&read_a, &[ok_outcome("same")]).unwrap();
+        }
+        assert!(matches!(
+            guard.before_step(&read_a),
+            Action::Rewind { steps: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn a_loop_whose_results_vary_is_steered_without_a_rewind() {
+        let mut guard = ToolLoopGuard::default();
+        let cmd = [call("run_command", r#"{"command":"npm test"}"#)];
+        for n in 0..CALL_ONLY_CYCLE_REPEATS {
+            assert_eq!(guard.before_step(&cmd), Action::Run);
+            guard
+                .after_step(&cmd, &[ok_outcome(&format!("took {n} ms"))])
+                .unwrap();
+        }
+        assert!(matches!(guard.before_step(&cmd), Action::Steer(_)));
+    }
+
+    #[test]
     fn model_can_recover_after_steer_by_calling_a_different_tool() {
         let mut guard = ToolLoopGuard::default();
         let read_a = [call("read_file", r#"{"path":"a.rs"}"#)];
@@ -1425,7 +1499,7 @@ mod tests {
             assert_eq!(guard.before_step(&read_a), Action::Run);
             guard.after_step(&read_a, &[ok_outcome("same")]).unwrap();
         }
-        assert!(matches!(guard.before_step(&read_a), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&read_a), Action::Rewind { .. }));
 
         // Taking the hint breaks out of the loop cleanly.
         assert_eq!(guard.before_step(&edit_a), Action::Run);
@@ -1444,7 +1518,10 @@ mod tests {
             assert_eq!(guard.before_step(&b), Action::Run);
             guard.after_step(&b, &[ok_outcome("B")]).unwrap();
         }
-        assert!(matches!(guard.before_step(&a), Action::Steer(_)));
+        assert!(matches!(
+            guard.before_step(&a),
+            Action::Rewind { steps: 6, .. }
+        ));
         // Continuing with the other half of the cycle stops immediately.
         assert!(matches!(guard.before_step(&b), Action::Stop(_)));
     }
@@ -1654,7 +1731,10 @@ mod tests {
             "read_file",
             r#"{"path":"styles.css","offset":1,"limit":400}"#,
         )];
-        assert!(matches!(guard.before_step(&steer_next), Action::Steer(_)));
+        assert!(matches!(
+            guard.before_step(&steer_next),
+            Action::Rewind { steps: 5, .. }
+        ));
         let stop_next = [call(
             "read_file",
             r#"{"path":"styles.css","offset":1,"limit":500}"#,
@@ -1685,7 +1765,7 @@ mod tests {
                 guard.after_step(&read, &[ok_outcome("same")]).unwrap();
             }
             assert!(
-                matches!(guard.before_step(&read), Action::Steer(_)),
+                matches!(guard.before_step(&read), Action::Rewind { .. }),
                 "round {round} should still steer cleanly instead of hard-stopping"
             );
             let edit = [call(
@@ -1719,7 +1799,7 @@ mod tests {
             guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
         }
         // Without compaction, repeating the same read immediately steers.
-        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&read), Action::Rewind { .. }));
 
         // Compaction removes the earlier output from context; re-reading once is allowed.
         guard.on_compaction(true);
@@ -1731,7 +1811,7 @@ mod tests {
             assert_eq!(guard.before_step(&read), Action::Run);
             guard.after_step(&read, &[ok_outcome(&payload)]).unwrap();
         }
-        assert!(matches!(guard.before_step(&read), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&read), Action::Rewind { .. }));
         assert!(matches!(guard.before_step(&read), Action::Stop(_)));
     }
 
@@ -1746,7 +1826,7 @@ mod tests {
             assert_eq!(guard.before_step(&cmd), Action::Run);
             guard.after_step(&cmd, &[ok_outcome("FAIL")]).unwrap();
         }
-        assert!(matches!(guard.before_step(&cmd), Action::Steer(_)));
+        assert!(matches!(guard.before_step(&cmd), Action::Rewind { .. }));
         // Further compaction resets no longer clear the steer lock once the cap is hit.
         guard.on_compaction(true);
         assert!(matches!(guard.before_step(&cmd), Action::Stop(_)));
