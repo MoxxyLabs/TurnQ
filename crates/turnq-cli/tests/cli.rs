@@ -175,6 +175,15 @@ fn coding_config(url: &str) -> ConfigFile {
     config
 }
 
+fn conversation(messages: &Value) -> &[Value] {
+    let slice = messages.as_array().unwrap().as_slice();
+    if slice.first().is_some_and(|m| m["role"] == "system") {
+        &slice[1..]
+    } else {
+        slice
+    }
+}
+
 #[test]
 fn version_and_help_work_without_configuration() {
     let result = binary()
@@ -307,8 +316,10 @@ fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_legacy_max_steps() {
     replies.push(STREAM);
     let (url, server) = mocked_endpoint("200 OK", replies);
     // Legacy `max_steps` in older config files is accepted and ignored.
+    // Give the 45-step mock enough context headroom so the host environment preamble
+    // does not trigger an extra compaction request on Linux hosts with many PATH tools.
     let config = ConfigFile::new(&format!(
-        "{}coding_tools = true\nmax_steps = 4\n",
+        "{}coding_tools = true\ncontext_tokens = 32768\nmax_steps = 4\n",
         local_config(&url)
     ));
     fs::write(config.root.join("notes.txt"), NOTES).unwrap();
@@ -440,6 +451,88 @@ fn project_agents_md_is_attached_to_system_prompt_at_conversation_start() {
 }
 
 #[test]
+fn coding_tools_session_attaches_detected_environment_preamble() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM]);
+    let config = coding_config(&url);
+    let result = run(&config.path(), &["run", "Hello"], None);
+    assert!(result.status.success(), "{result:?}");
+    let requests = server.join().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("Environment:"),
+        "expected detected environment preamble, got: {system}"
+    );
+    assert!(
+        system.contains("working directory is the workspace root"),
+        "expected workspace root guidance, got: {system}"
+    );
+    assert!(
+        !system.contains(&config.root.display().to_string()),
+        "environment preamble leaked absolute workspace path: {system}"
+    );
+    assert_eq!(messages[1], json!({"role": "user", "content": "Hello"}));
+}
+
+#[test]
+fn environment_preamble_can_be_disabled_and_is_off_for_non_coding_profiles() {
+    // 1. Explicit `environment_preamble = false` suppresses the note on coding profiles.
+    let (url1, server1) = mocked_endpoint("200 OK", vec![STREAM]);
+    let disabled = ConfigFile::new(&format!(
+        "{}coding_tools = true\nenvironment_preamble = false\n",
+        local_config(&url1)
+    ));
+    let out1 = run(&disabled.path(), &["run", "Hello"], None);
+    assert!(out1.status.success(), "{out1:?}");
+    let reqs1 = server1.join().unwrap();
+    let msgs1 = reqs1[0]["messages"].as_array().unwrap();
+    assert_eq!(msgs1, &[json!({"role": "user", "content": "Hello"})]);
+
+    // 2. Non-coding profiles (`coding_tools = false`) never attach the note.
+    let (url2, server2) = mocked_endpoint("200 OK", vec![STREAM]);
+    let non_coding = ConfigFile::new(&local_config(&url2));
+    let out2 = run(&non_coding.path(), &["run", "Hello"], None);
+    assert!(out2.status.success(), "{out2:?}");
+    let reqs2 = server2.join().unwrap();
+    let msgs2 = reqs2[0]["messages"].as_array().unwrap();
+    assert_eq!(msgs2, &[json!({"role": "user", "content": "Hello"})]);
+}
+
+#[test]
+fn environment_preamble_is_identical_across_worktrees_and_subdirectories() {
+    let (url, server) = mocked_endpoint("200 OK", vec![STREAM, STREAM]);
+    let cfg_a = coding_config(&url);
+    let cfg_b = coding_config(&url);
+    let subdir = cfg_b.root.join("packages").join("web");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let out_a = run(&cfg_a.path(), &["run", "Hello"], None);
+    assert!(out_a.status.success(), "{out_a:?}");
+
+    let out_b = binary()
+        .current_dir(&subdir)
+        .arg("--config")
+        .arg(cfg_b.path())
+        .args(["run", "Hello"])
+        .output()
+        .expect("start turnq in subdirectory");
+    assert!(out_b.status.success(), "{out_b:?}");
+
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let sys_a = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    let sys_b = reqs[1]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        sys_a, sys_b,
+        "different worktree/subdirectory produced different system prompts"
+    );
+    assert!(!sys_a.contains(&cfg_a.root.display().to_string()));
+    assert!(!sys_b.contains(&subdir.display().to_string()));
+    assert!(!sys_b.contains("packages"));
+}
+
+#[test]
 fn model_can_read_a_workspace_file_and_continue_its_turn() {
     let (url, server) = mocked_endpoint("200 OK", vec![READ_FILE_STREAM, STREAM]);
     let config = coding_config(&url);
@@ -471,7 +564,7 @@ fn model_can_read_a_workspace_file_and_continue_its_turn() {
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
     assert!(offered.contains(&"read_file") && offered.contains(&"edit_file"));
-    let continuation = &requests[1]["messages"];
+    let continuation = conversation(&requests[1]["messages"]);
     assert_eq!(continuation[1]["tool_calls"][0]["id"], "read1");
     assert_eq!(continuation[2]["role"], "tool");
     assert_eq!(continuation[2]["tool_call_id"], "read1");
@@ -553,7 +646,7 @@ fn an_invented_tool_or_broken_arguments_are_reported_to_the_model_and_the_turn_g
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, "Héllo".as_bytes());
     let requests = server.join().unwrap();
-    let messages = &requests[1]["messages"];
+    let messages = conversation(&requests[1]["messages"]);
     assert!(messages[2]["content"]
         .as_str()
         .unwrap()
@@ -583,7 +676,7 @@ fn a_call_cut_off_at_the_output_limit_goes_back_with_arguments_a_server_can_pars
     assert_eq!(result.stdout, "Héllo".as_bytes());
     assert!(!config.root.join("big.txt").exists());
     let requests = server.join().unwrap();
-    let messages = &requests[1]["messages"];
+    let messages = conversation(&requests[1]["messages"]);
     assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], "{}");
     assert_eq!(messages[2]["tool_call_id"], "cut1");
     let told = messages[2]["content"].as_str().unwrap();
@@ -666,8 +759,8 @@ fn reasoning_returns_to_the_model_with_the_reply_it_belongs_to() {
         );
         assert!(chat.status.success(), "{chat:?}");
         let requests = server.join().unwrap();
-        let during = &requests[1]["messages"];
-        let after = &requests[2]["messages"];
+        let during = conversation(&requests[1]["messages"]);
+        let after = conversation(&requests[2]["messages"]);
         assert_eq!(during[1]["tool_calls"][0]["id"], "read1");
         assert_eq!(after[3]["content"], "Friday");
         if carried {
@@ -811,12 +904,14 @@ fn a_revised_prompt_after_a_failure_keeps_what_the_tools_did() {
     assert!(ui.contains("A tool already ran"), "{ui}");
     assert!(ui.contains("/send to retry"), "{ui}");
     let requests = server.join().unwrap();
-    assert_eq!(requests[1]["messages"][2]["role"], "tool");
-    let revised = requests[2]["messages"].as_array().unwrap();
-    assert_eq!(
-        revised[..3],
-        requests[1]["messages"].as_array().unwrap()[..]
-    );
+    // Full raw prefix (including the system message) must stay byte-for-byte identical.
+    let prev_all = requests[1]["messages"].as_array().unwrap();
+    let revised_all = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(revised_all[..prev_all.len()], prev_all[..]);
+    let prev = conversation(&requests[1]["messages"]);
+    assert_eq!(prev[2]["role"], "tool");
+    let revised = conversation(&requests[2]["messages"]);
+    assert_eq!(revised[..3], prev[..]);
     assert_eq!(revised[3]["role"], "assistant");
     let note = revised[3]["content"].as_str().unwrap();
     assert!(note.starts_with("[Turn interrupted."), "{note}");
