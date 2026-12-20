@@ -86,7 +86,13 @@ file = "base.gguf"
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|request| request["body"]["messages"][0]["content"] != "Hi")
+            .filter(|request| {
+                request["body"]["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.last())
+                    .and_then(|msg| msg["content"].as_str())
+                    != Some("Hi")
+            })
             .collect();
         (output, requests)
     }
@@ -298,6 +304,7 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
     assert_eq!(
         roles,
         [
+            "system",
             "user",
             "assistant",
             "tool",
@@ -314,19 +321,19 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
         ]
     );
     let kept = messages(&requests[6]);
-    assert!(kept[2]["content"]
+    assert!(kept[3]["content"]
         .as_str()
         .unwrap()
         .contains("the only line"));
-    assert!(kept[10]["content"]
+    assert!(kept[11]["content"]
         .as_str()
         .unwrap()
         .contains("Skipped repeated tool call"));
     assert_eq!(
-        kept[11]["content"],
+        kept[12]["content"],
         "[Turn interrupted. The model kept repeating the same tool calls without making progress.]"
     );
-    assert_eq!(kept[12]["content"], "What did you read?");
+    assert_eq!(kept[13]["content"], "What did you read?");
 }
 
 /// What the engine counted before requests were sent, in order.

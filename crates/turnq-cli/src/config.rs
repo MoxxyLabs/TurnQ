@@ -317,6 +317,10 @@ pub struct Profile {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub coding_tools: bool,
+    /// Include the auto-detected OS/PATH environment note in the system prompt
+    /// when `coding_tools = true`. Defaults to `true`; set `false` to disable
+    /// (for example in adapter evals trained without the note).
+    pub environment_preamble: Option<bool>,
     #[serde(default)]
     pub computer_control: bool,
     #[serde(default)]
@@ -636,6 +640,12 @@ impl Config {
 }
 
 impl Profile {
+    /// Whether the session-start environment note should be attached to the
+    /// system prompt for this profile.
+    pub fn environment_preamble_enabled(&self) -> bool {
+        self.coding_tools && self.environment_preamble.unwrap_or(true)
+    }
+
     /// Extra shards of a split model, which only `extra_args` name.
     pub(crate) fn shard_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();

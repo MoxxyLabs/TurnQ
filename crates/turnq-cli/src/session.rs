@@ -1,3 +1,4 @@
+mod environment;
 mod instructions;
 mod tool_loop;
 mod tools;
@@ -280,6 +281,7 @@ pub struct Session {
     applied_adapter: Option<routing::Decision>,
     pub(crate) workspace_root: Option<PathBuf>,
     project_instructions: Option<(PathBuf, Option<instructions::ProjectInstructions>)>,
+    environment_preamble: Option<environment::EnvironmentPreamble>,
     checks: completion_check::Tracker,
     // Working bytes-per-token ratio: measured from the engine's token counts, or
     // 1.0 after the engine rejected a prompt as too long.
@@ -466,12 +468,16 @@ impl Session {
         let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
+        let env_preamble = profile
+            .environment_preamble_enabled()
+            .then(|| self.environment_preamble().clone());
         self.provider.prewarm_async(
             &selection.backend,
             &selection.profile.model,
             move |cancel| {
                 opening(
                     &profile,
+                    env_preamble.as_ref(),
                     project.as_ref(),
                     adapter.as_ref(),
                     thinking,
@@ -504,6 +510,11 @@ impl Session {
         self.project_instructions
             .as_ref()
             .and_then(|(_, loaded)| loaded.as_ref())
+    }
+
+    pub(crate) fn environment_preamble(&mut self) -> &environment::EnvironmentPreamble {
+        self.environment_preamble
+            .get_or_insert_with(environment::detect)
     }
 
     pub(crate) fn project_instructions_summary(&mut self) -> Option<String> {
@@ -623,12 +634,18 @@ impl Session {
                 .project_instructions
                 .as_ref()
                 .and_then(|(_, loaded)| loaded.as_ref());
+            let env_preamble = selection
+                .profile
+                .environment_preamble_enabled()
+                .then(|| self.environment_preamble.as_ref())
+                .flatten();
             let workspace = self.workspace_dir().ok();
             let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
             let workspace_indexed =
                 selection.profile.coding_tools && self.workspace_index.is_active();
             if let Some(system) = system_message(
                 selection.profile,
+                env_preamble,
                 project,
                 selection.computer_control_enabled(),
                 &foundry_indexes,
@@ -658,12 +675,17 @@ impl Session {
             return Ok(COMPACT.into());
         }
         let project = self.project_instructions().cloned();
+        let env_preamble = selection
+            .profile
+            .environment_preamble_enabled()
+            .then(|| self.environment_preamble().clone());
         let computer_control = selection.computer_control_enabled();
         let workspace = self.workspace_dir().ok();
         let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let workspace_indexed = selection.profile.coding_tools && self.workspace_index.is_active();
         let system = system_message(
             selection.profile,
+            env_preamble.as_ref(),
             project.as_ref(),
             computer_control,
             &foundry_indexes,
@@ -1207,8 +1229,12 @@ impl Session {
             .map(|tool| tool.definition.clone())
             .collect();
         let project = self.project_instructions().cloned();
+        let env_preamble = profile
+            .environment_preamble_enabled()
+            .then(|| self.environment_preamble().clone());
         let system = system_message(
             profile,
+            env_preamble.as_ref(),
             project.as_ref(),
             computer_control,
             &foundry_sources,
@@ -2502,6 +2528,7 @@ struct Turn {
 #[allow(clippy::too_many_arguments)]
 fn opening(
     profile: &Profile,
+    env_preamble: Option<&environment::EnvironmentPreamble>,
     project: Option<&instructions::ProjectInstructions>,
     adapter: Option<&AdapterSelection>,
     thinking: Thinking,
@@ -2527,6 +2554,7 @@ fn opening(
     .collect();
     let system = system_message(
         profile,
+        env_preamble,
         project,
         computer_control,
         foundry_indexes,
@@ -3067,6 +3095,7 @@ fn maybe_inject_error_doc_hint(
 
 fn system_message(
     profile: &Profile,
+    env_preamble: Option<&environment::EnvironmentPreamble>,
     project: Option<&instructions::ProjectInstructions>,
     computer_control: bool,
     foundry_indexes: &[String],
@@ -3081,6 +3110,9 @@ fn system_message(
         .filter(|s| !s.is_empty())
     {
         parts.push(base.to_owned());
+    }
+    if let Some(env) = env_preamble {
+        parts.push(env.prompt_block.clone());
     }
     if let Some(project) = project {
         parts.push(project.prompt_block.clone());
@@ -3817,7 +3849,7 @@ system_prompt = "Instructions"
             "provider='llama.cpp'\nmodel='kern-qwen4'\ncoding_tools=true\ncontext_tokens=131072",
         )
         .unwrap();
-        assert!(system_message(&profile, None, false, &[], false, false).is_none());
+        assert!(system_message(&profile, None, None, false, &[], false, false).is_none());
 
         let defs_a: Vec<Value> = tools::discover(
             &profile,
@@ -3857,17 +3889,37 @@ system_prompt = "Instructions"
 
         profile.system_prompt = Some("Concise repository assistant.".into());
         assert_eq!(
-            system_message(&profile, None, false, &[], false, false),
+            system_message(&profile, None, None, false, &[], false, false),
             Some(json!({"role":"system","content":"Concise repository assistant."}))
         );
         let project = instructions::ProjectInstructions {
             sources: vec!["AGENTS.md".into()],
             prompt_block: "# Project Instructions\n\n## AGENTS.md\nRun tests.".into(),
         };
-        let combined = system_message(&profile, Some(&project), false, &[], false, false).unwrap();
+        let combined =
+            system_message(&profile, None, Some(&project), false, &[], false, false).unwrap();
         let text = combined["content"].as_str().unwrap();
         assert!(text.starts_with("Concise repository assistant.\n\n# Project Instructions"));
         assert!(text.ends_with("Run tests."));
+        let env = environment::EnvironmentPreamble {
+            prompt_block: "Environment: Linux (x86_64); the working directory is the workspace root, so give file paths relative to it.".into(),
+        };
+        let with_env = system_message(
+            &profile,
+            Some(&env),
+            Some(&project),
+            false,
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        let env_text = with_env["content"].as_str().unwrap();
+        assert!(env_text.contains("Environment: Linux (x86_64)"));
+        assert!(
+            env_text.find("Environment:").unwrap()
+                < env_text.find("# Project Instructions").unwrap()
+        );
     }
 
     #[test]
@@ -4221,7 +4273,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(!off_tools.contains_key("computer_status"));
-        assert!(system_message(&profile, None, false, &[], false, false).is_none());
+        assert!(system_message(&profile, None, None, false, &[], false, false).is_none());
 
         profile.computer_control = true;
         let on_tools = tools::discover(
@@ -4237,7 +4289,7 @@ coding_tools = true
         assert!(on_tools.contains_key("computer_request_access"));
         assert!(on_tools.contains_key("computer_click"));
         assert!(on_tools.contains_key("computer_zoom"));
-        let sys = system_message(&profile, None, true, &[], false, false).unwrap();
+        let sys = system_message(&profile, None, None, true, &[], false, false).unwrap();
         assert!(sys["content"]
             .as_str()
             .unwrap()
@@ -4266,7 +4318,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(!off_tools.contains_key("foundry_search"));
-        assert!(system_message(&profile, None, false, &[], false, false).is_none());
+        assert!(system_message(&profile, None, None, false, &[], false, false).is_none());
 
         let active = vec!["my-repo".to_owned()];
         let on_tools = tools::discover(
@@ -4279,7 +4331,7 @@ coding_tools = true
         )
         .unwrap();
         assert!(on_tools.contains_key("foundry_search"));
-        let sys = system_message(&profile, None, false, &active, false, false).unwrap();
+        let sys = system_message(&profile, None, None, false, &active, false, false).unwrap();
         let sys_text = sys["content"].as_str().unwrap();
         assert!(sys_text.contains("TurnQ Foundry Index (RAG)"));
         assert!(sys_text.contains("my-repo"));

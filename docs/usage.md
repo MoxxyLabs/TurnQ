@@ -302,6 +302,7 @@ coding_tools = true
 | `include_reasoning` | Set `false` to never show reasoning text. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
+| `environment_preamble` | Set `false` to omit the short host OS, workspace, and `PATH` tool summary appended to the system prompt when `coding_tools` is enabled (default `true`). |
 | `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
