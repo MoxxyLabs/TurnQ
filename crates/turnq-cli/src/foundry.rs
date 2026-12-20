@@ -19,6 +19,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const TOOL_NAME: &str = "foundry_search";
@@ -47,6 +48,12 @@ const STOPWORDS: &[&str] = &[
     "on", "to", "an", "as", "at", "by", "is", "it", "or", "be", "do", "if", "no", "so", "up", "we",
     "my", "us",
 ];
+
+pub(crate) fn is_stopword(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| STOPWORDS.iter().copied().collect())
+        .contains(word)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FoundryManifest {
@@ -398,50 +405,132 @@ fn extract_pdf_text(path: &Path) -> Option<String> {
     }
 }
 
+const TEST_CODE_EXTS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "swift", "c", "cc",
+    "cpp", "h", "hpp", "rb", "php", "cs", "sql", "sh", "bash", "zsh", "vue", "svelte",
+];
+
 const ALL_KNOWN_EXTS: &[&str] = &[
     "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "swift", "c", "cc",
     "cpp", "h", "hpp", "rb", "php", "cs", "sql", "sh", "bash", "zsh", "vue", "svelte", "css",
     "scss", "md", "mdx", "txt", "rst", "adoc", "csv", "toml", "yaml", "yml", "json", "pdf",
 ];
 
+const PROSE_JS_PROPER_NOUNS: &[&str] = &[
+    "Node.js",
+    "Next.js",
+    "Vue.js",
+    "Nuxt.js",
+    "React.js",
+    "Express.js",
+    "Three.js",
+    "Chart.js",
+    "Nest.js",
+    "Alpine.js",
+    "Preact.js",
+    "Solid.js",
+    "Ember.js",
+    "Backbone.js",
+    "Meteor.js",
+    "Svelte.js",
+    "Electron.js",
+    "Bun.js",
+    "Deno.js",
+];
+
 const TEST_PATH_PENALTY: f64 = 0.45;
 const MENTIONED_FILE_BOOST: f64 = 1.85;
 const MENTIONED_HEADER_BOOST: f64 = 1.20;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MentionedFile {
+    pub pattern: String,
+    pub has_dir: bool,
+    pub is_abs: bool,
+}
+
 pub(crate) fn is_test_path(path: &str) -> bool {
-    let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty()).peekable();
-    while let Some(seg) = segments.next() {
-        let low = seg.to_ascii_lowercase();
-        if segments.peek().is_some() {
-            if matches!(
-                low.as_str(),
-                "test" | "tests" | "__tests__" | "spec" | "specs"
-            ) {
-                return true;
-            }
-        } else {
-            if low.starts_with("test_")
-                || low.starts_with("test-")
-                || low.contains(".test.")
-                || low.contains(".spec.")
-            {
-                return true;
-            }
-            if let Some((stem, _)) = low.rsplit_once('.') {
-                if stem.ends_with("_test") || stem.ends_with("-test") {
-                    return true;
-                }
-            }
+    let segs: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let Some(&filename) = segs.last() else {
+        return false;
+    };
+    let Some((stem, ext_raw)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext_raw.to_ascii_lowercase();
+    if !TEST_CODE_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+
+    let is_spec_dir_lang = matches!(
+        ext.as_str(),
+        "rb" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx"
+    );
+    for &dir in &segs[..segs.len() - 1] {
+        let low = dir.to_ascii_lowercase();
+        if matches!(low.as_str(), "tests" | "__tests__" | "__mocks__" | "e2e")
+            || low.ends_with(".tests")
+        {
+            return true;
+        }
+        if is_spec_dir_lang && matches!(low.as_str(), "spec" | "specs") {
+            return true;
         }
     }
-    false
+
+    let low = filename.to_ascii_lowercase();
+    if low.contains(".test.") || low.contains(".spec.") {
+        return true;
+    }
+
+    let stem_low = stem.to_ascii_lowercase();
+    let is_helper_stem = matches!(
+        stem_low.as_str(),
+        "test_util"
+            | "test_utils"
+            | "test-util"
+            | "test-utils"
+            | "test_helper"
+            | "test_helpers"
+            | "test-helper"
+            | "test-helpers"
+            | "testutil"
+            | "testutils"
+            | "testhelper"
+            | "testhelpers"
+    );
+    if is_helper_stem {
+        return false;
+    }
+
+    match ext.as_str() {
+        "py" => {
+            low == "tests.py"
+                || low == "conftest.py"
+                || stem_low.starts_with("test_")
+                || stem_low.ends_with("_tests")
+        }
+        "go" => stem_low.ends_with("_test"),
+        "rb" => {
+            stem_low.ends_with("_spec")
+                || stem_low.ends_with("_test")
+                || stem_low.starts_with("test_")
+        }
+        "java" | "kt" | "cs" | "php" => {
+            (stem.len() > 4 && (stem.ends_with("Test") || stem.ends_with("Spec")))
+                || (stem.len() > 5 && stem.ends_with("Tests"))
+        }
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" => false,
+        _ => stem_low.starts_with("test_"),
+    }
 }
 
 pub(crate) fn query_mentions_tests(query: &str) -> bool {
     let mut cur = String::new();
-    let check = |w: &str| {
-        matches!(
-            w,
+    let check = |raw: &str| {
+        let low = raw.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
             "test"
                 | "tests"
                 | "testing"
@@ -451,12 +540,33 @@ pub(crate) fn query_mentions_tests(query: &str) -> bool {
                 | "jest"
                 | "spec"
                 | "specs"
-        ) || w.starts_with("test_")
-            || w.ends_with("_test")
+                | "rspec"
+                | "cypress"
+                | "playwright"
+                | "e2e"
+                | "mocha"
+                | "phpunit"
+        ) || low.starts_with("test_")
+            || low.ends_with("_test")
+            || low.ends_with("_spec")
+        {
+            return true;
+        }
+        let b = raw.as_bytes();
+        if raw.len() > 4 && raw.starts_with("Test") && b[4].is_ascii_uppercase() {
+            return true;
+        }
+        if raw.len() > 4 && raw.ends_with("Test") && b[raw.len() - 5].is_ascii_lowercase() {
+            return true;
+        }
+        if raw.len() > 5 && raw.ends_with("Tests") && b[raw.len() - 6].is_ascii_lowercase() {
+            return true;
+        }
+        false
     };
     for ch in query.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
-            cur.push(ch.to_ascii_lowercase());
+            cur.push(ch);
         } else if !cur.is_empty() {
             if check(&cur) {
                 return true;
@@ -467,81 +577,169 @@ pub(crate) fn query_mentions_tests(query: &str) -> bool {
     !cur.is_empty() && check(&cur)
 }
 
-pub(crate) fn extract_mentioned_filenames(query: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn strip_numeric_line_suffix(mut s: &str) -> &str {
+    loop {
+        let Some((head, tail)) = s.rsplit_once(':') else {
+            break;
+        };
+        if !head.is_empty()
+            && !tail.is_empty()
+            && tail.chars().any(|c| c.is_ascii_digit())
+            && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn looks_like_method_call(raw: &str) -> bool {
+    let s =
+        raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '?' | '!' | '"' | '\'' | '`'));
+    if !s.ends_with(')') {
+        return false;
+    }
+    match (s.find('.'), s.find('(')) {
+        (Some(dot), Some(open)) => open > dot,
+        _ => false,
+    }
+}
+
+pub(crate) fn extract_mentioned_files(query: &str) -> Vec<MentionedFile> {
+    let mut seen: HashSet<MentionedFile> = HashSet::new();
+    let mut out: Vec<MentionedFile> = Vec::new();
     for raw in query.split_whitespace() {
-        let trimmed = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\''
-                    | '`'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | ','
-                    | ';'
-                    | ':'
-                    | '?'
-                    | '!'
-                    | '<'
-                    | '>'
-            )
-        });
-        let without_line = trimmed.split(':').next().unwrap_or(trimmed);
-        let base = without_line
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(without_line);
+        if looks_like_method_call(raw) {
+            continue;
+        }
+        let mut trimmed = raw;
+        loop {
+            let before = trimmed;
+            trimmed = trimmed.trim_start_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '`' | '(' | '{' | '<' | ',' | ';' | '?' | '!'
+                )
+            });
+            trimmed = trimmed.trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '`' | ')' | '}' | '>' | ',' | ';' | '?' | '!' | '.' | ':'
+                )
+            });
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                trimmed = &trimmed[1..trimmed.len() - 1];
+            }
+            if trimmed == before {
+                break;
+            }
+        }
+        let without_line = strip_numeric_line_suffix(trimmed);
+        if without_line.is_empty() {
+            continue;
+        }
+        let has_dir = without_line.contains('/') || without_line.contains('\\');
+        if !has_dir && PROSE_JS_PROPER_NOUNS.contains(&without_line) {
+            continue;
+        }
+        let is_abs = without_line.starts_with('/')
+            || without_line.starts_with('\\')
+            || (without_line.len() >= 3
+                && without_line.as_bytes()[0].is_ascii_alphabetic()
+                && without_line.as_bytes()[1] == b':'
+                && matches!(without_line.as_bytes()[2], b'/' | b'\\'));
+        let normalized = without_line.replace('\\', "/");
+        let normalized = normalized.trim_start_matches("./");
+        let base = normalized.rsplit('/').next().unwrap_or(normalized);
         if let Some((stem, ext)) = base.rsplit_once('.') {
             let ext_low = ext.to_ascii_lowercase();
             if !stem.is_empty()
-                && ALL_KNOWN_EXTS.contains(&ext_low.as_str())
-                && stem
+                && stem.chars().any(|c| c.is_alphanumeric())
+                && !stem
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '(' | ')'))
+                && ALL_KNOWN_EXTS.contains(&ext_low.as_str())
             {
-                out.insert(base.to_ascii_lowercase());
+                let item = MentionedFile {
+                    pattern: normalized.to_ascii_lowercase(),
+                    has_dir,
+                    is_abs,
+                };
+                if seen.insert(item.clone()) {
+                    out.push(item);
+                }
             }
         }
     }
     out
 }
 
+fn mentioned_file_matches(path: &str, mention: &MentionedFile) -> bool {
+    let norm_owned = path.replace('\\', "/").to_ascii_lowercase();
+    let norm = norm_owned.trim_start_matches("./");
+    if !mention.has_dir {
+        let base = norm.rsplit('/').next().unwrap_or(norm);
+        return base == mention.pattern;
+    }
+    if norm == mention.pattern {
+        return true;
+    }
+    if norm.len() > mention.pattern.len()
+        && norm.ends_with(&mention.pattern)
+        && norm.as_bytes()[norm.len() - mention.pattern.len() - 1] == b'/'
+    {
+        return true;
+    }
+    if mention.is_abs
+        && norm.contains('/')
+        && mention.pattern.len() > norm.len()
+        && mention.pattern.ends_with(norm)
+        && mention.pattern.as_bytes()[mention.pattern.len() - norm.len() - 1] == b'/'
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn code_aware_score_multiplier(
     path: &str,
     kind: &str,
     wants_tests: bool,
-    mentioned_files: &HashSet<String>,
+    mentioned_files: &[MentionedFile],
 ) -> f64 {
-    let mut mult = 1.0_f64;
-    if !wants_tests && is_test_path(path) {
-        mult *= TEST_PATH_PENALTY;
-    }
-    if !mentioned_files.is_empty() {
-        if let Some(fname) = Path::new(path).file_name().and_then(|s| s.to_str()) {
-            if mentioned_files.contains(&fname.to_ascii_lowercase()) {
-                mult *= MENTIONED_FILE_BOOST;
-                if kind == "header" {
-                    mult *= MENTIONED_HEADER_BOOST;
-                }
-            }
+    let is_mentioned = mentioned_files
+        .iter()
+        .any(|m| mentioned_file_matches(path, m));
+    if is_mentioned {
+        let mut mult = MENTIONED_FILE_BOOST;
+        if kind == "header" {
+            mult *= MENTIONED_HEADER_BOOST;
         }
+        return mult;
     }
-    mult
+    if !wants_tests && is_test_path(path) {
+        return TEST_PATH_PENALTY;
+    }
+    1.0
 }
 
 fn parse_impl_target(after_impl: &str) -> Option<String> {
     let mut rest = after_impl.trim_start();
     if rest.starts_with('<') {
+        let bytes = rest.as_bytes();
         let mut depth = 0usize;
+        let mut i = 0usize;
         let mut end_idx = None;
-        for (i, ch) in rest.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
+        while i < bytes.len() {
+            if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
+                continue;
+            }
+            match bytes[i] {
+                b'<' => depth += 1,
+                b'>' => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
                         end_idx = Some(i + 1);
@@ -550,6 +748,7 @@ fn parse_impl_target(after_impl: &str) -> Option<String> {
                 }
                 _ => {}
             }
+            i += 1;
         }
         rest = rest[end_idx?..].trim_start();
     }
@@ -559,12 +758,27 @@ fn parse_impl_target(after_impl: &str) -> Option<String> {
         Some((_, rhs)) => rhs.trim(),
         None => header,
     };
-    let target_part = target_part
-        .trim_start_matches(['&', '('])
-        .trim_start_matches("mut ")
-        .trim_start_matches("dyn ")
-        .trim_start();
-    let raw_ident: String = target_part
+    let mut target = target_part.trim();
+    loop {
+        let before = target;
+        target = target
+            .trim_start_matches(['&', '(', ' '])
+            .trim_start_matches("mut ")
+            .trim_start_matches("dyn ")
+            .trim_start();
+        if let Some(after_quote) = target.strip_prefix('\'') {
+            let skip: usize = after_quote
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum();
+            target = after_quote[skip..].trim_start();
+        }
+        if target == before {
+            break;
+        }
+    }
+    let raw_ident: String = target
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
         .collect();
@@ -614,6 +828,7 @@ fn detect_symbol_line_detailed(
             "enum ",
             "trait ",
             "mod ",
+            "module ",
             "def ",
             "class ",
             "function ",
@@ -629,6 +844,7 @@ fn detect_symbol_line_detailed(
             "enum ",
             "trait ",
             "mod ",
+            "module ",
             "def ",
             "class ",
             "function ",
@@ -653,33 +869,69 @@ fn detect_symbol_line_detailed(
     None
 }
 
+fn is_single_line_closed_block(trimmed: &str) -> bool {
+    if let Some(open) = trimmed.find('{') {
+        if let Some(close) = trimmed.rfind('}') {
+            return close > open;
+        }
+    }
+    false
+}
+
+fn is_comment_or_attr_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('@')
+}
+
 pub(crate) fn extract_code_symbol_starts(
     lines: &[&str],
     include_const: bool,
 ) -> Vec<(usize, String)> {
     let mut starts: Vec<(usize, String)> = Vec::new();
-    let mut enclosing: Option<(String, &'static str)> = None;
+    let mut enclosing: Option<(String, &'static str, usize, Option<usize>)> = None;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
             continue;
         }
         let indent = line.len() - trimmed.len();
-        if indent == 0 && trimmed.starts_with('}') {
-            enclosing = None;
-            continue;
+        if let Some((_, _, owner_indent, _)) = enclosing {
+            if indent <= owner_indent && !is_comment_or_attr_line(trimmed) {
+                enclosing = None;
+            }
         }
         if let Some((sym_indent, kw, ident)) = detect_symbol_line_detailed(line, include_const) {
-            if sym_indent == 0 {
-                enclosing = match kw {
-                    "class " | "interface " => Some((ident.clone(), ".")),
-                    "impl " | "trait " => Some((ident.clone(), "::")),
-                    _ => None,
-                };
+            if matches!(kw, "class " | "interface " | "impl " | "trait " | "module ")
+                && sym_indent == 0
+            {
+                if is_single_line_closed_block(trimmed) {
+                    enclosing = None;
+                } else {
+                    let sep = match kw {
+                        "class " | "interface " => ".",
+                        _ => "::",
+                    };
+                    enclosing = Some((ident.clone(), sep, sym_indent, None));
+                }
+                starts.push((idx, ident));
+            } else if sym_indent == 0 {
+                enclosing = None;
                 starts.push((idx, ident));
             } else if matches!(kw, "fn " | "def " | "function " | "func ") {
-                if let Some((owner, sep)) = &enclosing {
-                    starts.push((idx, format!("{owner}{sep}{ident}")));
+                if let Some((owner, sep, owner_indent, member_indent)) = &mut enclosing {
+                    if sym_indent > *owner_indent {
+                        let expected = *member_indent.get_or_insert(sym_indent);
+                        if sym_indent == expected {
+                            starts.push((idx, format!("{owner}{sep}{ident}")));
+                        } else {
+                            starts.push((idx, ident));
+                        }
+                    } else {
+                        starts.push((idx, ident));
+                    }
                 } else {
                     starts.push((idx, ident));
                 }
@@ -1045,7 +1297,7 @@ fn tokenize(text: &str) -> Vec<String> {
             return;
         }
         let lower = word.to_ascii_lowercase();
-        if !STOPWORDS.contains(&lower.as_str()) {
+        if !is_stopword(&lower) {
             acc.push(lower.clone());
         }
         // Split snake_case and camelCase sub-tokens
@@ -1053,7 +1305,7 @@ fn tokenize(text: &str) -> Vec<String> {
             for part in word.split('_') {
                 if part.len() >= 2 {
                     let pl = part.to_ascii_lowercase();
-                    if pl != lower && !STOPWORDS.contains(&pl.as_str()) {
+                    if pl != lower && !is_stopword(&pl) {
                         acc.push(pl);
                     }
                 }
@@ -1066,7 +1318,7 @@ fn tokenize(text: &str) -> Vec<String> {
                 if ch.is_ascii_uppercase() && !seg.is_empty() {
                     if seg.len() >= 2 {
                         let sl = seg.to_ascii_lowercase();
-                        if sl != lower && !STOPWORDS.contains(&sl.as_str()) {
+                        if sl != lower && !is_stopword(&sl) {
                             acc.push(sl);
                         }
                     }
@@ -1076,7 +1328,7 @@ fn tokenize(text: &str) -> Vec<String> {
             }
             if seg.len() >= 2 {
                 let sl = seg.to_ascii_lowercase();
-                if sl != lower && !STOPWORDS.contains(&sl.as_str()) {
+                if sl != lower && !is_stopword(&sl) {
                     acc.push(sl);
                 }
             }
@@ -1153,9 +1405,9 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
         query_mentions_tests(query)
     };
     let mentioned_files = if is_doc_pack {
-        HashSet::new()
+        Vec::new()
     } else {
-        extract_mentioned_filenames(query)
+        extract_mentioned_files(query)
     };
 
     let mut scored: Vec<(usize, f64, usize)> = Vec::new();
@@ -2005,7 +2257,7 @@ mod tests {
 
         // Doc packs (source_path = doc-pack://...) bypass code-aware multipliers completely.
         let doc_chunk = Chunk {
-            path: "packs/test_vitest.md".to_owned(),
+            path: "packs/test_vitest.py".to_owned(),
             kind: "doc".to_owned(),
             symbol: "vi.mock".to_owned(),
             start_line: 0,
@@ -2030,7 +2282,381 @@ mod tests {
         let repo_hits = search_index(&repo_idx, "vi.mock", 1);
         assert_eq!(pack_hits.len(), 1);
         assert_eq!(repo_hits.len(), 1);
-        // Repo index applies 0.45x test-path demotion; doc pack keeps unscaled BM25 score.
+        // Repo index applies 0.45x test-path demotion on code test files; doc pack keeps unscaled BM25 score.
         assert!((repo_hits[0].score / pack_hits[0].score - TEST_PATH_PENALTY).abs() < 0.01);
+    }
+
+    #[test]
+    fn is_test_path_excludes_docs_specs_and_prod_test_names_and_catches_real_tests() {
+        // Non-code docs, specs, configs, and production modules must NOT be penalized.
+        for non_test in [
+            "spec/retries.md",
+            "specs/001/spec.md",
+            "docs/specs/api.md",
+            "api.spec.yaml",
+            "openapi.spec.json",
+            "tsconfig.spec.json",
+            "docs/test-plan.md",
+            "src/ab_test.py",
+            "packages/test/src/runner.ts",
+            "src/cargo/ops/cargo_test.rs",
+            "cmd/test/main.go",
+            "load-test.ts",
+            "src/test_utils.py",
+            "src/test-helpers.ts",
+            "crates/searcher/src/testutil.rs",
+        ] {
+            assert!(
+                !is_test_path(non_test),
+                "should not classify as test path: {non_test}"
+            );
+        }
+
+        // Real test files across languages MUST be classified as tests.
+        for real_test in [
+            "test_lab_infra.py",
+            "polls/tests.py",
+            "conftest.py",
+            "FooTest.java",
+            "FooTests.cs",
+            "e2e/login.ts",
+            "__mocks__/fs.js",
+            "App.Tests/Auth.cs",
+            "spec/models/user_spec.rb",
+            "foo_test.go",
+            "src/auth.test.ts",
+            "tests/integration.rs",
+        ] {
+            assert!(
+                is_test_path(real_test),
+                "should classify as test path: {real_test}"
+            );
+        }
+    }
+
+    #[test]
+    fn mentioned_files_handle_punctuation_paths_special_names_and_never_penalize() {
+        // Trailing period, backticks + period, Windows path, Next.js/Svelte/non-ASCII names.
+        let m1 = extract_mentioned_files("Explain the backoff delay in retry.ts.");
+        assert!(m1.iter().any(|m| m.pattern == "retry.ts" && !m.has_dir));
+
+        let m2 = extract_mentioned_files("See `retry.ts`. Also C:\\repo\\src\\client.py:42");
+        assert!(m2.iter().any(|m| m.pattern == "retry.ts"));
+        assert!(m2
+            .iter()
+            .any(|m| m.pattern == "c:/repo/src/client.py" && m.has_dir && m.is_abs));
+        assert!(mentioned_file_matches("src/client.py", &m2[1]));
+        assert!(!mentioned_file_matches("other/client.py", &m2[1]));
+
+        let m3 = extract_mentioned_files("Check [slug].tsx posts.$id.tsx +page.svelte café.ts");
+        let pats: Vec<&str> = m3.iter().map(|m| m.pattern.as_str()).collect();
+        assert!(pats.contains(&"[slug].tsx"), "{pats:?}");
+        assert!(pats.contains(&"posts.$id.tsx"), "{pats:?}");
+        assert!(pats.contains(&"+page.svelte"), "{pats:?}");
+        assert!(pats.contains(&"café.ts"), "{pats:?}");
+
+        // Method calls and prose framework proper nouns are ignored.
+        let m_noise = extract_mentioned_files("Use Node.js and Next.js and call res.json() here.");
+        assert!(m_noise.is_empty(), "{m_noise:?}");
+
+        // Mentioned test files are boosted (1.85x), NEVER penalized (0.45x).
+        for (q, p) in [
+            ("what fixtures does conftest.py define", "conftest.py"),
+            ("LoginTest.java throws NPE", "src/LoginTest.java"),
+            ("foo_spec.rb fails", "spec/foo_spec.rb"),
+        ] {
+            let mf = extract_mentioned_files(q);
+            let mult = code_aware_score_multiplier(p, "symbol", false, &mf);
+            assert!(
+                (mult - MENTIONED_FILE_BOOST).abs() < 1e-6,
+                "expected {MENTIONED_FILE_BOOST} for {p} in {q:?}, got {mult}"
+            );
+        }
+
+        // Expanded test-query signals.
+        for q in [
+            "TestLogin fails",
+            "rspec fails",
+            "the e2e suite times out",
+            "cypress run hangs",
+            "playwright flaky",
+        ] {
+            assert!(query_mentions_tests(q), "expected test query: {q:?}");
+        }
+    }
+
+    #[test]
+    fn path_suffix_matching_does_not_boost_unrelated_files_with_same_basename() {
+        let mf = extract_mentioned_files(
+            "in app/dashboard/page.tsx where is the revenue chart rendered",
+        );
+        assert!(
+            (code_aware_score_multiplier("app/dashboard/page.tsx", "symbol", false, &mf)
+                - MENTIONED_FILE_BOOST)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (code_aware_score_multiplier("app/billing/page.tsx", "symbol", false, &mf) - 1.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (code_aware_score_multiplier("app/page.tsx", "symbol", false, &mf) - 1.0).abs() < 1e-6
+        );
+
+        let idx = FoundryIndex {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            name: "webapp".to_owned(),
+            source_path: "/tmp/webapp".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 3,
+            commits_count: 0,
+            chunks: vec![
+                Chunk {
+                    path: "app/dashboard/page.tsx".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "DashboardPage".to_owned(),
+                    start_line: 1,
+                    end_line: 20,
+                    content: "export default function DashboardPage() { return <RevenueChart />; }"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "app/billing/page.tsx".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "BillingPage".to_owned(),
+                    start_line: 1,
+                    end_line: 20,
+                    content: "export default function BillingPage() { return <BillingTable />; }"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "components/RevenueChart.tsx".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "RevenueChart".to_owned(),
+                    start_line: 1,
+                    end_line: 20,
+                    content: "export function RevenueChart() { return <div>revenue chart rendered</div>; }"
+                        .to_owned(),
+                },
+            ],
+        };
+        let hits = search_index(
+            &idx,
+            "in app/dashboard/page.tsx where is the revenue chart rendered",
+            3,
+        );
+        assert_eq!(hits[0].path, "app/dashboard/page.tsx");
+        assert_eq!(hits[1].path, "components/RevenueChart.tsx");
+        assert_eq!(hits[2].path, "app/billing/page.tsx");
+    }
+
+    #[test]
+    fn ranking_depends_on_each_code_aware_multiplier() {
+        // 1. TEST_PATH_PENALTY: test chunk has higher raw BM25 than production chunk.
+        let test_idx = FoundryIndex {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            name: "m1".to_owned(),
+            source_path: "/tmp/m1".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 2,
+            commits_count: 0,
+            chunks: vec![
+                Chunk {
+                    path: "tests/test_billing.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "test_invoice_retry".to_owned(),
+                    start_line: 1,
+                    end_line: 8,
+                    content: "def test_invoice_retry(): invoice_retry(); invoice_retry(); invoice_retry()"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "src/billing.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "invoice_retry".to_owned(),
+                    start_line: 1,
+                    end_line: 20,
+                    content: "def invoice_retry(order):\n    # handle transient gateway timeout cleanly\n    return order\n"
+                        .to_owned(),
+                },
+            ],
+        };
+        let h1 = search_index(&test_idx, "invoice_retry", 2);
+        assert_eq!(
+            h1[0].path, "src/billing.py",
+            "TEST_PATH_PENALTY must push production above higher-TF test chunk: {h1:?}"
+        );
+
+        // 2. MENTIONED_FILE_BOOST: unrelated file has higher raw BM25 than mentioned file.
+        let mention_idx = FoundryIndex {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            name: "m2".to_owned(),
+            source_path: "/tmp/m2".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 2,
+            commits_count: 0,
+            chunks: vec![
+                Chunk {
+                    path: "src/other.ts".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "backoff_delay".to_owned(),
+                    start_line: 1,
+                    end_line: 8,
+                    content: "export function backoff_delay() { /* backoff delay backoff delay */ }"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "src/retry.ts".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "compute".to_owned(),
+                    start_line: 1,
+                    end_line: 25,
+                    content: "export function compute(attempt: number) {\n  // exponential backoff schedule with jitter and ceiling cap\n  return attempt * 100;\n}\n"
+                        .to_owned(),
+                },
+            ],
+        };
+        let h2 = search_index(&mention_idx, "Explain the backoff delay in retry.ts.", 2);
+        assert_eq!(
+            h2[0].path, "src/retry.ts",
+            "MENTIONED_FILE_BOOST must push retry.ts above higher-TF other.ts: {h2:?}"
+        );
+
+        // 3. MENTIONED_HEADER_BOOST: symbol chunk in same mentioned file has slightly higher raw BM25 than header.
+        let header_idx = FoundryIndex {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            name: "m3".to_owned(),
+            source_path: "/tmp/m3".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 5,
+            commits_count: 0,
+            chunks: vec![
+                Chunk {
+                    path: "src/settings.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "read_value".to_owned(),
+                    start_line: 20,
+                    end_line: 25,
+                    content: "def read_value(): return QUOTA_CAP".to_owned(),
+                },
+                Chunk {
+                    path: "src/settings.py".to_owned(),
+                    kind: "header".to_owned(),
+                    symbol: "settings.py:header".to_owned(),
+                    start_line: 1,
+                    end_line: 15,
+                    content: "# module settings configuration values for network calls\nQUOTA_CAP = 500\nEXTRA_FLAG = True\nMAX_POOL = 8\n"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "src/settings.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "helper_a".to_owned(),
+                    start_line: 30,
+                    end_line: 35,
+                    content: "def helper_a(): return 1".to_owned(),
+                },
+                Chunk {
+                    path: "src/settings.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "helper_b".to_owned(),
+                    start_line: 40,
+                    end_line: 45,
+                    content: "def helper_b(): return 2".to_owned(),
+                },
+                Chunk {
+                    path: "src/noise1.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "noise1".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    content: "def noise1(): return 1".to_owned(),
+                },
+                Chunk {
+                    path: "src/noise2.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "noise2".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    content: "def noise2(): return 2".to_owned(),
+                },
+                Chunk {
+                    path: "src/noise3.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "noise3".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    content: "def noise3(): return 3".to_owned(),
+                },
+                Chunk {
+                    path: "src/noise4.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "noise4".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    content: "def noise4(): return 4".to_owned(),
+                },
+            ],
+        };
+        let h3 = search_index(&header_idx, "In settings.py what is QUOTA_CAP", 3);
+        assert_eq!(
+            h3[0].kind, "header",
+            "MENTIONED_HEADER_BOOST must push header above shorter symbol chunk: {h3:?}"
+        );
+    }
+
+    #[test]
+    fn owner_tracking_clears_on_dedent_one_line_blocks_and_handles_complex_impls() {
+        // Python dedent clears class owner.
+        let py = "class Foo:\n    def bar(self):\n        pass\n\nif TYPE_CHECKING:\n    def free_helper():\n        pass\n";
+        let py_syms: Vec<String> = chunk_code("a.py", py)
+            .into_iter()
+            .map(|c| c.symbol)
+            .collect();
+        assert!(py_syms.contains(&"Foo.bar".to_owned()), "{py_syms:?}");
+        assert!(py_syms.contains(&"free_helper".to_owned()), "{py_syms:?}");
+        assert!(
+            !py_syms.contains(&"Foo.free_helper".to_owned()),
+            "{py_syms:?}"
+        );
+
+        // One-line TS class does not capture following indented function.
+        let ts =
+            "export class NotFoundError extends Error {}\nif (ready) {\n  function setup() {}\n}\n";
+        let ts_syms: Vec<String> = chunk_code("b.ts", ts)
+            .into_iter()
+            .map(|c| c.symbol)
+            .collect();
+        assert!(ts_syms.contains(&"setup".to_owned()), "{ts_syms:?}");
+        assert!(
+            !ts_syms.contains(&"NotFoundError.setup".to_owned()),
+            "{ts_syms:?}"
+        );
+
+        // Complex Rust impl with Fn() -> u32 and lifetime &'a Y.
+        let rs = "impl<F: Fn() -> u32> Runner<F> {\n  fn run(&self) {}\n    fn nested() {}\n}\nimpl Trait for &'a Target {\n  fn go(&self) {}\n}\n";
+        let rs_syms: Vec<String> = chunk_code("c.rs", rs)
+            .into_iter()
+            .map(|c| c.symbol)
+            .collect();
+        assert!(rs_syms.contains(&"Runner::run".to_owned()), "{rs_syms:?}");
+        assert!(rs_syms.contains(&"nested".to_owned()), "{rs_syms:?}");
+        assert!(
+            !rs_syms.contains(&"Runner::nested".to_owned()),
+            "{rs_syms:?}"
+        );
+        assert!(rs_syms.contains(&"Target::go".to_owned()), "{rs_syms:?}");
+
+        // Ruby module owner.
+        let rb = "module Billing\n  def charge\n  end\nend\n";
+        let rb_syms: Vec<String> = chunk_code("d.rb", rb)
+            .into_iter()
+            .map(|c| c.symbol)
+            .collect();
+        assert!(
+            rb_syms.contains(&"Billing::charge".to_owned()),
+            "{rb_syms:?}"
+        );
     }
 }
