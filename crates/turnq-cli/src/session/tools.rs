@@ -29,6 +29,7 @@ enum Host {
     TodoWrite,
     GoalUpdate,
     GoalFinish,
+    GoalRewind,
     Adapter,
     Mcp(mcp::Tool),
     McpLoad,
@@ -316,6 +317,16 @@ pub(crate) fn register_workspace_search(tools: &mut BTreeMap<String, RegisteredT
     );
 }
 
+pub(crate) fn register_goal_rewind(tools: &mut BTreeMap<String, RegisteredTool>) {
+    tools.insert(
+        crate::goal::TOOL_REWIND.to_owned(),
+        RegisteredTool {
+            definition: crate::goal::rewind_tool_definition(),
+            host: Host::GoalRewind,
+        },
+    );
+}
+
 impl Session {
     /// Names of the tools this profile offers to the model now.
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
@@ -332,6 +343,9 @@ impl Session {
         .unwrap_or_default();
         if self.has_active_goal() {
             reg.remove(crate::todo::TOOL_NAME);
+        }
+        if self.is_persistent_goal_running() {
+            register_goal_rewind(&mut reg);
         }
         if selection.profile.coding_tools && self.workspace_index.is_active() {
             register_workspace_search(&mut reg);
@@ -894,6 +908,16 @@ impl Session {
                     ),
                 }
             }
+            Host::GoalRewind => match self.goal.as_mut() {
+                Some(active) => match crate::goal::apply_rewind_tool(active, &arguments) {
+                    Ok(payload) => (payload, Vec::new()),
+                    Err(message) => (json!({"error": message}), Vec::new()),
+                },
+                None => (
+                    json!({"error": "No active goal in this session."}),
+                    Vec::new(),
+                ),
+            },
             Host::Adapter => (
                 routing
                     .expect("routing availability checked")
@@ -1105,6 +1129,7 @@ fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
             format!("{count} {noun}")
         }
         crate::goal::TOOL_UPDATE => pick("summary")?.to_owned(),
+        crate::goal::TOOL_REWIND => pick("reason")?.to_owned(),
         crate::goal::TOOL_FINISH => {
             let status = pick("status").unwrap_or("done");
             match pick("summary") {

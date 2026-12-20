@@ -56,7 +56,7 @@ Chat:
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
   turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--file FILE]... [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
-  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
+  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--persistent] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
@@ -221,7 +221,7 @@ Options:
   --goal              Run in autonomous Goal Mode until verified completion (YOLO auto-approve always on)
   --yolo              Auto-approve all tool and app access prompts (alias --auto-approve)
   --verify CMD        Shell check command that must exit 0 before finishing (repeatable)
-  --max-iters N       Maximum autonomous iterations (default 100, max 1000)
+  --max-iters N       Maximum autonomous iterations (default 100, 0 = unlimited)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)
   --review            Enable optional independent fresh-context diff review pass
   --no-auto-check     Skip auto-detected project checks
@@ -245,8 +245,12 @@ Options:
   --candidates N      Run N isolated git-worktree candidates (1..8, default 1) and pick the
                       winner with Verifier v2 (4,096/256 sanitized pairwise judge)
   --verify CMD        Shell command that must exit 0 before completion (repeatable)
-  --max-iters N       Maximum autonomous iterations (default 100, max 1000)
+  --max-iters N       Maximum autonomous iterations (default 100, 0 = unlimited)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)
+  --persistent        Run without budgets, for work that takes days: engine errors are
+                      retried, an iteration ends after 150 model steps, and a stall is
+                      rewound (files and conversation) before it stops the goal.
+                      --max-iters and --max-mins still apply when given
   --review            Enable optional independent fresh-context diff review pass
   --no-auto-check     Disable auto-detected workspace checks
   --jsonl             Emit versioned JSONL event stream",

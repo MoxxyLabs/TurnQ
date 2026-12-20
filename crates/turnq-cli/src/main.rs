@@ -108,6 +108,7 @@ struct Args {
     review: bool,
     no_review: bool,
     no_auto_check: bool,
+    persistent: bool,
     yolo: bool,
     positionals: Vec<String>,
 }
@@ -305,10 +306,16 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.max_mins.is_some()
             || args.review
             || args.no_review
-            || args.no_auto_check)
+            || args.no_auto_check
+            || args.persistent)
     {
         return Err(CliError::usage(
-            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --no-review and --no-auto-check require turnq run or turnq goal.",
+            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --no-review, --no-auto-check and --persistent require turnq run or turnq goal.",
+        ));
+    }
+    if args.persistent && args.candidates.is_some_and(|count| count > 1) {
+        return Err(CliError::usage(
+            "--persistent runs one goal in your working tree and cannot be combined with --candidates.",
         ));
     }
     if args.context.is_some()
@@ -831,9 +838,12 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     let parsed = raw_i
                         .parse::<usize>()
                         .ok()
-                        .filter(|&n| (1..=1000).contains(&n))
+                        .filter(|&n| n <= goal::MAX_ITERATIONS_FLAG)
                         .ok_or_else(|| {
-                            CliError::usage("--max-iters must be an integer from 1 to 1000.")
+                            CliError::usage(format!(
+                                "--max-iters must be between 0 (unlimited) and {}.",
+                                goal::MAX_ITERATIONS_FLAG
+                            ))
                         })?;
                     args.max_iters = Some(parsed);
                     continue;
@@ -843,9 +853,12 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     let parsed = raw_m
                         .parse::<u64>()
                         .ok()
-                        .filter(|&n| n <= 2880)
+                        .filter(|&n| n <= goal::MAX_MINUTES_FLAG)
                         .ok_or_else(|| {
-                            CliError::usage("--max-mins must be between 0 (unlimited) and 2880.")
+                            CliError::usage(format!(
+                                "--max-mins must be between 0 (unlimited) and {}.",
+                                goal::MAX_MINUTES_FLAG
+                            ))
                         })?;
                     args.max_mins = Some(parsed);
                     continue;
@@ -860,6 +873,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                 }
                 Some("--no-auto-check") if !args.no_auto_check => {
                     args.no_auto_check = true;
+                    continue;
+                }
+                Some("--persistent") if !args.persistent => {
+                    args.persistent = true;
                     continue;
                 }
                 Some("--yolo" | "--auto-approve") if !args.yolo => {
@@ -911,6 +928,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
             || args.review
             || args.no_review
             || args.no_auto_check
+            || args.persistent
     };
     let prompt = match args.positionals.as_slice() {
         [_, prompt] => prompt.clone(),
@@ -1046,7 +1064,11 @@ fn run_once(args: Args) -> Result<(), CliError> {
     if goal_mode {
         let mut goal_cfg = goal::GoalConfig {
             verify_commands: args.verify,
-            ..Default::default()
+            ..if args.persistent {
+                goal::GoalConfig::persistent()
+            } else {
+                Default::default()
+            }
         };
         if let Some(iters) = args.max_iters {
             goal_cfg.max_iterations = iters;
@@ -1109,6 +1131,11 @@ fn run_goal_headless(
         .workspace_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
     let session_id = session_store::generate_id();
+    // A persistent goal rewinds when it stalls, so its turns are recorded.
+    let rewinds = goal_cfg.persistent.then(|| session_id.clone());
+    if let Some(id) = &rewinds {
+        session.rewind.bind_session(id);
+    }
     let state = goal::GoalState::new(session_id, objective.to_owned(), &workspace, goal_cfg);
     let active = goal::ActiveGoal::new(state, true);
     active.save_if_enabled();
@@ -1132,6 +1159,7 @@ fn run_goal_headless(
                 "objective": objective,
                 "max_iterations": session.goal.as_ref().map(|g| g.state.config.max_iterations),
                 "max_minutes": session.goal.as_ref().map(|g| g.state.config.max_minutes),
+                "persistent": session.goal.as_ref().map(|g| g.state.config.persistent),
             }),
         );
     }
@@ -1215,6 +1243,8 @@ fn run_goal_headless(
                         next_prompt,
                         notice,
                         force_handoff,
+                        rewind,
+                        wait_ms,
                     } => {
                         if let Some(n) = notice {
                             if !jsonl {
@@ -1223,6 +1253,28 @@ fn run_goal_headless(
                         }
                         pending_prompt = Some(next_prompt);
                         next_force_handoff = force_handoff;
+                        if let Some(rewound) =
+                            rewind.and_then(|plan| session.rewind_goal(&plan, &workspace))
+                        {
+                            if jsonl {
+                                let mut ev = TurnOutput::new(&mut out, OutputMode::Jsonl, turn_num);
+                                let _ = ev.event(
+                                    "goal.rewound",
+                                    serde_json::json!({"notice": rewound.notice}),
+                                );
+                            } else {
+                                eprintln!("[goal] {}", rewound.notice);
+                            }
+                            pending_prompt = Some(rewound.prompt);
+                        }
+                        if !goal::wait(wait_ms, cancel) {
+                            if let Some(active) = session.goal.as_mut() {
+                                active.state.status = goal::GoalStatus::Paused;
+                                active.save_if_enabled();
+                            }
+                            final_status = goal::GoalStatus::Paused;
+                            break;
+                        }
                     }
                     goal::IterationOutcome::RunReview {
                         review_prompt,
@@ -1299,6 +1351,10 @@ fn run_goal_headless(
         }
     }
 
+    // The run cannot be resumed, so what it recorded for rewinds has no use left.
+    if let Some(id) = &rewinds {
+        rewind::delete_for_session(id);
+    }
     let done_turn = session.next_turn();
     if let Some(active) = &session.goal {
         if jsonl {

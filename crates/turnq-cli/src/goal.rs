@@ -14,6 +14,10 @@
 //!   multi-hour autonomous runs keep fast prefill and sharp focus.
 //! - Macro stall detector, iteration/time budgets, and clean `Ctrl+C` pause
 //!   prevent runaway loops while supporting multi-hour unattended work.
+//! - Persistent mode (`--persistent`) drops the budgets for runs of days: engine
+//!   errors are retried, an iteration is cut after a number of model steps, and a
+//!   stall is rewound (files and conversation, as `/rewind` does) before it ends
+//!   the goal. The model can ask for that rewind itself with `goal_rewind`.
 
 use crate::events::TurnOutput;
 use crate::session_store;
@@ -31,6 +35,7 @@ use std::time::{Duration, Instant};
 
 pub const TOOL_UPDATE: &str = "goal_update";
 pub const TOOL_FINISH: &str = "goal_finish";
+pub const TOOL_REWIND: &str = "goal_rewind";
 
 pub const DEFAULT_MAX_ITERATIONS: usize = 100;
 pub const DEFAULT_MAX_MINUTES: u64 = 240;
@@ -38,10 +43,20 @@ pub const DEFAULT_MAX_STALLED: usize = 4;
 pub const DEFAULT_MAX_REVIEW_ROUNDS: usize = 2;
 pub const DEFAULT_HANDOFF_PERCENT: usize = 68;
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
+pub const MAX_ITERATIONS_FLAG: usize = 100_000;
+/// 30 days.
+pub const MAX_MINUTES_FLAG: u64 = 43_200;
+pub const PERSISTENT_MAX_STALLED: usize = 12;
+pub const PERSISTENT_ITERATION_STEPS: usize = 150;
+const MAX_ENGINE_RETRIES: usize = 8;
+const MAX_ENGINE_BACKOFF_MS: u64 = 300_000;
+const MAX_MARKS: usize = 24;
+const MAX_LESSONS: usize = 12;
 const MAX_PROGRESS_LOG: usize = 40;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_DIFF_CHARS_FOR_REVIEW: usize = 20_000;
 const MAX_GIT_STATUS_CHARS: usize = 4_000;
+const MAX_FINGERPRINT_FILE_BYTES: u64 = 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +166,7 @@ pub struct ProgressEntry {
 pub struct GoalConfig {
     #[serde(default)]
     pub verify_commands: Vec<String>,
+    /// `0` disables the iteration cap.
     pub max_iterations: usize,
     /// Wall-clock limit in minutes; `0` disables the time cap.
     pub max_minutes: u64,
@@ -160,6 +176,25 @@ pub struct GoalConfig {
     pub auto_detect_checks: bool,
     pub handoff_percent: usize,
     pub verify_timeout_secs: u64,
+    #[serde(default)]
+    pub persistent: bool,
+    /// Model steps one iteration may take before TurnQ cuts it; `0` disables the cap.
+    #[serde(default)]
+    pub max_iteration_steps: usize,
+}
+
+impl GoalConfig {
+    /// No budget, a longer patience for stalls and a cap on steps per iteration.
+    pub fn persistent() -> Self {
+        Self {
+            persistent: true,
+            max_iterations: 0,
+            max_minutes: 0,
+            max_stalled: PERSISTENT_MAX_STALLED,
+            max_iteration_steps: PERSISTENT_ITERATION_STEPS,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for GoalConfig {
@@ -174,8 +209,39 @@ impl Default for GoalConfig {
             auto_detect_checks: true,
             handoff_percent: DEFAULT_HANDOFF_PERCENT,
             verify_timeout_secs: DEFAULT_VERIFY_TIMEOUT_SECS,
+            persistent: false,
+            max_iteration_steps: 0,
         }
     }
+}
+
+/// Where an iteration of a persistent goal began, so a rewind can return there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IterationMark {
+    pub iteration: usize,
+    /// Turns the session's rewind timeline held at that moment.
+    pub turns: usize,
+    pub criteria: Vec<GoalCriterion>,
+    #[serde(default)]
+    pub progressed: bool,
+}
+
+/// A rewind the driver still has to carry out on the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindPlan {
+    mark: usize,
+    /// Turns the rewind timeline is cut back to.
+    pub turns: usize,
+    from_iteration: usize,
+    reason: String,
+    requested: bool,
+}
+
+/// What `goal_rewind` asked for during the running turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindRequest {
+    pub iterations: usize,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +273,15 @@ pub struct GoalState {
     pub final_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub marks: Vec<IterationMark>,
+    /// Why earlier work was rewound. Shown to the model so it does not repeat it.
+    #[serde(default)]
+    pub lessons: Vec<String>,
+    #[serde(default)]
+    pub rewinds: usize,
+    #[serde(default)]
+    pub engine_retries: usize,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -230,6 +305,9 @@ pub struct ActiveGoal {
     pub finish_claim: Option<FinishClaim>,
     pub updated_this_turn: bool,
     pub persist: bool,
+    pub rewind_request: Option<RewindRequest>,
+    /// The running turn was cut at the step cap of a persistent goal.
+    pub step_cap_hit: bool,
 }
 
 impl ActiveGoal {
@@ -239,7 +317,26 @@ impl ActiveGoal {
             finish_claim: None,
             updated_this_turn: false,
             persist,
+            rewind_request: None,
+            step_cap_hit: false,
         }
+    }
+
+    /// Why the running turn of a persistent goal has to end before the model
+    /// answers: it asked for a rewind, or took `steps` model steps already.
+    pub fn iteration_cut(&mut self, steps: usize) -> Option<&'static str> {
+        if self.state.status != GoalStatus::Running {
+            return None;
+        }
+        if self.rewind_request.is_some() {
+            return Some("goal_rewind");
+        }
+        let cap = self.state.config.max_iteration_steps;
+        if cap > 0 && steps >= cap {
+            self.step_cap_hit = true;
+            return Some("goal_step_cap");
+        }
+        None
     }
 
     pub fn save_if_enabled(&self) {
@@ -279,8 +376,74 @@ impl GoalState {
             final_summary: None,
             final_evidence: None,
             blocked_reason: None,
+            marks: Vec::new(),
+            lessons: Vec::new(),
+            rewinds: 0,
+            engine_retries: 0,
             created_at_ms: now,
             updated_at_ms: now,
+        }
+    }
+
+    /// Notes where the iteration about to run begins. `turns` is what the
+    /// session's rewind timeline holds now.
+    pub fn mark_iteration(&mut self, turns: usize) {
+        if !self.config.persistent
+            || self
+                .marks
+                .last()
+                .is_some_and(|mark| mark.iteration == self.iteration)
+        {
+            return;
+        }
+        if self.marks.len() >= MAX_MARKS {
+            self.marks.remove(0);
+        }
+        self.marks.push(IterationMark {
+            iteration: self.iteration,
+            turns,
+            criteria: self.criteria.clone(),
+            progressed: false,
+        });
+    }
+
+    fn plan_rewind(&self, mark: usize, reason: String, requested: bool) -> Option<RewindPlan> {
+        let target = self.marks.get(mark)?;
+        Some(RewindPlan {
+            mark,
+            turns: target.turns,
+            from_iteration: target.iteration,
+            reason,
+            requested,
+        })
+    }
+
+    /// Every second stalled iteration in a row is answered with a rewind to where
+    /// the stall began, and each further one in the same stall reaches one
+    /// iteration deeper. Returns the plan and whether to hand off to a clean context.
+    ///
+    /// Not without git: the detector cannot see file changes there, so the
+    /// iterations it calls idle may hold real work.
+    fn plan_stall_rewind(&self, workspace: &Path, reason: String) -> Option<(RewindPlan, bool)> {
+        if !self.config.persistent || self.stalled_streak == 0 || self.stalled_streak % 2 != 0 {
+            return None;
+        }
+        git_status_short(workspace)?;
+        let deeper = self.stalled_streak / 2 - 1;
+        let stalled = self
+            .marks
+            .iter()
+            .rev()
+            .take_while(|mark| !mark.progressed)
+            .count();
+        let mark = self.marks.len().saturating_sub(stalled.max(1) + deeper);
+        Some((self.plan_rewind(mark, reason, false)?, deeper > 0))
+    }
+
+    fn iteration_label(&self) -> String {
+        match self.config.max_iterations {
+            0 => self.iteration.to_string(),
+            max => format!("{}/{max}", self.iteration),
         }
     }
 
@@ -348,7 +511,7 @@ impl GoalState {
     }
 
     pub fn is_iter_exceeded(&self) -> bool {
-        self.iteration >= self.config.max_iterations
+        self.config.max_iterations > 0 && self.iteration >= self.config.max_iterations
     }
 
     pub fn record_progress(
@@ -385,16 +548,23 @@ impl GoalState {
             format!("{}m", self.config.max_minutes)
         };
         let mut out = format!(
-            "Goal ({})\n  Objective  {}\n  Progress   iter {}/{} · {}m {:02}s / {} · handoffs {}",
+            "Goal ({}{})\n  Objective  {}\n  Progress   iter {} · {}m {:02}s / {} · handoffs {}",
             self.status.label(),
+            if self.config.persistent {
+                ", persistent"
+            } else {
+                ""
+            },
             clip_chars(&self.objective, 160),
-            self.iteration,
-            self.config.max_iterations,
+            self.iteration_label(),
             mins,
             secs,
             time_cap,
             self.handoffs,
         );
+        if self.rewinds > 0 {
+            out.push_str(&format!(" · rewinds {}", self.rewinds));
+        }
         if total > 0 {
             out.push_str(&format!("\n  Checklist  {done}/{total} done"));
             for item in &self.criteria {
@@ -449,8 +619,8 @@ impl GoalState {
         s.push_str("[GOAL STATE]\n");
         s.push_str(&format!("Objective: {}\n", self.objective));
         s.push_str(&format!(
-            "Iteration: {}/{} | Checklist: {done}/{total} done\n",
-            self.iteration, self.config.max_iterations
+            "Iteration: {} | Checklist: {done}/{total} done\n",
+            self.iteration_label()
         ));
         if !self.criteria.is_empty() {
             s.push_str("Checklist:\n");
@@ -480,6 +650,12 @@ impl GoalState {
             s.push_str("Recent progress:\n");
             for entry in self.progress.iter().rev().take(8).rev() {
                 s.push_str(&format!("- iter {}: {}\n", entry.iteration, entry.summary));
+            }
+        }
+        if !self.lessons.is_empty() {
+            s.push_str("Rewound approaches, do not take them again:\n");
+            for lesson in &self.lessons {
+                s.push_str(&format!("- {lesson}\n"));
             }
         }
         if let Some(diff_stat) = git_diff_stat(workspace, self.start_git_head.as_deref()) {
@@ -521,6 +697,76 @@ Rules:
 5. Call `goal_finish(status=\"done\", summary=..., evidence=...)` ONLY after every checklist item is `done` and verified. TurnQ will automatically run deterministic verification checks and an independent diff review before accepting completion; if anything fails, fix it and call `goal_finish` again.
 6. Call `goal_finish(status=\"blocked\", summary=...)` ONLY for genuine external blockers you cannot resolve (missing credentials, unreachable service, ambiguous destructive requirement, or tool approval denied)."
         .to_owned()
+}
+
+/// Appended to the Goal Mode block while a persistent goal runs.
+pub fn persistent_guidance(config: &GoalConfig) -> String {
+    format!(
+        "\
+PERSISTENT MODE:
+This goal runs unattended, for days if it takes that. Keep working until it is done.
+- TurnQ ends an iteration after {} model steps and starts the next one. Call `goal_update` whenever you finish something: the checklist is what carries over.
+- When your recent changes made things worse, or you keep running into the same failure, call `goal_rewind` with the reason. TurnQ puts back the files that `edit_file` and `write_file` changed, drops that part of the conversation and continues from the earlier state. Changes made by `run_command` stay.
+- After repeated iterations without progress TurnQ rewinds on its own. The goal state lists what was rewound and why. Do not take those approaches again.
+- When one checklist item cannot be done, mark it `blocked` with `goal_update` and go on with the others.",
+        config.max_iteration_steps
+    )
+}
+
+pub fn rewind_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": TOOL_REWIND,
+            "description": "Give up the current approach and return to an earlier state of the goal. TurnQ ends this iteration, puts back the files that `edit_file` and `write_file` changed since then, drops that part of the conversation and continues from there. Changes made by `run_command` are not undone.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "What went wrong and what to do differently. This is all that stays of the dropped work."
+                    },
+                    "iterations": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "How many iterations to take back, counting the current one. Default 1: only this iteration."
+                    }
+                },
+                "required": ["reason"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+/// Record a `goal_rewind` call. The rewind itself runs when the turn has ended.
+pub fn apply_rewind_tool(active: &mut ActiveGoal, arguments: &Value) -> Result<Value, String> {
+    if !active.state.config.persistent {
+        return Err("goal_rewind is only available in a persistent goal.".to_owned());
+    }
+    let reason = arguments["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "goal_rewind requires a non-empty `reason`.".to_owned())?;
+    let iterations = match arguments.get("iterations") {
+        None | Some(Value::Null) => 1,
+        Some(value) => value
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "`iterations` must be an integer of at least 1.".to_owned())?
+            as usize,
+    };
+    let iterations = iterations.min(active.state.marks.len().max(1));
+    active.rewind_request = Some(RewindRequest {
+        iterations,
+        reason: reason.to_owned(),
+    });
+    Ok(json!({
+        "accepted": true,
+        "iterations": iterations,
+        "message": "TurnQ ends this iteration now and continues from the earlier state."
+    }))
 }
 
 pub fn update_tool_definition() -> Value {
@@ -696,7 +942,7 @@ pub fn apply_update_tool(
             "done": done,
             "total": total,
             "iteration": active.state.iteration,
-            "max_iterations": active.state.config.max_iterations,
+            "max_iterations": Some(active.state.config.max_iterations).filter(|&max| max > 0),
             "open_criteria": active
                 .state
                 .open_criteria()
@@ -1097,6 +1343,11 @@ pub fn continuation_prompt(
             "You ended the previous turn without calling `goal_finish`. Continue working autonomously on the remaining objective. Do not ask for confirmation.\n\n",
         );
     }
+    push_state_and_next_step(&mut prompt, state, workspace);
+    prompt
+}
+
+fn push_state_and_next_step(prompt: &mut String, state: &GoalState, workspace: &Path) {
     prompt.push_str(&state.render_ledger(workspace));
     if state.criteria.is_empty() {
         prompt.push_str("\nFirst call `goal_update` to establish your concrete checklist, then execute the next step.");
@@ -1108,6 +1359,47 @@ pub fn continuation_prompt(
             prompt.push_str("\nFocus on completing the remaining unchecked items above, update progress with `goal_update`, and call `goal_finish` once everything is verified.");
         }
     }
+}
+
+/// The prompt after an iteration that TurnQ ended, with nothing wrong on the model's side.
+fn resume_prompt(state: &GoalState, workspace: &Path, why: &str) -> String {
+    let mut prompt = format!("{why} Continue from where you stopped.\n\n");
+    push_state_and_next_step(&mut prompt, state, workspace);
+    prompt
+}
+
+/// The prompt after a rewind. `files` are the ones it put back, by display name.
+fn rewound_prompt(
+    state: &GoalState,
+    workspace: &Path,
+    plan: &RewindPlan,
+    files: &[String],
+) -> String {
+    let mut prompt = format!(
+        "TurnQ rewound this goal to the start of iteration {}: the conversation since then is gone",
+        plan.from_iteration
+    );
+    if files.is_empty() {
+        prompt.push_str(" and no file needed to be put back.");
+    } else {
+        prompt.push_str(&format!(
+            " and these files are as they were then: {}.",
+            files.join(", ")
+        ));
+    }
+    prompt.push_str(
+        " Changes made by `run_command` were not undone, so check the workspace before you rely on it.\n",
+    );
+    prompt.push_str(&format!(
+        "{}: {}\nTake a different approach. If this item cannot be done, mark it `blocked` with `goal_update` and go on with the others.\n\n",
+        if plan.requested {
+            "Your reason"
+        } else {
+            "Why"
+        },
+        plan.reason
+    ));
+    push_state_and_next_step(&mut prompt, state, workspace);
     prompt
 }
 
@@ -1223,6 +1515,7 @@ pub fn compute_stall_fingerprint(state: &GoalState, workspace: &Path) -> String 
     if let Some(status) = git_status_short(workspace) {
         hasher.update(status.as_bytes());
     }
+    hash_untracked(workspace, &mut hasher);
     hasher.update(b"\0");
     if let Ok(criteria_json) = serde_json::to_string(&state.criteria) {
         hasher.update(criteria_json.as_bytes());
@@ -1235,6 +1528,38 @@ pub fn compute_stall_fingerprint(state: &GoalState, workspace: &Path) -> String 
     }
     let digest: [u8; 32] = hasher.finalize().into();
     crate::hex::encode(&digest)
+}
+
+/// `git diff` and `git status` name an untracked file without showing what is in
+/// it, so an iteration that only edits files it created earlier would look idle.
+fn hash_untracked(workspace: &Path, hasher: &mut Sha256) {
+    let listing = run_git(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    );
+    for name in listing.iter().flat_map(|names| names.split('\0')) {
+        let path = workspace.join(name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        hasher.update(name.as_bytes());
+        if meta.len() <= MAX_FINGERPRINT_FILE_BYTES {
+            if let Ok(bytes) = fs::read(&path) {
+                hasher.update(Sha256::digest(&bytes));
+            }
+        } else {
+            // Too large to read on every iteration: size and time stand in for it.
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(modified.map_or(0, |at| at.as_millis()).to_le_bytes());
+        }
+    }
 }
 
 /// Parsed `/goal ...` slash command invocation.
@@ -1254,6 +1579,16 @@ pub enum GoalCommand {
 
 /// Parse arguments after `/goal`. Supports shell-style quoted `--verify "cargo test"` flags.
 pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
+    parse_command(raw_args, false)
+}
+
+/// Parse arguments after `/persistent`: those of `/goal`, for a persistent goal.
+pub fn parse_persistent_command(raw_args: &str) -> Result<GoalCommand, String> {
+    parse_command(raw_args, true)
+}
+
+fn parse_command(raw_args: &str, persistent: bool) -> Result<GoalCommand, String> {
+    let command = if persistent { "persistent" } else { "goal" };
     let trimmed = raw_args.trim();
     if trimmed.is_empty() {
         return Ok(GoalCommand::Help);
@@ -1274,6 +1609,7 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
     }
 
     let mut config = GoalConfig::default();
+    let (mut max_iterations, mut max_minutes, mut max_stalled) = (None, None, None);
     let mut plan_first = false;
     let mut objective_parts = Vec::new();
     let mut i = 0;
@@ -1305,11 +1641,11 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                     let val = raw
                         .parse::<usize>()
                         .ok()
-                        .filter(|&n| (1..=1000).contains(&n))
+                        .filter(|&n| n <= MAX_ITERATIONS_FLAG)
                         .ok_or_else(|| {
-                            "--max-iters must be an integer from 1 to 1000.".to_owned()
+                            format!("--max-iters must be between 0 (unlimited) and {MAX_ITERATIONS_FLAG}.")
                         })?;
-                    config.max_iterations = val;
+                    max_iterations = Some(val);
                     i += 1;
                     continue;
                 }
@@ -1321,11 +1657,13 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                     let val = raw
                         .parse::<u64>()
                         .ok()
-                        .filter(|&n| n <= 2880)
+                        .filter(|&n| n <= MAX_MINUTES_FLAG)
                         .ok_or_else(|| {
-                            "--max-mins must be between 0 (unlimited) and 2880.".to_owned()
+                            format!(
+                                "--max-mins must be between 0 (unlimited) and {MAX_MINUTES_FLAG}."
+                            )
                         })?;
-                    config.max_minutes = val;
+                    max_minutes = Some(val);
                     i += 1;
                     continue;
                 }
@@ -1339,7 +1677,7 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                         .ok()
                         .filter(|&n| (1..=20).contains(&n))
                         .ok_or_else(|| "--max-stalled must be between 1 and 20.".to_owned())?;
-                    config.max_stalled = val;
+                    max_stalled = Some(val);
                     i += 1;
                     continue;
                 }
@@ -1365,7 +1703,7 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
                 }
                 other => {
                     return Err(format!(
-                        "Unknown /goal option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --review, --no-review."
+                        "Unknown /{command} option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --review, --no-review."
                     ));
                 }
             }
@@ -1377,11 +1715,24 @@ pub fn parse_slash_command(raw_args: &str) -> Result<GoalCommand, String> {
 
     let objective = objective_parts.join(" ").trim().to_owned();
     if objective.is_empty() {
-        return Err(
-            "Provide a goal description, e.g. /goal Implement feature X and add full tests."
-                .to_owned(),
-        );
+        return Err(format!(
+            "Provide a goal description, e.g. /{command} Implement feature X and add full tests."
+        ));
     }
+    // The budgets of a persistent goal are its own unless a flag names one.
+    let budgets = if persistent {
+        GoalConfig::persistent()
+    } else {
+        GoalConfig::default()
+    };
+    let config = GoalConfig {
+        max_iterations: max_iterations.unwrap_or(budgets.max_iterations),
+        max_minutes: max_minutes.unwrap_or(budgets.max_minutes),
+        max_stalled: max_stalled.unwrap_or(budgets.max_stalled),
+        persistent,
+        max_iteration_steps: budgets.max_iteration_steps,
+        ..config
+    };
     Ok(GoalCommand::Start {
         objective,
         config,
@@ -1396,6 +1747,8 @@ pub fn help_text() -> &'static str {
        /goal --verify \"CMD\" <objective>   Require CMD (repeatable) to exit 0 before finishing\n\
        /goal --plan <objective>           Draft and confirm checklist before autonomous execution\n\
        /goal --max-iters N --max-mins M   Override budgets (defaults: 100 iters, 240 mins; 0 = unlimited)\n\
+       /persistent <objective>            The same without budgets, for runs of days: retries engine\n\
+                                          errors and rewinds files and conversation when it stalls\n\
        /goal --review <objective>         Enable optional fresh-context diff review before finishing\n\
        /goal status                       Show checklist, progress, elapsed time, and last checks\n\
        /goal resume                       Continue a paused, stalled, or saved goal\n\
@@ -1664,6 +2017,10 @@ pub enum IterationOutcome {
         next_prompt: String,
         notice: Option<String>,
         force_handoff: bool,
+        /// Persistent goals: rewind the session first, with `Session::rewind_goal`.
+        rewind: Option<RewindPlan>,
+        /// Persistent goals: wait this long first, with `wait`.
+        wait_ms: u64,
     },
     /// Deterministic verification passed; run the independent fresh-context review pass.
     RunReview {
@@ -1768,6 +2125,8 @@ pub fn evaluate_iteration(
 ) -> IterationOutcome {
     active.state.elapsed_ms = active.state.elapsed_ms.saturating_add(iter_elapsed_ms);
     active.state.updated_at_ms = session_store::now_ms();
+    let step_cap_hit = std::mem::take(&mut active.step_cap_hit);
+    let rewind_request = active.rewind_request.take();
 
     // 1. Check cancellation first so Ctrl+C always pauses cleanly without losing progress.
     if let Some((code, msg)) = turn_error {
@@ -1784,7 +2143,36 @@ pub fn evaluate_iteration(
             };
         }
         // Recoverable errors in long autonomous runs: steer/handoff and retry up to max_stalled.
-        let recoverable = matches!(code, "tool_loop" | "loop_detected" | "context_limit");
+        let recoverable = matches!(code, "tool_loop" | "loop_detected" | "context_limit")
+            // Unattended, a call the model wrote badly is a stall to get out of too.
+            || (active.state.config.persistent && matches!(code, "tool_call" | "tool_arguments"));
+        // Nobody watches a persistent goal, so an engine that fell over is given
+        // time to come back before the goal pauses.
+        if !recoverable
+            && active.state.config.persistent
+            && is_engine_error(code)
+            && active.state.engine_retries < MAX_ENGINE_RETRIES
+        {
+            active.state.engine_retries += 1;
+            let wait_ms = engine_backoff_ms(active.state.engine_retries);
+            active.save_if_enabled();
+            return IterationOutcome::Continue {
+                next_prompt: resume_prompt(
+                    &active.state,
+                    workspace,
+                    "The previous iteration was interrupted by an error outside your work.",
+                ),
+                notice: Some(format!(
+                    "Goal iteration {} failed ({code}): {msg} Retry {}/{MAX_ENGINE_RETRIES} in {}s.",
+                    active.state.iteration,
+                    active.state.engine_retries,
+                    wait_ms / 1000
+                )),
+                force_handoff: false,
+                rewind: None,
+                wait_ms,
+            };
+        }
         if !recoverable {
             active.state.status = GoalStatus::Paused;
             active.state.blocked_reason = Some(format!("{msg} ({code})"));
@@ -1816,6 +2204,22 @@ pub fn evaluate_iteration(
         );
         active.save_if_enabled();
         let next_prompt = continuation_prompt(&active.state, workspace, Some(msg));
+        if let Some((plan, force_handoff)) =
+            active.state.plan_stall_rewind(workspace, msg.to_owned())
+        {
+            return IterationOutcome::Continue {
+                next_prompt,
+                notice: Some(format!(
+                    "Goal iteration {} hit {code} (attempt {}/{}), rewinding.",
+                    active.state.iteration,
+                    active.state.stalled_streak,
+                    active.state.config.max_stalled
+                )),
+                force_handoff,
+                rewind: Some(plan),
+                wait_ms: 0,
+            };
+        }
         return IterationOutcome::Continue {
             next_prompt,
             notice: Some(format!(
@@ -1825,7 +2229,41 @@ pub fn evaluate_iteration(
                 active.state.config.max_stalled
             )),
             force_handoff: matches!(code, "context_limit" | "tool_loop"),
+            rewind: None,
+            wait_ms: 0,
         };
+    }
+    active.state.engine_retries = 0;
+
+    // The model gave up its approach. An iteration that ends this way made no
+    // progress, so a goal that only ever rewinds still runs into the stall limit.
+    if let Some(request) = rewind_request {
+        active.finish_claim = None;
+        active.state.stalled_streak += 1;
+        if active.state.stalled_streak >= active.state.config.max_stalled {
+            active.state.status = GoalStatus::Stalled;
+            active.state.blocked_reason = Some(format!("Repeated rewinds: {}", request.reason));
+            active.save_if_enabled();
+            return IterationOutcome::Finished {
+                status: GoalStatus::Stalled,
+                notice: format!(
+                    "Goal stopped after {} iterations in a row without progress (last: the model rewound, {}). Use /goal status to inspect or /goal resume to retry.",
+                    active.state.stalled_streak,
+                    clip_chars(&request.reason, 160)
+                ),
+            };
+        }
+        let mark = active.state.marks.len().saturating_sub(request.iterations);
+        if let Some(plan) = active.state.plan_rewind(mark, request.reason, true) {
+            active.save_if_enabled();
+            return IterationOutcome::Continue {
+                next_prompt: continuation_prompt(&active.state, workspace, None),
+                notice: None,
+                force_handoff: false,
+                rewind: Some(plan),
+                wait_ms: 0,
+            };
+        }
     }
 
     // 2. Check whether the model recorded a valid `goal_finish` claim during this iteration.
@@ -1885,6 +2323,9 @@ pub fn evaluate_iteration(
     } else {
         active.state.stalled_streak = 0;
         active.state.last_stall_fingerprint = Some(fp);
+        if let Some(mark) = active.state.marks.last_mut() {
+            mark.progressed = true;
+        }
     }
 
     if active.state.stalled_streak >= active.state.config.max_stalled {
@@ -1903,12 +2344,118 @@ pub fn evaluate_iteration(
     }
 
     active.save_if_enabled();
-    let next_prompt = continuation_prompt(&active.state, workspace, None);
+    let next_prompt = if step_cap_hit {
+        resume_prompt(
+            &active.state,
+            workspace,
+            &format!(
+                "TurnQ ended the previous iteration after {} model steps, as it does in persistent mode.",
+                active.state.config.max_iteration_steps
+            ),
+        )
+    } else {
+        continuation_prompt(&active.state, workspace, None)
+    };
+    let rewind = active
+        .state
+        .plan_stall_rewind(workspace, "No workspace or checklist progress.".to_owned());
+    if let Some((plan, force_handoff)) = rewind {
+        return IterationOutcome::Continue {
+            next_prompt,
+            notice: Some(format!(
+                "Goal made no progress for {} iterations, rewinding.",
+                active.state.stalled_streak
+            )),
+            force_handoff,
+            rewind: Some(plan),
+            wait_ms: 0,
+        };
+    }
     IterationOutcome::Continue {
         next_prompt,
         notice: None,
         force_handoff: false,
+        rewind: None,
+        wait_ms: 0,
     }
+}
+
+fn is_engine_error(code: &str) -> bool {
+    matches!(
+        code,
+        "server_error"
+            | "transport"
+            | "stream_interrupted"
+            | "provider_protocol"
+            | "engine_start"
+            | "engine_loading"
+            | "engine_busy"
+            | "engine_not_ready"
+            | "rate_limited"
+    )
+}
+
+fn engine_backoff_ms(retry: usize) -> u64 {
+    5_000u64
+        .saturating_mul(1 << retry.saturating_sub(1).min(16))
+        .min(MAX_ENGINE_BACKOFF_MS)
+}
+
+/// Sleeps for `ms`. Returns `false` as soon as `cancel` is set.
+pub fn wait(ms: u64, cancel: &AtomicBool) -> bool {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+/// The driver rewound the session by `plan`: bring the goal state back with it.
+/// `files` are the ones the rewind put back. Returns a notice and the next prompt.
+pub fn complete_rewind(
+    active: &mut ActiveGoal,
+    workspace: &Path,
+    plan: &RewindPlan,
+    dropped_turns: usize,
+    files: &[String],
+) -> (String, String) {
+    let state = &mut active.state;
+    if let Some(mark) = state.marks.get(plan.mark) {
+        state.criteria = mark.criteria.clone();
+    }
+    state.marks.truncate(plan.mark);
+    state.rewinds += 1;
+    let span = if plan.from_iteration == state.iteration {
+        format!("iteration {}", state.iteration)
+    } else {
+        format!("iterations {} to {}", plan.from_iteration, state.iteration)
+    };
+    state
+        .lessons
+        .push(format!("{span}: {}", clip_chars(&plan.reason, 300)));
+    if state.lessons.len() > MAX_LESSONS {
+        let drain = state.lessons.len() - MAX_LESSONS;
+        state.lessons.drain(..drain);
+    }
+    state.record_progress(
+        format!("Rewound to the start of iteration {}", plan.from_iteration),
+        git_changed_file_count(workspace),
+        None,
+    );
+    // The restored files must not read as progress on the next iteration.
+    state.last_stall_fingerprint = Some(compute_stall_fingerprint(state, workspace));
+    active.save_if_enabled();
+    let state = &active.state;
+    let notice = format!(
+        "Goal rewound to the start of iteration {} ({dropped_turns} turn(s) dropped, {} file(s) put back): {}",
+        plan.from_iteration,
+        files.len(),
+        clip_chars(&plan.reason, 200)
+    );
+    (notice, rewound_prompt(state, workspace, plan, files))
 }
 
 /// Process the verdict from the independent fresh-context review pass.
@@ -1974,6 +2521,7 @@ pub fn prepare_resume(state: &mut GoalState) {
         state.config.max_minutes = elapsed_mins.saturating_add(120);
     }
     state.stalled_streak = 0;
+    state.engine_retries = 0;
     state.blocked_reason = None;
     state.status = GoalStatus::Running;
     state.updated_at_ms = session_store::now_ms();
@@ -2026,6 +2574,329 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn persistent_flag_drops_the_budgets_unless_a_flag_names_one() {
+        let GoalCommand::Start { config, .. } =
+            parse_persistent_command("Port the parser").unwrap()
+        else {
+            panic!("expected a start");
+        };
+        assert!(config.persistent);
+        assert_eq!((config.max_iterations, config.max_minutes), (0, 0));
+        assert_eq!(config.max_stalled, PERSISTENT_MAX_STALLED);
+        assert_eq!(config.max_iteration_steps, PERSISTENT_ITERATION_STEPS);
+
+        let GoalCommand::Start { config, .. } =
+            parse_persistent_command("--max-mins 6000 --max-stalled 6 Port it").unwrap()
+        else {
+            panic!("expected a start");
+        };
+        assert!(config.persistent);
+        assert_eq!((config.max_iterations, config.max_minutes), (0, 6000));
+        assert_eq!(config.max_stalled, 6);
+
+        let GoalCommand::Start { config, .. } = parse_slash_command("Port it").unwrap() else {
+            panic!("expected a start");
+        };
+        assert!(!config.persistent);
+        assert_eq!(config.max_iteration_steps, 0);
+        assert!(parse_slash_command("--max-mins 43201 Port it").is_err());
+        assert_eq!(
+            parse_persistent_command("status").unwrap(),
+            GoalCommand::Status
+        );
+        let unknown = parse_persistent_command("--persistent Port it").unwrap_err();
+        assert!(
+            unknown.starts_with("Unknown /persistent option"),
+            "{unknown}"
+        );
+    }
+
+    fn persistent_goal(label: &str) -> (ActiveGoal, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-goal-{label}-{}-{}",
+            std::process::id(),
+            session_store::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        let state = GoalState::new(
+            "sess-p".to_owned(),
+            "Port the parser".to_owned(),
+            &dir,
+            GoalConfig::persistent(),
+        );
+        (ActiveGoal::new(state, false), dir)
+    }
+
+    /// Starts the next iteration the way a driver and the session do together.
+    fn begin(active: &mut ActiveGoal, dir: &Path, turns: usize) {
+        prepare_iteration(active, dir, None, 0, false, false);
+        active.state.mark_iteration(turns);
+    }
+
+    const LOOP: Option<(&str, &str)> = Some(("tool_loop", "The model kept repeating itself."));
+
+    #[test]
+    fn a_persistent_goal_has_no_iteration_limit_and_cuts_long_iterations() {
+        let (mut active, dir) = persistent_goal("cut");
+        active.state.iteration = 5_000;
+        assert!(!active.state.is_iter_exceeded());
+        assert!(matches!(
+            prepare_iteration(&mut active, &dir, None, 0, false, false),
+            IterationPlan::Run { .. }
+        ));
+
+        assert_eq!(active.iteration_cut(PERSISTENT_ITERATION_STEPS - 1), None);
+        assert!(!active.step_cap_hit);
+        assert_eq!(
+            active.iteration_cut(PERSISTENT_ITERATION_STEPS),
+            Some("goal_step_cap")
+        );
+        assert!(active.step_cap_hit);
+        let IterationOutcome::Continue { next_prompt, .. } =
+            evaluate_iteration(&mut active, &dir, None, 1)
+        else {
+            panic!("a cut iteration goes on");
+        };
+        assert!(
+            next_prompt.contains("ended the previous iteration after 150 model steps"),
+            "{next_prompt}"
+        );
+        assert!(!active.step_cap_hit);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_persistent_goal_waits_out_engine_errors_before_it_pauses() {
+        let (mut active, dir) = persistent_goal("engine");
+        begin(&mut active, &dir, 0);
+        let error = Some(("server_error", "The local model engine failed."));
+        let mut waits = Vec::new();
+        for _ in 0..MAX_ENGINE_RETRIES {
+            match evaluate_iteration(&mut active, &dir, error, 1) {
+                IterationOutcome::Continue {
+                    wait_ms, rewind, ..
+                } => {
+                    assert!(rewind.is_none());
+                    waits.push(wait_ms);
+                }
+                other => panic!("expected a retry, got {other:?}"),
+            }
+        }
+        assert_eq!(waits[..3], [5_000, 10_000, 20_000]);
+        assert_eq!(waits.last(), Some(&MAX_ENGINE_BACKOFF_MS));
+        assert_eq!(active.state.stalled_streak, 0);
+        assert!(matches!(
+            evaluate_iteration(&mut active, &dir, error, 1),
+            IterationOutcome::Finished {
+                status: GoalStatus::Paused,
+                ..
+            }
+        ));
+
+        // A turn that works again starts the count over.
+        active.state.status = GoalStatus::Running;
+        evaluate_iteration(&mut active, &dir, None, 1);
+        assert_eq!(active.state.engine_retries, 0);
+
+        // A configuration error is not waited out, and neither is any error outside persistent mode.
+        let config_error = Some(("configuration", "Unknown profile."));
+        assert!(matches!(
+            evaluate_iteration(&mut active, &dir, config_error, 1),
+            IterationOutcome::Finished { .. }
+        ));
+        let mut plain = ActiveGoal::new(
+            GoalState::new("sess-q".into(), "x".into(), &dir, GoalConfig::default()),
+            false,
+        );
+        assert!(matches!(
+            evaluate_iteration(&mut plain, &dir, error, 1),
+            IterationOutcome::Finished {
+                status: GoalStatus::Paused,
+                ..
+            }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stalled_persistent_goal_rewinds_to_where_the_stall_began_then_deeper() {
+        let (mut active, dir) = persistent_goal("ladder");
+        let criterion = |status| GoalCriterion {
+            id: "1".to_owned(),
+            title: "Port the lexer".to_owned(),
+            status,
+            note: None,
+        };
+
+        // Iteration 1 makes progress and leaves the item in progress.
+        begin(&mut active, &dir, 0);
+        active.state.criteria = vec![criterion(CriterionStatus::InProgress)];
+        active.updated_this_turn = true;
+        evaluate_iteration(&mut active, &dir, None, 1);
+        assert!(active.state.marks[0].progressed);
+
+        // Iteration 2 loops: the first answer is a new prompt in a clean context.
+        begin(&mut active, &dir, 1);
+        active.state.criteria = vec![criterion(CriterionStatus::Done)];
+        let IterationOutcome::Continue {
+            rewind,
+            force_handoff,
+            ..
+        } = evaluate_iteration(&mut active, &dir, LOOP, 1)
+        else {
+            panic!("the first stall goes on");
+        };
+        assert!(rewind.is_none() && force_handoff);
+
+        // Iteration 3 loops again: back to where iteration 2 began.
+        begin(&mut active, &dir, 2);
+        let IterationOutcome::Continue {
+            rewind: Some(plan),
+            force_handoff,
+            ..
+        } = evaluate_iteration(&mut active, &dir, LOOP, 1)
+        else {
+            panic!("the second stall is rewound");
+        };
+        assert_eq!(plan.turns, 1);
+        assert!(!force_handoff);
+        let (notice, prompt) =
+            complete_rewind(&mut active, &dir, &plan, 2, &["src/lexer.rs".into()]);
+        assert!(notice.contains("start of iteration 2 (2 turn(s) dropped, 1 file(s) put back)"));
+        assert!(prompt.contains("these files are as they were then: src/lexer.rs."));
+        assert!(prompt.contains("Why: The model kept repeating itself."));
+        assert!(prompt.contains("- iterations 2 to 3: The model kept repeating itself."));
+        // The checklist is the one iteration 2 started from, and its mark is gone.
+        assert_eq!(active.state.criteria[0].status, CriterionStatus::InProgress);
+        assert_eq!(active.state.marks.len(), 1);
+        assert_eq!(active.state.rewinds, 1);
+
+        // Two more stalls: the next rewind also takes back iteration 1 and clears the context.
+        begin(&mut active, &dir, 1);
+        assert!(matches!(
+            evaluate_iteration(&mut active, &dir, LOOP, 1),
+            IterationOutcome::Continue { rewind: None, .. }
+        ));
+        begin(&mut active, &dir, 2);
+        let IterationOutcome::Continue {
+            rewind: Some(plan),
+            force_handoff,
+            ..
+        } = evaluate_iteration(&mut active, &dir, LOOP, 1)
+        else {
+            panic!("the fourth stall is rewound");
+        };
+        assert_eq!(plan.turns, 0);
+        assert!(force_handoff);
+
+        // Without git the detector is blind to files, so its word is not enough.
+        let bare = dir.with_extension("bare");
+        fs::create_dir_all(&bare).unwrap();
+        assert!(git_status_short(&bare).is_none());
+        active.state.stalled_streak = 1;
+        begin(&mut active, &bare, 3);
+        assert!(matches!(
+            evaluate_iteration(&mut active, &bare, LOOP, 1),
+            IterationOutcome::Continue { rewind: None, .. }
+        ));
+        let _ = fs::remove_dir_all(&bare);
+
+        // Outside persistent mode a stall is never rewound.
+        let mut plain = ActiveGoal::new(
+            GoalState::new("sess-q".into(), "x".into(), &dir, GoalConfig::default()),
+            false,
+        );
+        for _ in 0..2 {
+            prepare_iteration(&mut plain, &dir, None, 0, false, false);
+            plain.state.mark_iteration(0);
+            assert!(matches!(
+                evaluate_iteration(&mut plain, &dir, LOOP, 1),
+                IterationOutcome::Continue { rewind: None, .. }
+            ));
+        }
+        assert!(plain.state.marks.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_an_untracked_file_counts_as_progress() {
+        let (mut active, dir) = persistent_goal("untracked");
+        let file = dir.join("notes.txt");
+        fs::write(&file, "first").unwrap();
+        let before = compute_stall_fingerprint(&active.state, &dir);
+        assert_eq!(before, compute_stall_fingerprint(&active.state, &dir));
+        // `git status` shows the same line for it before and after.
+        fs::write(&file, "second").unwrap();
+        assert_ne!(before, compute_stall_fingerprint(&active.state, &dir));
+
+        begin(&mut active, &dir, 0);
+        evaluate_iteration(&mut active, &dir, None, 1);
+        begin(&mut active, &dir, 1);
+        fs::write(&file, "third").unwrap();
+        evaluate_iteration(&mut active, &dir, None, 1);
+        assert_eq!(active.state.stalled_streak, 0);
+        assert!(active.state.marks.iter().all(|mark| mark.progressed));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_model_can_ask_for_a_rewind_but_not_forever() {
+        let (mut active, dir) = persistent_goal("request");
+        begin(&mut active, &dir, 0);
+        active.updated_this_turn = true;
+        evaluate_iteration(&mut active, &dir, None, 1);
+        begin(&mut active, &dir, 1);
+
+        assert!(apply_rewind_tool(&mut active, &json!({"reason": " "})).is_err());
+        assert!(apply_rewind_tool(&mut active, &json!({"reason": "x", "iterations": 0})).is_err());
+        let accepted = apply_rewind_tool(
+            &mut active,
+            &json!({"reason": "The new lexer broke every test.", "iterations": 9}),
+        )
+        .unwrap();
+        // No more than the goal has marks for.
+        assert_eq!(accepted["iterations"], 2);
+        assert_eq!(active.iteration_cut(1), Some("goal_rewind"));
+
+        let IterationOutcome::Continue {
+            rewind: Some(plan), ..
+        } = evaluate_iteration(&mut active, &dir, None, 1)
+        else {
+            panic!("the request is carried out");
+        };
+        assert_eq!(plan.turns, 0);
+        assert!(active.rewind_request.is_none());
+        let (_, prompt) = complete_rewind(&mut active, &dir, &plan, 2, &[]);
+        assert!(prompt.contains("no file needed to be put back"));
+        assert!(prompt.contains("Your reason: The new lexer broke every test."));
+
+        // A goal that does nothing but rewind runs into the stall limit.
+        active.state.stalled_streak = PERSISTENT_MAX_STALLED - 1;
+        begin(&mut active, &dir, 0);
+        apply_rewind_tool(&mut active, &json!({"reason": "Again."})).unwrap();
+        assert!(matches!(
+            evaluate_iteration(&mut active, &dir, None, 1),
+            IterationOutcome::Finished {
+                status: GoalStatus::Stalled,
+                ..
+            }
+        ));
+
+        let mut plain = ActiveGoal::new(
+            GoalState::new("sess-q".into(), "x".into(), &dir, GoalConfig::default()),
+            false,
+        );
+        assert!(apply_rewind_tool(&mut plain, &json!({"reason": "x"})).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
