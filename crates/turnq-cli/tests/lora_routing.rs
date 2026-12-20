@@ -516,10 +516,10 @@ fn the_engine_reads_the_system_prompt_and_tools_before_the_first_message() {
     assert_eq!(requests.len(), 2, "{requests:?}");
     let (opening, turn) = (&requests[0]["body"], &requests[1]["body"]);
     assert_eq!(opening["max_tokens"], 1);
-    assert_eq!(
-        opening["messages"][0],
-        json!({"role": "system", "content": "Answer in one line."})
-    );
+    assert_eq!(opening["messages"][0]["role"], "system");
+    let opening_sys = opening["messages"][0]["content"].as_str().unwrap();
+    assert!(opening_sys.starts_with("Answer in one line.\n\nEnvironment:"));
+    assert!(opening_sys.contains("working directory is the workspace root"));
     assert_eq!(opening["messages"].as_array().unwrap().len(), 2);
     assert!(!opening["tools"].as_array().unwrap().is_empty());
     // The first turn starts with exactly what the engine has read, so the engine

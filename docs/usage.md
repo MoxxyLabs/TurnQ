@@ -303,6 +303,7 @@ coding_tools = true
 | `escape_control_tags` | `true` or `false` to override bijective `U+2060` escaping of Qwen4/ChatML control tags on wire payloads and unescaping on replies. Unset, defaults to `true` for local/managed `llama.cpp` Qwen4/KERN-35B profiles (`allow_remote = false`) and `false` elsewhere. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
+| `environment_preamble` | Set `false` to omit the short host OS, workspace, and `PATH` tool summary appended to the system prompt when `coding_tools` is enabled (default `true`). |
 | `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
