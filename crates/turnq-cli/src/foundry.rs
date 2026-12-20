@@ -398,10 +398,192 @@ fn extract_pdf_text(path: &Path) -> Option<String> {
     }
 }
 
-fn detect_symbol_line(line: &str) -> Option<String> {
+const ALL_KNOWN_EXTS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "swift", "c", "cc",
+    "cpp", "h", "hpp", "rb", "php", "cs", "sql", "sh", "bash", "zsh", "vue", "svelte", "css",
+    "scss", "md", "mdx", "txt", "rst", "adoc", "csv", "toml", "yaml", "yml", "json", "pdf",
+];
+
+const TEST_PATH_PENALTY: f64 = 0.45;
+const MENTIONED_FILE_BOOST: f64 = 1.85;
+const MENTIONED_HEADER_BOOST: f64 = 1.20;
+
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty()).peekable();
+    while let Some(seg) = segments.next() {
+        let low = seg.to_ascii_lowercase();
+        if segments.peek().is_some() {
+            if matches!(
+                low.as_str(),
+                "test" | "tests" | "__tests__" | "spec" | "specs"
+            ) {
+                return true;
+            }
+        } else {
+            if low.starts_with("test_")
+                || low.starts_with("test-")
+                || low.contains(".test.")
+                || low.contains(".spec.")
+            {
+                return true;
+            }
+            if let Some((stem, _)) = low.rsplit_once('.') {
+                if stem.ends_with("_test") || stem.ends_with("-test") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn query_mentions_tests(query: &str) -> bool {
+    let mut cur = String::new();
+    let check = |w: &str| {
+        matches!(
+            w,
+            "test"
+                | "tests"
+                | "testing"
+                | "unittest"
+                | "pytest"
+                | "vitest"
+                | "jest"
+                | "spec"
+                | "specs"
+        ) || w.starts_with("test_")
+            || w.ends_with("_test")
+    };
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            if check(&cur) {
+                return true;
+            }
+            cur.clear();
+        }
+    }
+    !cur.is_empty() && check(&cur)
+}
+
+pub(crate) fn extract_mentioned_filenames(query: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for raw in query.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '?'
+                    | '!'
+                    | '<'
+                    | '>'
+            )
+        });
+        let without_line = trimmed.split(':').next().unwrap_or(trimmed);
+        let base = without_line
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(without_line);
+        if let Some((stem, ext)) = base.rsplit_once('.') {
+            let ext_low = ext.to_ascii_lowercase();
+            if !stem.is_empty()
+                && ALL_KNOWN_EXTS.contains(&ext_low.as_str())
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                out.insert(base.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn code_aware_score_multiplier(
+    path: &str,
+    kind: &str,
+    wants_tests: bool,
+    mentioned_files: &HashSet<String>,
+) -> f64 {
+    let mut mult = 1.0_f64;
+    if !wants_tests && is_test_path(path) {
+        mult *= TEST_PATH_PENALTY;
+    }
+    if !mentioned_files.is_empty() {
+        if let Some(fname) = Path::new(path).file_name().and_then(|s| s.to_str()) {
+            if mentioned_files.contains(&fname.to_ascii_lowercase()) {
+                mult *= MENTIONED_FILE_BOOST;
+                if kind == "header" {
+                    mult *= MENTIONED_HEADER_BOOST;
+                }
+            }
+        }
+    }
+    mult
+}
+
+fn parse_impl_target(after_impl: &str) -> Option<String> {
+    let mut rest = after_impl.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0usize;
+        let mut end_idx = None;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_idx = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = rest[end_idx?..].trim_start();
+    }
+    let header = rest.split('{').next().unwrap_or(rest);
+    let header = header.split(" where ").next().unwrap_or(header).trim();
+    let target_part = match header.rsplit_once(" for ") {
+        Some((_, rhs)) => rhs.trim(),
+        None => header,
+    };
+    let target_part = target_part
+        .trim_start_matches(['&', '('])
+        .trim_start_matches("mut ")
+        .trim_start_matches("dyn ")
+        .trim_start();
+    let raw_ident: String = target_part
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+        .collect();
+    let ident = raw_ident.trim_end_matches(':');
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident.to_owned())
+    }
+}
+
+fn detect_symbol_line_detailed(
+    line: &str,
+    include_const: bool,
+) -> Option<(usize, &'static str, String)> {
     let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
     // Only split on top-level or lightly indented definitions to avoid excessive fragmentation.
-    if line.len() - trimmed.len() > 4 {
+    if indent > 4 {
         return None;
     }
     let rest = if let Some(r) = trimmed
@@ -417,20 +599,46 @@ fn detect_symbol_line(line: &str) -> Option<String> {
     };
     let rest = rest.strip_prefix("async ").unwrap_or(rest).trim_start();
 
-    for kw in [
-        "fn ",
-        "struct ",
-        "enum ",
-        "trait ",
-        "impl ",
-        "mod ",
-        "def ",
-        "class ",
-        "function ",
-        "interface ",
-        "type ",
-        "func ",
-    ] {
+    if let Some(after) = rest.strip_prefix("impl") {
+        if after.starts_with(' ') || after.starts_with('<') {
+            if let Some(ident) = parse_impl_target(after) {
+                return Some((indent, "impl ", ident));
+            }
+        }
+    }
+
+    let keywords: &[&str] = if include_const {
+        &[
+            "fn ",
+            "struct ",
+            "enum ",
+            "trait ",
+            "mod ",
+            "def ",
+            "class ",
+            "function ",
+            "interface ",
+            "type ",
+            "func ",
+            "const ",
+        ]
+    } else {
+        &[
+            "fn ",
+            "struct ",
+            "enum ",
+            "trait ",
+            "mod ",
+            "def ",
+            "class ",
+            "function ",
+            "interface ",
+            "type ",
+            "func ",
+        ]
+    };
+
+    for &kw in keywords {
         if let Some(after) = rest.strip_prefix(kw) {
             let raw_ident: String = after
                 .chars()
@@ -438,11 +646,49 @@ fn detect_symbol_line(line: &str) -> Option<String> {
                 .collect();
             let ident = raw_ident.trim_end_matches(':');
             if !ident.is_empty() {
-                return Some(ident.to_owned());
+                return Some((indent, kw, ident.to_owned()));
             }
         }
     }
     None
+}
+
+pub(crate) fn extract_code_symbol_starts(
+    lines: &[&str],
+    include_const: bool,
+) -> Vec<(usize, String)> {
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut enclosing: Option<(String, &'static str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent == 0 && trimmed.starts_with('}') {
+            enclosing = None;
+            continue;
+        }
+        if let Some((sym_indent, kw, ident)) = detect_symbol_line_detailed(line, include_const) {
+            if sym_indent == 0 {
+                enclosing = match kw {
+                    "class " | "interface " => Some((ident.clone(), ".")),
+                    "impl " | "trait " => Some((ident.clone(), "::")),
+                    _ => None,
+                };
+                starts.push((idx, ident));
+            } else if matches!(kw, "fn " | "def " | "function " | "func ") {
+                if let Some((owner, sep)) = &enclosing {
+                    starts.push((idx, format!("{owner}{sep}{ident}")));
+                } else {
+                    starts.push((idx, ident));
+                }
+            } else {
+                starts.push((idx, ident));
+            }
+        }
+    }
+    starts
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -461,12 +707,7 @@ fn chunk_code(rel_path: &str, text: &str) -> Vec<Chunk> {
     if lines.is_empty() {
         return Vec::new();
     }
-    let mut starts: Vec<(usize, String)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(sym) = detect_symbol_line(line) {
-            starts.push((idx, sym));
-        }
-    }
+    let starts = extract_code_symbol_starts(&lines, false);
     let file_name = Path::new(rel_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -905,6 +1146,17 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
     let avg_dl = (total_len as f64 / n_docs).max(1.0);
     let k1 = 1.5_f64;
     let b = 0.75_f64;
+    let is_doc_pack = idx.source_path.starts_with("doc-pack://");
+    let wants_tests = if is_doc_pack {
+        false
+    } else {
+        query_mentions_tests(query)
+    };
+    let mentioned_files = if is_doc_pack {
+        HashSet::new()
+    } else {
+        extract_mentioned_filenames(query)
+    };
 
     let mut scored: Vec<(usize, f64, usize)> = Vec::new();
     for (i, (dl, tf)) in doc_tf.iter().enumerate() {
@@ -918,6 +1170,10 @@ pub fn search_index(idx: &FoundryIndex, query: &str, top_k: usize) -> Vec<Search
             let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
             let denom = freq + k1 * (1.0 - b + b * (dl_f / avg_dl));
             score += idf * (freq * (k1 + 1.0) / denom);
+        }
+        if !is_doc_pack {
+            let ch = &idx.chunks[i];
+            score *= code_aware_score_multiplier(&ch.path, &ch.kind, wants_tests, &mentioned_files);
         }
         if score > 0.0 {
             scored.push((i, score, tf.len()));
@@ -1661,7 +1917,7 @@ mod tests {
         let hits = search_index(&idx, "MemoryBackend select", 3);
         assert!(!hits.is_empty());
         assert_eq!(hits[0].path, "store.py");
-        assert_eq!(hits[0].symbol, "MemoryBackend");
+        assert_eq!(hits[0].symbol, "MemoryBackend.select");
 
         let doc_hits = search_index(&idx, "reasoning budget ple engram", 3);
         assert!(!doc_hits.is_empty());
@@ -1672,5 +1928,109 @@ mod tests {
             None => env::remove_var("TURNQ_FOUNDRY_DIR"),
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunk_code_propagates_enclosing_class_and_impl_symbols() {
+        let py = "class RunPodClient:\n    def __init__(self, key):\n        self.key = key\n\n    def pods(self):\n        return []\n\ndef top_helper():\n    return 1\n";
+        let py_chunks = chunk_code("lab_infra.py", py);
+        let syms: Vec<&str> = py_chunks.iter().map(|c| c.symbol.as_str()).collect();
+        assert!(syms.contains(&"RunPodClient"), "{syms:?}");
+        assert!(syms.contains(&"RunPodClient.pods"), "{syms:?}");
+        assert!(syms.contains(&"top_helper"), "{syms:?}");
+        assert!(!syms.contains(&"RunPodClient.top_helper"), "{syms:?}");
+
+        let rs = "impl<T> Display for RingBuf<T> {\n    pub fn flush(&self) -> usize {\n        0\n    }\n}\n\npub fn free_fn() {}\n";
+        let rs_chunks = chunk_code("src/ring.rs", rs);
+        let rs_syms: Vec<&str> = rs_chunks.iter().map(|c| c.symbol.as_str()).collect();
+        assert!(rs_syms.contains(&"RingBuf"), "{rs_syms:?}");
+        assert!(rs_syms.contains(&"RingBuf::flush"), "{rs_syms:?}");
+        assert!(rs_syms.contains(&"free_fn"), "{rs_syms:?}");
+    }
+
+    #[test]
+    fn code_aware_bm25_demotes_tests_and_boosts_mentioned_files_without_affecting_doc_packs() {
+        let idx = FoundryIndex {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            name: "repo".to_owned(),
+            source_path: "/tmp/repo".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 3,
+            commits_count: 0,
+            chunks: vec![
+                Chunk {
+                    path: "test_lab_infra.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "test_runpod_pods".to_owned(),
+                    start_line: 1,
+                    end_line: 10,
+                    content: "def test_runpod_pods():\n    assert RunPodClient.pods() == []\n"
+                        .to_owned(),
+                },
+                Chunk {
+                    path: "lab_infra.py".to_owned(),
+                    kind: "symbol".to_owned(),
+                    symbol: "RunPodClient.pods".to_owned(),
+                    start_line: 40,
+                    end_line: 55,
+                    content: "    def pods(self):\n        return self._get('/pods')\n".to_owned(),
+                },
+                Chunk {
+                    path: "lab_hf.py".to_owned(),
+                    kind: "header".to_owned(),
+                    symbol: "lab_hf.py:header".to_owned(),
+                    start_line: 1,
+                    end_line: 20,
+                    content: "DEFAULT_ORG = 'MoxxyLabsAI'\nDEFAULT_REPOS = ['kern-loop-runs']\n"
+                        .to_owned(),
+                },
+            ],
+        };
+
+        // Non-test query demotes test_lab_infra.py and boosts mentioned lab_infra.py.
+        let hits = search_index(&idx, "In lab_infra.py what lists pods", 3);
+        assert_eq!(hits[0].path, "lab_infra.py");
+        assert_eq!(hits[0].symbol, "RunPodClient.pods");
+
+        // Explicit test query does not demote test files.
+        assert!(query_mentions_tests(
+            "how do pytest unit tests cover lab_infra"
+        ));
+        assert!(!query_mentions_tests("In lab_infra.py what lists pods"));
+
+        // Mentioned filename + header boost surfaces module constants in header chunk.
+        let hf_hits = search_index(&idx, "In lab_hf.py what are default org and repos", 3);
+        assert_eq!(hf_hits[0].path, "lab_hf.py");
+        assert_eq!(hf_hits[0].kind, "header");
+
+        // Doc packs (source_path = doc-pack://...) bypass code-aware multipliers completely.
+        let doc_chunk = Chunk {
+            path: "packs/test_vitest.md".to_owned(),
+            kind: "doc".to_owned(),
+            symbol: "vi.mock".to_owned(),
+            start_line: 0,
+            end_line: 0,
+            content: "Use vi.mock for module mocking.".to_owned(),
+        };
+        let doc_pack_idx = FoundryIndex {
+            schema_version: 1,
+            name: "vitest".to_owned(),
+            source_path: "doc-pack://vitest@3".to_owned(),
+            indexed_at_unix: 0,
+            files_count: 1,
+            commits_count: 0,
+            chunks: vec![doc_chunk.clone()],
+        };
+        let repo_idx = FoundryIndex {
+            source_path: "/tmp/repo".to_owned(),
+            chunks: vec![doc_chunk],
+            ..doc_pack_idx.clone()
+        };
+        let pack_hits = search_index(&doc_pack_idx, "vi.mock", 1);
+        let repo_hits = search_index(&repo_idx, "vi.mock", 1);
+        assert_eq!(pack_hits.len(), 1);
+        assert_eq!(repo_hits.len(), 1);
+        // Repo index applies 0.45x test-path demotion; doc pack keeps unscaled BM25 score.
+        assert!((repo_hits[0].score / pack_hits[0].score - TEST_PATH_PENALTY).abs() < 0.01);
     }
 }
