@@ -316,8 +316,8 @@ fn a_long_coding_turn_is_not_cut_at_forty_steps_or_by_legacy_max_steps() {
     replies.push(STREAM);
     let (url, server) = mocked_endpoint("200 OK", replies);
     // Legacy `max_steps` in older config files is accepted and ignored.
-    // Give the 45-step mock enough context headroom so the host environment preamble
-    // does not trigger an extra compaction request on Linux hosts with many PATH tools.
+    // The default 4096 context compacts this turn several times; pin a larger context
+    // so 46 requests means 45 steps.
     let config = ConfigFile::new(&format!(
         "{}coding_tools = true\ncontext_tokens = 32768\nmax_steps = 4\n",
         local_config(&url)
