@@ -126,6 +126,7 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         thinking: Thinking::Auto,
         reasoning_budget_tokens: None,
         loop_guard: false,
+        escape_control_tags: false,
     }
 }
 

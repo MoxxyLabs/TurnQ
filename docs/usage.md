@@ -300,6 +300,7 @@ coding_tools = true
 | `context_tokens`, `max_output_tokens` | Context window (a token count, or `"auto"` to size it for the machine) and the room kept for a reply. |
 | `reasoning` | `off`, `low`, `medium`, `high`, `on` or `auto`. See [Thinking](#thinking). |
 | `include_reasoning` | Set `false` to never show reasoning text. |
+| `escape_control_tags` | `true` or `false` to override bijective `U+2060` escaping of Qwen4/ChatML control tags on wire payloads and unescaping on replies. Unset, defaults to `true` for local/managed `llama.cpp` Qwen4/KERN-35B profiles (`allow_remote = false`) and `false` elsewhere. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
 | `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
