@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOOL_NAME: &str = "workspace_search";
 
-const SCHEMA_VERSION: u32 = 1;
+const PREFS_SCHEMA_VERSION: u32 = 1;
+const INDEX_SCHEMA_VERSION: u32 = 2;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_INDEXED_FILES: usize = 4_000;
 const MAX_CHUNK_LINES: usize = 90;
@@ -41,14 +42,6 @@ const CODE_EXTS: &[&str] = &[
 ];
 const DOC_EXTS: &[&str] = &["md", "mdx", "txt", "rst", "adoc"];
 const CONFIG_EXTS: &[&str] = &["toml", "yaml", "yml", "json"];
-
-const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "that", "with", "this", "from", "are", "not", "but", "have", "has",
-    "when", "where", "which", "into", "only", "also", "then", "than", "make", "add", "use",
-    "should", "must", "will", "can", "all", "any", "each", "more", "most", "some", "such", "your",
-    "our", "its", "their", "them", "they", "what", "how", "why", "does", "did", "was", "were",
-    "been", "being", "about", "after", "before", "between", "under", "over", "through",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -520,10 +513,10 @@ pub fn set_preference(workspace: &Path, pref: Option<WorkspacePref>) -> Result<(
         .ok()
         .and_then(|raw| serde_json::from_str::<PrefStore>(&raw).ok())
         .unwrap_or(PrefStore {
-            version: SCHEMA_VERSION,
+            version: PREFS_SCHEMA_VERSION,
             workspaces: BTreeMap::new(),
         });
-    store.version = SCHEMA_VERSION;
+    store.version = PREFS_SCHEMA_VERSION;
     let key = canonical.display().to_string();
     match pref {
         Some(p) => {
@@ -603,7 +596,7 @@ fn load_cached_index(canonical: &Path) -> Result<Option<WorkspaceIndex>, String>
         fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let parsed: WorkspaceIndex = serde_json::from_str(&raw)
         .map_err(|e| format!("Corrupted workspace index {}: {e}", path.display()))?;
-    if parsed.schema_version != SCHEMA_VERSION {
+    if parsed.schema_version != INDEX_SCHEMA_VERSION {
         return Ok(None);
     }
     Ok(Some(parsed))
@@ -759,7 +752,7 @@ fn build_or_refresh_index(
     }
 
     let index = WorkspaceIndex {
-        schema_version: SCHEMA_VERSION,
+        schema_version: INDEX_SCHEMA_VERSION,
         workspace_path: canonical.display().to_string(),
         indexed_at_unix: now_unix(),
         files_count,
@@ -787,64 +780,12 @@ fn classify_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn detect_symbol_line(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    if line.len() - trimmed.len() > 4 {
-        return None;
-    }
-    let rest = if let Some(r) = trimmed
-        .strip_prefix("pub(crate) ")
-        .or_else(|| trimmed.strip_prefix("pub(super) "))
-        .or_else(|| trimmed.strip_prefix("pub "))
-        .or_else(|| trimmed.strip_prefix("export default "))
-        .or_else(|| trimmed.strip_prefix("export "))
-    {
-        r.trim_start()
-    } else {
-        trimmed
-    };
-    let rest = rest.strip_prefix("async ").unwrap_or(rest).trim_start();
-
-    for kw in [
-        "fn ",
-        "struct ",
-        "enum ",
-        "trait ",
-        "impl ",
-        "mod ",
-        "def ",
-        "class ",
-        "function ",
-        "interface ",
-        "type ",
-        "func ",
-        "const ",
-    ] {
-        if let Some(after) = rest.strip_prefix(kw) {
-            let raw_ident: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
-                .collect();
-            let ident = raw_ident.trim_end_matches(':');
-            if !ident.is_empty() {
-                return Some(ident.to_owned());
-            }
-        }
-    }
-    None
-}
-
 fn chunk_code(rel_path: &str, text: &str) -> Vec<WorkspaceChunk> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
         return Vec::new();
     }
-    let mut starts: Vec<(usize, String)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(sym) = detect_symbol_line(line) {
-            starts.push((idx, sym));
-        }
-    }
+    let starts = crate::foundry::extract_code_symbol_starts(&lines, true);
     let file_name = Path::new(rel_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1010,14 +951,14 @@ fn tokenize(text: &str) -> Vec<String> {
             return;
         }
         let lower = word.to_ascii_lowercase();
-        if !STOPWORDS.contains(&lower.as_str()) {
+        if !crate::foundry::is_stopword(&lower) {
             acc.push(lower.clone());
         }
         if word.contains('_') {
             for part in word.split('_') {
                 if part.len() >= 2 {
                     let pl = part.to_ascii_lowercase();
-                    if pl != lower && !STOPWORDS.contains(&pl.as_str()) {
+                    if pl != lower && !crate::foundry::is_stopword(&pl) {
                         acc.push(pl);
                     }
                 }
@@ -1030,7 +971,7 @@ fn tokenize(text: &str) -> Vec<String> {
                 if ch.is_ascii_uppercase() && !seg.is_empty() {
                     if seg.len() >= 2 {
                         let sl = seg.to_ascii_lowercase();
-                        if sl != lower && !STOPWORDS.contains(&sl.as_str()) {
+                        if sl != lower && !crate::foundry::is_stopword(&sl) {
                             acc.push(sl);
                         }
                     }
@@ -1040,7 +981,7 @@ fn tokenize(text: &str) -> Vec<String> {
             }
             if seg.len() >= 2 {
                 let sl = seg.to_ascii_lowercase();
-                if sl != lower && !STOPWORDS.contains(&sl.as_str()) {
+                if sl != lower && !crate::foundry::is_stopword(&sl) {
                     acc.push(sl);
                 }
             }
@@ -1136,6 +1077,8 @@ pub fn search_index(
     let avgdl = (total_len as f64 / n_docs).max(1.0);
     let k1 = 1.5_f64;
     let b = 0.75_f64;
+    let wants_tests = crate::foundry::query_mentions_tests(query);
+    let mentioned_files = crate::foundry::extract_mentioned_files(query);
 
     let mut scored: Vec<(f64, &WorkspaceChunk)> = Vec::new();
     for (chunk, (doc_len, tf)) in candidates.iter().zip(doc_tf.iter()) {
@@ -1149,6 +1092,12 @@ pub fn search_index(
             let norm = freq * (k1 + 1.0) / (freq + k1 * (1.0 - b + b * (*doc_len as f64 / avgdl)));
             score += idf * norm;
         }
+        score *= crate::foundry::code_aware_score_multiplier(
+            &chunk.path,
+            &chunk.kind,
+            wants_tests,
+            &mentioned_files,
+        );
         if score > 0.0 {
             scored.push((score, *chunk));
         }
@@ -1321,6 +1270,144 @@ mod tests {
         assert_eq!(snap2.files_count, 4);
         let res2 = handle.execute_search(&json!({"query": "charge invoice"}));
         assert_eq!(res2["hits"][0]["path"], "src/billing.rs");
+
+        env::remove_var("TURNQ_WORKSPACE_INDEX_DIR");
+    }
+
+    #[test]
+    fn code_aware_search_demotes_tests_and_preserves_enclosing_method_symbols() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let store_dir = TempDir::new("turnq-ws-ca-store");
+        let repo = TempDir::new("turnq-ws-ca-repo");
+        env::set_var("TURNQ_WORKSPACE_INDEX_DIR", &store_dir.0);
+
+        fs::create_dir_all(repo.0.join("src")).unwrap();
+        fs::write(
+            repo.0.join("src/client.py"),
+            "class RunPodClient:\n    def pods(self):\n        return self.list_active()\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.0.join("src/test_client.py"),
+            "def test_pods():\n    assert RunPodClient().pods() == []\n",
+        )
+        .unwrap();
+
+        let handle = WorkspaceIndexHandle::default();
+        handle.build_sync(&repo.0).unwrap();
+
+        let res = handle.execute_search(&json!({
+            "query": "In client.py what method lists pods on RunPodClient"
+        }));
+        let hits = res["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{res}");
+        assert_eq!(hits[0]["path"], "src/client.py");
+        assert_eq!(hits[0]["symbol"], "RunPodClient.pods");
+
+        // Two-letter stopwords are filtered consistently with foundry.rs.
+        let toks = tokenize("in of on to is it RunPodClient");
+        assert!(!toks.contains(&"in".to_owned()));
+        assert!(!toks.contains(&"of".to_owned()));
+        assert!(toks.contains(&"runpodclient".to_owned()));
+
+        env::remove_var("TURNQ_WORKSPACE_INDEX_DIR");
+    }
+
+    #[test]
+    fn workspace_search_ranking_depends_on_code_aware_multiplier() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let store_dir = TempDir::new("turnq-ws-mult-store");
+        let repo = TempDir::new("turnq-ws-mult-repo");
+        env::set_var("TURNQ_WORKSPACE_INDEX_DIR", &store_dir.0);
+
+        fs::create_dir_all(repo.0.join("src")).unwrap();
+        fs::create_dir_all(repo.0.join("tests")).unwrap();
+        fs::write(
+            repo.0.join("src/billing.py"),
+            "def settle(order):\n    # apply ledger rounding before the gateway call\n    return order\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.0.join("tests/test_billing.py"),
+            "def test_settle():\n    # ledger rounding and ledger rounding again\n    settle(1)\n",
+        )
+        .unwrap();
+
+        let handle = WorkspaceIndexHandle::default();
+        handle.build_sync(&repo.0).unwrap();
+
+        // Raw BM25 favors tests/test_billing.py (higher TF, shorter); multiplier must put src/billing.py first.
+        let res = handle.execute_search(&json!({"query": "ledger rounding"}));
+        let hits = res["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{res}");
+        assert_eq!(
+            hits[0]["path"], "src/billing.py",
+            "workspace_search must apply code_aware_score_multiplier: {res}"
+        );
+
+        env::remove_var("TURNQ_WORKSPACE_INDEX_DIR");
+    }
+
+    #[test]
+    fn v1_cached_index_is_ignored_and_rebuilt_with_v2_symbols() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let store_dir = TempDir::new("turnq-ws-v1-store");
+        let repo = TempDir::new("turnq-ws-v1-repo");
+        env::set_var("TURNQ_WORKSPACE_INDEX_DIR", &store_dir.0);
+
+        fs::create_dir_all(repo.0.join("src")).unwrap();
+        let client_path = repo.0.join("src/client.py");
+        fs::write(
+            &client_path,
+            "class LedgerClient:\n    def fetch_entries(self):\n        return []\n",
+        )
+        .unwrap();
+
+        let canonical = fs::canonicalize(&repo.0).unwrap();
+        let meta = fs::metadata(&client_path).unwrap();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+
+        // Seed a v1 cache matching the exact mtime+size so a v1 loader would reuse the stale symbol.
+        let mut file_mtimes = BTreeMap::new();
+        file_mtimes.insert("src/client.py".to_owned(), (mtime, meta.len()));
+        let stale_v1 = WorkspaceIndex {
+            schema_version: 1,
+            workspace_path: canonical.display().to_string(),
+            indexed_at_unix: 1,
+            files_count: 1,
+            commits_count: 0,
+            file_mtimes,
+            file_imports: BTreeMap::new(),
+            imported_by: BTreeMap::new(),
+            chunks: vec![WorkspaceChunk {
+                path: "src/client.py".to_owned(),
+                kind: "symbol".to_owned(),
+                symbol: "stale_v1_unscoped".to_owned(),
+                start_line: 1,
+                end_line: 3,
+                content: "def fetch_entries(self): return []".to_owned(),
+            }],
+        };
+        let cache_file = index_file_path(&canonical).unwrap();
+        write_json_atomic(&cache_file, &stale_v1).unwrap();
+
+        // v1 cache must be ignored by load_cached_index.
+        assert!(load_cached_index(&canonical).unwrap().is_none());
+
+        // build_sync must rebuild with v2 schema and scoped symbol `LedgerClient.fetch_entries`.
+        let handle = WorkspaceIndexHandle::default();
+        handle.build_sync(&repo.0).unwrap();
+        let res = handle.execute_search(&json!({"query": "fetch_entries"}));
+        let hits = res["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{res}");
+        assert_eq!(hits[0]["symbol"], "LedgerClient.fetch_entries");
+
+        let reloaded = load_cached_index(&canonical).unwrap().unwrap();
+        assert_eq!(reloaded.schema_version, 2);
 
         env::remove_var("TURNQ_WORKSPACE_INDEX_DIR");
     }
