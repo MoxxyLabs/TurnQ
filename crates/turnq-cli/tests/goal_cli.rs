@@ -140,6 +140,7 @@ fn run_turnq(config: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
     cmd.env_remove("TURNQ_CONFIG")
         .env_remove("TURNQ_PROFILE")
         .env("TURNQ_PLAIN", "1")
+        .env("TURNQ_STATE_DIR", config.parent().unwrap().join("state"))
         .current_dir(config.parent().unwrap())
         .arg("--config")
         .arg(config)
@@ -302,4 +303,291 @@ fn repl_goal_command_and_stall_guard_work() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 3);
+}
+
+fn jsonl_events(out: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect()
+}
+
+fn user_texts(request: &Value) -> Vec<&str> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect()
+}
+
+#[test]
+fn persistent_goal_rewinds_files_and_conversation_when_the_model_asks() {
+    let responses = vec![
+        sse_tool_call(
+            "p1",
+            "goal_update",
+            &json!({
+                "summary": "Planned",
+                "criteria": [{"id": "1", "title": "Write out.txt", "status": "done"}]
+            }),
+        ),
+        sse_tool_call(
+            "p2",
+            "write_file",
+            &json!({"path": "wrong.txt", "content": "a dead end\n"}),
+        ),
+        // The turn ends here: TurnQ rewinds and asks no further step of it.
+        sse_tool_call(
+            "p3",
+            "goal_rewind",
+            &json!({"reason": "wrong.txt was the wrong file to write"}),
+        ),
+        sse_tool_call(
+            "p4",
+            "goal_update",
+            &json!({
+                "summary": "Planned again",
+                "criteria": [{"id": "1", "title": "Write out.txt", "status": "done"}]
+            }),
+        ),
+        sse_tool_call(
+            "p5",
+            "write_file",
+            &json!({"path": "out.txt", "content": "right\n"}),
+        ),
+        sse_tool_call(
+            "p6",
+            "goal_finish",
+            &json!({"status": "done", "summary": "Wrote out.txt"}),
+        ),
+        sse_text("Wrote out.txt."),
+    ];
+    let (url, server) = mocked_endpoint(responses);
+    let fixture = Fixture::new(&local_config(&url));
+
+    let out = run_turnq(
+        &fixture.config_path(),
+        &[
+            "goal",
+            "--persistent",
+            "--no-auto-check",
+            "--jsonl",
+            "Write out.txt",
+        ],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr:\n{stderr}");
+    assert!(!fixture.root.join("wrong.txt").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("out.txt")).unwrap(),
+        "right\n"
+    );
+
+    let events = jsonl_events(&out);
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.started" && e["persistent"] == true));
+    let rewound = events
+        .iter()
+        .find(|e| e["type"] == "goal.rewound")
+        .expect("a goal.rewound event");
+    assert!(
+        rewound["notice"]
+            .as_str()
+            .unwrap()
+            .contains("start of iteration 1 (1 turn(s) dropped, 1 file(s) put back)"),
+        "{rewound}"
+    );
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.completed" && e["status"] == "done"));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 7);
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("PERSISTENT MODE"), "{system}");
+    let tools: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"goal_rewind"), "{tools:?}");
+    // The iteration after the rewind starts from an empty conversation.
+    let after = requests[3]["messages"].as_array().unwrap();
+    assert_eq!(after.len(), 2, "{after:?}");
+    let prompt = after[1]["content"].as_str().unwrap();
+    assert!(
+        prompt.contains("TurnQ rewound this goal to the start of iteration 1"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("these files are as they were then: wrong.txt."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Your reason: wrong.txt was the wrong file to write"),
+        "{prompt}"
+    );
+    // The checklist went back with the files.
+    assert!(prompt.contains("First call `goal_update`"), "{prompt}");
+    // Nothing recorded for rewinds outlives the run.
+    let leftovers: Vec<_> = fs::read_dir(fixture.root.join("state/sessions"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".rewind"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn persistent_goal_rewinds_a_stall_instead_of_stopping() {
+    let responses = vec![
+        sse_tool_call(
+            "s1",
+            "write_file",
+            &json!({"path": "a.txt", "content": "a\n"}),
+        ),
+        sse_text("Wrote a.txt."),
+        // Two iterations in a row that change nothing.
+        sse_text("Considering the options."),
+        sse_text("Still considering the options."),
+        sse_tool_call(
+            "s2",
+            "goal_update",
+            &json!({
+                "summary": "Done",
+                "criteria": [{"id": "1", "title": "Write a.txt", "status": "done"}]
+            }),
+        ),
+        sse_tool_call(
+            "s3",
+            "goal_finish",
+            &json!({"status": "done", "summary": "Wrote a.txt"}),
+        ),
+        sse_text("Finished."),
+    ];
+    let (url, server) = mocked_endpoint(responses);
+    let fixture = Fixture::new(&local_config(&url));
+    // The stall detector reads the workspace through git.
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&fixture.root)
+        .status()
+        .expect("git init");
+    assert!(git.success());
+    fs::write(fixture.root.join(".gitignore"), "state/\n").unwrap();
+
+    let out = run_turnq(
+        &fixture.config_path(),
+        &[
+            "goal",
+            "--persistent",
+            "--no-auto-check",
+            "--jsonl",
+            "Write a.txt",
+        ],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr:\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+        "a\n"
+    );
+    let events = jsonl_events(&out);
+    let rewound = events
+        .iter()
+        .find(|e| e["type"] == "goal.rewound")
+        .expect("a goal.rewound event");
+    assert!(
+        rewound["notice"]
+            .as_str()
+            .unwrap()
+            .contains("start of iteration 2 (2 turn(s) dropped, 0 file(s) put back)"),
+        "{rewound}"
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 7);
+    // The stalled iterations left the conversation. The one before them stayed.
+    let texts = user_texts(&requests[4]);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].contains("AUTONOMOUS GOAL MODE ACTIVE"),
+        "{texts:?}"
+    );
+    let prompt = texts[1];
+    assert!(
+        prompt.contains("TurnQ rewound this goal to the start of iteration 2"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- iterations 2 to 3: No workspace or checklist progress."),
+        "{prompt}"
+    );
+    let all = requests[4]["messages"].to_string();
+    assert!(all.contains("Wrote a.txt."), "{all}");
+    assert!(!all.contains("onsidering the options"), "{all}");
+}
+
+#[test]
+fn repl_persistent_goal_rewinds_and_goes_on() {
+    let responses = vec![
+        sse_tool_call(
+            "r1",
+            "write_file",
+            &json!({"path": "wrong.txt", "content": "a dead end\n"}),
+        ),
+        sse_tool_call(
+            "r2",
+            "goal_rewind",
+            &json!({"reason": "wrong.txt was the wrong file to write"}),
+        ),
+        sse_tool_call(
+            "r3",
+            "goal_update",
+            &json!({
+                "summary": "Nothing to write after all",
+                "criteria": [{"id": "1", "title": "Leave the folder clean", "status": "done"}]
+            }),
+        ),
+        sse_tool_call(
+            "r4",
+            "goal_finish",
+            &json!({"status": "done", "summary": "Left the folder clean"}),
+        ),
+        sse_text("Left the folder clean."),
+    ];
+    let (url, server) = mocked_endpoint(responses);
+    let fixture = Fixture::new(&local_config(&url));
+
+    let out = run_turnq(
+        &fixture.config_path(),
+        &[],
+        Some("/persistent --no-auto-check Leave the folder clean\n/goal status\n/exit\n"),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("Persistent Goal Mode started (unlimited iters · unlimited time"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Goal rewound to the start of iteration 1 (1 turn(s) dropped, 1 file(s) put back): wrong.txt was the wrong file to write"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("Goal completed!"), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("Goal (done, persistent)") && stderr.contains("rewinds 1"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!fixture.root.join("wrong.txt").exists());
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[2]["messages"].as_array().unwrap().len(), 2);
 }

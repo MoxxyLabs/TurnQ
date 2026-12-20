@@ -34,6 +34,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/think",
         "Choose reasoning mode: off, low, medium, high, xhigh, on, auto (xhigh thinks up to 8,192 tokens, about 4 minutes on an M1 Max)",
     ),
+    (
+        "/persistent",
+        "Goal Mode without budgets, for work that takes days: /persistent <objective>",
+    ),
     ("/reasoning", "View or hide the reasoning behind a reply"),
     ("/activity", "Expand or inspect tool calls in a reply"),
     ("/model", "Switch to another installed model"),
@@ -398,8 +402,11 @@ fn handle_command<'a>(
                 }
             }
         }
-        ("goal", _) => {
-            handle_goal(arguments, current, session, meta, console, cancel)?;
+        ("goal" | "persistent", _) => {
+            let persistent = name == "persistent";
+            handle_goal(
+                arguments, persistent, current, session, meta, console, cancel,
+            )?;
             return Ok(CommandResult::Continue);
         }
         ("update", []) => console.notice(&crate::update::check_for_repl())?,
@@ -2546,13 +2553,19 @@ fn split_argument(text: &str) -> (&str, &str) {
 
 fn handle_goal(
     arguments: &str,
+    persistent: bool,
     current: &Selection<'_>,
     session: &mut Session,
     meta: &mut SessionMeta,
     console: &mut Console,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    let parsed = match crate::goal::parse_slash_command(arguments) {
+    let parsed = if persistent {
+        crate::goal::parse_persistent_command(arguments)
+    } else {
+        crate::goal::parse_slash_command(arguments)
+    };
+    let parsed = match parsed {
         Ok(cmd) => cmd,
         Err(err) => return console.notice(&err),
     };
@@ -2722,8 +2735,17 @@ fn handle_goal(
                 .map_or(crate::goal::DEFAULT_MAX_ITERATIONS, |g| {
                     g.state.config.max_iterations
                 });
+            let iters_desc = match max_iters {
+                0 => "unlimited iters".to_owned(),
+                max => format!("max {max} iters"),
+            };
+            let mode = if session.is_persistent_goal_running() {
+                "Persistent Goal Mode"
+            } else {
+                "Goal Mode"
+            };
             console.notice(&format!(
-                "Goal Mode started (max {max_iters} iters · {time_desc} · YOLO auto-approve) — press Ctrl+C anytime to pause."
+                "{mode} started ({iters_desc} · {time_desc} · YOLO auto-approve) — press Ctrl+C anytime to pause."
             ))?;
             run_goal_loop_repl(current, session, meta, console, cancel)
         }
@@ -2842,12 +2864,38 @@ fn run_goal_loop_repl(
                         next_prompt,
                         notice,
                         force_handoff,
+                        rewind,
+                        wait_ms,
                     } => {
                         if let Some(note) = notice {
                             console.notice(&note)?;
                         }
                         pending_prompt = Some(next_prompt);
                         next_force_handoff = force_handoff;
+                        if let Some(rewound) =
+                            rewind.and_then(|plan| session.rewind_goal(&plan, &workspace))
+                        {
+                            if let Some(shown) = &rewound.shown {
+                                persist_rewrite(meta, current, session);
+                                console.restore_history(shown, None);
+                            }
+                            console.update(current, session);
+                            console.notice(&rewound.notice)?;
+                            pending_prompt = Some(rewound.prompt);
+                        }
+                        if wait_ms > 0
+                            && !console.task(cancel, || crate::goal::wait(wait_ms, cancel))?
+                        {
+                            if let Some(active) = session.goal.as_mut() {
+                                active.state.status = crate::goal::GoalStatus::Paused;
+                                active.save_if_enabled();
+                            }
+                            console.update(current, session);
+                            console.notice(
+                                "Goal paused while waiting to retry. Use /goal resume to continue.",
+                            )?;
+                            break;
+                        }
                     }
                     crate::goal::IterationOutcome::RunReview {
                         review_prompt,

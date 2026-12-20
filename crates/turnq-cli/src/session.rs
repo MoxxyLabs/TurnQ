@@ -48,6 +48,14 @@ const KEEP_RECENT_TURNS: usize = 2;
 const LARGE_TOOL_ARGS_BYTES: usize = 512;
 const MAX_LOOP_STEERS: usize = 3;
 
+/// What the rewind of a persistent goal left for its driver to show and send.
+pub(crate) struct GoalRewound {
+    pub notice: String,
+    pub prompt: String,
+    /// The turns that stayed, for the screen, when the conversation was cut back.
+    pub shown: Option<Vec<Vec<Value>>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FitOutcome {
     report: compaction::Report,
@@ -807,6 +815,50 @@ impl Session {
             .is_some_and(|g| g.state.status == crate::goal::GoalStatus::Running)
     }
 
+    pub(crate) fn is_persistent_goal_running(&self) -> bool {
+        self.is_goal_running()
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.state.config.persistent)
+    }
+
+    /// Carries out the rewind a persistent goal planned: files and conversation
+    /// go back to where the iteration began, as `/rewind` would take them.
+    pub(crate) fn rewind_goal(
+        &mut self,
+        plan: &crate::goal::RewindPlan,
+        workspace: &Path,
+    ) -> Option<GoalRewound> {
+        let count = self.rewind_turn_count().saturating_sub(plan.turns);
+        let restored = self.rewind_files(count);
+        let shown = if count > 0 {
+            self.rewind_turns(count).ok().map(|rewound| rewound.shown)
+        } else {
+            None
+        };
+        let files: Vec<_> = restored
+            .written
+            .iter()
+            .chain(&restored.removed)
+            .map(|path| relative_to(Some(workspace), path))
+            .collect();
+        let active = self.goal.as_mut()?;
+        let (mut notice, prompt) =
+            crate::goal::complete_rewind(active, workspace, plan, count, &files);
+        if !restored.failed.is_empty() {
+            notice.push_str(&format!(
+                " {} file(s) could not be put back.",
+                restored.failed.len()
+            ));
+        }
+        Some(GoalRewound {
+            notice,
+            prompt,
+            shown,
+        })
+    }
+
     /// True while a goal exists in a non-terminal state (running, paused, blocked,
     /// stalled, or budget-exceeded). Tasks (`todo_write` / `/tasks`) are disabled
     /// while a goal is active so Tasks and Goal never run at the same time.
@@ -1217,6 +1269,14 @@ impl Session {
             }
         }
         let goal_active = self.is_goal_running();
+        let goal_persistent = self.is_persistent_goal_running();
+        if goal_persistent {
+            self.rewind.adopt(&self.history);
+            let turns = self.rewind.turns();
+            if let Some(active) = self.goal.as_mut() {
+                active.state.mark_iteration(turns);
+            }
+        }
         let workspace_indexed = profile.coding_tools && self.workspace_index.is_active();
         let selectable_adapters = routing
             .as_ref()
@@ -1234,6 +1294,9 @@ impl Session {
         )?;
         if self.has_active_goal() {
             registry.remove(crate::todo::TOOL_NAME);
+        }
+        if goal_persistent {
+            tools::register_goal_rewind(&mut registry);
         }
         if workspace_indexed {
             tools::register_workspace_search(&mut registry);
@@ -1255,6 +1318,17 @@ impl Session {
             workspace_indexed,
             goal_active,
         );
+        let system = match (system, self.goal.as_ref().filter(|_| goal_persistent)) {
+            (Some(mut message), Some(active)) => {
+                message["content"] = json!(format!(
+                    "{}\n\n{}",
+                    message["content"].as_str().unwrap_or_default(),
+                    crate::goal::persistent_guidance(&active.state.config)
+                ));
+                Some(message)
+            }
+            (system, _) => system,
+        };
         let clean_user_msg = input.user_message();
         if self.history.is_empty()
             && profile.coding_tools
@@ -1379,6 +1453,23 @@ impl Session {
         let attempt_budget = selection.attempt_budget;
         loop {
             check_cancel(cancel)?;
+            let steps_taken = self.last_attempt_stats.model_steps;
+            if let Some(reason) = self
+                .goal
+                .as_mut()
+                .and_then(|active| active.iteration_cut(steps_taken))
+            {
+                self.last_attempt_stats.termination_reason = Some(reason.to_owned());
+                return Ok(Turn {
+                    usage,
+                    tokens_per_second,
+                    timings,
+                    report: TurnReport {
+                        compaction: self.compacted.take(),
+                        truncated: true,
+                    },
+                });
+            }
             if let Some(max_steps) = attempt_budget.and_then(|b| b.max_steps) {
                 if self.last_attempt_stats.model_steps >= max_steps {
                     self.last_attempt_stats.termination_reason = Some("max_steps".to_owned());
@@ -3796,6 +3887,110 @@ system_prompt = "Instructions"
         assert_eq!(kept_assistants.len(), KEEP_RECENT_STEPS);
         assert_eq!(kept_assistants[0]["reasoning_content"], "step 3 plan");
         assert_eq!(kept_assistants[2]["reasoning_content"], "step 5 plan");
+    }
+
+    #[test]
+    fn a_persistent_goal_turn_ends_at_its_step_cap_without_asking_the_model_again() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The model would go on reading files for as long as it is asked.
+        let handle = std::thread::spawn(move || {
+            let mut served = 0;
+            listener.set_nonblocking(true).unwrap();
+            let idle = std::time::Duration::from_millis(600);
+            let mut last = std::time::Instant::now();
+            while last.elapsed() < idle {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let chunk = json!({"choices":[{"index":0,"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                    "index":0,"id":format!("c{served}"),"type":"function",
+                    "function":{"name":"read_file","arguments":json!({"path":format!("missing-{served}.txt")}).to_string()}
+                }]}}]});
+                let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                served += 1;
+                last = std::time::Instant::now();
+            }
+            served
+        });
+
+        let profile: Profile = toml::from_str(&format!(
+            "provider='llama.cpp'\nmodel='kern-qwen4'\ncontext_tokens=32768\nmax_output_tokens=1024\ncoding_tools=true\nbase_url='http://{addr}/v1'"
+        ))
+        .unwrap();
+        let selection = Selection {
+            name: "kern-qwen4",
+            backend: Backend::LocalEndpoint {
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: None,
+                reasoning_effort: false,
+                vision: None,
+                allow_remote: false,
+                adapters: Vec::new(),
+            },
+            ..selection(&profile)
+        };
+        let mut session = Session::new();
+        let config = crate::goal::GoalConfig {
+            max_iteration_steps: 3,
+            ..crate::goal::GoalConfig::persistent()
+        };
+        let state = crate::goal::GoalState::new(
+            "cap".to_owned(),
+            "Read everything".to_owned(),
+            Path::new("."),
+            config,
+        );
+        session.goal = Some(crate::goal::ActiveGoal::new(state, false));
+        let cancel = AtomicBool::new(false);
+        let mut log = Vec::new();
+        let report = session
+            .generate(
+                &selection,
+                "Read everything.",
+                &cancel,
+                &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+            )
+            .unwrap();
+
+        assert!(report.truncated);
+        assert_eq!(handle.join().unwrap(), 3);
+        assert_eq!(session.last_attempt_stats.model_steps, 3);
+        assert_eq!(
+            session.last_attempt_stats.termination_reason.as_deref(),
+            Some("goal_step_cap")
+        );
+        let goal = session.goal.as_ref().unwrap();
+        assert!(goal.step_cap_hit);
+        // The turn is where the next iteration picks up, and its start is marked.
+        assert_eq!(session.history.len(), 1);
+        assert_eq!(goal.state.marks.len(), 1);
     }
 
     #[test]
