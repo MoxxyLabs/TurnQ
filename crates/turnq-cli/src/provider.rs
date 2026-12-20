@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
+pub(crate) mod control_tags;
 pub mod daemon;
 mod demo;
 mod diagnostics;
@@ -227,6 +229,7 @@ pub struct Request<'a> {
     pub thinking: crate::config::Thinking,
     pub reasoning_budget_tokens: Option<i64>,
     pub loop_guard: bool,
+    pub escape_control_tags: bool,
 }
 
 /// What every turn of a conversation starts with, for the engine to read before
@@ -236,6 +239,7 @@ pub(crate) struct Opening {
     pub tools: Vec<Value>,
     pub adapter: Option<(String, f64)>,
     pub thinking: crate::config::Thinking,
+    pub escape_control_tags: bool,
 }
 
 impl Opening {
@@ -258,6 +262,7 @@ impl Opening {
             thinking: self.thinking,
             reasoning_budget_tokens: None,
             loop_guard: false,
+            escape_control_tags: self.escape_control_tags,
         }
     }
 }
@@ -824,6 +829,7 @@ impl Connection {
                 )
             }
         };
+        let escape_control_tags = request.escape_control_tags;
         let mut body = chat_body(model, &request);
         if let Backend::LocalEndpoint {
             reasoning_effort: true,
@@ -852,6 +858,7 @@ impl Connection {
             body,
             include_reasoning: request.include_reasoning,
             loop_guard: request.loop_guard,
+            escape_control_tags,
         };
         let mut result = transport.runtime.block_on(wait_or_cancel(
             stream_request(transport, wire_request, cancel, &mut emit),
@@ -1077,12 +1084,26 @@ async fn wait_or_cancel<T>(
 }
 
 fn chat_body(model: &str, request: &Request<'_>) -> Value {
-    let mut body = json!({"model": model, "messages": request.messages, "stream": true});
+    let mut body = if request.escape_control_tags {
+        let messages: Vec<Cow<'_, Value>> = request
+            .messages
+            .iter()
+            .map(control_tags::escape_message)
+            .collect();
+        json!({"model": model, "messages": messages, "stream": true})
+    } else {
+        json!({"model": model, "messages": request.messages, "stream": true})
+    };
     if request.include_usage {
         body["stream_options"] = json!({"include_usage": true});
     }
     if !request.tools.is_empty() {
-        body["tools"] = json!(request.tools);
+        if request.escape_control_tags {
+            let tools = control_tags::escape_tools(request.tools);
+            body["tools"] = json!(tools.as_ref());
+        } else {
+            body["tools"] = json!(request.tools);
+        }
     }
     if let Some(max_tokens) = request.max_tokens {
         body["max_tokens"] = json!(max_tokens);
@@ -1120,6 +1141,7 @@ struct HttpRequest<'a> {
     body: Value,
     include_reasoning: bool,
     loop_guard: bool,
+    escape_control_tags: bool,
 }
 
 async fn stream_request(
@@ -1153,22 +1175,31 @@ async fn stream_request(
         return Err(status_error(response).await);
     }
     let mut parser = Sse::default();
-    let mut completion = CompletionStream::with_loop_guard(wire.loop_guard);
-    while let Some(bytes) = response.chunk().await.map_err(|_| {
-        Error::new(
-            "stream_interrupted",
-            "Provider connection closed or timed out during generation.",
-        )
-    })? {
-        let done = parser.push(&bytes, |frame| {
-            check_cancel(cancel)?;
-            completion.accept(frame, wire.include_reasoning, emit)
-        })?;
-        if done {
-            break;
+    let mut completion = CompletionStream::new(wire.loop_guard, wire.escape_control_tags);
+    let stream_res: Result<(), Error> = async {
+        while let Some(bytes) = response.chunk().await.map_err(|_| {
+            Error::new(
+                "stream_interrupted",
+                "Provider connection closed or timed out during generation.",
+            )
+        })? {
+            let done = parser.push(&bytes, |frame| {
+                check_cancel(cancel)?;
+                completion.accept(frame, wire.include_reasoning, emit)
+            })?;
+            if done {
+                break;
+            }
         }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = stream_res {
+        let _ = completion.flush_pending(wire.include_reasoning, emit);
+        return Err(err);
     }
     check_cancel(cancel)?;
+    completion.flush_pending(wire.include_reasoning, emit)?;
     completion.finish()
 }
 

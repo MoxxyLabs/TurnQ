@@ -306,6 +306,10 @@ pub struct Profile {
     pub include_reasoning: Option<bool>,
     pub cache_prompt: Option<bool>,
     pub vision: Option<bool>,
+    /// Override bijective U+2060 control-tag escaping on wire/SSE. Default: on for
+    /// local/managed `llama.cpp` Qwen/KERN profiles, off for `openai-compatible`,
+    /// `local-openai-compatible`, `allow_remote = true`, and non-Qwen/KERN models.
+    pub escape_control_tags: Option<bool>,
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
     pub spec_type: Option<String>,
@@ -865,6 +869,23 @@ impl Profile {
                 .is_some_and(|name| ModelFamily::from_hint(name, None) == ModelFamily::KernQwen4)
     }
 
+    /// Whether bijective U+2060 control-tag escaping is enabled for this profile.
+    /// Defaults to `true` only for local/managed `llama.cpp` Qwen4/KERN-35B profiles
+    /// (detected by `is_kern_qwen4`, with `allow_remote = false`), and `false` for
+    /// `openai-compatible`, `local-openai-compatible`, remote endpoints, and other models.
+    pub fn effective_escape_control_tags_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> bool {
+        if let Some(explicit) = self.escape_control_tags {
+            return explicit;
+        }
+        self.provider == ProviderKind::Llama
+            && !self.allow_remote
+            && self.is_kern_qwen4(profile_name, model_file)
+    }
+
     /// Default low temperature (`0.2`) for Qwen4 / `kern@35B` profiles while
     /// allowing any explicit `temperature` in `config.toml` to override it.
     pub fn effective_temperature_for(
@@ -1041,6 +1062,76 @@ mod tests {
                 matches!(backend, Backend::LocalEndpoint { reasoning_effort, .. } if reasoning_effort == expected),
                 "{provider}"
             );
+        }
+    }
+
+    #[test]
+    fn control_tag_escaping_defaults_to_local_llama_qwen4_only_and_covers_managed() {
+        let cases = [
+            // Cloud/remote/openai-compatible profiles stay off by default (byte-identical to main).
+            (
+                "provider = \"openai-compatible\"\nmodel = \"kern-35b\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+                None,
+                false,
+            ),
+            (
+                "provider = \"local-openai-compatible\"\nmodel = \"Qwen4-35B\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+                None,
+                false,
+            ),
+            (
+                "provider = \"llama.cpp\"\nmodel = \"kern-35b\"\nbase_url = \"https://api.example.com/v1\"\nallow_remote = true\n",
+                None,
+                false,
+            ),
+            // Non-Qwen4 llama.cpp models stay off by default.
+            (
+                "provider = \"llama.cpp\"\nmodel = \"llama-3.3-70b\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+                None,
+                false,
+            ),
+            // Local llama.cpp Qwen4/KERN-35B profiles turn on by default.
+            (
+                "provider = \"llama.cpp\"\nmodel = \"kern-35b\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+                None,
+                true,
+            ),
+            (
+                "provider = \"llama.cpp\"\nmodel = \"Qwen4-35B-A3B\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+                None,
+                true,
+            ),
+            // Managed llama.cpp profile detects Qwen4 from the GGUF file name as well.
+            (
+                "provider = \"llama.cpp\"\nmodel = \"local-alias\"\nengine = \"llama-server\"\n",
+                Some(Path::new("/models/Qwen4-35B-A3B-UD-IQ4_XS.gguf")),
+                true,
+            ),
+            (
+                "provider = \"llama.cpp\"\nmodel = \"local-alias\"\nengine = \"llama-server\"\n",
+                Some(Path::new("/models/llama-3.3-70b.gguf")),
+                false,
+            ),
+            // Explicit profile override wins in both directions.
+            (
+                "provider = \"llama.cpp\"\nmodel = \"kern-35b\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nescape_control_tags = false\n",
+                None,
+                false,
+            ),
+            (
+                "provider = \"openai-compatible\"\nmodel = \"gpt\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nescape_control_tags = true\n",
+                None,
+                true,
+            ),
+        ];
+        for (body, model_file, expected) in cases {
+            let config = Config::from_toml(
+                PathBuf::from("config.toml"),
+                &format!("schema = 1\ndefault_profile = \"p\"\n\n[profiles.p]\n{body}context_tokens = 32768\n"),
+            )
+            .unwrap();
+            let got = config.profiles["p"].effective_escape_control_tags_for("p", model_file);
+            assert_eq!(got, expected, "{body} model_file={model_file:?}");
         }
     }
 
