@@ -301,17 +301,12 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
         .iter()
         .map(|message| message["role"].as_str().unwrap())
         .collect();
+    // Of the four identical reads the first stays, next to the call that was skipped.
     assert_eq!(
         roles,
         [
             "system",
             "user",
-            "assistant",
-            "tool",
-            "assistant",
-            "tool",
-            "assistant",
-            "tool",
             "assistant",
             "tool",
             "assistant",
@@ -325,15 +320,35 @@ fn a_turn_stopped_for_a_tool_loop_stays_in_the_conversation() {
         .as_str()
         .unwrap()
         .contains("the only line"));
-    assert!(kept[11]["content"]
-        .as_str()
-        .unwrap()
-        .contains("Skipped repeated tool call"));
+    let skipped = kept[5]["content"].as_str().unwrap();
+    assert!(skipped.contains("Skipped repeated tool call"), "{skipped}");
+    assert!(
+        skipped.contains("removed the 3 repeated step(s) from this conversation."),
+        "{skipped}"
+    );
     assert_eq!(
-        kept[12]["content"],
+        kept[6]["content"],
         "[Turn interrupted. The model kept repeating the same tool calls without making progress.]"
     );
-    assert_eq!(kept[13]["content"], "What did you read?");
+    assert_eq!(kept[7]["content"], "What did you read?");
+}
+
+#[test]
+fn a_tool_loop_that_edits_a_file_is_taken_back_to_its_first_pass() {
+    let fixture = Fixture::new("coding_tools = true");
+    let file = fixture.0.join("f1.txt");
+    fs::write(&file, "the only line\n").unwrap();
+    let (output, requests) = fixture.session_with_args(&["--yolo"], &["EDITLOOP".to_owned()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("tool_loop"), "{stderr}");
+    // Four passes ran. The three that repeated the first are undone.
+    assert_eq!(fs::read_to_string(&file).unwrap(), "the same only line\n");
+    let last = messages(requests.last().unwrap());
+    let skipped = last.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        skipped.contains("and undid their edits to: f1.txt."),
+        "{skipped}"
+    );
 }
 
 /// What the engine counted before requests were sent, in order.

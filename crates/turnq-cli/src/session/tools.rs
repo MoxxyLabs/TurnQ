@@ -664,6 +664,7 @@ impl Session {
                                 coding_tools::resolve_workspace_path(&workspace, raw, must_exist)
                             {
                                 self.rewind.capture(&path);
+                                self.step_journal.capture(&path);
                                 Some(path)
                             } else {
                                 None
