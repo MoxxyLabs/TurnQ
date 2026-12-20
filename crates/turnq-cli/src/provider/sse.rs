@@ -3,6 +3,7 @@ use std::io;
 
 use serde_json::{json, Value};
 
+use super::control_tags::{self, StreamUnescaper};
 use super::{emit_delta, Completion, Error, StreamDelta, Timings};
 
 const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
@@ -101,6 +102,9 @@ pub(super) struct CompletionStream {
     truncated: bool,
     loop_guard: Option<LoopGuard>,
     reasoning_loop_guard: Option<LoopGuard>,
+    escape_control_tags: bool,
+    text_unescaper: StreamUnescaper,
+    reasoning_unescaper: StreamUnescaper,
 }
 
 #[derive(Default)]
@@ -114,12 +118,18 @@ struct ToolCall {
 }
 
 impl CompletionStream {
-    pub(super) fn with_loop_guard(enabled: bool) -> Self {
+    pub(super) fn new(loop_guard_enabled: bool, escape_control_tags: bool) -> Self {
         Self {
-            loop_guard: enabled.then(LoopGuard::for_content),
-            reasoning_loop_guard: enabled.then(LoopGuard::for_reasoning),
+            loop_guard: loop_guard_enabled.then(LoopGuard::for_content),
+            reasoning_loop_guard: loop_guard_enabled.then(LoopGuard::for_reasoning),
+            escape_control_tags,
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_loop_guard(enabled: bool) -> Self {
+        Self::new(enabled, false)
     }
     pub(super) fn accept(
         &mut self,
@@ -134,6 +144,7 @@ impl CompletionStream {
             return Ok(false);
         }
         if data == "[DONE]" {
+            self.flush_unescapers(include_reasoning, emit)?;
             self.saw_done = true;
             return Ok(true);
         }
@@ -213,6 +224,7 @@ impl CompletionStream {
                         if self.calls.is_empty() {
                             if let Some(guard) = &mut self.reasoning_loop_guard {
                                 if guard.push(text) {
+                                    self.flush_unescapers(include_reasoning, emit)?;
                                     return Err(Error::new(
                                         "loop_detected",
                                         "Model reasoning entered a repetitive loop.",
@@ -220,7 +232,14 @@ impl CompletionStream {
                                 }
                             }
                         }
-                        emit_delta(emit, StreamDelta::ReasoningDelta(text))?;
+                        if self.escape_control_tags {
+                            let clean = self.reasoning_unescaper.push(text);
+                            if !clean.is_empty() {
+                                emit_delta(emit, StreamDelta::ReasoningDelta(&clean))?;
+                            }
+                        } else {
+                            emit_delta(emit, StreamDelta::ReasoningDelta(text))?;
+                        }
                     }
                 }
                 if let Some(text) = optional_string(delta, "content")? {
@@ -230,9 +249,16 @@ impl CompletionStream {
                                 "Provider sent text after the finish reason.",
                             ));
                         }
+                        if self.escape_control_tags && include_reasoning {
+                            let rem = self.reasoning_unescaper.flush_all();
+                            if !rem.is_empty() {
+                                emit_delta(emit, StreamDelta::ReasoningDelta(&rem))?;
+                            }
+                        }
                         if self.calls.is_empty() {
                             if let Some(guard) = &mut self.loop_guard {
                                 if guard.push(text) {
+                                    self.flush_unescapers(include_reasoning, emit)?;
                                     return Err(Error::new(
                                         "loop_detected",
                                         "Model output entered a repetitive loop without calling a tool.",
@@ -240,7 +266,14 @@ impl CompletionStream {
                                 }
                             }
                         }
-                        emit_delta(emit, StreamDelta::Text(text))?;
+                        if self.escape_control_tags {
+                            let clean = self.text_unescaper.push(text);
+                            if !clean.is_empty() {
+                                emit_delta(emit, StreamDelta::Text(&clean))?;
+                            }
+                        } else {
+                            emit_delta(emit, StreamDelta::Text(text))?;
+                        }
                     }
                 }
                 if let Some(calls) = delta.get("tool_calls").filter(|calls| !calls.is_null()) {
@@ -249,6 +282,7 @@ impl CompletionStream {
                             "Provider sent tool calls after the finish reason.",
                         ));
                     }
+                    self.flush_unescapers(include_reasoning, emit)?;
                     self.loop_guard = None;
                     self.reasoning_loop_guard = None;
                     let entries = calls.as_array().ok_or_else(|| {
@@ -262,11 +296,43 @@ impl CompletionStream {
                 }
             }
             if let Some(reason) = optional_string(choice, "finish_reason")? {
-                self.finished |= !reason.is_empty();
+                if !reason.is_empty() {
+                    self.flush_unescapers(include_reasoning, emit)?;
+                    self.finished = true;
+                }
                 self.truncated |= reason == "length";
             }
         }
         Ok(false)
+    }
+
+    pub(super) fn flush_pending(
+        &mut self,
+        include_reasoning: bool,
+        emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<(), Error> {
+        self.flush_unescapers(include_reasoning, emit)
+    }
+
+    fn flush_unescapers(
+        &mut self,
+        include_reasoning: bool,
+        emit: &mut impl FnMut(StreamDelta<'_>) -> io::Result<()>,
+    ) -> Result<(), Error> {
+        if !self.escape_control_tags {
+            return Ok(());
+        }
+        if include_reasoning {
+            let rem = self.reasoning_unescaper.flush_all();
+            if !rem.is_empty() {
+                emit_delta(emit, StreamDelta::ReasoningDelta(&rem))?;
+            }
+        }
+        let rem = self.text_unescaper.flush_all();
+        if !rem.is_empty() {
+            emit_delta(emit, StreamDelta::Text(&rem))?;
+        }
+        Ok(())
     }
 
     fn add_tool_call(&mut self, entry: &Value) -> Result<Option<String>, Error> {
@@ -347,12 +413,17 @@ impl CompletionStream {
             {
                 return Err(Error::protocol("Provider repeated a tool call ID."));
             }
+            let clean_arguments = if self.escape_control_tags {
+                control_tags::unescape_tool_arguments(&call.arguments).into_owned()
+            } else {
+                call.arguments
+            };
             tool_calls.push(json!({
                 "id": call.id,
                 "type": "function",
                 "function": {
                     "name": call.name,
-                    "arguments": call.arguments
+                    "arguments": clean_arguments
                 }
             }));
         }

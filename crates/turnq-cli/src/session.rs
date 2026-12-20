@@ -267,6 +267,15 @@ impl<'a> Selection<'a> {
         self.profile
             .effective_dry_multiplier_for(self.name, model_file)
     }
+
+    pub(crate) fn effective_escape_control_tags(&self) -> bool {
+        let model_file = match &self.backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        self.profile
+            .effective_escape_control_tags_for(self.name, model_file)
+    }
 }
 
 #[derive(Default)]
@@ -466,6 +475,7 @@ impl Session {
         let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mcp = self.mcp.clone();
         let project = self.project_instructions().cloned();
+        let escape_control_tags = selection.effective_escape_control_tags();
         self.provider.prewarm_async(
             &selection.backend,
             &selection.profile.model,
@@ -477,6 +487,7 @@ impl Session {
                     thinking,
                     computer_control,
                     &foundry_indexes,
+                    escape_control_tags,
                     &mcp,
                     cancel,
                 )
@@ -912,6 +923,7 @@ impl Session {
                 thinking: selection.thinking.quiet(),
                 reasoning_budget_tokens: None,
                 loop_guard: true,
+                escape_control_tags: selection.effective_escape_control_tags(),
             },
             cancel,
             None,
@@ -978,6 +990,7 @@ impl Session {
                 thinking: Thinking::On,
                 reasoning_budget_tokens: Some(reasoning_budget),
                 loop_guard: true,
+                escape_control_tags: selection.effective_escape_control_tags(),
             },
             cancel,
             None,
@@ -1443,6 +1456,7 @@ impl Session {
                         thinking: selection.thinking,
                         reasoning_budget_tokens: None,
                         loop_guard: true,
+                        escape_control_tags: selection.effective_escape_control_tags(),
                     },
                     cancel,
                     Some(&mut |status: &str| {
@@ -2144,6 +2158,7 @@ impl Session {
                     thinking: selection.thinking,
                     reasoning_budget_tokens: None,
                     loop_guard: false,
+                    escape_control_tags: selection.effective_escape_control_tags(),
                 },
                 cancel,
                 Some(&mut |status: &str| {
@@ -2396,6 +2411,7 @@ impl Session {
                 thinking,
                 reasoning_budget_tokens: None,
                 loop_guard: true,
+                escape_control_tags: selection.effective_escape_control_tags(),
             },
             cancel,
             None,
@@ -2507,6 +2523,7 @@ fn opening(
     thinking: Thinking,
     computer_control: bool,
     foundry_indexes: &[String],
+    escape_control_tags: bool,
     mcp: &crate::mcp::Mcp,
     cancel: &AtomicBool,
 ) -> Option<provider::Opening> {
@@ -2544,6 +2561,7 @@ fn opening(
         tools,
         adapter: adapter.map(|adapter| (adapter.alias.clone(), adapter.scale)),
         thinking,
+        escape_control_tags,
     })
 }
 

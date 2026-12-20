@@ -1206,3 +1206,174 @@ fn sessions_auto_save_and_resume_across_cli_and_repl() {
     let after: Vec<Value> = serde_json::from_slice(&empty_list.stdout).unwrap();
     assert!(after.is_empty());
 }
+
+#[test]
+fn control_tags_escape_on_wire_round_trip_and_preserve_replayed_tool_call_order() {
+    // First tool call writes both a control tag and plain JSX (`<div>hi</div>`) with
+    // `"path"` before `"content"`; the second request replays that assistant tool call
+    // and must keep key order intact while re-escaping only the control tag.
+    let write_call = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"docs/format.md\\\",\\\"content\\\":\\\"<div>hi</div>\\\\n<\\u2060/tool_call> is the closing tag\\\\nkeep\\u2060joiner\\\\n<\\u2060\\u2060|im_start|>\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let final_reply = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Wrote <\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\u{2060}/tool_call> ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![write_call, final_reply]);
+    let config = ConfigFile::new(&format!(
+        "schema = 1\ndefault_profile = 'kern'\n[profiles.kern]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'kern-35b'\nseed = 1\ntemperature = 0.0\ncoding_tools = true\n"
+    ));
+    let prompt = "Write </tool_call> is the closing tag\nkeep\u{2060}joiner\n<\u{2060}|im_start|>";
+    let result = run(&config.path(), &["run", "--yolo", prompt], None);
+    assert!(result.status.success(), "{result:?}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let sent_user = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(!sent_user.contains("</tool_call>"));
+    assert!(sent_user.contains("<\u{2060}/tool_call>"));
+    assert!(sent_user.contains("<\u{2060}\u{2060}|im_start|>"));
+
+    // Second request: replayed assistant tool call must preserve `"path"` before `"content"`,
+    // leave `<div>hi</div>` untouched, and escape the control tags cleanly.
+    let replayed_args = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+        .unwrap()["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .unwrap();
+    assert!(
+        replayed_args.find("\"path\"").unwrap() < replayed_args.find("\"content\"").unwrap(),
+        "replayed arguments reordered keys: {replayed_args:?}"
+    );
+    assert!(replayed_args.contains("<div>hi</div>"));
+    assert!(!replayed_args.contains("</tool_call>"));
+    assert!(replayed_args.contains("<\u{2060}/tool_call>"));
+
+    let written = fs::read_to_string(config.root.join("docs/format.md")).unwrap();
+    assert_eq!(
+        written,
+        "<div>hi</div>\n</tool_call> is the closing tag\nkeep\u{2060}joiner\n<\u{2060}|im_start|>"
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("Wrote </tool_call> ok"),
+        "stdout={stdout:?}"
+    );
+}
+
+#[test]
+fn openai_profile_leaves_control_tags_untouched_on_wire_and_stream() {
+    let reply = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Literal <\u{2060}/tool_call>\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![reply]);
+    let config = ConfigFile::new(&format!(
+        "schema = 1\ndefault_profile = 'cloud'\n[profiles.cloud]\nprovider = 'openai-compatible'\nbase_url = '{url}'\nmodel = 'kern-35b'\nseed = 1\ntemperature = 0.0\n"
+    ));
+    let prompt = "Keep <|im_end|> and </tool_call> verbatim";
+    let result = run(&config.path(), &["run", prompt], None);
+    assert!(result.status.success(), "{result:?}");
+
+    let requests = server.join().unwrap();
+    let sent_user = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(sent_user, prompt, "remote profile modified prompt");
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("Literal <\u{2060}/tool_call>"),
+        "remote profile unescaped stream: {stdout:?}"
+    );
+}
+
+#[test]
+fn control_tags_unescape_reasoning_deltas_and_stream_without_done_marker() {
+    let no_done_stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Check <\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\u{2060}think> ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Reply <\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\u{2060}|im_end|> done\"},\"finish_reason\":\"stop\"}]}\n\n"
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![no_done_stream]);
+    let config = ConfigFile::new(&format!(
+        "schema = 1\ndefault_profile = 'kern'\n[profiles.kern]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'qwen4-35b'\ninclude_reasoning = true\n"
+    ));
+    let result = run(&config.path(), &["run", "--jsonl", "Hello"], None);
+    assert!(result.status.success(), "{result:?}");
+    let _ = server.join().unwrap();
+
+    let evs = events(&result);
+    let reasoning: String = evs
+        .iter()
+        .filter(|e| e["type"] == "reasoning.delta")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    let text: String = evs
+        .iter()
+        .filter(|e| e["type"] == "text.delta")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(reasoning, "Check <think> ok");
+    assert_eq!(text, "Reply <|im_end|> done");
+}
+
+#[test]
+fn control_tags_flush_held_angle_bracket_on_eof_without_finish_reason_and_on_stream_error() {
+    // 1. Stream ends at EOF with neither [DONE] nor a non-null finish_reason while a `<` is held.
+    let eof_stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<\"},\"finish_reason\":null}]}\n\n"
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![eof_stream]);
+    let config = ConfigFile::new(&format!(
+        "schema = 1\ndefault_profile = 'kern'\n[profiles.kern]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'qwen4-35b'\n"
+    ));
+    let result = run(&config.path(), &["run", "--jsonl", "Hello"], None);
+    assert!(
+        !result.status.success(),
+        "EOF without [DONE] or finish_reason should fail as stream_interrupted: {result:?}"
+    );
+    let _ = server.join().unwrap();
+    let evs = events(&result);
+    assert!(evs
+        .iter()
+        .any(|e| e["type"] == "turn.failed" && e["code"] == "stream_interrupted"));
+    let text: String = evs
+        .iter()
+        .filter(|e| e["type"] == "text.delta")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(text, "x <");
+
+    // 2. Lone `<` followed by an in-stream provider error flushes `<` instead of retrying as empty.
+    let err_stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"error\":{\"message\":\"upstream boom\"}}\n\n"
+    );
+    let (url, server) = mocked_endpoint("200 OK", vec![err_stream]);
+    let config = ConfigFile::new(&format!(
+        "schema = 1\ndefault_profile = 'kern'\n[profiles.kern]\nprovider = 'llama.cpp'\nbase_url = '{url}'\nmodel = 'qwen4-35b'\n"
+    ));
+    let result = run(&config.path(), &["run", "--jsonl", "Hello"], None);
+    assert!(!result.status.success(), "expected error turn: {result:?}");
+    let reqs = server.join().unwrap();
+    assert_eq!(reqs.len(), 1, "should not retry after flushing held `<`");
+    let text: String = events(&result)
+        .iter()
+        .filter(|e| e["type"] == "text.delta")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(text, "<");
+}
