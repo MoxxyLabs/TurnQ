@@ -1,18 +1,23 @@
-name: Windows engine
+name: Windows end to end
 
-# Downloads the llama.cpp build TurnQ pins for Windows and answers one prompt with it.
-# It needs the network, so it stays out of the offline public checks.
+# Runs TurnQ the way a Windows user does: the chat in a real console, and the llama.cpp
+# build TurnQ pins for Windows answering a prompt. Both need the network (a Python
+# package, the engine and a tiny model), so they stay out of the offline public checks.
 on:
   workflow_dispatch:
   push:
     paths:
-      - .github/workflows/windows-engine.yml
+      - .github/workflows/windows-e2e.yml
       - tests/test_windows_engine.ps1
+      - tests/test_terminal_conpty.py
+      - tests/test_terminal_pty.py
       - crates/turnq-cli/src/engine_install.rs
       - crates/turnq-cli/src/download.rs
       - crates/turnq-cli/src/gpu.rs
       - crates/turnq-cli/src/provider/managed.rs
       - crates/turnq-cli/src/provider/daemon.rs
+      - crates/turnq-cli/src/terminal.rs
+      - crates/turnq-cli/src/terminal/**
       - Cargo.lock
 
 permissions:
@@ -23,7 +28,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  engine:
+  windows:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -31,8 +36,17 @@ jobs:
         with:
           submodules: false
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
       - run: rustup toolchain install 1.85.1 --profile minimal
       - run: cargo +1.85.1 build --workspace --locked
+      - name: Chat in a Windows console
+        env:
+          TURNQ_BIN: ${{ github.workspace }}\target\debug\turnq.exe
+        run: |
+          python -m pip install --quiet pywinpty
+          python -m unittest discover -s tests -p test_terminal_conpty.py
       - name: Install the engine and answer a prompt
         shell: powershell
         run: ./tests/test_windows_engine.ps1 -TurnQ "$env:GITHUB_WORKSPACE\target\debug\turnq.exe"
