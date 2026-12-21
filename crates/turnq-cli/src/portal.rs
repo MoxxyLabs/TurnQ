@@ -2561,14 +2561,9 @@ fn catalog_pack_matches_deps(
     rel: &CatalogRelease,
     deps: &[crate::foundry_packs::WorkspaceDep],
 ) -> bool {
-    let rel_eco = rel.ecosystem.trim().to_ascii_lowercase();
-    let candidate_pkgs: Vec<String> = if !rel.packages.is_empty() {
-        rel.packages.clone()
-    } else {
-        vec![rel.pack_local_name()]
-    };
+    let (eff_eco, candidate_pkgs, eff_semver) = resolve_catalog_pack_matcher(rel);
     deps.iter().any(|dep| {
-        let eco_ok = rel_eco.is_empty() || dep.ecosystem == rel_eco;
+        let eco_ok = eff_eco.is_empty() || dep.ecosystem == eff_eco;
         if !eco_ok {
             return false;
         }
@@ -2578,17 +2573,219 @@ fn catalog_pack_matches_deps(
                     .name
                     .replace('_', "-")
                     .eq_ignore_ascii_case(&pkg.replace('_', "-"))
+                || (dep.ecosystem == "go" && go_module_matches_slug(&dep.name, pkg))
         });
         if !name_ok {
             return false;
         }
-        match rel.semver_range.as_deref().filter(|r| !r.trim().is_empty()) {
+        match eff_semver.as_deref().filter(|r| !r.trim().is_empty()) {
             Some(range) => {
                 crate::foundry_packs::semver_spec_matches_range(&dep.version_spec, range)
             }
             None => true,
         }
     })
+}
+
+fn go_module_matches_slug(module_path: &str, candidate: &str) -> bool {
+    let trimmed = module_path.trim().trim_end_matches('/');
+    let mut parts = trimmed.rsplit('/');
+    let last = match parts.next() {
+        Some(seg) => seg,
+        None => return false,
+    };
+    let effective = if last.len() >= 2
+        && last.starts_with('v')
+        && last[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        parts.next().unwrap_or(last)
+    } else {
+        last
+    };
+    effective.eq_ignore_ascii_case(candidate)
+}
+
+fn split_trailing_major_suffix(local_name: &str) -> Option<(&str, u32)> {
+    let digit_start = local_name
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)?;
+    if digit_start == 0 || digit_start >= local_name.len() {
+        return None;
+    }
+    let base = local_name[..digit_start].trim_end_matches('-');
+    let major: u32 = local_name[digit_start..].parse().ok()?;
+    if base.is_empty() || major == 0 {
+        return None;
+    }
+    Some((base, major))
+}
+
+/// Resolves `(ecosystem, candidate_packages, semver_range)` for a catalog pack.
+/// Uses server-supplied metadata whenever `/api/registry/catalog` provides it,
+/// and falls back cleanly when the catalog only returns `{slug, version}`.
+fn resolve_catalog_pack_matcher(rel: &CatalogRelease) -> (String, Vec<String>, Option<String>) {
+    let rel_eco = rel.ecosystem.trim().to_ascii_lowercase();
+    let rel_semver = rel
+        .semver_range
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !rel.packages.is_empty() {
+        return (rel_eco, rel.packages.clone(), rel_semver);
+    }
+
+    let local = rel.pack_local_name();
+    let alias: Option<(&str, &[&str], Option<&str>)> = match local.as_str() {
+        "nextjs16" => Some(("npm", &["next"], Some(">=16.0.0 <17.0.0"))),
+        "tailwind4" => Some((
+            "npm",
+            &["tailwindcss", "@tailwindcss/vite", "@tailwindcss/postcss"],
+            Some(">=4.0.0 <5.0.0"),
+        )),
+        "threejs" => Some((
+            "npm",
+            &["three", "@react-three/fiber", "@react-three/drei"],
+            Some(">=0.165.0"),
+        )),
+        "node22" => Some(("npm", &["@types/node"], Some(">=22.0.0 <23.0.0"))),
+        "drizzle" => Some(("npm", &["drizzle-orm"], Some(">=0.30.0"))),
+        "shadcn" => Some((
+            "npm",
+            &[
+                "class-variance-authority",
+                "tailwind-merge",
+                "radix-ui",
+                "@radix-ui/react-slot",
+                "@radix-ui/react-dialog",
+            ],
+            None,
+        )),
+        "vercel-ai-sdk" => Some((
+            "npm",
+            &[
+                "ai",
+                "@ai-sdk/react",
+                "@ai-sdk/openai",
+                "@ai-sdk/anthropic",
+                "@ai-sdk/google",
+            ],
+            Some(">=4.0.0 <6.0.0"),
+        )),
+        "tanstack-query5" => Some((
+            "npm",
+            &[
+                "@tanstack/react-query",
+                "@tanstack/query-core",
+                "@tanstack/vue-query",
+                "@tanstack/solid-query",
+                "@tanstack/svelte-query",
+            ],
+            Some(">=5.0.0 <6.0.0"),
+        )),
+        "tanstack-router" => Some((
+            "npm",
+            &[
+                "@tanstack/react-router",
+                "@tanstack/router-plugin",
+                "@tanstack/router-cli",
+                "@tanstack/react-start",
+            ],
+            Some(">=1.0.0 <2.0.0"),
+        )),
+        "supabase-js" => Some((
+            "npm",
+            &["@supabase/supabase-js", "@supabase/ssr"],
+            Some(">=2.45.0 <3.0.0"),
+        )),
+        "trpc11" => Some((
+            "npm",
+            &[
+                "@trpc/server",
+                "@trpc/client",
+                "@trpc/react-query",
+                "@trpc/tanstack-react-query",
+                "@trpc/next",
+            ],
+            Some(">=11.0.0 <12.0.0"),
+        )),
+        "clerk" => Some((
+            "npm",
+            &[
+                "@clerk/nextjs",
+                "@clerk/backend",
+                "@clerk/express",
+                "@clerk/react",
+            ],
+            Some(">=6.0.0 <7.0.0"),
+        )),
+        "biome" => Some(("npm", &["@biomejs/biome"], Some(">=1.9.0 <3.0.0"))),
+        "playwright" => Some((
+            "npm",
+            &["@playwright/test", "playwright", "playwright-core"],
+            Some(">=1.45.0 <2.0.0"),
+        )),
+        "motion" => Some((
+            "npm",
+            &["motion", "framer-motion"],
+            Some(">=11.0.0 <13.0.0"),
+        )),
+        "typescript58" => Some(("npm", &["typescript"], Some(">=5.8.0 <6.0.0"))),
+        "pytorch2" => Some((
+            "pypi",
+            &["torch", "torchvision", "torchaudio"],
+            Some(">=2.4.0 <3.0.0"),
+        )),
+        "gin" => Some(("go", &["github.com/gin-gonic/gin"], Some(">=1.9.0 <2.0.0"))),
+        "fiber" => Some((
+            "go",
+            &[
+                "github.com/gofiber/fiber/v2",
+                "github.com/gofiber/fiber/v3",
+                "github.com/gofiber/fiber",
+            ],
+            Some(">=2.50.0 <4.0.0"),
+        )),
+        "cobra" => Some((
+            "go",
+            &["github.com/spf13/cobra", "github.com/spf13/pflag"],
+            Some(">=1.8.0 <2.0.0"),
+        )),
+        "gorm" => Some((
+            "go",
+            &[
+                "gorm.io/gorm",
+                "gorm.io/driver/postgres",
+                "gorm.io/driver/sqlite",
+                "gorm.io/driver/mysql",
+            ],
+            Some(">=1.25.0 <2.0.0"),
+        )),
+        _ => None,
+    };
+
+    if let Some((eco, pkgs, semver)) = alias {
+        return (
+            if rel_eco.is_empty() {
+                eco.to_owned()
+            } else {
+                rel_eco
+            },
+            pkgs.iter().map(|s| (*s).to_owned()).collect(),
+            rel_semver.or_else(|| semver.map(str::to_owned)),
+        );
+    }
+
+    if let Some((base, major)) = split_trailing_major_suffix(&local) {
+        let inferred_semver = format!(">={major}.0.0 <{}.0.0", major + 1);
+        return (
+            rel_eco,
+            vec![base.to_owned(), local],
+            rel_semver.or(Some(inferred_semver)),
+        );
+    }
+
+    (rel_eco, vec![local], rel_semver)
 }
 
 pub fn render_pack_pull_summary(res: &PackPullResult) -> String {
@@ -2898,11 +3095,12 @@ pub fn render_pull_summary(res: &PullResult) -> String {
             names.join(", ")
         ));
     }
-    for note in res
-        .companion_notes
-        .iter()
-        .chain(res.base_model_pull.as_deref().into_iter().flat_map(|b| b.companion_notes.iter()))
-    {
+    for note in res.companion_notes.iter().chain(
+        res.base_model_pull
+            .as_deref()
+            .into_iter()
+            .flat_map(|b| b.companion_notes.iter()),
+    ) {
         out.push_str(&format!("Note: {note}\n"));
     }
     out
@@ -3374,13 +3572,96 @@ mod tests {
     }
 
     #[test]
+    fn catalog_pack_matching_handles_minimal_portal_catalog_without_packages() {
+        let mk_minimal = |slug: &str, version: &str| CatalogRelease {
+            slug: slug.into(),
+            version: version.into(),
+            ..Default::default()
+        };
+        let deps = vec![
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "npm".into(),
+                name: "next".into(),
+                version_spec: "^16.0.0".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "npm".into(),
+                name: "react".into(),
+                version_spec: "^19.0.0".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "npm".into(),
+                name: "express".into(),
+                version_spec: "^4.18.0".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "npm".into(),
+                name: "fastify".into(),
+                version_spec: "^5.2.0".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "pypi".into(),
+                name: "django".into(),
+                version_spec: ">=6.0".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "pypi".into(),
+                name: "pydantic".into(),
+                version_spec: ">=2.7".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "go".into(),
+                name: "github.com/spf13/cobra".into(),
+                version_spec: "v1.8.1".into(),
+            },
+            crate::foundry_packs::WorkspaceDep {
+                ecosystem: "go".into(),
+                name: "github.com/gin-gonic/gin".into(),
+                version_spec: "v1.10.0".into(),
+            },
+        ];
+
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-nextjs16", "16.x"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-react19", "19.x"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-fastify5", "5.x"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-django6", "6.1.4-v2"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-pydantic2", "2.x"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-cobra", "1.8.x"),
+            &deps
+        ));
+        assert!(catalog_pack_matches_deps(
+            &mk_minimal("pack-gin", "1.10.x"),
+            &deps
+        ));
+        // Legacy express ^4.18.0 must NOT pull pack-express5
+        assert!(!catalog_pack_matches_deps(
+            &mk_minimal("pack-express5", "5.3.0"),
+            &deps
+        ));
+    }
+
+    #[test]
     fn model_manifest_and_catalog_resolve_recommended_packs_and_adapters() {
         let mut rand = [0u8; 8];
         getrandom::fill(&mut rand).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "turnq-portal-rec-{}",
-            u64::from_ne_bytes(rand)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("turnq-portal-rec-{}", u64::from_ne_bytes(rand)));
         fs::create_dir_all(&dir).unwrap();
         let manifest_path = dir.join("manifest.json");
 
@@ -3399,12 +3680,8 @@ mod tests {
             }
         });
         fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
-        let (packs, adapters) = resolve_model_recommendations(
-            "kern-qwen4-iq4xs-core",
-            "0.1.0",
-            &manifest_path,
-            None,
-        );
+        let (packs, adapters) =
+            resolve_model_recommendations("kern-qwen4-iq4xs-core", "0.1.0", &manifest_path, None);
         assert_eq!(packs, vec!["pack-valibot1@1.6.0", "pack-django6@6.1.4"]);
         assert_eq!(adapters, vec!["mod-nextjs16-jsts-qwen4@0.2.0"]);
 
@@ -3420,7 +3697,11 @@ mod tests {
                 "signature_b64": "sig"
             }
         });
-        fs::write(&manifest_path, serde_json::to_string_pretty(&legacy_doc).unwrap()).unwrap();
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy_doc).unwrap(),
+        )
+        .unwrap();
         let catalog = vec![CatalogRelease {
             slug: "kern-qwen4-iq4xs-core".into(),
             version: "0.1.0".into(),
