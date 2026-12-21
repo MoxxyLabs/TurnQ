@@ -633,7 +633,7 @@ impl Config {
             profile.context_tokens()
         };
         Ok(Backend::Llama {
-            engine: engine.to_path_buf(),
+            engine: crate::engine_install::resolve(engine),
             model_file: model.file.clone(),
             model_digest: model.sha256.clone(),
             context_tokens,

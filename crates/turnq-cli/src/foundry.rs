@@ -1120,7 +1120,7 @@ pub fn build_index(
     name: Option<&str>,
     include_git: bool,
 ) -> Result<IndexSummary, String> {
-    let canonical = fs::canonicalize(source_dir)
+    let canonical = crate::paths::canonical(source_dir)
         .map_err(|e| format!("Cannot open {}: {e}", source_dir.display()))?;
     if !canonical.is_dir() {
         return Err(format!("{} is not a directory.", canonical.display()));
@@ -1533,7 +1533,7 @@ pub(crate) fn resolve_active_indexes(workspace: &Path, configured: &[String]) ->
             .cloned()
             .collect();
     }
-    let Ok(cwd) = fs::canonicalize(workspace) else {
+    let Ok(cwd) = crate::paths::canonical(workspace) else {
         return Vec::new();
     };
     let Ok(all) = list_indexes() else {

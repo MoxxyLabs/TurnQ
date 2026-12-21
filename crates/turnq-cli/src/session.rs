@@ -7,6 +7,7 @@ use crate::compaction;
 use crate::completion_check;
 use crate::config::{AdapterSelection, Config, Profile, ProviderKind, Thinking};
 use crate::events::TurnOutput;
+use crate::paths::PathExt;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
 use crate::routing;
 use serde_json::{json, Value};
@@ -3276,7 +3277,7 @@ fn system_message(
 }
 
 fn relative_to(workspace: Option<&Path>, path: &Path) -> String {
-    let canonical = workspace.and_then(|root| root.canonicalize().ok());
+    let canonical = workspace.and_then(|root| root.canonical().ok());
     workspace
         .and_then(|root| path.strip_prefix(root).ok())
         .or_else(|| {

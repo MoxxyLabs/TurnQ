@@ -30,11 +30,17 @@ pub(crate) fn detect() -> EnvironmentPreamble {
         path_env.as_deref(),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        crate::shell::current().note(),
     )
 }
 
 /// Deterministic detection entry point used by both production code and unit tests.
-pub(crate) fn detect_with(path_env: Option<&OsStr>, os: &str, arch: &str) -> EnvironmentPreamble {
+pub(crate) fn detect_with(
+    path_env: Option<&OsStr>,
+    os: &str,
+    arch: &str,
+    shell_note: Option<&str>,
+) -> EnvironmentPreamble {
     let dirs: Vec<PathBuf> = path_env
         .map(|raw| std::env::split_paths(raw).collect())
         .unwrap_or_default();
@@ -60,10 +66,13 @@ pub(crate) fn detect_with(path_env: Option<&OsStr>, os: &str, arch: &str) -> Env
         other => other,
     };
 
-    let mut sentences = Vec::with_capacity(4);
+    let mut sentences = Vec::with_capacity(5);
     sentences.push(format!(
         "Environment: {os_label} ({arch}); the working directory is the workspace root, so give file paths relative to it."
     ));
+    if let Some(note) = shell_note {
+        sentences.push(note.to_owned());
+    }
 
     match (has_python3, has_python) {
         (true, false) => sentences
@@ -124,9 +133,11 @@ fn is_executable(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
+    // The Microsoft Store placeholders for `python` and `python3` are empty
+    // files that only open the Store.
     #[cfg(not(unix))]
     {
-        true
+        meta.len() > 0
     }
 }
 
@@ -185,7 +196,7 @@ mod tests {
         fs::write(bin.join("python"), "not executable").unwrap();
 
         let path_val = std::env::join_paths([&bin]).unwrap();
-        let env = detect_with(Some(path_val.as_os_str()), "macos", "aarch64");
+        let env = detect_with(Some(path_val.as_os_str()), "macos", "aarch64", None);
         assert!(env.prompt_block.contains("macOS (aarch64)"));
         assert!(env
             .prompt_block
@@ -214,7 +225,7 @@ mod tests {
         make_exec(&bin, "npm");
 
         let path_val = std::env::join_paths([&bin]).unwrap();
-        let both = detect_with(Some(path_val.as_os_str()), "linux", "x86_64");
+        let both = detect_with(Some(path_val.as_os_str()), "linux", "x86_64", None);
         assert!(both.prompt_block.contains("Linux (x86_64)"));
         assert!(both
             .prompt_block
@@ -222,7 +233,12 @@ mod tests {
         assert!(both.prompt_block.contains("Tools on PATH: cargo."));
         assert!(both.prompt_block.contains("Package managers on PATH: npm."));
 
-        let empty = detect_with(None, "linux", "x86_64");
+        let empty = detect_with(None, "linux", "x86_64", None);
+
+        let windows = detect_with(None, "windows", "x86_64", crate::shell::Shell::Cmd.note());
+        assert!(windows.prompt_block.starts_with(
+            "Environment: Windows (x86_64); the working directory is the workspace root, so give file paths relative to it. Commands run in cmd.exe"
+        ));
         assert!(!empty.prompt_block.contains("Python on PATH"));
         assert!(!empty.prompt_block.contains("Tools on PATH:"));
         assert!(!empty.prompt_block.contains("Package managers on PATH:"));

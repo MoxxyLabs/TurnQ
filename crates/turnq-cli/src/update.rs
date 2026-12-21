@@ -6,6 +6,7 @@
 //! only refresh from GitHub Releases in a detached background thread when the
 //! cache is older than 6 hours.
 
+use crate::paths::PathExt;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -192,9 +193,7 @@ fn write_cache(path: &Path, cache: &UpdateCache) {
         bytes.push(b'\n');
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, &bytes).is_ok() {
-            #[cfg(windows)]
-            let _ = fs::remove_file(path);
-            let _ = fs::rename(&tmp, path);
+            let _ = crate::paths::replace_file(&tmp, path);
         }
     }
 }
@@ -577,7 +576,7 @@ pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, St
     }
 
     let exe_path = env::current_exe()
-        .and_then(|p| p.canonicalize().or(Ok(p)))
+        .and_then(|p| p.canonical().or(Ok(p)))
         .map_err(|e| format!("Cannot locate current turnq binary: {e}."))?;
 
     if is_homebrew_install_path(&exe_path) {

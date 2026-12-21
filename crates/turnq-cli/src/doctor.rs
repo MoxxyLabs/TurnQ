@@ -288,11 +288,26 @@ fn inspect_backend(
             })
             .unwrap_or_else(|| "found".into());
         checks.push(ok("engine", format!("{} ({ver})", engine.display())));
+        if let Some(record) = crate::engine_install::installed() {
+            if record.server == *engine && !record.is_current() {
+                checks.push(warn(
+                    "engine_version",
+                    format!(
+                        "The engine TurnQ installed is older than llama.cpp {}.",
+                        crate::engine_install::LLAMA_VERSION
+                    ),
+                    "Run `turnq engine install` to update it.",
+                ));
+            }
+        }
     } else {
         checks.push(fail(
             "engine",
             format!("Managed engine binary not found: {}", engine.display()),
-            "Install llama.cpp (`brew install llama.cpp`) or update `engine` in config.toml.",
+            format!(
+                "Install llama.cpp (`{}`) or update `engine` in config.toml.",
+                crate::engine_install::install_hint()
+            ),
         ));
     }
 

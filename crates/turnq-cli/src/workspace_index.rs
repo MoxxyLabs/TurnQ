@@ -215,7 +215,7 @@ impl WorkspaceIndexHandle {
     /// Enable and start background indexing (loading any cached index immediately
     /// while performing an incremental refresh in a worker thread).
     pub fn start_background(self: &Arc<Self>, workspace: PathBuf) {
-        let canonical = fs::canonicalize(&workspace).unwrap_or(workspace);
+        let canonical = crate::paths::canonical(&workspace).unwrap_or(workspace);
         let cached = load_cached_index(&canonical).ok().flatten();
         let gen = {
             let mut st = self
@@ -277,7 +277,8 @@ impl WorkspaceIndexHandle {
     /// Build/refresh synchronously (primarily for tests).
     #[cfg(test)]
     pub fn build_sync(&self, workspace: &Path) -> Result<IndexStatusSnapshot, String> {
-        let canonical = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let canonical =
+            crate::paths::canonical(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let cached = load_cached_index(&canonical).ok().flatten();
         let built = build_or_refresh_index(&canonical, cached.as_ref())?;
         {
@@ -495,7 +496,7 @@ fn index_file_path(canonical: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn get_preference(workspace: &Path) -> Option<WorkspacePref> {
-    let canonical = fs::canonicalize(workspace).ok()?;
+    let canonical = crate::paths::canonical(workspace).ok()?;
     let path = prefs_path().ok()?;
     let raw = fs::read_to_string(path).ok()?;
     let store: PrefStore = serde_json::from_str(&raw).ok()?;
@@ -506,7 +507,7 @@ pub fn get_preference(workspace: &Path) -> Option<WorkspacePref> {
 }
 
 pub fn set_preference(workspace: &Path, pref: Option<WorkspacePref>) -> Result<(), String> {
-    let canonical = fs::canonicalize(workspace)
+    let canonical = crate::paths::canonical(workspace)
         .map_err(|e| format!("Cannot resolve workspace {}: {e}", workspace.display()))?;
     let path = prefs_path()?;
     let mut store = fs::read_to_string(&path)
@@ -532,7 +533,7 @@ pub fn set_preference(workspace: &Path, pref: Option<WorkspacePref>) -> Result<(
 /// Returns true if TurnQ should ask the user once on startup whether to index `workspace`.
 /// Skips home root, filesystem root, `/tmp`, and tiny/empty non-project folders.
 pub fn should_prompt_for_workspace(workspace: &Path) -> bool {
-    let Ok(canonical) = fs::canonicalize(workspace) else {
+    let Ok(canonical) = crate::paths::canonical(workspace) else {
         return false;
     };
     if !canonical.is_dir() {
@@ -546,13 +547,13 @@ pub fn should_prompt_for_workspace(workspace: &Path) -> bool {
     }
     if let Some(home) = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
-        .and_then(|h| fs::canonicalize(h).ok())
+        .and_then(|h| crate::paths::canonical(h).ok())
     {
         if canonical == home {
             return false;
         }
     }
-    if let Ok(tmp) = fs::canonicalize(env::temp_dir()) {
+    if let Ok(tmp) = crate::paths::canonical(env::temp_dir()) {
         if canonical == tmp {
             return false;
         }
@@ -1184,11 +1185,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         .and_then(|()| file.flush())
         .map_err(|e| format!("Cannot flush {}: {e}", tmp.display()))?;
     drop(file);
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| {
+    crate::paths::replace_file(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Cannot save {}: {e}", path.display())
     })
@@ -1363,7 +1360,7 @@ mod tests {
         )
         .unwrap();
 
-        let canonical = fs::canonicalize(&repo.0).unwrap();
+        let canonical = crate::paths::canonical(&repo.0).unwrap();
         let meta = fs::metadata(&client_path).unwrap();
         let mtime = meta
             .modified()

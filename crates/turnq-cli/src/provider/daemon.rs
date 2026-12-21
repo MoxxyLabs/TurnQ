@@ -156,10 +156,50 @@ fn detect_host_ram_bytes() -> Option<u64> {
         let raw = fs::read_to_string("/proc/meminfo").ok()?;
         parse_linux_meminfo_bytes(&raw, "MemTotal:")
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows_memory_status().map(|(total, _)| total)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
+}
+
+/// Installed and currently free physical memory in bytes.
+#[cfg(windows)]
+fn windows_memory_status() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a live MEMORYSTATUSEX whose `length` holds its own size,
+    // which is all GlobalMemoryStatusEx requires of its out pointer.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some((status.total_phys, status.avail_phys))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -195,7 +235,11 @@ pub(crate) fn available_ram_bytes() -> Option<u64> {
         let raw = fs::read_to_string("/proc/meminfo").ok()?;
         parse_linux_meminfo_bytes(&raw, "MemAvailable:")
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows_memory_status().map(|(_, available)| available)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -443,11 +487,7 @@ fn write_record_at(path: &Path, record: &DaemonRecord) -> Result<(), String> {
         .and_then(|()| file.flush())
         .map_err(|e| format!("Cannot flush {}: {e}.", tmp.display()))?;
     drop(file);
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| {
+    crate::paths::replace_file(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Cannot save {}: {e}.", path.display())
     })

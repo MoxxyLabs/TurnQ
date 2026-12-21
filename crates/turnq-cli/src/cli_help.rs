@@ -32,6 +32,7 @@ Account:
 
 Engine:
   turnq engine status | stop         Inspect or stop the local llama-server
+  turnq engine install               Download llama.cpp for this machine (Windows)
   turnq logs [--engine] [-n N]       Show TurnQ or engine diagnostic logs
   turnq doctor                       Check the config, model file, engine and memory
   turnq update                       Install a newer TurnQ release
@@ -296,13 +297,15 @@ Options:
         ),
         "engine" => Some(
             "\
-Usage: turnq engine <status|stop|dflash> [OPTIONS]
+Usage: turnq engine <status|stop|install|dflash> [OPTIONS]
 
 Inspect or control the persistent local llama-server daemon.
 
 Subcommands:
   status [--json]                     Show live PID, port, context, and RAM recommendation
   stop [--json]                       Stop the resident daemon cleanly
+  install [cuda|vulkan|cpu] [--json]  Windows: download llama.cpp and use it as the engine.
+                                      Without a build, picks the one for the graphics card
   dflash [--profile NAME] [--dir DIR] Opt-in: attach Apache-2.0 DFlash 2 drafter (1.06 GB)",
         ),
         "doctor" => Some(

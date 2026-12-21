@@ -8,6 +8,7 @@
 //! explicit `hf:<org>/<repo>:<filename.gguf>`.
 
 use crate::config::Config;
+use crate::paths::PathExt;
 use crate::portal;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
@@ -677,7 +678,7 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
 
     let (artifact_path, sha256, engine_args) = if let Some(local_src) = &options.from_file {
         let canonical = local_src
-            .canonicalize()
+            .canonical()
             .map_err(|e| format!("Cannot access local GGUF {}: {e}.", local_src.display()))?;
         let digest = verify_gguf_and_hash(&canonical, cancel)?;
         (canonical, digest, Vec::new())

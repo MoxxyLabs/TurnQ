@@ -1,6 +1,7 @@
 use crate::config::{Config, Thinking};
 use crate::events::{terminal_text, OutputMode, TurnOutput};
 use crate::images::PromptInput;
+use crate::paths::PathExt;
 use crate::provider::Backend;
 use crate::session::{Selection, Session};
 use crate::setup;
@@ -1243,7 +1244,7 @@ fn handle_rewind(
     let root = session
         .workspace_dir()
         .ok()
-        .and_then(|dir| dir.canonicalize().ok());
+        .and_then(|dir| dir.canonical().ok());
     let mut parts = Vec::new();
     if scope != RewindScope::Conversation && !files.is_empty() {
         let restored = session.rewind_files(count);

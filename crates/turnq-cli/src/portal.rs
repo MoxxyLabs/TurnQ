@@ -611,9 +611,10 @@ pub(crate) fn open_browser(url: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn();
 
+    // `cmd /c start` would cut the URL at its first `&`.
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd")
-        .args(["/c", "start", "", url])
+    let status = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -701,11 +702,7 @@ pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<(), String> 
         return Err(err);
     }
 
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path).map_err(|e| {
+    crate::paths::replace_file(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Cannot save credentials to {}: {e}.", path.display())
     })?;
@@ -1812,21 +1809,13 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
             let _ = fs::remove_file(&manifest_tmp);
             return Err(format!("Cannot write {}: {e}.", manifest_tmp.display()));
         }
-        #[cfg(windows)]
-        if manifest_path.exists() {
-            let _ = fs::remove_file(&manifest_path);
-        }
-        if let Err(e) = fs::rename(&manifest_tmp, &manifest_path) {
+        if let Err(e) = crate::paths::replace_file(&manifest_tmp, &manifest_path) {
             let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&manifest_tmp);
             return Err(format!("Cannot save {}: {e}.", manifest_path.display()));
         }
 
-        #[cfg(windows)]
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
-        }
-        if let Err(e) = fs::rename(&part_path, &final_path) {
+        if let Err(e) = crate::paths::replace_file(&part_path, &final_path) {
             let _ = fs::remove_file(&part_path);
             return Err(format!(
                 "Cannot move verified adapter to {}: {e}.",
@@ -2283,17 +2272,12 @@ pub fn pack_pull(opts: &PackPullOptions, cancel: &AtomicBool) -> Result<PackPull
             let _ = fs::remove_file(&pack_tmp);
             return Err(format!("Cannot write {}: {e}.", sig_tmp.display()));
         }
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_file(&final_pack_path);
-            let _ = fs::remove_file(&final_sig_path);
-        }
-        if let Err(e) = fs::rename(&pack_tmp, &final_pack_path) {
+        if let Err(e) = crate::paths::replace_file(&pack_tmp, &final_pack_path) {
             let _ = fs::remove_file(&pack_tmp);
             let _ = fs::remove_file(&sig_tmp);
             return Err(format!("Cannot install {}: {e}.", final_pack_path.display()));
         }
-        if let Err(e) = fs::rename(&sig_tmp, &final_sig_path) {
+        if let Err(e) = crate::paths::replace_file(&sig_tmp, &final_sig_path) {
             let _ = fs::remove_file(&sig_tmp);
             return Err(format!("Cannot install {}: {e}.", final_sig_path.display()));
         }

@@ -5,6 +5,7 @@
 //! - `<id>.jsonl`: append-only, one turn (`Vec<Value>`) per line for O(1) turn
 //!   writes and fast reverse chunk loading (newest -> oldest) on long sessions.
 
+use crate::paths::PathExt;
 use crate::provider::daemon;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -212,11 +213,7 @@ fn write_file_atomic(dir: &Path, target: &Path, tag: &str, bytes: &[u8]) -> Resu
         .and_then(|()| file.flush())
         .map_err(|e| format!("Cannot flush {}: {e}.", tmp.display()))?;
     drop(file);
-    #[cfg(windows)]
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
-    fs::rename(&tmp, target).map_err(|e| {
+    crate::paths::replace_file(&tmp, target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Cannot save {}: {e}.", target.display())
     })
@@ -624,7 +621,7 @@ pub(crate) fn format_relative_age(updated_at_ms: u64) -> String {
 }
 
 pub(crate) fn normalize_cwd(path: &Path) -> String {
-    path.canonicalize()
+    path.canonical()
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
         .to_string()

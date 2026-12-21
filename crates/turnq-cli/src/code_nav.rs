@@ -4,6 +4,7 @@
 //! enclosing-symbol annotations for grep hits, and honest 1-hop relative import
 //! pointers, backed by a bounded session-owned SHA-256 LRU cache.
 
+use crate::paths::PathExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1896,8 +1897,8 @@ fn resolve_workspace_file(workspace: &Path, candidate: &Path) -> Option<String> 
     if !candidate.is_file() {
         return None;
     }
-    let root = workspace.canonicalize().ok()?;
-    let resolved = candidate.canonicalize().ok()?;
+    let root = workspace.canonical().ok()?;
+    let resolved = candidate.canonical().ok()?;
     let rel = resolved.strip_prefix(&root).ok()?;
     Some(rel.to_string_lossy().replace('\\', "/"))
 }

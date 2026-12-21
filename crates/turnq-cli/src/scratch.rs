@@ -11,6 +11,7 @@
 //! - Ephemeral fallback directory (used when no session ID is bound) is removed on `Drop`.
 
 use crate::coding_tools::{kill_with_children, truncate_output};
+use crate::paths::PathExt;
 use crate::session_store;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -264,9 +265,19 @@ impl Scratchpad {
         };
 
         let root = workspace
-            .canonicalize()
+            .canonical()
             .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
+        // A bare `bash` on Windows is the WSL launcher, which sees other files.
+        if cfg!(windows)
+            && matches!(runtime, Runtime::Bash | Runtime::Sh)
+            && crate::shell::current().git_bash().is_none()
+        {
+            return Err(
+                "The bash runtime needs Git for Windows, which was not found. Use runtime \"python3\" or \"node\"."
+                    .to_owned(),
+            );
+        }
         let (program, prefix_args) = runtime.command_spec();
         let mut cmd = Command::new(&program);
         apply_scrubbed_env(&mut cmd);
@@ -419,16 +430,9 @@ impl Runtime {
 
 #[cfg(windows)]
 fn resolve_windows_bash() -> PathBuf {
-    for candidate in [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return path;
-        }
-    }
-    PathBuf::from("bash")
+    crate::shell::current()
+        .git_bash()
+        .map_or_else(|| PathBuf::from("bash"), Path::to_path_buf)
 }
 
 fn parse_runtime(raw: &str) -> Result<Runtime, String> {

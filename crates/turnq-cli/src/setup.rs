@@ -1,11 +1,12 @@
 use crate::config::{Config, ProviderKind};
+use crate::engine_install;
 use crate::events::terminal_text;
 use crate::install::{self, InstallOptions};
 use crate::portal;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -93,6 +94,13 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
     };
     let engine_note = if install::is_engine_on_path(engine) {
         format!("Local engine: {engine} found on PATH (ready)")
+    } else if engine_install::available(engine) {
+        format!("Local engine: {engine} installed by TurnQ (ready)")
+    } else if engine_install::supported() {
+        format!(
+            "Local engine: setup downloads llama.cpp {} for this machine",
+            engine_install::LLAMA_VERSION
+        )
     } else {
         format!("Local engine: {engine} not found yet (install once: brew install llama.cpp)")
     };
@@ -286,12 +294,20 @@ fn run_wizard(
     };
     match outcome {
         SetupOutcome::Standard(answers) => {
+            let engine = (answers.source == Source::Gguf).then(|| answers.engine.clone());
             let name = add_profile(&mut document, requested, answers).map_err(CliError::usage)?;
             let config = save(&path, original.as_deref(), &document, &name)?;
             eprintln!(
                 "Saved profile {name:?} in {}.",
                 terminal_text(&path.display().to_string())
             );
+            if engine.is_some_and(|engine| !ensure_engine(&engine)) {
+                eprintln!(
+                    "\nInstall llama.cpp with:\n  {}\nThen start TurnQ with:\n  turnq",
+                    engine_install::install_hint()
+                );
+                return Ok(None);
+            }
             Ok(Some((config, name)))
         }
         SetupOutcome::KernInstall(kern) => {
@@ -303,14 +319,46 @@ fn run_wizard(
             );
             eprintln!("The model loads when TurnQ opens and leaves memory when TurnQ closes.");
             eprintln!("Free the memory sooner with /engine stop. Switch thinking with /think.");
-            if !install::is_engine_on_path(&kern.engine) {
+            if !ensure_engine(&kern.engine) {
                 eprintln!(
-                    "\nOne last step before chatting: `{}` was not found on PATH.\nInstall llama.cpp once with:\n  brew install llama.cpp\nThen start TurnQ with:\n  turnq",
-                    kern.engine
+                    "\nOne last step before chatting: `{}` was not found on PATH.\nInstall llama.cpp once with:\n  {}\nThen start TurnQ with:\n  turnq",
+                    kern.engine,
+                    engine_install::install_hint()
                 );
                 return Ok(None);
             }
             Ok(Some((config, name)))
+        }
+    }
+}
+
+/// Whether setup can go on without asking where the engine is: it is there, or
+/// setup downloads it at the end.
+fn engine_settled(engine: &str) -> bool {
+    engine_install::available(engine) || engine_install::supported()
+}
+
+/// Whether `engine` can run, after downloading it where TurnQ installs it.
+fn ensure_engine(engine: &str) -> bool {
+    if engine_install::available(engine) {
+        return true;
+    }
+    if !engine_install::supported() || engine != "llama-server" {
+        return false;
+    }
+    eprintln!();
+    match engine_install::install(None, false, &AtomicBool::new(false)) {
+        Ok(installed) => {
+            eprintln!(
+                "Installed llama.cpp {} for {}.",
+                engine_install::LLAMA_VERSION,
+                installed.record.backend.label()
+            );
+            true
+        }
+        Err(error) => {
+            eprintln!("Could not install llama.cpp: {error}");
+            false
         }
     }
 }
@@ -369,7 +417,7 @@ fn guide(
     let mut answers = Answers::new(Source::Gguf);
     let mut kern = KernSetup::default();
     // An engine found on PATH is used as is. Only a missing one is asked about.
-    let ask_engine = !install::is_engine_on_path(&answers.engine);
+    let ask_engine = !engine_settled(&answers.engine);
     let mut step = Step::Source;
     loop {
         step = match step {
@@ -463,7 +511,7 @@ fn guide(
             )? {
                 Some(0) => {
                     kern.from_file = None;
-                    if install::is_engine_on_path(&kern.engine) {
+                    if engine_settled(&kern.engine) {
                         Step::KernReview
                     } else {
                         Step::KernEngine
@@ -487,7 +535,7 @@ fn guide(
                 )? {
                     Some(file) => {
                         kern.from_file = Some(PathBuf::from(file));
-                        if install::is_engine_on_path(&kern.engine) {
+                        if engine_settled(&kern.engine) {
                             Step::KernReview
                         } else {
                             Step::KernEngine
@@ -499,6 +547,8 @@ fn guide(
             Step::KernEngine => {
                 let hint = if install::is_engine_on_path(&kern.engine) {
                     "llama-server was detected on PATH. Press Enter to keep it or type a custom binary path."
+                } else if engine_install::supported() {
+                    "Press Enter to let TurnQ install llama.cpp, or type the path to your own llama-server.exe."
                 } else {
                     "llama-server was not found on PATH. Install with `brew install llama.cpp`, or press Enter to continue setup first."
                 };
@@ -543,12 +593,22 @@ fn guide(
                 );
                 let ram_ctx_line = match host_ram_gb() {
                     Some(gb) => format!(
-                        "Memory tuning: {gb} GB RAM -> {safe_ctx} token safe context (prevents macOS swap)"
+                        "Memory tuning: {gb} GB RAM -> {safe_ctx} token safe context (prevents swapping)"
                     ),
                     None => format!("Memory tuning: {safe_ctx} token safe context + q8_0 KV cache"),
                 };
                 let engine_line = if install::is_engine_on_path(&kern.engine) {
                     format!("Engine: {} (detected on PATH)", terminal_text(&kern.engine))
+                } else if engine_install::available(&kern.engine) {
+                    format!("Engine: {} (installed by TurnQ)", terminal_text(&kern.engine))
+                } else if engine_install::supported() && kern.engine == "llama-server" {
+                    let backend = engine_install::backend_for(crate::gpu::dedicated());
+                    format!(
+                        "Engine: llama.cpp {}, downloaded with the model ({} MB, for {})",
+                        engine_install::LLAMA_VERSION,
+                        backend.download_mb(),
+                        backend.label()
+                    )
                 } else {
                     format!(
                         "Engine: {} (install with `brew install llama.cpp` before chatting)",
@@ -883,7 +943,7 @@ fn gguf_path(value: &str) -> Result<String, String> {
 }
 
 fn canonical_text(path: &Path) -> Result<String, String> {
-    fs::canonicalize(path)
+    crate::paths::canonical(path)
         .map_err(|_| "Could not resolve the selected path.".to_owned())?
         .into_os_string()
         .into_string()
@@ -988,6 +1048,7 @@ fn write_config(path: &Path, original: Option<&str>, content: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const ORIGINAL: &str = "# Keep this note.\nschema = 1\ndefault_profile = \"demo\" # active\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n";
 
