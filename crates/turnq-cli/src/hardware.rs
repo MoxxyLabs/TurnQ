@@ -64,7 +64,7 @@ pub(crate) struct HardwareRecommendation {
 
 /// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
 /// - <= 18 GB (16 GB laptops): KERN-14B Q4_K_M @ 16K
-/// - 19..=26 GB (24 GB Macs):  KERN-27B Q3_K_M @ 32K (pending Qwen4 2-bit Stage 3 quality gate)
+/// - 19..=26 GB (24 GB Macs):  Qwen4-35B-A3B UD-Q2_K_XL @ 32K (15.1 GB core + 10.7 GB CPU Engram)
 /// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 128K (19.1 GB core + 10.7 GB CPU Engram)
 /// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 128K (22.0 GB core + 10.7 GB CPU Engram)
 /// - >= 45 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q5_K_M @ 128K (25.2 GB core + 14.3 GB CPU Engram)
@@ -87,9 +87,9 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
         }
     } else if ram_gb <= 26 {
         HardwareRecommendation {
-            spec: "kern@27B",
-            quant: "Q3_K_M",
-            label: "kern-27b-q3 (13.1 GB)",
+            spec: "kern@35B",
+            quant: "UD-Q2_K_XL",
+            label: "kern-qwen4 UD-Q2_K_XL (15.1 GB core + 10.7 GB Engram)",
             default_context_tokens: 32_768,
         }
     } else if ram_gb <= 34 {
@@ -298,8 +298,9 @@ const QWEN4_SHARD_RESIDENT_GIB: f64 = 2.05;
 // The lab's ceiling for GPU memory on a 32 GB Mac (22 GiB), as a share of all
 // memory. macOS itself lets the GPU take 17.76 GiB of a 24 GiB M4.
 const GPU_SHARE: f64 = 22.0 / 32.0;
-// Left for macOS, a terminal and an editor.
-const SYSTEM_RESERVE_GIB: f64 = 6.0;
+// Left for macOS, a terminal and an editor. The 24 GB tier core (UD-Q2_K_XL)
+// has to fit a 24 GB machine at 32K under this.
+const SYSTEM_RESERVE_GIB: f64 = 5.5;
 
 // The 24K measurement used one slot with a q8_0 KV cache.
 const QWEN4_MEASURED_CONTEXT: u32 = 24_576;
@@ -447,11 +448,12 @@ mod tests {
     fn auto_context_picks_the_largest_that_fits_and_drops_the_second_slot_first() {
         let mib = |n: u64| n * 1024 * 1024;
         let q8 = Some("q8_0");
-        let (q5km, q4km, iq4xs, q3xl, iq2m) = (
+        let (q5km, q4km, iq4xs, q3xl, q2xl, iq2m) = (
             mib(25_764),
             mib(22_568),
             mib(19_566),
             mib(18_464),
+            mib(15_413),
             mib(14_398),
         );
         let auto = |ram_gb: u64, core: u64, kv: Option<&str>| {
@@ -483,7 +485,10 @@ mod tests {
         assert_eq!(slots(36, q4km, 131_072), 1);
         assert_eq!(auto(48, q5km, q8), 131_072);
         assert_eq!(slots(48, q5km, 131_072), 2);
-        assert_eq!(auto(24, iq2m, q8), 65_536);
+        // 24 GB with its tier core: 32K for one session.
+        assert_eq!(auto(24, q2xl, q8), 32_768);
+        assert_eq!(slots(24, q2xl, 32_768), 1);
+        assert_eq!(auto(24, iq2m, q8), 131_072);
         // An f16 cache takes twice the memory of q8_0.
         assert_eq!(auto(32, iq4xs, None), 65_536);
         // An explicit slot count is honored.
@@ -513,10 +518,10 @@ mod tests {
             16_384
         );
 
-        // 24 GB Mac -> 27B Q3 @ 32K, 14B Q4 @ 32K, 27B Q4 clamped to 16K
+        // 24 GB Mac -> Qwen4 UD-Q2_K_XL @ 32K; legacy 27B Q3 @ 32K, 14B Q4 @ 32K, 27B Q4 clamped to 16K
         let r24 = recommend_for_ram(Some(24 * GIB));
-        assert_eq!(r24.spec, "kern@27B");
-        assert_eq!(r24.quant, "Q3_K_M");
+        assert_eq!(r24.spec, "kern@35B");
+        assert_eq!(r24.quant, "UD-Q2_K_XL");
         assert_eq!(r24.default_context_tokens, 32_768);
         assert_eq!(
             recommended_context_tokens(Some(24 * GIB), Some(13 * GIB), ModelFamily::Kern27B),
@@ -592,9 +597,9 @@ mod tests {
         assert!(fits(iq4xs, 32) && fits(q3xl, 32) && fits(q2xl, 32));
         assert!(!fits(q4km, 32) && fits(q4km, 36));
         assert!(!fits(q5km, 36) && fits(q5km, 48));
-        // On 24 GB Macs, Q2_K_XL (15.05 GiB) exceeds 24 GiB while IQ2_M (14.06 GiB) fits.
-        assert!(!fits(iq4xs, 24) && !fits(q3xl, 24) && !fits(q2xl, 24));
-        assert!(fits(iq2m, 24));
+        // 24 GB machines take the 24 GB tier core, Q2_K_XL (15.05 GiB), and nothing larger.
+        assert!(!fits(iq4xs, 24) && !fits(q3xl, 24));
+        assert!(fits(q2xl, 24) && fits(iq2m, 24));
         assert!(!fits(q2xl, 18) && !fits(iq2m, 18));
     }
 

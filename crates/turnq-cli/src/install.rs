@@ -96,6 +96,7 @@ Flagship Qwen4-35B-A3B Bundle (Apache-2.0 · 3B active MoE · bounded thinking 1
   kern@35B             One-line recommended bundle: picks the largest published Qwen4 core
                        that fits host RAM + CPU Engram shard + all available Qwen4 VELM adapters
                        Optional --quant override:
+                         --quant UD-Q2_K_XL(15.1 GB core + 10.7 GB CPU Engram · 24 GB Macs)
                          --quant UD-IQ2_M  (14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs, experimental)
                          --quant UD-Q3_K_XL(18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs, +1 GB headroom)
                          --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs)

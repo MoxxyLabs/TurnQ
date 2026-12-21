@@ -46,6 +46,12 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
     ),
     (
         "kern@35B",
+        "UD-Q2_K_XL",
+        15_413 * 1024 * 1024,
+        "KERN Qwen4-35B-A3B · UD-Q2_K_XL (15.1 GB core + 10.7 GB Engram · 24 GB RAM)",
+    ),
+    (
+        "kern@35B",
         "UD-IQ2_M",
         14 * 1024 * 1024 * 1024,
         "KERN Qwen4-35B-A3B · UD-IQ2_M (14.1 GB core + 10.7 GB Engram · 24 GB experimental)",
@@ -78,8 +84,8 @@ fn detected_memory() -> String {
 
 fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
     match ram_gb {
-        Some(gb) if gb <= 18 => 6, // KERN-14B Q4_K_M
-        Some(gb) if gb <= 26 => 5, // KERN-27B Q3_K_M (until Stage 3 validates Qwen4 2-bit on 24 GB)
+        Some(gb) if gb <= 18 => 7, // KERN-14B Q4_K_M
+        Some(gb) if gb <= 26 => 4, // Qwen4-35B-A3B UD-Q2_K_XL (24 GB tier)
         Some(gb) if gb <= 34 => 2, // Qwen4-35B-A3B UD-IQ4_XS (32 GB M1/M2/M3 Max)
         Some(gb) if gb <= 44 => 1, // Qwen4-35B-A3B UD-Q4_K_M (36 GB M3/M4 Pro/Max)
         Some(_) => 0,              // Qwen4-35B-A3B UD-Q5_K_M (48-64+ GB Macs)
@@ -468,7 +474,7 @@ fn guide(
                         "Context size is automatically sized to your laptop RAM.".into(),
                     ],
                     Some(gb) if gb <= 26 => vec![
-                        format!("Detected {}: KERN-27B Q3_K_M (32K ctx) is safest until Qwen4 2-bit passes 24 GB validation.", detected_memory()),
+                        format!("Detected {}: Qwen4-35B-A3B UD-Q2_K_XL (32K ctx, bounded thinking 1024) is recommended.", detected_memory()),
                         "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
                     ],
                     Some(gb) if gb <= 34 => vec![
@@ -1158,19 +1164,19 @@ mod tests {
 
     #[test]
     fn recommends_ram_appropriate_kern_model_and_context_labels() {
-        assert_eq!(recommended_kern_index(Some(16)), 6); // KERN-14B Q4
-        assert_eq!(recommended_kern_index(Some(24)), 5); // KERN-27B Q3 fallback until Qwen4 2-bit passes Stage 3
+        assert_eq!(recommended_kern_index(Some(16)), 7); // KERN-14B Q4
+        assert_eq!(recommended_kern_index(Some(24)), 4); // Qwen4 UD-Q2_K_XL (24 GB tier)
         assert_eq!(recommended_kern_index(Some(32)), 2); // Qwen4 UD-IQ4_XS (32 GB M1/M2/M3 Max)
         assert_eq!(recommended_kern_index(Some(36)), 1); // Qwen4 UD-Q4_K_M (36 GB M3/M4 Pro/Max)
         assert_eq!(recommended_kern_index(Some(48)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
         assert_eq!(recommended_kern_index(Some(64)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
 
         let choices_24 = format_kern_model_choices(Some(24));
-        assert!(choices_24[5].contains("32K ctx"));
-        assert!(choices_24[5].contains("[Recommended]"));
-        assert!(choices_24[4].contains("UD-IQ2_M"));
-        assert!(choices_24[4].contains("64K ctx"));
-        assert!(!choices_24[4].contains("[Recommended]"));
+        assert!(choices_24[4].contains("UD-Q2_K_XL"));
+        assert!(choices_24[4].contains("32K ctx"));
+        assert!(choices_24[4].contains("[Recommended]"));
+        assert!(choices_24[5].contains("UD-IQ2_M"));
+        assert!(!choices_24[5].contains("[Recommended]"));
 
         let choices_32 = format_kern_model_choices(Some(32));
         assert!(choices_32[2].contains("UD-IQ4_XS"));
@@ -1187,6 +1193,6 @@ mod tests {
         assert!(choices_64[0].contains("UD-Q5_K_M"));
         assert!(choices_64[0].contains("128K ctx"));
         assert!(choices_64[0].contains("[Recommended]"));
-        assert!(choices_64[6].contains("32K ctx"));
+        assert!(choices_64[7].contains("32K ctx"));
     }
 }
