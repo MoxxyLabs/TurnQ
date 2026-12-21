@@ -70,6 +70,16 @@ fn find_git_bash(
 impl Shell {
     /// A process that runs `command` in this shell.
     pub(crate) fn command(&self, command: &str, login_shell: bool) -> Command {
+        let mut process = self.bare_command(command, login_shell);
+        // Python writes to a pipe in the Windows code page and stops with an
+        // error at the first character outside it. Output is read as UTF-8.
+        if cfg!(windows) && std::env::var_os("PYTHONIOENCODING").is_none() {
+            process.env("PYTHONIOENCODING", "utf-8");
+        }
+        process
+    }
+
+    fn bare_command(&self, command: &str, login_shell: bool) -> Command {
         match self {
             Self::Sh => {
                 let mut process = Command::new("sh");
