@@ -7,7 +7,9 @@
 
 use crate::code_nav::{self, NavCache, NavReadKind, ReadPolicy, ReadSelector, SymbolMatch};
 use crate::images::{self, ImageAttachment, ToolImage};
+use crate::paths::PathExt;
 use crate::workspace_index::WorkspaceIndexHandle;
+use grep_matcher::LineTerminator;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
@@ -300,6 +302,23 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+/// `/c/Users/me` as `C:\Users\me`: Git Bash prints absolute paths in the first
+/// form, and the model passes them on to the file tools.
+fn git_bash_drive_path(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    (tail.is_empty() || tail.starts_with('/')).then(|| {
+        format!(
+            "{}:{}",
+            drive.to_ascii_uppercase(),
+            if tail.is_empty() { "/" } else { tail }
+        )
+        .replace('/', "\\")
+    })
+}
+
 fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
     while index < text.len() && !text.is_char_boundary(index) {
@@ -317,9 +336,14 @@ pub(crate) fn resolve_workspace_path(
         return Err("Path must be nonempty.".into());
     }
     let root = workspace
-        .canonicalize()
+        .canonical()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
-    let input = Path::new(raw);
+    let drive_path = if cfg!(windows) {
+        git_bash_drive_path(raw)
+    } else {
+        None
+    };
+    let input = drive_path.as_deref().map_or(Path::new(raw), Path::new);
     let candidate = if input.is_absolute() {
         input.to_path_buf()
     } else {
@@ -328,7 +352,7 @@ pub(crate) fn resolve_workspace_path(
 
     if candidate.exists() {
         let resolved = candidate
-            .canonicalize()
+            .canonical()
             .map_err(|error| format!("Cannot resolve path {raw:?}: {error}."))?;
         if !resolved.starts_with(&root) {
             return Err(format!("Path {raw:?} escapes the workspace root."));
@@ -365,7 +389,7 @@ pub(crate) fn resolve_workspace_path(
             .ok_or_else(|| format!("Path {raw:?} escapes the workspace root."))?;
     }
     let mut resolved = ancestor
-        .canonicalize()
+        .canonical()
         .map_err(|error| format!("Cannot resolve parent of {raw:?}: {error}."))?;
     if !resolved.starts_with(&root) {
         return Err(format!("Path {raw:?} escapes the workspace root."));
@@ -387,7 +411,7 @@ fn suggest_similar_workspace_paths(workspace: &Path, raw: &str, max_results: usi
         return Vec::new();
     }
     let target_lower = target_name.to_ascii_lowercase();
-    let Ok(root) = workspace.canonicalize() else {
+    let Ok(root) = workspace.canonical() else {
         return Vec::new();
     };
     let mut matches = Vec::new();
@@ -639,7 +663,7 @@ fn read_file(
 
 fn workspace_rel_path(workspace: &Path, abs_path: &Path, fallback: &str) -> String {
     workspace
-        .canonicalize()
+        .canonical()
         .ok()
         .and_then(|root| abs_path.strip_prefix(&root).ok().map(Path::to_path_buf))
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
@@ -660,19 +684,30 @@ fn should_read_as_image(path: &Path) -> bool {
     images::sniff_mime(&header[..n]).is_some()
 }
 
+/// A glob with `/` between its parts. On Windows the model may write `\`.
+fn glob_pattern(raw: &str) -> Cow<'_, str> {
+    if cfg!(windows) && raw.contains('\\') {
+        Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 fn glob_files(workspace: &Path, args: &Value) -> Result<Value, String> {
     let pattern = args["pattern"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
+        .map(glob_pattern)
         .ok_or("glob_files requires a nonempty string pattern.")?;
+    let pattern = pattern.as_ref();
     let base = match args.get("path").and_then(Value::as_str) {
         Some(sub) if !sub.trim().is_empty() => resolve_workspace_path(workspace, sub, true)?,
         _ => workspace
-            .canonicalize()
+            .canonical()
             .map_err(|error| format!("Cannot resolve workspace root: {error}."))?,
     };
     let root = workspace
-        .canonicalize()
+        .canonical()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
     let matches = Mutex::new(Vec::new());
     let truncated = AtomicBool::new(false);
@@ -762,7 +797,8 @@ fn grep_files(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("grep_files requires a nonempty pattern.")?;
-    let glob_filter = args.get("glob").and_then(Value::as_str);
+    let glob_filter = args.get("glob").and_then(Value::as_str).map(glob_pattern);
+    let glob_filter = glob_filter.as_deref();
     let case_insensitive = args
         .get("case_insensitive")
         .and_then(Value::as_bool)
@@ -774,7 +810,7 @@ fn grep_files(
         .unwrap_or(DEFAULT_GREP_RESULTS)
         .clamp(1, MAX_GREP_RESULTS);
     let root = workspace
-        .canonicalize()
+        .canonical()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
     let target = match args.get("path").and_then(Value::as_str) {
         Some(sub) if !sub.trim().is_empty() => resolve_workspace_path(workspace, sub, true)?,
@@ -783,14 +819,15 @@ fn grep_files(
 
     let matcher = match RegexMatcherBuilder::new()
         .case_insensitive(case_insensitive)
-        .line_terminator(Some(b'\n'))
+        // `$` also ends a line before CRLF. The searcher is told the same below.
+        .crlf(true)
         .build(pattern)
     {
         Ok(matcher) => matcher,
         Err(_) => RegexMatcherBuilder::new()
             .fixed_strings(true)
             .case_insensitive(case_insensitive)
-            .line_terminator(Some(b'\n'))
+            .crlf(true)
             .build(pattern)
             .map_err(|error| format!("Invalid search pattern {pattern:?}: {error}."))?,
     };
@@ -837,6 +874,7 @@ fn grep_files(
         let mut file_hits: Vec<(u64, String)> = Vec::new();
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_terminator(LineTerminator::crlf())
             .line_number(true)
             .build();
         let _ = searcher.search_path(
@@ -958,6 +996,13 @@ fn edit_file(workspace: &Path, args: &Value) -> Result<Value, String> {
     let path = resolve_workspace_path(workspace, raw_path, true)?;
     let original = fs::read_to_string(&path)
         .map_err(|error| format!("Cannot read UTF-8 file {raw_path:?}: {error}."))?;
+    // read_file shows lines without their endings, so the model writes LF.
+    let (old_string, new_string) = if uses_crlf(&original) {
+        (to_crlf(old_string), to_crlf(new_string))
+    } else {
+        (Cow::Borrowed(old_string), Cow::Borrowed(new_string))
+    };
+    let (old_string, new_string) = (old_string.as_ref(), new_string.as_ref());
     let occurrences = original.matches(old_string).count();
     if occurrences == 0 {
         return Err(diagnose_edit_miss(raw_path, &original, old_string));
@@ -993,6 +1038,11 @@ fn write_file(workspace: &Path, args: &Value) -> Result<Value, String> {
             format!("Cannot create parent directory for {raw_path:?}: {error}.")
         })?;
     }
+    // A rewritten file keeps the line endings it had.
+    let content = match fs::read_to_string(&path) {
+        Ok(existing) if uses_crlf(&existing) => to_crlf(content),
+        _ => Cow::Borrowed(content),
+    };
     fs::write(&path, content.as_bytes())
         .map_err(|error| format!("Cannot write {raw_path:?}: {error}."))?;
     Ok(json!({
@@ -1001,25 +1051,23 @@ fn write_file(workspace: &Path, args: &Value) -> Result<Value, String> {
     }))
 }
 
-/// Builds a platform shell command (`cmd /S /C "<command>"` on Windows, `sh -c`/`sh -lc` on Unix).
-///
-/// On Windows, `Command::arg` escapes embedded double quotes as `\"` using MSVC CRT rules,
-/// which `cmd.exe` does not unescape and passes verbatim to child programs such as `findstr`.
-/// Using `CommandExt::raw_arg` with `/S /C` forwards the shell string intact while instructing
-/// `cmd.exe` to strip only the single outer pair of quotes.
-#[cfg(windows)]
-pub(crate) fn shell_command(command: &str, _login_shell: bool) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut c = Command::new("cmd");
-    c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
-    c
+/// Whether every line of `text` ends in CRLF. Files with mixed endings are
+/// edited byte for byte.
+fn uses_crlf(text: &str) -> bool {
+    let line_feeds = text.bytes().filter(|&byte| byte == b'\n').count();
+    line_feeds > 0 && text.matches("\r\n").count() == line_feeds
 }
 
-#[cfg(not(windows))]
+fn to_crlf(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n"))
+}
+
+/// A process that runs `command` in the shell the model's commands use.
 pub(crate) fn shell_command(command: &str, login_shell: bool) -> Command {
-    let mut c = Command::new("sh");
-    c.args([if login_shell { "-lc" } else { "-c" }, command]);
-    c
+    crate::shell::current().command(command, login_shell)
 }
 
 fn run_command(
@@ -1038,7 +1086,7 @@ fn run_command(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
         .clamp(1, MAX_CMD_TIMEOUT_SECS);
     let root = workspace
-        .canonicalize()
+        .canonical()
         .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
     let effective_command = maybe_rewrite_with_rtk(command_text);
@@ -1664,6 +1712,39 @@ mod tests {
         assert!(ok["stdout"].as_str().unwrap().contains("kern-ready"));
     }
 
+    #[test]
+    fn reads_git_bash_drive_paths() {
+        assert_eq!(
+            git_bash_drive_path("/c/Users/me/proj/src/a.ts").as_deref(),
+            Some(r"C:\Users\me\proj\src\a.ts")
+        );
+        assert_eq!(git_bash_drive_path("/d").as_deref(), Some(r"D:\"));
+        assert_eq!(git_bash_drive_path("/usr/bin/env"), None);
+        assert_eq!(git_bash_drive_path("src/a.ts"), None);
+        assert_eq!(git_bash_drive_path("/"), None);
+    }
+
+    #[test]
+    fn run_command_starts_in_the_workspace() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("only-in-the-workspace.txt"), "x").unwrap();
+        let listed = execute(
+            BuiltinTool::RunCommand,
+            &dir.0,
+            &json!({"command": if cfg!(windows) { "dir" } else { "ls" }}),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            listed["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("only-in-the-workspace.txt"),
+            "got: {listed}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_command_stops_at_its_time_limit_with_everything_it_started() {
@@ -2224,13 +2305,13 @@ esac
         assert!(err.contains("2:   const scale = 8;"), "got: {err}");
         assert!(err.contains("3:   return value * scale;"), "got: {err}");
 
-        // CRLF mismatch diagnostic
-        fs::write(dir.0.join("win.js"), "const a = 1;\r\nconst b = 2;\r\n").unwrap();
+        // A file with mixed line endings is matched byte for byte.
+        fs::write(dir.0.join("mixed.js"), "const a = 1;\r\nconst b = 2;\n").unwrap();
         let crlf_err = execute(
             BuiltinTool::EditFile,
             &dir.0,
             &json!({
-                "path": "win.js",
+                "path": "mixed.js",
                 "old_string": "const a = 1;\nconst b = 2;",
                 "new_string": "const a = 1;\nconst b = 3;"
             }),
@@ -2239,6 +2320,60 @@ esac
         )
         .unwrap_err();
         assert!(crlf_err.contains("CRLF"), "got: {crlf_err}");
+    }
+
+    #[test]
+    fn crlf_files_take_lf_edits_and_keep_their_line_endings() {
+        let dir = TempDir::new();
+        let cancel = AtomicBool::new(false);
+        let run =
+            |tool, args: Value| execute(tool, &dir.0, &args, DEFAULT_MAX_OUTPUT_BYTES, &cancel);
+        fs::write(
+            dir.0.join("win.js"),
+            "const a = 1;\r\nconst b = 2;\r\nexport { a, b };\r\n",
+        )
+        .unwrap();
+
+        run(
+            BuiltinTool::EditFile,
+            json!({
+                "path": "win.js",
+                "old_string": "const a = 1;\nconst b = 2;",
+                "new_string": "const a = 1;\nconst b = 3;\nconst c = 4;"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("win.js")).unwrap(),
+            "const a = 1;\r\nconst b = 3;\r\nconst c = 4;\r\nexport { a, b };\r\n"
+        );
+
+        // `$` ends a line before its CRLF.
+        let found = run(
+            BuiltinTool::GrepFiles,
+            json!({"pattern": "b = 3;$", "path": "win.js"}),
+        )
+        .unwrap();
+        assert_eq!(found["matches"], 1, "got: {found}");
+
+        run(
+            BuiltinTool::WriteFile,
+            json!({"path": "win.js", "content": "export const d = 5;\n"}),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("win.js")).unwrap(),
+            "export const d = 5;\r\n"
+        );
+        run(
+            BuiltinTool::WriteFile,
+            json!({"path": "new.js", "content": "export const e = 6;\n"}),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("new.js")).unwrap(),
+            "export const e = 6;\n"
+        );
     }
 
     #[test]

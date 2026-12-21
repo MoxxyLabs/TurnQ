@@ -111,7 +111,7 @@ pub fn managed_roots() -> Vec<PathBuf> {
 fn canonical_existing_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots
         .iter()
-        .filter_map(|r| fs::canonicalize(r).ok())
+        .filter_map(|r| crate::paths::canonical(r).ok())
         .collect()
 }
 
@@ -124,7 +124,7 @@ fn is_managed_regular_file(path: &Path, canon_roots: &[PathBuf]) -> bool {
     if sym.file_type().is_symlink() || !sym.is_file() {
         return false;
     }
-    let Ok(canon) = fs::canonicalize(path) else {
+    let Ok(canon) = crate::paths::canonical(path) else {
         return false;
     };
     canon_roots
@@ -135,7 +135,7 @@ fn is_managed_regular_file(path: &Path, canon_roots: &[PathBuf]) -> bool {
 fn canonical_set(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     let mut set = BTreeSet::new();
     for p in paths {
-        if let Ok(c) = fs::canonicalize(p) {
+        if let Ok(c) = crate::paths::canonical(p) {
             set.insert(c);
         }
         set.insert(p.clone());
@@ -164,13 +164,13 @@ fn scan_orphans(roots: &[PathBuf], referenced: &BTreeSet<PathBuf>) -> Vec<Orphan
     let mut orphans = Vec::new();
     let models_dir = install::default_models_dir()
         .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
+        .and_then(|p| crate::paths::canonical(p).ok());
     let adapters_dir = portal::default_adapters_dir()
         .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
+        .and_then(|p| crate::paths::canonical(p).ok());
 
     for root in roots {
-        let Ok(canon_root) = fs::canonicalize(root) else {
+        let Ok(canon_root) = crate::paths::canonical(root) else {
             continue;
         };
         if models_dir.as_ref() == Some(&canon_root) {
@@ -214,7 +214,7 @@ fn scan_models_dir(root: &Path, referenced: &BTreeSet<PathBuf>, out: &mut Vec<Or
             continue;
         }
         if is_weight_name(&name) {
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canon = crate::paths::canonical(&path).unwrap_or_else(|_| path.clone());
             if !referenced.contains(&canon) && !referenced.contains(&path) {
                 out.push(OrphanFile {
                     path: path.display().to_string(),
@@ -273,7 +273,7 @@ fn scan_adapters_dir(root: &Path, referenced: &BTreeSet<PathBuf>, out: &mut Vec<
                     manifest_candidate = Some((fpath, fmeta.len()));
                     continue;
                 }
-                let canon = fs::canonicalize(&fpath).unwrap_or_else(|_| fpath.clone());
+                let canon = crate::paths::canonical(&fpath).unwrap_or_else(|_| fpath.clone());
                 if referenced.contains(&canon) || referenced.contains(&fpath) {
                     dir_has_referenced = true;
                 } else if is_weight_name(&fname) {
@@ -326,7 +326,7 @@ pub fn list(explicit_config: Option<PathBuf>) -> Result<ModelsListReport, String
             let managed = is_managed_regular_file(&path, &canon_roots);
             if exists
                 && seen_configured_paths
-                    .insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+                    .insert(crate::paths::canonical(&path).unwrap_or_else(|_| path.clone()))
             {
                 total_configured_bytes = total_configured_bytes.saturating_add(size_bytes);
             }
@@ -352,7 +352,7 @@ pub fn list(explicit_config: Option<PathBuf>) -> Result<ModelsListReport, String
             let managed = is_managed_regular_file(&path, &canon_roots);
             if exists
                 && seen_configured_paths
-                    .insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+                    .insert(crate::paths::canonical(&path).unwrap_or_else(|_| path.clone()))
             {
                 total_configured_bytes = total_configured_bytes.saturating_add(size_bytes);
             }
@@ -382,7 +382,7 @@ pub fn list(explicit_config: Option<PathBuf>) -> Result<ModelsListReport, String
             let managed = is_managed_regular_file(&path, &canon_roots);
             if exists
                 && seen_configured_paths
-                    .insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+                    .insert(crate::paths::canonical(&path).unwrap_or_else(|_| path.clone()))
             {
                 total_configured_bytes = total_configured_bytes.saturating_add(size_bytes);
             }
@@ -627,10 +627,10 @@ pub fn remove(
     let mut seen_candidates: BTreeSet<PathBuf> = BTreeSet::new();
     let adapters_canon = portal::default_adapters_dir()
         .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
+        .and_then(|p| crate::paths::canonical(p).ok());
 
     for path in candidate_files {
-        let dedup_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let dedup_key = crate::paths::canonical(&path).unwrap_or_else(|_| path.clone());
         if !seen_candidates.insert(dedup_key.clone()) {
             continue;
         }
@@ -709,7 +709,7 @@ pub fn prune(explicit_config: Option<PathBuf>, dry_run: bool) -> Result<PruneRes
 
     let adapters_canon = portal::default_adapters_dir()
         .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
+        .and_then(|p| crate::paths::canonical(p).ok());
 
     let mut deleted = Vec::new();
     let mut freed_bytes = 0u64;
@@ -721,7 +721,7 @@ pub fn prune(explicit_config: Option<PathBuf>, dry_run: bool) -> Result<PruneRes
         if !is_managed_regular_file(&path, &canon_roots) {
             continue;
         }
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let canon = crate::paths::canonical(&path).unwrap_or_else(|_| path.clone());
         if referenced.contains(&canon) || referenced.contains(&path) {
             continue;
         }
@@ -789,7 +789,7 @@ fn cleanup_adapter_version_dir(
                 manifest_path = Some(p);
                 continue;
             }
-            let c = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let c = crate::paths::canonical(&p).unwrap_or_else(|_| p.clone());
             if referenced.contains(&c) || referenced.contains(&p) {
                 return;
             }

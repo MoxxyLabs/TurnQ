@@ -2,7 +2,7 @@
 use super::{active, control, editor::Editor, render::width, terminal_size, RawTerminal};
 use crate::events::terminal_text;
 use crossterm::cursor::MoveToColumn;
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
@@ -19,7 +19,7 @@ pub(crate) fn read(failed: &str, ui: &mut impl Write) -> io::Result<Option<Strin
         write!(ui, "{row}")?;
         queue!(ui, MoveToColumn(caret as u16))?;
         ui.flush()?;
-        match event::read() {
+        match super::input::read() {
             Ok(Event::Key(key)) if active(key) => match key.code {
                 KeyCode::Up if editor.text().is_empty() => editor.replace(failed.to_owned()),
                 KeyCode::Char('c') if control(key) => {

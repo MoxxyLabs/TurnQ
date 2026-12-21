@@ -44,6 +44,12 @@ pub(super) fn read_text() -> Option<String> {
         };
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            // PowerShell ends what it prints with a line break of its own.
+            let text = if cfg!(windows) {
+                text.strip_suffix("\r\n").unwrap_or(&text).to_owned()
+            } else {
+                text
+            };
             if !text.is_empty() {
                 return Some(text);
             }
@@ -104,9 +110,15 @@ fn paste_text_tools() -> Vec<(&'static str, &'static [&'static str])> {
     if cfg!(target_os = "macos") {
         vec![("/usr/bin/pbpaste", &[])]
     } else if cfg!(windows) {
+        // Without the encoding, PowerShell 5.1 prints in the console code page
+        // and anything outside it arrives as question marks.
         vec![(
             "powershell",
-            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            &[
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ],
         )]
     } else if env::var_os("WAYLAND_DISPLAY").is_some() {
         vec![("wl-paste", &["--no-newline"])]

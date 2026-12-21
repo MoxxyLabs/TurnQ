@@ -6,6 +6,7 @@
 use crate::coding_tools;
 use crate::config::Profile;
 use crate::events::TurnOutput;
+use crate::paths::PathExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -439,7 +440,7 @@ impl Tracker {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<(), Cancelled> {
-        let Ok(root) = workspace.canonicalize() else {
+        let Ok(root) = workspace.canonical() else {
             return Ok(());
         };
         let effect = Effect::of(call);
@@ -565,7 +566,7 @@ impl Tracker {
     }
 
     fn note(&mut self, turn: &mut Turn, workspace: &Path, call: &Value, message: &Value) {
-        let Ok(root) = workspace.canonicalize() else {
+        let Ok(root) = workspace.canonical() else {
             return;
         };
         let touched: Vec<PathBuf> = match Effect::of(call) {
@@ -650,7 +651,7 @@ impl Tracker {
         if !fresh && !turn.projects.iter().any(|project| project.ran) {
             return Ok(None);
         }
-        let Ok(root) = workspace.canonicalize() else {
+        let Ok(root) = workspace.canonical() else {
             return Ok(None);
         };
         let settings = turn.settings.clone();
@@ -807,7 +808,7 @@ fn mentioned_projects(root: &Path, command: &str) -> Vec<PathBuf> {
         let Some(path) = [Some(named.as_path()), named.parent()]
             .into_iter()
             .flatten()
-            .find_map(|path| path.canonicalize().ok())
+            .find_map(|path| path.canonical().ok())
         else {
             continue;
         };
@@ -938,7 +939,7 @@ fn stamp(path: &Path) -> String {
 impl Snapshot {
     fn take(workspace: &Path) -> Option<Self> {
         let top = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?.trim_end());
-        let top = top.canonicalize().unwrap_or(top);
+        let top = top.canonical().unwrap_or(top);
         // A repository without a commit has no HEAD yet.
         let head =
             git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]).unwrap_or_default();
@@ -1637,7 +1638,7 @@ exit $status
             ));
             fs::create_dir_all(&root).unwrap();
             Self {
-                root: root.canonicalize().unwrap(),
+                root: root.canonical().unwrap(),
             }
         }
 

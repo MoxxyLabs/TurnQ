@@ -1820,8 +1820,7 @@ fn run_gate_check(
     let mut timed_out = false;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::coding_tools::kill_with_children(&mut child);
             return Err("Evaluation cancelled.".into());
         }
         match child.try_wait() {
@@ -1829,8 +1828,8 @@ fn run_gate_check(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // The shell's children hold the output open, so they go with it.
+                    crate::coding_tools::kill_with_children(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(30));
@@ -2242,7 +2241,7 @@ mod tests {
             .to_owned();
         let cancel = AtomicBool::new(false);
 
-        let check_cmd = if cfg!(windows) {
+        let check_cmd = if matches!(crate::shell::current(), crate::shell::Shell::Cmd) {
             "findstr /L value=2 src\\lib.txt".to_owned()
         } else {
             "grep -q 'value=2' src/lib.txt".to_owned()

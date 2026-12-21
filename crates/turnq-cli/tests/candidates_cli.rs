@@ -181,6 +181,8 @@ fn run_turnq(cwd: &Path, config: &Path, args: &[&str]) -> Output {
     cmd.current_dir(cwd)
         .env("TURNQ_CONFIG", config)
         .env("NO_COLOR", "1")
+        // The verify commands below are written for cmd.exe on Windows.
+        .env("TURNQ_SHELL", "cmd")
         .args(args)
         .stdin(Stdio::null());
     cmd.output().expect("run turnq")

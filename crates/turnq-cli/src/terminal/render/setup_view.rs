@@ -3,7 +3,7 @@ use crate::terminal::{
     active, color_enabled, control, terminal_size, Editor, Glyphs, RawTerminal,
     OPENING_MARK_COMPACT,
 };
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{Event, KeyCode};
 use std::io;
 
 pub(crate) struct SetupView {
@@ -70,7 +70,7 @@ impl SetupView {
             frame.write(0, footer, controls, Tone::Muted, false, &glyphs)?;
             frame.flush(None)?;
 
-            if let Event::Key(key) = event::read()? {
+            if let Event::Key(key) = crate::terminal::input::read()? {
                 if !active(key) {
                     continue;
                 }
@@ -125,7 +125,7 @@ impl SetupView {
             frame.write(0, footer, controls, Tone::Muted, false, &glyphs)?;
             frame.flush(Some((2 + column, input_y)))?;
 
-            match event::read()? {
+            match crate::terminal::input::read()? {
                 Event::Paste(text) => editor.paste(&text.replace(['\n', '\r'], " ")),
                 Event::Key(key) if active(key) => match key.code {
                     KeyCode::Enter => return Ok(Some(editor.take(false))),

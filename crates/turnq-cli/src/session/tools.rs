@@ -6,6 +6,7 @@ use crate::computer_control::{self, ComputerTool};
 use crate::config::Profile;
 use crate::events::{Decision, TurnOutput};
 use crate::mcp::{self, Mcp};
+use crate::paths::PathExt;
 use crate::routing;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -753,7 +754,7 @@ impl Session {
                                         self.memory.record_verified_edit(path);
                                         self.nav_cache.invalidate_path(path);
                                         if let Some(canon) = &resolved_edit_path {
-                                            if let Ok(root) = workspace.canonicalize() {
+                                            if let Ok(root) = workspace.canonical() {
                                                 if let Ok(rel) = canon.strip_prefix(&root) {
                                                     self.nav_cache
                                                         .invalidate_path(&rel.to_string_lossy());

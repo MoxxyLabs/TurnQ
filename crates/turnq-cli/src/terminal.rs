@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod editor;
+mod input;
 mod markdown;
 pub(crate) mod recovery_line;
 mod render;
@@ -14,8 +15,8 @@ use crate::images::{self, PromptInput};
 use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
     MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -60,6 +61,20 @@ pub(crate) fn enabled() -> bool {
         && io::stderr().is_terminal()
         && env::var_os("TERM").is_none_or(|term| term != "dumb")
         && env::var_os("TURNQ_PLAIN").is_none_or(|value| value != "1")
+        && escapes_supported()
+}
+
+/// Whether the console acts on escape sequences. A Windows console in legacy
+/// mode prints them. Asking switches them on where the console can.
+pub(crate) fn escapes_supported() -> bool {
+    #[cfg(windows)]
+    {
+        crossterm::ansi_support::supports_ansi()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn color_enabled() -> bool {
@@ -198,8 +213,15 @@ impl Glyphs {
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
             .into_iter()
             .find_map(env::var_os);
+        // The classic Windows console has no font fallback and shows these
+        // glyphs as boxes. Windows Terminal, VS Code and others name themselves.
+        let classic_console = cfg!(windows)
+            && ["WT_SESSION", "TERM_PROGRAM", "TERM"]
+                .into_iter()
+                .all(|name| env::var_os(name).is_none());
         if env::var_os("TURNQ_ASCII").is_some_and(|value| value == "1")
             || locale.is_some_and(|locale| locale == "C" || locale == "POSIX")
+            || classic_console
         {
             Self::ASCII
         } else {
@@ -641,19 +663,19 @@ impl Chat {
                     render::draw(self)?;
                 }
             }
-            if self.prewarm.is_some() && !event::poll(SPINNER_INTERVAL)? {
+            if self.prewarm.is_some() && !input::poll(SPINNER_INTERVAL)? {
                 self.spinner_tick = self.spinner_tick.wrapping_add(1);
                 render::draw(self)?;
                 continue;
             }
             if self.prewarm.is_none()
                 && self.running_bg_count() > 0
-                && !event::poll(Duration::from_millis(750))?
+                && !input::poll(Duration::from_millis(750))?
             {
                 render::draw(self)?;
                 continue;
             }
-            match event::read()? {
+            match input::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
                 Event::Paste(text) => self.paste(&text),
                 Event::Key(key) if active(key) => {
@@ -700,7 +722,7 @@ impl Chat {
     fn read_menu(&mut self) -> io::Result<Option<usize>> {
         render::draw(self)?;
         loop {
-            match event::read()? {
+            match input::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
                 Event::Key(key) if active(key) => {
                     let menu = self.overlay.as_mut().expect("menu is open");
@@ -880,8 +902,8 @@ impl Chat {
                     if changed {
                         render::draw(self)?;
                     }
-                    if event::poll(FRAME_INTERVAL)? {
-                        match event::read()? {
+                    if input::poll(FRAME_INTERVAL)? {
+                        match input::read()? {
                             Event::Resize(cols, rows) => self.resize(cols, rows),
                             Event::Paste(text) => self.paste(&text),
                             Event::Mouse(mouse) => {
@@ -1757,7 +1779,14 @@ impl Chat {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Char('v' | 'V') if super_key || control => self.paste_from_clipboard(),
+            // Windows terminals keep Ctrl+V for their own paste of text.
+            KeyCode::Char('v' | 'V')
+                if super_key
+                    || control
+                    || (cfg!(windows) && key.modifiers.contains(KeyModifiers::ALT)) =>
+            {
+                self.paste_from_clipboard()
+            }
             KeyCode::Char('c' | 'C') if super_key || (control && shift) => {
                 if let Some(text) = self.editor.selected_text() {
                     let _ = clipboard::copy(text);

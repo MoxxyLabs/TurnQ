@@ -10,11 +10,14 @@ mod computer_control;
 mod config;
 mod config_store;
 mod doctor;
+mod download;
+mod engine_install;
 mod eval;
 mod events;
 mod foundry;
 mod foundry_packs;
 mod goal;
+mod gpu;
 mod hardware;
 mod hex;
 mod images;
@@ -23,6 +26,7 @@ mod logging;
 mod mcp;
 mod memory;
 mod models;
+mod paths;
 mod portal;
 mod provider;
 mod queue;
@@ -34,6 +38,7 @@ mod scratch;
 mod session;
 mod session_store;
 mod setup;
+mod shell;
 mod terminal;
 mod todo;
 mod update;
@@ -182,7 +187,7 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
                 return Ok(());
             }
         }
-        ["engine", "status" | "stop" | "dflash", "-h" | "--help"] => {
+        ["engine", "status" | "stop" | "dflash" | "install", "-h" | "--help"] => {
             if let Some(help) = cli_help::command_help("engine") {
                 println!("{help}");
                 return Ok(());
@@ -1677,11 +1682,12 @@ fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>)
             prof,
             config_path.display()
         );
-        if install::is_engine_on_path("llama-server") {
+        if engine_install::available("llama-server") {
             println!("Ready! Start coding locally with:\n  turnq");
         } else {
             println!(
-                "One last step: install llama.cpp once:\n  brew install llama.cpp\nThen start coding locally with:\n  turnq"
+                "One last step: install llama.cpp once:\n  {}\nThen start coding locally with:\n  turnq",
+                engine_install::install_hint()
             );
         }
         println!(
@@ -2115,8 +2121,40 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             }
             Ok(())
         }
+        [_, action, backend @ ..] if action == "install" && backend.len() <= 1 => {
+            let backend = match backend.first() {
+                Some(name) => Some(engine_install::Backend::parse(name).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "`turnq engine install` takes {}.",
+                        engine_install::Backend::CHOICES
+                    ))
+                })?),
+                None => None,
+            };
+            let cancel = cancel_token()?;
+            // An explicit build replaces the one in place. Without one, an installed
+            // current build is kept.
+            let installed = engine_install::install(backend, backend.is_some(), &cancel)
+                .map_err(CliError::runtime)?;
+            if args.json {
+                write_pretty_json(&installed.record)?;
+            } else {
+                println!(
+                    "{} llama.cpp {} for {}:\n  {}",
+                    if installed.downloaded {
+                        "Installed"
+                    } else {
+                        "Kept the installed"
+                    },
+                    engine_install::LLAMA_VERSION,
+                    installed.record.backend.label(),
+                    installed.record.server.display()
+                );
+            }
+            Ok(())
+        }
         _ => Err(CliError::usage(
-            "Use `turnq engine status|stop|dflash [--profile NAME] [--json]`.",
+            "Use `turnq engine status|stop|install|dflash [--profile NAME] [--json]`.",
         )),
     }
 }

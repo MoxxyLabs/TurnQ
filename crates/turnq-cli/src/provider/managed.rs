@@ -1,3 +1,4 @@
+use crate::paths::PathExt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -413,7 +414,7 @@ impl Managed {
 
         let effective_ctx = daemon::effective_context_tokens_for_model(
             *context_tokens,
-            daemon::host_ram_bytes(),
+            daemon::model_memory_bytes(),
             Some(artifacts[0].stamp.size),
             model,
             options,
@@ -422,7 +423,7 @@ impl Managed {
             Some(options.parallel_sessions.unwrap_or_else(|| {
                 crate::hardware::default_parallel_sessions(
                     crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size)),
-                    daemon::host_ram_bytes(),
+                    daemon::model_memory_bytes(),
                     Some(artifacts[0].stamp.size),
                     effective_ctx,
                     options.kv_cache_type.as_deref(),
@@ -1155,6 +1156,30 @@ fn build_llama_args(
     adapter_files: &BTreeMap<String, PathBuf>,
     options: &LlamaOptions,
 ) -> Vec<OsString> {
+    build_llama_args_for(
+        port,
+        model_path,
+        model_alias,
+        context_tokens,
+        adapter_files,
+        options,
+        cfg!(windows),
+    )
+}
+
+/// `engine_fits`: the engine splits the model between a graphics card and system
+/// memory itself (llama.cpp `--fit`), as a card with its own memory needs. A layer
+/// count or a tensor override turns that off, so neither is passed. llama.cpp
+/// keeps the Engram table on the CPU without the override.
+fn build_llama_args_for(
+    port: u16,
+    model_path: &Path,
+    model_alias: &str,
+    context_tokens: u32,
+    adapter_files: &BTreeMap<String, PathBuf>,
+    options: &LlamaOptions,
+    engine_fits: bool,
+) -> Vec<OsString> {
     // Each TurnQ process sharing the engine gets its own slot. Without a unified KV
     // cache llama-server splits --ctx-size evenly, so every slot keeps the full context.
     let slots = options.parallel_sessions.unwrap_or(1).max(1);
@@ -1174,7 +1199,8 @@ fn build_llama_args(
         OsString::from("--offline"),
         OsString::from("--no-webui"),
     ];
-    if !has_flag(&options.extra_args, "--n-gpu-layers")
+    if !engine_fits
+        && !has_flag(&options.extra_args, "--n-gpu-layers")
         && !has_flag(&options.extra_args, "-ngl")
         && !has_flag(&options.extra_args, "--gpu-layers")
     {
@@ -1226,11 +1252,22 @@ fn build_llama_args(
             args.push(path.as_os_str().to_owned());
         }
     }
-    for extra in &options.extra_args {
+    let mut extras = options.extra_args.iter().peekable();
+    while let Some(extra) = extras.next() {
+        if engine_fits
+            && matches!(extra.as_str(), "-ot" | "--override-tensor")
+            && extras.peek().is_some_and(|value| *value == ENGRAM_ON_CPU)
+        {
+            extras.next();
+            continue;
+        }
         args.push(OsString::from(extra));
     }
     args
 }
+
+/// The override TurnQ writes into Qwen4 profiles next to `--ple`.
+const ENGRAM_ON_CPU: &str = "per_layer_token_embd=CPU";
 
 fn is_port_race_error(err: &Error) -> bool {
     if err.code != "engine_start" {
@@ -1260,11 +1297,14 @@ pub(super) fn isolate_engine_signals(command: &mut Command) {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // Without a console of its own the engine would end with the window of the
+    // TurnQ that started it, also while another window still uses it.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 }
 
@@ -1320,7 +1360,7 @@ fn map_adapters(
             .filter(|&id| ids.insert(id))
             .ok_or_else(mismatch)?;
         let path = entry["path"].as_str().ok_or_else(mismatch)?;
-        let path = Path::new(path).canonicalize().map_err(|_| mismatch())?;
+        let path = Path::new(path).canonical().map_err(|_| mismatch())?;
         let (alias, _) = adapter_files
             .iter()
             .find(|(_, configured)| **configured == path)
@@ -1369,7 +1409,7 @@ pub(crate) fn record_verified_artifact(path: &Path, sha256: &str) {
     let Some(cache_path) = verified_cache_path() else {
         return;
     };
-    let Ok(canonical) = path.canonicalize() else {
+    let Ok(canonical) = path.canonical() else {
         return;
     };
     let Ok(metadata) = canonical.metadata() else {
@@ -1426,7 +1466,7 @@ impl Artifact {
         };
         check_cancel(cancel)?;
         let path = configured
-            .canonicalize()
+            .canonical()
             .map_err(|_| artifact_error("could not resolve file"))?;
         let metadata = path
             .metadata()
@@ -1750,7 +1790,7 @@ mod tests {
         let fixture = Fixture::new();
         let cache_path = fixture.0.join("verified_artifacts.json");
         let model = fixture.file("model.gguf", b"GGUF cached payload");
-        let canonical = model.canonicalize().unwrap();
+        let canonical = model.canonical().unwrap();
         let stamp = FileStamp::new(&canonical.metadata().unwrap());
         let expected_sha = crate::hex::encode(&Sha256::digest(b"GGUF cached payload"));
 
@@ -1778,7 +1818,7 @@ mod tests {
         let fixture = Fixture::new();
         let cache_path = fixture.0.join("verified_artifacts.json");
         let store = |name: &str| {
-            let path = fixture.file(name, b"GGUF payload").canonicalize().unwrap();
+            let path = fixture.file(name, b"GGUF payload").canonical().unwrap();
             let stamp = FileStamp::new(&path.metadata().unwrap());
             store_cached_digest_at(&cache_path, &path, &stamp, "aa");
             (path, stamp)
@@ -1880,8 +1920,8 @@ mod tests {
         let frontend = fixture.file("frontend.gguf", b"GGUF frontend");
         let backend = fixture.file("backend.gguf", b"GGUF backend");
         let files = BTreeMap::from([
-            ("frontend".to_owned(), frontend.canonicalize().unwrap()),
-            ("backend".to_owned(), backend.canonicalize().unwrap()),
+            ("frontend".to_owned(), frontend.canonical().unwrap()),
+            ("backend".to_owned(), backend.canonical().unwrap()),
         ]);
         let entries = json!([
             { "id": 5, "path": frontend },
@@ -1897,6 +1937,55 @@ mod tests {
             map_adapters(&repeated_id, &files).unwrap_err().code,
             "adapter_incompatible",
         );
+    }
+
+    #[test]
+    fn leaves_the_gpu_split_to_an_engine_that_fits_the_model_itself() {
+        let options = LlamaOptions {
+            extra_args: [
+                "--ple",
+                "/models/engram.gguf",
+                "-ot",
+                "per_layer_token_embd=CPU",
+                "-ot",
+                "blk\\.0\\.=CPU",
+                "--cache-ram",
+                "2048",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..LlamaOptions::default()
+        };
+        let args = |engine_fits: bool| -> Vec<String> {
+            build_llama_args_for(
+                8192,
+                Path::new("/models/core.gguf"),
+                "kern",
+                65_536,
+                &BTreeMap::new(),
+                &options,
+                engine_fits,
+            )
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+        };
+
+        let fitted = args(true);
+        assert!(!fitted.iter().any(|arg| arg == "--n-gpu-layers"));
+        assert!(!fitted.iter().any(|arg| arg == "per_layer_token_embd=CPU"));
+        assert!(fitted
+            .windows(2)
+            .any(|w| w == ["--ple", "/models/engram.gguf"]));
+        // An override the user wrote is theirs to keep.
+        assert!(fitted.windows(2).any(|w| w == ["-ot", "blk\\.0\\.=CPU"]));
+        assert!(fitted.windows(2).any(|w| w == ["--cache-ram", "2048"]));
+
+        let fixed = args(false);
+        assert!(fixed.windows(2).any(|w| w == ["--n-gpu-layers", "99"]));
+        assert!(fixed
+            .windows(2)
+            .any(|w| w == ["-ot", "per_layer_token_embd=CPU"]));
     }
 
     #[test]
@@ -1927,7 +2016,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(!args.iter().any(|arg| arg == "--no-cache-prompt"));
         assert!(args.iter().any(|arg| arg == "--no-warmup"));
-        assert!(args.windows(2).any(|w| w == ["--n-gpu-layers", "99"]));
+        assert_eq!(
+            args.windows(2).any(|w| w == ["--n-gpu-layers", "99"]),
+            !cfg!(windows)
+        );
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));

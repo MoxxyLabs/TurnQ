@@ -473,11 +473,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Cannot flush {}: {e}.", tmp.display()))?;
     drop(file);
     let target = dir.join(name);
-    #[cfg(windows)]
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    fs::rename(&tmp, &target).map_err(|e| {
+    crate::paths::replace_file(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Cannot save {}: {e}.", target.display())
     })

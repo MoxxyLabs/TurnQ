@@ -16,6 +16,14 @@ Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's un
 | 24 GB | `kern@27B` `Q3_K_M` *(or experimental `kern@35B` `UD-IQ2_M`)* | 13.1 GB *(or 14.1 GB + 10.7 GB)* | 32K | `UD-IQ2_M` pending Stage 3 quality gate (`--cache-ram 1024`) |
 | 16 GB | `kern@14B` `Q4_K_M` | 8.4 GB | 16K | Compact fallback for 16 GB machines |
 
+The table is for Apple silicon, where the graphics processor shares the system memory. On a PC with a graphics card that has its own memory, TurnQ counts both:
+
+- A model that fits the card entirely runs on the card. A 24 GB card gets `UD-IQ4_XS` with 16 GB of RAM or more, and a 32 GB card holds the larger models.
+- When no model fits the card, `UD-IQ4_XS` is shared between the card and system memory. That takes about 24 GB of RAM with an 8 or 12 GB card, and 16 GB of RAM with a 16 GB card. The part outside the card runs on the processor, so replies are slower than on a card that holds the model.
+- Without a graphics card the table applies as it is, and the model runs on the processor.
+
+TurnQ detects NVIDIA cards and AMD or Intel cards with their own memory on Windows. On Linux it sizes by system memory. `--quant` picks a model yourself, and `turnq doctor` shows what TurnQ detected.
+
 **Download from MoxxyLabs Registry** opens a browser sign-in once and downloads the model. TurnQ checks the file against its published SHA-256 before using it. **Use a GGUF file already saved on this computer** registers a copy you already have.
 
 The same from the shell:
@@ -34,7 +42,7 @@ turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 ## GGUF file
 
-Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`. If it is missing, setup asks for its location. Install it with `brew install llama.cpp` or from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases).
+Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`. If it is missing, setup on Windows downloads it, and on macOS and Linux setup asks for its location. Install it there with `brew install llama.cpp` or from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases).
 
 ## Local or LAN server
 

@@ -28,7 +28,7 @@ impl ProjectInstructions {
 
 /// Discovers and loads project instruction files for `workspace`.
 pub(crate) fn load(workspace: &Path) -> Option<ProjectInstructions> {
-    let canonical_ws = fs::canonicalize(workspace).ok()?;
+    let canonical_ws = crate::paths::canonical(workspace).ok()?;
     let root = find_git_root(&canonical_ws).unwrap_or_else(|| canonical_ws.clone());
     let dirs = directory_chain(&root, &canonical_ws);
 
@@ -36,7 +36,7 @@ pub(crate) fn load(workspace: &Path) -> Option<ProjectInstructions> {
     let mut entries: Vec<(String, String)> = Vec::new();
     for dir in dirs {
         for candidate in candidates_in(&dir) {
-            let Ok(canonical) = fs::canonicalize(&candidate) else {
+            let Ok(canonical) = crate::paths::canonical(&candidate) else {
                 continue;
             };
             if !canonical.is_file() || !seen.insert(canonical.clone()) {

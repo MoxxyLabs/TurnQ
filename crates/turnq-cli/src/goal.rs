@@ -1182,8 +1182,8 @@ pub(crate) fn run_shell_check(
     let mut timed_out = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            // The shell's children hold the output open, so they go with it.
+            crate::coding_tools::kill_with_children(&mut child);
             let _ = t_out.join();
             let _ = t_err.join();
             return Err("Cancelled during verification.".to_owned());
@@ -1196,8 +1196,7 @@ pub(crate) fn run_shell_check(
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::coding_tools::kill_with_children(&mut child);
                     break;
                 }
                 thread::sleep(Duration::from_millis(80));
@@ -3034,12 +3033,13 @@ mod tests {
         fs::write(dir.join("sample.txt"), "return a + b;\n").unwrap();
         let cancel = AtomicBool::new(false);
 
-        let pass_cmd = if cfg!(windows) {
+        let cmd_shell = matches!(crate::shell::current(), crate::shell::Shell::Cmd);
+        let pass_cmd = if cmd_shell {
             "findstr /C:\"return a + b;\" sample.txt"
         } else {
             "grep -q \"return a + b;\" sample.txt"
         };
-        let fail_cmd = if cfg!(windows) {
+        let fail_cmd = if cmd_shell {
             "findstr /C:\"return a * b;\" sample.txt"
         } else {
             "grep -q \"return a * b;\" sample.txt"

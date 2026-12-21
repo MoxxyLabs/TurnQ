@@ -40,7 +40,9 @@ fn binary() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_turnq"));
     command
         .env_remove("TURNQ_CONFIG")
-        .env_remove("TURNQ_PROFILE");
+        .env_remove("TURNQ_PROFILE")
+        // The checks below are written for cmd.exe on Windows.
+        .env("TURNQ_SHELL", "cmd");
     command
 }
 

@@ -113,7 +113,7 @@ pub(crate) fn load_attached_path(
         )
     })?;
     let len = content.len();
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = crate::paths::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(AttachedFile {
         path: canonical,
         content,

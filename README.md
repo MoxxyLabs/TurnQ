@@ -33,7 +33,7 @@ curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
 ```
 
-TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. On Windows, put it on `PATH` before the first run. See the [installation guide](docs/install.md) for executable locations and release selection.
+TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. On Windows, the first run downloads the build for your graphics card (NVIDIA, AMD, Intel or none), and `turnq engine install` does the same from the shell. See the [installation guide](docs/install.md) for executable locations and release selection.
 
 ## Start
 
@@ -50,11 +50,11 @@ turnq login
 turnq install kern@35B        # turnq install --list shows everything
 ```
 
-`turnq install kern@35B` picks the largest KERN model that fits this machine's memory and adds all of its LoRA adapters. The context size is set from the memory that is left. The [setup guide](docs/setup.md) shows which model each memory size gets.
+`turnq install kern@35B` picks the largest KERN model that fits this machine's memory and adds all of its LoRA adapters. On a PC with a graphics card it counts the card's memory too. The context size is set from the memory that is left. The [setup guide](docs/setup.md) shows which model each memory size gets.
 
 ## Chat
 
-Enter sends. Alt+Enter adds a line. Type `/` to see the commands.
+Enter sends. Alt+Enter adds a line (Shift+Enter on Windows). Type `/` to see the commands.
 
 | To | Do this |
 | --- | --- |

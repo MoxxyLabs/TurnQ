@@ -12,6 +12,7 @@
 //!   keep their `llama.cpp` KV prefix cache 100% intact.
 
 use crate::coding_tools::{kill_with_children, truncate_output};
+use crate::paths::PathExt;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -307,7 +308,7 @@ impl TaskManager {
             return Err("run_command requires a nonempty command string.".to_owned());
         }
         let root = workspace
-            .canonicalize()
+            .canonical()
             .map_err(|error| format!("Cannot resolve workspace root: {error}."))?;
 
         {

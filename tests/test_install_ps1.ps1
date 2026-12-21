@@ -137,14 +137,14 @@ try {
 
     $turnqTestLatest = 'v1.2.3%2Bbuild.1'
     $null = New-ReleaseFixture -Tag 'v1.2.3+build.1' -Payload 'stable binary'
-    $null = & $installer
+    $null = & $installer -NoPathUpdate
     Assert-Installation (Join-Path $env:LOCALAPPDATA 'TurnQ\bin\turnq.exe') 'stable binary'
 
     $null = New-ReleaseFixture -Payload 'first binary'
-    $parameters = @{ Version = $prerelease; InstallDir = $destination }
+    $parameters = @{ Version = $prerelease; InstallDir = $destination; NoPathUpdate = $true }
     Push-Location $turnqTestRoot
     try {
-        $null = & $installer -Version $prerelease -InstallDir 'custom bin'
+        $null = & $installer -Version $prerelease -InstallDir 'custom bin' -NoPathUpdate
     } finally {
         Pop-Location
     }
@@ -184,6 +184,36 @@ try {
     $null = New-ReleaseFixture -Payload ''
     Assert-InstallerFailure $parameters 'nonempty regular file'
     Assert-Installation $binary 'updated binary'
+
+    # The Path update writes the real user environment, so it runs on CI runners only.
+    if ($env:GITHUB_ACTIONS -ceq 'true') {
+        $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $options = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        $hadPath = $environment.GetValueNames() -contains 'Path'
+        $savedPath = $environment.GetValue('Path', '', $options)
+        $savedKind = if ($hadPath) { $environment.GetValueKind('Path') } else { $null }
+        try {
+            $environment.SetValue('Path', '%USERPROFILE%\kept', [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            $null = New-ReleaseFixture -Payload 'updated binary'
+            $output = & $installer -Version $prerelease -InstallDir $destination
+            if (@($output)[-1] -notlike "Added $destination to your user Path*") {
+                throw "Expected a Path notice. Received '$output'."
+            }
+            $null = & $installer -Version $prerelease -InstallDir "$destination\"
+            $userPath = $environment.GetValue('Path', '', $options)
+            if ($userPath -cne "%USERPROFILE%\kept;$destination" -or
+                $environment.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                throw "Unexpected user Path '$userPath'."
+            }
+        } finally {
+            if ($hadPath) {
+                $environment.SetValue('Path', $savedPath, $savedKind)
+            } else {
+                $environment.DeleteValue('Path', $false)
+            }
+            $environment.Dispose()
+        }
+    }
 
     'PowerShell installer tests passed.'
 } finally {

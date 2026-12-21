@@ -1387,8 +1387,8 @@ fn resolve_endpoint_adapters(
                         return true;
                     }
                     if let (Ok(a), Ok(b)) = (
-                        std::fs::canonicalize(srv_path),
-                        std::fs::canonicalize(expected_file),
+                        crate::paths::canonical(srv_path),
+                        crate::paths::canonical(expected_file),
                     ) {
                         if a == b {
                             return true;

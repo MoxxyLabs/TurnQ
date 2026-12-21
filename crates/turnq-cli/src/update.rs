@@ -6,6 +6,7 @@
 //! only refresh from GitHub Releases in a detached background thread when the
 //! cache is older than 6 hours.
 
+use crate::paths::PathExt;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -192,9 +193,7 @@ fn write_cache(path: &Path, cache: &UpdateCache) {
         bytes.push(b'\n');
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, &bytes).is_ok() {
-            #[cfg(windows)]
-            let _ = fs::remove_file(path);
-            let _ = fs::rename(&tmp, path);
+            let _ = crate::paths::replace_file(&tmp, path);
         }
     }
 }
@@ -344,6 +343,7 @@ fn current_target_triple() -> Option<&'static str> {
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
 }
@@ -386,14 +386,19 @@ fn upgrade_via_homebrew(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn upgrade_standalone_unix(
+fn upgrade_standalone(
     tag: &str,
     exe_path: &Path,
     triple: &str,
     json: bool,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let asset_name = format!("turnq-{tag}-{triple}.tar.gz");
+    let (archive_kind, binary_name) = if cfg!(windows) {
+        ("zip", "turnq.exe")
+    } else {
+        ("tar.gz", "turnq")
+    };
+    let asset_name = format!("turnq-{tag}-{triple}.{archive_kind}");
     let sums_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS");
     let asset_url =
         format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}");
@@ -490,20 +495,26 @@ fn upgrade_standalone_unix(
             Ok(())
         })?;
 
-        let extract_status = Command::new("tar")
-            .args(["-xzf"])
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&stage_dir)
-            .status()
-            .map_err(|e| format!("Failed running `tar` to extract update: {e}."))?;
-        if !extract_status.success() {
-            return Err("Failed extracting TurnQ update archive.".into());
+        if cfg!(windows) {
+            crate::download::unpack_zip(&archive_path, &stage_dir)?;
+        } else {
+            let extract_status = Command::new("tar")
+                .args(["-xzf"])
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&stage_dir)
+                .status()
+                .map_err(|e| format!("Failed running `tar` to extract update: {e}."))?;
+            if !extract_status.success() {
+                return Err("Failed extracting TurnQ update archive.".into());
+            }
         }
 
-        let new_bin = stage_dir.join("turnq");
+        let new_bin = stage_dir.join(binary_name);
         if !new_bin.is_file() {
-            return Err("Update archive did not contain a `turnq` executable.".into());
+            return Err(format!(
+                "Update archive did not contain a `{binary_name}` executable."
+            ));
         }
 
         #[cfg(unix)]
@@ -520,7 +531,7 @@ fn upgrade_standalone_unix(
             return Err("Downloaded TurnQ binary failed `--version` verification.".into());
         }
 
-        fs::rename(&new_bin, exe_path).map_err(|e| {
+        replace_executable(&new_bin, exe_path).map_err(|e| {
             format!(
                 "Cannot replace {} with updated binary: {e}.",
                 exe_path.display()
@@ -531,6 +542,21 @@ fn upgrade_standalone_unix(
 
     let _ = fs::remove_dir_all(&stage_dir);
     result
+}
+
+/// Puts `new` in place of the executable at `current`. Windows does not let a
+/// running program be overwritten, only renamed, so the old one moves aside
+/// and is removed by the next update.
+fn replace_executable(new: &Path, current: &Path) -> io::Result<()> {
+    if !cfg!(windows) {
+        return fs::rename(new, current);
+    }
+    let aside = current.with_extension("old.exe");
+    let _ = fs::remove_file(&aside);
+    fs::rename(current, &aside)?;
+    fs::rename(new, current).inspect_err(|_| {
+        let _ = fs::rename(&aside, current);
+    })
 }
 
 pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, String> {
@@ -577,7 +603,7 @@ pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, St
     }
 
     let exe_path = env::current_exe()
-        .and_then(|p| p.canonicalize().or(Ok(p)))
+        .and_then(|p| p.canonical().or(Ok(p)))
         .map_err(|e| format!("Cannot locate current turnq binary: {e}."))?;
 
     if is_homebrew_install_path(&exe_path) {
@@ -599,21 +625,6 @@ pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, St
         });
     }
 
-    if cfg!(windows) {
-        return Ok(UpdateResult {
-            current_version: CURRENT_VERSION.to_owned(),
-            latest_version,
-            latest_tag: latest_tag.clone(),
-            release_url: release_url.clone(),
-            update_available: true,
-            updated: false,
-            method: "manual-windows".into(),
-            message: format!(
-                "TurnQ {latest_tag} is available. On Windows, run:\n  curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 \"https://raw.githubusercontent.com/{GITHUB_REPO}/{latest_tag}/install.ps1\"\n  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\\install.ps1 -Version {latest_tag}"
-            ),
-        });
-    }
-
     let triple = current_target_triple().ok_or_else(|| {
         format!(
             "No prebuilt release binary for {}/{}. Download manually from {release_url}.",
@@ -622,7 +633,7 @@ pub fn run(opts: &UpdateOptions, cancel: &AtomicBool) -> Result<UpdateResult, St
         )
     })?;
 
-    upgrade_standalone_unix(&latest_tag, &exe_path, triple, opts.json, cancel)?;
+    upgrade_standalone(&latest_tag, &exe_path, triple, opts.json, cancel)?;
     Ok(UpdateResult {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version,
