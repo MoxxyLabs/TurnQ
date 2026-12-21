@@ -2074,6 +2074,11 @@ fn run_packs_cli(rest: &[String], as_json: bool) -> Result<(), CliError> {
         );
     } else {
         println!("Foundry Doc Packs ({} available, 0 GPU):", packs.len());
+        if packs.is_empty() {
+            println!(
+                "  No local packs installed. Doc packs are distributed as Ed25519-signed registry releases\n  (pulled with `turnq pull <model>`, or on demand via `turnq pack sync` / `turnq pack pull <slug>`)."
+            );
+        }
         for p in &packs {
             let triggers = if !p.packages.is_empty() {
                 p.packages.join(", ")

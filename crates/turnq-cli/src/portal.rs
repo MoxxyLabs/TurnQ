@@ -235,6 +235,10 @@ pub struct CatalogRelease {
     pub semver_range: Option<String>,
     #[serde(default)]
     pub packages: Vec<String>,
+    #[serde(default, alias = "recommendedPacks")]
+    pub recommended_packs: Vec<String>,
+    #[serde(default, alias = "recommendedAdapters")]
+    pub recommended_adapters: Vec<String>,
 }
 
 impl CatalogRelease {
@@ -293,6 +297,10 @@ pub struct SignedManifestPayload {
     pub issued_at: String,
     #[serde(default)]
     pub expires_at: String,
+    #[serde(default, alias = "recommendedPacks")]
+    pub recommended_packs: Vec<String>,
+    #[serde(default, alias = "recommendedAdapters")]
+    pub recommended_adapters: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -323,6 +331,15 @@ pub struct PullResult {
     /// The second shard of a base model published as two releases.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shard_pull: Option<Box<PullResult>>,
+    /// Recommended signed Foundry Doc Packs listed by a model release manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_pack_pulls: Vec<PackPullResult>,
+    /// Recommended signed VELM adapters listed by a model release manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_adapter_pulls: Vec<PullResult>,
+    /// Non-fatal notes from pulling recommended packs/adapters alongside a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_notes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1499,6 +1516,9 @@ fn load_cached_pull(
         base_model_pull: None,
         base_model_note: None,
         shard_pull: None,
+        recommended_pack_pulls: Vec::new(),
+        recommended_adapter_pulls: Vec::new(),
+        companion_notes: Vec::new(),
     })
 }
 
@@ -1706,11 +1726,16 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
             }
         };
         primary.shard_pull = Some(Box::new(pulled));
+        pull_recommended_companions(&mut primary, opts, None, cancel);
         return Ok(primary);
     }
 
-    if !opts.pull_base || primary.base_model.trim().is_empty() || is_base_model_slug(&primary.slug)
-    {
+    if is_base_model_slug(&primary.slug) {
+        pull_recommended_companions(&mut primary, opts, None, cancel);
+        return Ok(primary);
+    }
+
+    if !opts.pull_base || primary.base_model.trim().is_empty() {
         return Ok(primary);
     }
 
@@ -1784,6 +1809,10 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
                             ));
                         }
                     }
+                }
+                if let Some(mut base) = primary.base_model_pull.take() {
+                    pull_recommended_companions(&mut base, opts, Some(&catalog.releases), cancel);
+                    primary.base_model_pull = Some(base);
                 }
             } else {
                 let qwen4 = primary.base_model.to_ascii_lowercase().contains("qwen4");
@@ -2085,8 +2114,142 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
             base_model_pull: None,
             base_model_note: None,
             shard_pull: None,
+            recommended_pack_pulls: Vec::new(),
+            recommended_adapter_pulls: Vec::new(),
+            companion_notes: Vec::new(),
         })
     })
+}
+
+fn read_manifest_recommendations(manifest_path: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(sm_raw) = doc.get("signedManifest") else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(sm) = serde_json::from_value::<SignedManifest>(sm_raw.clone()) else {
+        return (Vec::new(), Vec::new());
+    };
+    (
+        sm.payload.recommended_packs,
+        sm.payload.recommended_adapters,
+    )
+}
+
+fn resolve_model_recommendations(
+    slug: &str,
+    version: &str,
+    manifest_path: &Path,
+    catalog_releases: Option<&[CatalogRelease]>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut packs, mut adapters) = read_manifest_recommendations(manifest_path);
+    if packs.is_empty() && adapters.is_empty() {
+        if let Some(releases) = catalog_releases {
+            if let Some(rel) = releases
+                .iter()
+                .find(|r| r.slug.eq_ignore_ascii_case(slug) && r.version == version)
+                .or_else(|| releases.iter().find(|r| r.slug.eq_ignore_ascii_case(slug)))
+            {
+                packs = rel.recommended_packs.clone();
+                adapters = rel.recommended_adapters.clone();
+            }
+        }
+    }
+    let dedup = |items: Vec<String>| -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    };
+    (dedup(packs), dedup(adapters))
+}
+
+fn pull_recommended_companions(
+    model: &mut PullResult,
+    opts: &PullOptions,
+    catalog_hint: Option<&[CatalogRelease]>,
+    cancel: &AtomicBool,
+) {
+    if is_shard_slug(&model.slug) {
+        return;
+    }
+    let manifest_p = Path::new(&model.manifest_path);
+    let (mut rec_packs, mut rec_adapters) =
+        resolve_model_recommendations(&model.slug, &model.version, manifest_p, catalog_hint);
+    if rec_packs.is_empty() && rec_adapters.is_empty() && catalog_hint.is_none() {
+        if let Ok(cat) = adapter_list(opts.portal_override.as_deref()) {
+            let (p, a) = resolve_model_recommendations(
+                &model.slug,
+                &model.version,
+                manifest_p,
+                Some(&cat.releases),
+            );
+            rec_packs = p;
+            rec_adapters = a;
+        }
+    }
+    if rec_packs.is_empty() && rec_adapters.is_empty() {
+        return;
+    }
+
+    for pack_spec in rec_packs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let p_opts = PackPullOptions {
+            spec: pack_spec.clone(),
+            portal_override: opts.portal_override.clone(),
+            with_lora: false,
+            json: opts.json,
+        };
+        match pack_pull(&p_opts, cancel) {
+            Ok(pulled) => model.recommended_pack_pulls.push(pulled),
+            Err(err) => model.companion_notes.push(format!(
+                "Recommended doc pack '{pack_spec}' skipped ({err}); retry later with `turnq pack pull {pack_spec}`."
+            )),
+        }
+    }
+
+    let out_dir = match &opts.dir {
+        Some(dir) => Some(dir.clone()),
+        None => default_adapters_dir().ok(),
+    };
+    for adapter_spec in rec_adapters {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let (Some(dir), Ok((a_slug, Some(a_ver)))) =
+            (out_dir.as_ref(), parse_adapter_spec(&adapter_spec))
+        {
+            let cached_manifest = dir.join(&a_slug).join(&a_ver).join("manifest.json");
+            if let Some(cached) = load_cached_pull(&cached_manifest, &a_slug, &a_ver) {
+                model.recommended_adapter_pulls.push(cached);
+                continue;
+            }
+        }
+        let a_opts = PullOptions {
+            spec: adapter_spec.clone(),
+            portal_override: opts.portal_override.clone(),
+            dir: opts.dir.clone(),
+            pull_base: false,
+            json: opts.json,
+        };
+        match adapter_pull_single(&a_opts, cancel) {
+            Ok(pulled) => model.recommended_adapter_pulls.push(pulled),
+            Err(err) => model.companion_notes.push(format!(
+                "Recommended adapter '{adapter_spec}' skipped ({err}); retry later with `turnq pull {adapter_spec}`."
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2931,6 +3094,50 @@ pub fn render_pull_summary(res: &PullResult) -> String {
             shard.slug, shard.version, shard.artifact_path, shard.sha256, shard.bytes
         ));
     }
+    let rec_packs = if !res.recommended_pack_pulls.is_empty() {
+        &res.recommended_pack_pulls
+    } else if let Some(base) = res.base_model_pull.as_deref() {
+        &base.recommended_pack_pulls
+    } else {
+        &res.recommended_pack_pulls
+    };
+    if !rec_packs.is_empty() {
+        let names: Vec<String> = rec_packs
+            .iter()
+            .map(|p| format!("{}@{}", p.pack_name, p.version))
+            .collect();
+        out.push_str(&format!(
+            "\nRecommended Foundry Doc Packs cached ({}): {}\n",
+            rec_packs.len(),
+            names.join(", ")
+        ));
+    }
+    let rec_adapters = if !res.recommended_adapter_pulls.is_empty() {
+        &res.recommended_adapter_pulls
+    } else if let Some(base) = res.base_model_pull.as_deref() {
+        &base.recommended_adapter_pulls
+    } else {
+        &res.recommended_adapter_pulls
+    };
+    if !rec_adapters.is_empty() {
+        let names: Vec<String> = rec_adapters
+            .iter()
+            .map(|a| format!("{}@{}", a.slug, a.version))
+            .collect();
+        out.push_str(&format!(
+            "\nRecommended adapters pulled ({}): {}\n",
+            rec_adapters.len(),
+            names.join(", ")
+        ));
+    }
+    for note in res.companion_notes.iter().chain(
+        res.base_model_pull
+            .as_deref()
+            .into_iter()
+            .flat_map(|b| b.companion_notes.iter()),
+    ) {
+        out.push_str(&format!("Note: {note}\n"));
+    }
     out
 }
 
@@ -3397,5 +3604,69 @@ mod tests {
         }];
         assert!(catalog_pack_matches_deps(&rel, &v2_deps));
         assert!(!catalog_pack_matches_deps(&rel, &v1_deps));
+    }
+
+    #[test]
+    fn model_manifest_and_catalog_resolve_recommended_packs_and_adapters() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("turnq-portal-rec-{}", u64::from_ne_bytes(rand)));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("manifest.json");
+
+        // 1. Signed manifest directly carrying recommended_packs & recommended_adapters.
+        let doc = serde_json::json!({
+            "signedManifest": {
+                "payload": {
+                    "slug": "kern-qwen4-iq4xs-core",
+                    "version": "0.1.0",
+                    "sha256": "abc123",
+                    "recommended_packs": ["pack-valibot1@1.6.0", "pack-django6@6.1.4", "pack-valibot1@1.6.0"],
+                    "recommended_adapters": ["mod-nextjs16-jsts-qwen4@0.2.0"]
+                },
+                "kid": "k1",
+                "signature_b64": "sig"
+            }
+        });
+        fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let (packs, adapters) =
+            resolve_model_recommendations("kern-qwen4-iq4xs-core", "0.1.0", &manifest_path, None);
+        assert_eq!(packs, vec!["pack-valibot1@1.6.0", "pack-django6@6.1.4"]);
+        assert_eq!(adapters, vec!["mod-nextjs16-jsts-qwen4@0.2.0"]);
+
+        // 2. Older signed manifest without recommendation fields falls back to catalog release.
+        let legacy_doc = serde_json::json!({
+            "signedManifest": {
+                "payload": {
+                    "slug": "kern-qwen4-iq4xs-core",
+                    "version": "0.1.0",
+                    "sha256": "abc123"
+                },
+                "kid": "k1",
+                "signature_b64": "sig"
+            }
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+        let catalog = vec![CatalogRelease {
+            slug: "kern-qwen4-iq4xs-core".into(),
+            version: "0.1.0".into(),
+            recommended_packs: vec!["pack-vitest3".into(), "pack-zod4".into()],
+            recommended_adapters: vec!["mod-nextjs16-jsts-qwen4@0.2.0".into()],
+            ..Default::default()
+        }];
+        let (fb_packs, fb_adapters) = resolve_model_recommendations(
+            "kern-qwen4-iq4xs-core",
+            "0.1.0",
+            &manifest_path,
+            Some(&catalog),
+        );
+        assert_eq!(fb_packs, vec!["pack-vitest3", "pack-zod4"]);
+        assert_eq!(fb_adapters, vec!["mod-nextjs16-jsts-qwen4@0.2.0"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
