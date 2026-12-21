@@ -78,6 +78,11 @@ max_output_tokens = 24
     if ($doctor -notlike "*$($record.server)*") {
         throw "doctor does not name the installed engine:`n$doctor"
     }
+    $memory = ((& $TurnQ doctor --json) -join "`n" | ConvertFrom-Json).host_ram_gb
+    if (-not ($memory -ge 2)) {
+        throw "doctor did not detect the system memory. It reported '$memory'."
+    }
+    "Detected $memory GB of system memory."
 
     $reply = (Invoke-TurnQ run 'Once upon a time') -join "`n"
     if (-not $reply.Trim()) {
