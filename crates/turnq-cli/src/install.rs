@@ -914,6 +914,43 @@ pub fn register_pulled_result(
         }
     }
 
+    // 3. Also register any recommended GGUF adapters pulled alongside a base model
+    let companion_adapters = pulled
+        .recommended_adapter_pulls
+        .iter()
+        .chain(
+            pulled
+                .base_model_pull
+                .as_deref()
+                .into_iter()
+                .flat_map(|b| b.recommended_adapter_pulls.iter()),
+        );
+    for adapter in companion_adapters {
+        if portal::is_base_model_slug(&adapter.slug) {
+            continue;
+        }
+        let adapter_path = Path::new(&adapter.artifact_path);
+        if adapter_path.extension().and_then(|e| e.to_str()) == Some("gguf")
+            && adapter_path.is_file()
+        {
+            let fname = adapter_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("adapter.gguf");
+            let spec = infer_adapter_spec(&adapter.slug, &adapter.base_model, fname);
+            let _ = register_in_config(
+                config_path,
+                &spec,
+                adapter_path,
+                &adapter.sha256,
+                None,
+                "llama-server",
+                false,
+                &[],
+            );
+        }
+    }
+
     if configured_profile.is_some() {
         Config::load(Some(config_path.to_path_buf()))
             .map_err(|e| format!("Auto-configured profile failed validation: {e}"))?;
@@ -1813,9 +1850,15 @@ mod tests {
                 base_model_pull: None,
                 base_model_note: None,
                 shard_pull: None,
+                recommended_pack_pulls: Vec::new(),
+                recommended_adapter_pulls: Vec::new(),
+                companion_notes: Vec::new(),
             })),
             base_model_note: None,
             shard_pull: None,
+            recommended_pack_pulls: Vec::new(),
+            recommended_adapter_pulls: Vec::new(),
+            companion_notes: Vec::new(),
         };
         let prof_name = register_pulled_result(&cfg_pull, &pulled).unwrap();
         assert_eq!(prof_name.as_deref(), Some("kern-27b"));
@@ -1858,6 +1901,9 @@ mod tests {
             base_model_pull: None,
             base_model_note: None,
             shard_pull: None,
+            recommended_pack_pulls: Vec::new(),
+            recommended_adapter_pulls: Vec::new(),
+            companion_notes: Vec::new(),
         };
         register_pulled_result(&cfg_pull, &q3_pull).unwrap();
         let raw_q3 = fs::read_to_string(&cfg_pull).unwrap();
@@ -1886,6 +1932,9 @@ mod tests {
                 base_model_pull: None,
                 base_model_note: None,
                 shard_pull: None,
+                recommended_pack_pulls: Vec::new(),
+                recommended_adapter_pulls: Vec::new(),
+                companion_notes: Vec::new(),
             }
         };
         let qwen4 = "Qwen/Qwen4-35B-A3B (Apache-2.0)";

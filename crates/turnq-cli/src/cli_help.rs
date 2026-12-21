@@ -157,7 +157,7 @@ Usage: turnq pack [list] [--remote] [--portal URL] [--json]
        turnq pack sync [PATH] [--portal URL] [--with-lora] [--json]
        turnq pack search <QUERY> [--pack NAME] [--top-k N] [--json]
 
-Manage zero-GPU Foundry Doc Packs (built-in and Ed25519-signed registry packs).
+Manage zero-GPU Foundry Doc Packs (Ed25519-signed registry and local offline cache packs).
 Packs auto-match workspace dependencies across package.json, pyproject.toml,
 requirements.txt, Cargo.toml, and go.mod with semver awareness.
 

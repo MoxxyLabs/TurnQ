@@ -2008,7 +2008,7 @@ fn select_packs(
             "Auto-match packs from workspace dependencies (semver-aware)",
         ),
         Choice::new("off", "Disable Foundry Doc Packs for this chat"),
-        Choice::new("list", "List installed built-in and signed custom packs"),
+        Choice::new("list", "List installed signed registry and local packs"),
         Choice::new("sync", "Sync matching signed packs from MoxxyLabs Registry"),
         Choice::new(
             "status",
@@ -5150,7 +5150,7 @@ impl Console {
         ));
         choices.push(Choice::new(
             "/packs list",
-            "List installed built-in and signed custom Foundry Doc Packs",
+            "List installed signed registry and local Foundry Doc Packs",
         ));
         choices.push(Choice::new(
             "/packs auto",
