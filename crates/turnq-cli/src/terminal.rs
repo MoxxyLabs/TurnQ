@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod editor;
+mod input;
 mod markdown;
 pub(crate) mod recovery_line;
 mod render;
@@ -14,8 +15,8 @@ use crate::images::{self, PromptInput};
 use crate::session::ContextUsage;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
     MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -641,19 +642,19 @@ impl Chat {
                     render::draw(self)?;
                 }
             }
-            if self.prewarm.is_some() && !event::poll(SPINNER_INTERVAL)? {
+            if self.prewarm.is_some() && !input::poll(SPINNER_INTERVAL)? {
                 self.spinner_tick = self.spinner_tick.wrapping_add(1);
                 render::draw(self)?;
                 continue;
             }
             if self.prewarm.is_none()
                 && self.running_bg_count() > 0
-                && !event::poll(Duration::from_millis(750))?
+                && !input::poll(Duration::from_millis(750))?
             {
                 render::draw(self)?;
                 continue;
             }
-            match event::read()? {
+            match input::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
                 Event::Paste(text) => self.paste(&text),
                 Event::Key(key) if active(key) => {
@@ -700,7 +701,7 @@ impl Chat {
     fn read_menu(&mut self) -> io::Result<Option<usize>> {
         render::draw(self)?;
         loop {
-            match event::read()? {
+            match input::read()? {
                 Event::Resize(cols, rows) => self.resize(cols, rows),
                 Event::Key(key) if active(key) => {
                     let menu = self.overlay.as_mut().expect("menu is open");
@@ -880,8 +881,8 @@ impl Chat {
                     if changed {
                         render::draw(self)?;
                     }
-                    if event::poll(FRAME_INTERVAL)? {
-                        match event::read()? {
+                    if input::poll(FRAME_INTERVAL)? {
+                        match input::read()? {
                             Event::Resize(cols, rows) => self.resize(cols, rows),
                             Event::Paste(text) => self.paste(&text),
                             Event::Mouse(mouse) => {

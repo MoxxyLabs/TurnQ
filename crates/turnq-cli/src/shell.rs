@@ -196,6 +196,48 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn output_in(shell: &Shell, dir: &Path, command: &str) -> String {
+        let output = shell
+            .command(command, false)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn both_windows_shells_run_in_the_given_directory() {
+        use crate::paths::PathExt;
+        let dir = std::env::temp_dir().join(format!("turnq-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only here.txt"), "kept \"quoted\"\n").unwrap();
+        let dir = dir.canonical().unwrap();
+
+        let listed = output_in(
+            &Shell::Cmd,
+            &dir,
+            "dir /b && findstr /C:\"kept\" \"only here.txt\"",
+        );
+        assert!(listed.contains("only here.txt"), "{listed}");
+        assert!(listed.contains("kept \"quoted\""), "{listed}");
+
+        // CI images ship Git for Windows. A machine without it runs cmd only.
+        if let Shell::GitBash(bash) = detect() {
+            let shell = Shell::GitBash(bash);
+            let listed = output_in(
+                &shell,
+                &dir,
+                "ls && grep -c 'kept \"quoted\"' 'only here.txt'",
+            );
+            assert!(listed.contains("only here.txt"), "{listed}");
+            assert!(listed.trim_end().ends_with('1'), "{listed}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn only_shells_the_model_does_not_assume_come_with_a_note() {
         assert_eq!(Shell::Sh.note(), None);
