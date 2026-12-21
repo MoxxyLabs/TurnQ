@@ -13,7 +13,7 @@ Replies are shown as Markdown. Headings and bold text are bold, inline code is t
 | Key | Action |
 | --- | --- |
 | Enter | Send the message. |
-| Alt+Enter | Add a line. |
+| Alt+Enter | Add a line. On Windows: Shift+Enter. |
 | `/` or Ctrl+P | Open the commands. Arrow keys choose, Tab completes, Esc closes. |
 | Ctrl+T | Switch thinking between `off` and `medium`. |
 | Ctrl+R | Show or hide the reasoning behind a reply. |
@@ -26,6 +26,8 @@ Replies are shown as Markdown. Headings and bold text are bold, inline code is t
 | Ctrl+D | Leave TurnQ from an empty input. |
 
 Copied text leaves out the bars and margins of the screen, so code comes out as it was written. A line that the screen wrapped is copied as the rows you see. Any key puts the selection away.
+
+On Windows, Ctrl+V pastes text through the terminal and Alt+V attaches an image from the clipboard. Pasted text keeps its line breaks and is never sent on its own.
 
 TurnQ reads the mouse for this. The terminal's own selection still works while you hold its modifier key: Fn in Terminal.app, Option in iTerm2, Shift in most other terminals. `TURNQ_MOUSE=0` leaves the mouse to the terminal.
 
@@ -108,6 +110,8 @@ A profile with `provider = "llama.cpp"` and an `engine` runs its own `llama-serv
 TurnQ windows share one engine. It stops when the last of them closes, and within a few seconds when TurnQ was killed. It also stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. With `TURNQ_PERSIST_ENGINE=1` the engine stays in memory after TurnQ closes, and the next start reuses it, including the prompt it has already processed. Only one engine runs at a time: switching to a different model stops the previous one first.
 
 The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file. TurnQ itself writes diagnostic events, errors and crash backtraces to `~/.turnq/turnq.log` (rotated at 5 MiB). Read either log with `turnq logs` (`turnq logs --engine` for `llama-server`) or `/logs` inside the chat.
+
+On Windows the engine decides how much of the model goes to the graphics card and keeps the rest in system memory, so a card smaller than the model still helps. `turnq engine install` downloads the engine. See the [installation guide](install.md#the-engine-on-windows).
 
 If the GPU runs out of memory during a reply, TurnQ says how much memory is free, stops the engine and starts it again with the next message. Close other apps that hold a lot of memory, or choose a smaller model with `/model`.
 
@@ -269,7 +273,7 @@ By default, attempts with an empty diff, modified test files (unless `--allow-te
 
 ## Configuration
 
-The file is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.config/turnq/config.toml` on macOS and Linux and `%APPDATA%\TurnQ\config.toml` on Windows. `--config FILE` or `TURNQ_CONFIG` selects another file. The active profile comes from `--profile NAME`, then `TURNQ_PROFILE`, then `default_profile`.
+The file is `$XDG_CONFIG_HOME/turnq/config.toml` or `~/.config/turnq/config.toml` on macOS and Linux and `%APPDATA%\TurnQ\config.toml` on Windows. `--config FILE` or `TURNQ_CONFIG` selects another file. Where this guide says `~/.turnq`, Windows uses `%USERPROFILE%\.turnq`. Models and the engine TurnQ installs are under `%LOCALAPPDATA%\TurnQ`. In a configuration file, write Windows paths in single quotes: `file = 'C:\models\kern.gguf'`. The active profile comes from `--profile NAME`, then `TURNQ_PROFILE`, then `default_profile`.
 
 ```toml
 schema = 1
@@ -327,5 +331,6 @@ Options from earlier versions that no longer exist are reported by name when the
 | `TURNQ_EPHEMERAL_ENGINE=1` | Give each TurnQ its own engine instead of a shared one. |
 | `TURNQ_NO_UPDATE_CHECK=1` | Skip the check for a newer release. |
 | `TURNQ_NO_RTK=1` | Run shell commands directly without `rtk rewrite` output compaction. |
+| `TURNQ_SHELL=cmd` | Windows: run the model's commands in `cmd.exe` even when Git Bash is installed. |
 | `TURNQ_LOG=off` | Disable writing to `~/.turnq/turnq.log`. |
 | `TURNQ_LOG_FILE` | Override the path of TurnQ's diagnostic log file. |

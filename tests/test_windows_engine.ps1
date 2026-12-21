@@ -83,6 +83,7 @@ max_output_tokens = 24
     if (-not $reply.Trim()) {
         throw 'The engine returned an empty reply.'
     }
+    "Reply from the engine: $($reply.Trim())"
     'Windows engine test passed.'
 } finally {
     & $TurnQ engine stop *> $null

@@ -4,7 +4,7 @@ TurnQ's release installers put a single executable in your user directory. They 
 
 The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples look up the newest release tag and download the installer from the matching source tag. To install another release, set `version` to its tag.
 
-After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. With the shell installer or on Windows, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
+After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. On Windows, TurnQ downloads `llama.cpp` itself. With the shell installer, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
 
 ## Homebrew (macOS and Linux)
 
@@ -59,8 +59,30 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version
 & "$env:LOCALAPPDATA\TurnQ\bin\turnq.exe" --version
 ```
 
-To choose a different location, add `-InstallDir 'path\to\bin'`. Add your install directory to your Windows user `Path` to run `turnq` by name.
+The installer adds the directory to your user `Path`, so `turnq` works by name in a new terminal. To choose a different location, add `-InstallDir 'path\to\bin'`. `-NoPathUpdate` leaves `Path` alone.
+
+### The engine on Windows
+
+The first run of `turnq` downloads llama.cpp when setup finishes. From the shell:
+
+```powershell
+turnq engine install
+```
+
+TurnQ picks the build for this machine: CUDA for an NVIDIA card (about 780 MB with the CUDA runtime), Vulkan for an AMD or Intel card with its own memory (about 30 MB), and a processor-only build otherwise. `turnq engine install cuda`, `vulkan` or `cpu` forces one. The files go to `%LOCALAPPDATA%\TurnQ\engine` and are checked against the SHA-256 of the llama.cpp release that TurnQ pins, the same version Homebrew installs on macOS. A profile with `engine = "llama-server"` uses this build. Set `engine` to a path to run your own.
+
+An NVIDIA card needs a current driver. Nothing else has to be installed: the CUDA runtime comes with the download.
+
+### Git for Windows
+
+Install [Git for Windows](https://git-scm.com/download/win) before you let a model work on code. Models write POSIX commands (`ls`, `grep`, `sed`), and TurnQ runs them in Git Bash when it is installed. Without it commands run in `cmd.exe` and many of them fail. `turnq doctor` shows which shell is in use.
+
+### Terminal
+
+Use Windows Terminal, the default on Windows 11, or the terminal in VS Code. The classic console window works with plain symbols. Shift+Enter adds a line, because Windows terminals keep Alt+Enter for full screen. Pasted text keeps its line breaks and is never sent on its own. Alt+V attaches an image from the clipboard.
 
 ## Upgrade or uninstall
 
-Rerun the same installer to upgrade. Use the same install directory and choose the desired release tag, or omit the version to install the latest stable release. To uninstall, delete `turnq` or `turnq.exe` from that directory.
+`turnq update` installs the newest release in place, on Windows too. With Homebrew it runs `brew upgrade`. You can also rerun the same installer: use the same install directory and choose the desired release tag, or omit the version to install the latest stable release. After an update on Windows, `turnq doctor` says when `turnq engine install` has a newer llama.cpp to fetch.
+
+To uninstall, delete `turnq` or `turnq.exe` from that directory. On Windows also delete `%LOCALAPPDATA%\TurnQ` (engine and models), `%APPDATA%\TurnQ` (configuration) and `%USERPROFILE%\.turnq` (sessions and logs).

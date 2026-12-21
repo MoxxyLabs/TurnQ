@@ -106,6 +106,20 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
         )),
     }
 
+    // The shell the model's commands run in matters on Windows only.
+    match crate::shell::current() {
+        crate::shell::Shell::Sh => {}
+        crate::shell::Shell::GitBash(bash) => checks.push(ok(
+            "shell",
+            format!("Commands run in Git Bash ({})", bash.display()),
+        )),
+        crate::shell::Shell::Cmd => checks.push(warn(
+            "shell",
+            "Git for Windows was not found, so commands run in cmd.exe. Models write POSIX commands and many of them fail there.",
+            "Install Git for Windows from https://git-scm.com/download/win, or set TURNQ_SHELL=cmd to keep cmd.exe on purpose.",
+        )),
+    }
+
     // 2. Configuration schema & active profile
     let loaded_cfg = match Config::load(Some(resolved_path.clone())) {
         Ok(cfg) => {
