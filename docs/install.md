@@ -2,7 +2,7 @@
 
 TurnQ's release installers put a single executable in your user directory. They verify the release archive against `SHA256SUMS` before replacing a previous installation. You can run them without administrator privileges.
 
-The installers look up the latest stable release when you omit the version. For a prerelease, pass the full tag, including the leading `v`. The examples look up the newest release tag and download the installer from the matching source tag. To install another release, set `version` to its tag.
+The shell installer looks up the latest stable release when you omit the version; for a prerelease, pass the full tag, including the leading `v`. The Windows installer does the same and takes the newest prerelease while there is no stable release. The examples that set `version` look up the newest release tag and download the installer from the matching source tag. To install another release, set `version` to its tag.
 
 After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. On Windows, TurnQ downloads `llama.cpp` itself. With the shell installer, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
 
@@ -45,21 +45,24 @@ To choose a different location, add `--install-dir "path/to/bin"`. Add your inst
 
 ## Windows
 
-TurnQ provides an x64 Windows binary. Run the installer in PowerShell with `curl.exe` available.
+TurnQ provides an x64 Windows binary. Paste this into PowerShell or the Command Prompt:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MoxxyLabs/TurnQ/main/install.ps1 | iex"
+```
+
+It installs the newest release into `%LOCALAPPDATA%\TurnQ\bin` and adds that directory to your user `Path`, so `turnq` works by name in a new terminal. It needs no administrator rights, writes nothing to the current folder, and uses `curl.exe`, which Windows 10 and 11 include.
+
+To review the installer first, or to pick the release or the directory, download it to your temporary folder and run it from there.
 
 ```powershell
 $version = (curl.exe -fsSL 'https://api.github.com/repos/MoxxyLabs/TurnQ/releases?per_page=1' | Out-String | ConvertFrom-Json)[0].tag_name
-curl.exe -q --proto '=https' --proto-redir '=https' --fail --location --output install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
-```
-
-Review `install.ps1`, then run it.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
+curl.exe -q --proto '=https' --proto-redir '=https' --fail --location --output "$env:TEMP\turnq-install.ps1" "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File "$env:TEMP\turnq-install.ps1" -Version $version
 & "$env:LOCALAPPDATA\TurnQ\bin\turnq.exe" --version
 ```
 
-The installer adds the directory to your user `Path`, so `turnq` works by name in a new terminal. To choose a different location, add `-InstallDir 'path\to\bin'`. `-NoPathUpdate` leaves `Path` alone.
+To choose a different location, add `-InstallDir 'path\to\bin'`. `-NoPathUpdate` leaves `Path` alone.
 
 ### The engine on Windows
 
@@ -83,6 +86,6 @@ Use Windows Terminal, the default on Windows 11, or the terminal in VS Code. The
 
 ## Upgrade or uninstall
 
-`turnq update` installs the newest release in place, on Windows too. With Homebrew it runs `brew upgrade`. You can also rerun the same installer: use the same install directory and choose the desired release tag, or omit the version to install the latest stable release. After an update on Windows, `turnq doctor` says when `turnq engine install` has a newer llama.cpp to fetch.
+`turnq update` installs the newest release in place, on Windows too. With Homebrew it runs `brew upgrade`. You can also rerun the same installer: use the same install directory and choose the desired release tag, or omit the version to install the default release. After an update on Windows, `turnq doctor` says when `turnq engine install` has a newer llama.cpp to fetch.
 
 To uninstall, delete `turnq` or `turnq.exe` from that directory. On Windows also delete `%LOCALAPPDATA%\TurnQ` (engine and models), `%APPDATA%\TurnQ` (configuration) and `%USERPROFILE%\.turnq` (sessions and logs).

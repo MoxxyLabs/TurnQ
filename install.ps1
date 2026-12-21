@@ -1,9 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateNotNullOrEmpty()]
     [string] $Version,
 
-    [ValidateNotNullOrEmpty()]
     [string] $InstallDir,
 
     [switch] $NoPathUpdate,
@@ -13,13 +11,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Checked here and not with a validation attribute: `irm ... | iex` runs this
+# text with the parameters unset, and PowerShell refuses such an attribute then.
+foreach ($name in 'Version', 'InstallDir') {
+    if ($PSBoundParameters.ContainsKey($name) -and -not $PSBoundParameters[$name]) {
+        throw "-$name must not be empty."
+    }
+}
+
 if ($Help) {
     @'
 Usage: .\install.ps1 [-Version TAG] [-InstallDir DIR] [-NoPathUpdate]
 
 Install TurnQ for the current user on x64 Windows.
   -Version TAG     Use this release tag, including the leading v.
-                   Default: the latest stable release.
+                   Default: the latest stable release, or the newest
+                   prerelease while there is no stable one.
   -InstallDir DIR  Destination directory. Default: $env:LOCALAPPDATA\TurnQ\bin.
   -NoPathUpdate    Do not add the destination directory to your user Path.
   -Help            Show this help.
@@ -57,16 +64,29 @@ function Invoke-ReleaseDownload {
 
 $releases = 'https://github.com/MoxxyLabs/TurnQ/releases'
 if (-not $Version) {
-    $noStable = 'Could not find a stable TurnQ release. To use a prerelease, pass -Version TAG.'
-    $releaseUrl = Invoke-ReleaseDownload -Arguments @(
-        '--output', 'NUL', '--write-out', '%{url_effective}', "$releases/latest"
-    ) -FailureMessage $noStable
-    if ($releaseUrl -cnotlike "$releases/tag/*") {
-        throw $noStable
+    $noRelease = 'Could not find a TurnQ release. To choose one, pass -Version TAG.'
+    $stable = ''
+    try {
+        $releaseUrl = Invoke-ReleaseDownload -Arguments @(
+            '--output', 'NUL', '--write-out', '%{url_effective}', "$releases/latest"
+        ) -FailureMessage $noRelease
+        if ($releaseUrl -clike "$releases/tag/*") {
+            $stable = $releaseUrl.Substring("$releases/tag/".Length) -replace '%2B', '+'
+        }
+    } catch {
     }
-    $Version = $releaseUrl.Substring("$releases/tag/".Length) -replace '%2B', '+'
-    if ($Version -cnotmatch "\A$core$build\z") {
-        throw $noStable
+    if ($stable -cmatch "\A$core$build\z") {
+        $Version = $stable
+    } else {
+        # GitHub names no latest release while every release is a prerelease.
+        $newest = Invoke-ReleaseDownload -Arguments @(
+            'https://api.github.com/repos/MoxxyLabs/TurnQ/releases?per_page=1'
+        ) -FailureMessage $noRelease
+        $tag = ($newest | Out-String | ConvertFrom-Json)[0].tag_name
+        if ($tag -cnotmatch "\A$core$prerelease$build\z") {
+            throw $noRelease
+        }
+        $Version = $tag
     }
 }
 
