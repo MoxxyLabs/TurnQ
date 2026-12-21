@@ -1871,6 +1871,11 @@ fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
                         "Installed Foundry Doc Packs ({} available, 0 GPU):",
                         packs.len()
                     );
+                    if packs.is_empty() {
+                        println!(
+                            "  No local packs installed. Doc packs are distributed as Ed25519-signed registry releases\n  (pulled with `turnq pull <model>`, or on demand via `turnq pack sync` / `turnq pack pull <slug>`)."
+                        );
+                    }
                     for p in &packs {
                         let eco = if p.ecosystem.is_empty() {
                             "any"

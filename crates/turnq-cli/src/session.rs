@@ -5505,6 +5505,38 @@ max_output_tokens = 1024
 
     #[test]
     fn run_command_failure_injects_turnq_doc_hint_once_and_skips_success() {
+        let _guard = crate::foundry_packs::test_env_lock();
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let fdir = std::env::temp_dir().join(format!(
+            "turnq-session-dochint-{}",
+            u64::from_ne_bytes(rand)
+        ));
+        let pdir = fdir.join("packs");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("zod4.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "zod4",
+                "title": "Zod 4.x",
+                "version": "4.x",
+                "ecosystem": "npm",
+                "semver_range": ">=4.0.0 <5.0.0",
+                "packages": ["zod"],
+                "files": [],
+                "chunks": [
+                    {"path": "packs/zod4.md", "kind": "doc", "symbol": "z.treeifyError and z.flattenError replacing deprecated ZodError.format()", "start_line": 0, "end_line": 0, "content": "In Zod 4, ZodError.format() is replaced by z.treeifyError(err) and z.flattenError(err)."},
+                    {"path": "packs/zod4.md", "kind": "doc", "symbol": "Top-level z.email() z.uuid() z.url()", "start_line": 0, "end_line": 0, "content": "Zod 4 promotes string format validators to top-level schemas."},
+                    {"path": "packs/zod4.md", "kind": "doc", "symbol": "z.strictObject() and z.looseObject()", "start_line": 0, "end_line": 0, "content": "Prefer z.strictObject() and z.looseObject()."},
+                    {"path": "packs/zod4.md", "kind": "doc", "symbol": "z.record(keySchema, valueSchema)", "start_line": 0, "end_line": 0, "content": "z.record takes two arguments in Zod 4."}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let prev_foundry = std::env::var_os("TURNQ_FOUNDRY_DIR");
+        std::env::set_var("TURNQ_FOUNDRY_DIR", &fdir);
+
         let active = vec!["zod4".to_owned()];
         let mut hinted = BTreeSet::new();
         let mut events_buf: Vec<u8> = Vec::new();
@@ -5529,9 +5561,15 @@ max_output_tokens = 1024
                 "stderr": "error TS2339: Property 'format' does not exist on ZodError. Use z.treeifyError / z.flattenError."
             }).to_string()
         });
-        assert!(
-            maybe_inject_error_doc_hint(&mut fail_msg, &active, &mut hinted, &mut out).unwrap()
-        );
+        let injected =
+            maybe_inject_error_doc_hint(&mut fail_msg, &active, &mut hinted, &mut out).unwrap();
+        match prev_foundry {
+            Some(v) => std::env::set_var("TURNQ_FOUNDRY_DIR", v),
+            None => std::env::remove_var("TURNQ_FOUNDRY_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&fdir);
+
+        assert!(injected);
         let parsed: Value = serde_json::from_str(fail_msg["content"].as_str().unwrap()).unwrap();
         let hint = parsed["_turnq_doc_hint"]
             .as_str()
