@@ -223,7 +223,7 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
         ));
     }
 
-    // 4. Offline MoxxyLabs Portal credentials check (zero network calls)
+    // 4. MoxxyLabs Portal credentials check (one refresh call when the cached token has expired)
     match portal::whoami() {
         Ok(who) if who.authenticated => {
             let seat = if who.has_dev_seat {

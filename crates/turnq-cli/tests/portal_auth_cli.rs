@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,14 @@ impl MockResponse {
             status: status.to_owned(),
             content_type: content_type.to_owned(),
             body,
+        }
+    }
+
+    fn redirect(location: &str) -> Self {
+        Self {
+            status: format!("307 Temporary Redirect\r\nLocation: {location}"),
+            content_type: "application/json".to_owned(),
+            body: b"{}".to_vec(),
         }
     }
 }
@@ -1569,4 +1577,545 @@ fn pack_pull_and_sync_verify_ed25519_signature_and_reject_tampering() {
     let cached_json: Value = serde_json::from_slice(&cached_pull.stdout).unwrap();
     assert_eq!(cached_json["cached"], true);
     assert_eq!(cached_json["verified_ed25519"], true);
+}
+
+const REFRESH_PATH: &str = "/api/registry/session/refresh";
+const LOGOUT_PATH: &str = "/api/registry/session/logout";
+// Nothing listens on the tcpmux port, so a connection is refused at once.
+const UNREACHABLE_PORTAL: &str = "http://127.0.0.1:1";
+
+fn session_jwt(email: &str, exp: u64) -> String {
+    make_test_jwt(&json!({
+        "sub": "usr_session",
+        "email": email,
+        "org_slug": "moxxy",
+        "has_dev_seat": true,
+        "foundry_access": true,
+        "exp": exp
+    }))
+}
+
+/// Writes credentials as `turnq login` leaves them and returns the file's bytes.
+fn write_session(
+    creds_path: &Path,
+    portal_url: &str,
+    jwt: &str,
+    refresh_token: Option<&str>,
+) -> Vec<u8> {
+    let mut creds = json!({
+        "schema_version": 1,
+        "portal_url": portal_url,
+        "token_type": "Bearer",
+        "entitlement_jwt": jwt,
+        "saved_at_unix": 1_700_000_000u64,
+        "kid": "kid-1",
+        "org_slug": "moxxy",
+        "has_dev_seat": true
+    });
+    if let Some(token) = refresh_token {
+        creds["refresh_token"] = json!(token);
+    }
+    let bytes = serde_json::to_vec_pretty(&creds).unwrap();
+    fs::write(creds_path, &bytes).unwrap();
+    bytes
+}
+
+fn stored_session(creds_path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(creds_path).unwrap()).unwrap()
+}
+
+fn turnq(creds_path: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(turnq_bin());
+    command
+        .env("TURNQ_CREDENTIALS_PATH", creds_path)
+        .env("TURNQ_STATE_DIR", creds_path.parent().unwrap())
+        .env("TURNQ_CONFIG", creds_path.with_file_name("config.toml"))
+        .env("TURNQ_FOUNDRY_DIR", creds_path.with_file_name("foundry"))
+        .env_remove("TURNQ_PORTAL_URL")
+        .args(args);
+    command
+}
+
+fn refreshed_session(jwt: &str) -> MockResponse {
+    MockResponse::json(
+        "200 OK",
+        &json!({
+            "token_type": "Bearer",
+            "entitlement_jwt": jwt,
+            "expires_in": 3600,
+            "kid": "kid-2",
+            "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest\n-----END PUBLIC KEY-----\n",
+            "org_slug": "moxxy",
+            "has_dev_seat": true,
+            "has_foundry_access": true,
+            "refresh_expires_in": 2_592_000
+        }),
+    )
+}
+
+fn empty_catalog_for(jwt: &str, req: &CapturedRequest) -> MockResponse {
+    let auth = req.headers.get("authorization").map(String::as_str);
+    if auth != Some(&format!("Bearer {jwt}")) {
+        return MockResponse::json("401 Unauthorized", &json!({"error": "invalid token"}));
+    }
+    MockResponse::json("200 OK", &json!({"orgSlug": "moxxy", "releases": []}))
+}
+
+fn paths(server: &MockServer) -> Vec<String> {
+    server.captured().into_iter().map(|req| req.path).collect()
+}
+
+#[test]
+fn an_expired_session_is_refreshed_before_a_registry_call() {
+    let tmp = TempDir::new("session-refresh");
+    let creds_path = tmp.root.join("credentials.json");
+    let old_jwt = session_jwt("old@moxxylabs.com", now_unix() - 60);
+    let new_exp = now_unix() + 3600;
+    let new_jwt = session_jwt("new@moxxylabs.com", new_exp);
+
+    let issued = new_jwt.clone();
+    let portal = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", REFRESH_PATH) => refreshed_session(&issued),
+        ("GET", "/api/registry/catalog") => empty_catalog_for(&issued, req),
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+    write_session(&creds_path, &portal.base_url, &old_jwt, Some("rt_keep_me"));
+
+    let list = turnq(&creds_path, &["adapter", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "adapter list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&list.stdout),
+        String::from_utf8_lossy(&list.stderr)
+    );
+    for secret in ["rt_keep_me", old_jwt.as_str(), new_jwt.as_str()] {
+        assert!(!printed.contains(secret), "a token was printed: {printed}");
+    }
+
+    let stored = stored_session(&creds_path);
+    assert_eq!(stored["entitlement_jwt"], new_jwt);
+    assert_eq!(stored["refresh_token"], "rt_keep_me");
+    assert_eq!(stored["expires_at_unix"], new_exp);
+    assert_eq!(stored["expires_in"], 3600);
+    assert_eq!(stored["kid"], "kid-2");
+    assert_eq!(stored["has_foundry_access"], true);
+    assert_eq!(stored["portal_url"], portal.base_url);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials.json must have 0600 permissions");
+    }
+
+    let captured = portal.captured();
+    assert_eq!(paths(&portal), [REFRESH_PATH, "/api/registry/catalog"]);
+    assert_eq!(captured[0].method, "POST");
+    let sent: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(sent, json!({"refresh_token": "rt_keep_me"}));
+
+    // The refreshed session is used as is by the next command.
+    let again = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(again.status.success());
+    assert_eq!(
+        paths(&portal),
+        [
+            REFRESH_PATH,
+            "/api/registry/catalog",
+            "/api/registry/catalog"
+        ]
+    );
+}
+
+#[test]
+fn a_rotated_refresh_token_replaces_the_stored_one() {
+    let tmp = TempDir::new("session-rotate");
+    let creds_path = tmp.root.join("credentials.json");
+    let old_jwt = session_jwt("old@moxxylabs.com", now_unix() - 60);
+    let new_jwt = session_jwt("new@moxxylabs.com", now_unix() + 3600);
+
+    let issued = new_jwt.clone();
+    let portal = MockServer::start(move |_req| {
+        MockResponse::json(
+            "200 OK",
+            &json!({"entitlement_jwt": issued, "refresh_token": "rt_rotated"}),
+        )
+    });
+    write_session(&creds_path, &portal.base_url, &old_jwt, Some("rt_first"));
+
+    let whoami = turnq(&creds_path, &["whoami", "--json"]).output().unwrap();
+    assert!(whoami.status.success());
+    let stored = stored_session(&creds_path);
+    assert_eq!(stored["entitlement_jwt"], new_jwt);
+    assert_eq!(stored["refresh_token"], "rt_rotated");
+    // Fields the answer leaves out keep their stored values.
+    assert_eq!(stored["kid"], "kid-1");
+    assert_eq!(stored["org_slug"], "moxxy");
+    assert_eq!(stored["has_dev_seat"], true);
+}
+
+#[test]
+fn an_ended_session_asks_for_a_new_login_and_keeps_the_file() {
+    let tmp = TempDir::new("session-ended");
+    let creds_path = tmp.root.join("credentials.json");
+    let old_jwt = session_jwt("old@moxxylabs.com", now_unix() - 60);
+
+    let portal = MockServer::start(|req| {
+        let sent: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        match (req.path.as_str(), sent["refresh_token"].as_str()) {
+            (REFRESH_PATH, Some("rt_revoked")) => MockResponse::json(
+                "401 Unauthorized",
+                &json!({"error": "Refresh token is not valid.", "code": "INVALID_REFRESH_TOKEN"}),
+            ),
+            (REFRESH_PATH, Some("rt_no_org")) => MockResponse::json(
+                "403 Forbidden",
+                &json!({
+                    "error": "This account is not a member of any organization.",
+                    "code": "NO_ORG_MEMBERSHIP"
+                }),
+            ),
+            _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+        }
+    });
+
+    let before = write_session(&creds_path, &portal.base_url, &old_jwt, Some("rt_revoked"));
+    let revoked = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(!revoked.status.success());
+    let stderr = String::from_utf8_lossy(&revoked.stderr);
+    assert!(
+        stderr.contains("session is no longer valid") && stderr.contains("turnq login"),
+        "stderr={stderr}"
+    );
+    assert!(!stderr.contains("rt_revoked"), "stderr={stderr}");
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+
+    // The portal's answer is final even while the stored token has a minute left.
+    let closing = session_jwt("old@moxxylabs.com", now_unix() + 60);
+    let before = write_session(&creds_path, &portal.base_url, &closing, Some("rt_revoked"));
+    let early = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(!early.status.success());
+    let stderr = String::from_utf8_lossy(&early.stderr);
+    assert!(stderr.contains("turnq login"), "stderr={stderr}");
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+
+    let before = write_session(&creds_path, &portal.base_url, &old_jwt, Some("rt_no_org"));
+    let no_org = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(!no_org.status.success());
+    let stderr = String::from_utf8_lossy(&no_org.stderr);
+    assert!(
+        stderr.contains("workspace membership is not active") && stderr.contains("turnq login"),
+        "stderr={stderr}"
+    );
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+
+    assert_eq!(paths(&portal), [REFRESH_PATH, REFRESH_PATH, REFRESH_PATH]);
+}
+
+#[test]
+fn a_refusal_without_the_portal_code_does_not_end_the_session() {
+    let tmp = TempDir::new("session-firewall");
+    let creds_path = tmp.root.join("credentials.json");
+    // Still valid, but inside the refresh window.
+    let jwt = session_jwt("dev@moxxylabs.com", now_unix() + 60);
+
+    let accepted = jwt.clone();
+    let portal = MockServer::start(move |req| match req.path.as_str() {
+        REFRESH_PATH => MockResponse::bytes(
+            "403 Forbidden",
+            "text/html",
+            b"<html>Checking your browser</html>".to_vec(),
+        ),
+        "/api/registry/catalog" => empty_catalog_for(&accepted, req),
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+    let before = write_session(&creds_path, &portal.base_url, &jwt, Some("rt_live"));
+
+    let list = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(
+        list.status.success(),
+        "adapter list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+}
+
+#[test]
+fn a_refresh_that_cannot_reach_the_portal_fails_only_once_the_session_expired() {
+    let tmp = TempDir::new("session-offline");
+    let creds_path = tmp.root.join("credentials.json");
+
+    let expired = session_jwt("dev@moxxylabs.com", now_unix() - 60);
+    let before = write_session(&creds_path, UNREACHABLE_PORTAL, &expired, Some("rt_live"));
+    let list = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(!list.status.success());
+    let stderr = String::from_utf8_lossy(&list.stderr);
+    assert!(
+        stderr.contains("Could not refresh your MoxxyLabs session"),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("turnq login"), "stderr={stderr}");
+    assert!(!stderr.contains("rt_live"), "stderr={stderr}");
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+
+    // Inside the refresh window the stored token still works.
+    let closing = session_jwt("dev@moxxylabs.com", now_unix() + 60);
+    let before = write_session(&creds_path, UNREACHABLE_PORTAL, &closing, Some("rt_live"));
+    let status = turnq(&creds_path, &["foundry", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["has_access"], true, "{status}");
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+}
+
+#[test]
+fn a_failed_refresh_is_not_repeated_within_one_command() {
+    let tmp = TempDir::new("session-backoff");
+    let creds_path = tmp.root.join("credentials.json");
+    let adapters_dir = tmp.root.join("adapters");
+    // Still valid, but inside the refresh window.
+    let jwt = session_jwt("dev@moxxylabs.com", now_unix() + 60);
+
+    let payload = b"GGUF adapter weights".to_vec();
+    let payload_sha = sha256_hex(&payload);
+    let r2 = MockServer::start(move |_req| {
+        MockResponse::bytes("200 OK", "application/octet-stream", payload.clone())
+    });
+    let r2_url = format!("{}/weights/adapter.gguf?sig=1", r2.base_url);
+    let accepted = jwt.clone();
+    let portal = MockServer::start(move |req| match req.path.as_str() {
+        REFRESH_PATH => {
+            MockResponse::json("503 Service Unavailable", &json!({"error": "try later"}))
+        }
+        "/api/registry/download" => MockResponse::json(
+            "200 OK",
+            &json!({
+                "downloadUrl": r2_url,
+                "provenanceId": "prov",
+                "publicKeyPem": "",
+                "signedManifest": {
+                    "payload": {
+                        "schema": "moxxy.adapter.manifest.v1",
+                        "release_id": "rel",
+                        "slug": "mod-demo",
+                        "version": "1.0.0",
+                        "base_model": "Qwen3.8-27B",
+                        "sha256": payload_sha,
+                        "size_mb": 1.0
+                    },
+                    "kid": "kid-1",
+                    "signature_b64": "sig"
+                }
+            }),
+        ),
+        "/api/registry/catalog" => empty_catalog_for(&accepted, req),
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+    write_session(&creds_path, &portal.base_url, &jwt, Some("rt_live"));
+
+    // The pull reads the credentials for the download and again for the base model lookup.
+    let pull = turnq(
+        &creds_path,
+        &[
+            "pull",
+            "mod-demo@1.0.0",
+            "--json",
+            "--dir",
+            adapters_dir.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        pull.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    assert_eq!(
+        paths(&portal),
+        [
+            REFRESH_PATH,
+            "/api/registry/download",
+            "/api/registry/catalog"
+        ]
+    );
+}
+
+#[test]
+fn a_session_that_is_still_valid_is_not_refreshed() {
+    let tmp = TempDir::new("session-valid");
+    let creds_path = tmp.root.join("credentials.json");
+    let jwt = session_jwt("dev@moxxylabs.com", now_unix() + 3600);
+
+    let accepted = jwt.clone();
+    let portal = MockServer::start(move |req| match req.path.as_str() {
+        "/api/registry/catalog" => empty_catalog_for(&accepted, req),
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+    let before = write_session(&creds_path, &portal.base_url, &jwt, Some("rt_live"));
+
+    let list = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(list.status.success());
+    let status = turnq(&creds_path, &["foundry", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let whoami = turnq(&creds_path, &["whoami"]).output().unwrap();
+    assert!(whoami.status.success());
+
+    assert_eq!(paths(&portal), ["/api/registry/catalog"]);
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+}
+
+#[test]
+fn a_session_without_a_refresh_token_expires_as_before() {
+    let tmp = TempDir::new("session-no-refresh-token");
+    let creds_path = tmp.root.join("credentials.json");
+    let expired = session_jwt("dev@moxxylabs.com", now_unix() - 60);
+    let portal = MockServer::start(|_req| MockResponse::json("200 OK", &json!({})));
+
+    // A token with no stored portal to send it to is not sent to the default one.
+    for (portal_url, refresh_token) in [
+        (portal.base_url.as_str(), None),
+        (portal.base_url.as_str(), Some("")),
+        ("", Some("rt_live")),
+    ] {
+        let before = write_session(&creds_path, portal_url, &expired, refresh_token);
+        let list = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+        assert!(!list.status.success());
+        let stderr = String::from_utf8_lossy(&list.stderr);
+        assert!(
+            stderr.contains("Your MoxxyLabs session has expired. Run `turnq login`"),
+            "stderr={stderr}"
+        );
+        let whoami = turnq(&creds_path, &["whoami", "--json"]).output().unwrap();
+        assert!(whoami.status.success());
+        let whoami: Value = serde_json::from_slice(&whoami.stdout).unwrap();
+        assert_eq!(whoami["expired"], true);
+        assert_eq!(fs::read(&creds_path).unwrap(), before);
+    }
+    assert!(portal.captured().is_empty());
+}
+
+#[test]
+fn whoami_refreshes_an_expired_session_and_reports_expired_when_it_cannot() {
+    let tmp = TempDir::new("session-whoami");
+    let creds_path = tmp.root.join("credentials.json");
+    let old_jwt = session_jwt("old@moxxylabs.com", now_unix() - 60);
+    let new_jwt = session_jwt("new@moxxylabs.com", now_unix() + 3600);
+
+    let issued = new_jwt.clone();
+    let portal = MockServer::start(move |req| {
+        let sent: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        match (req.path.as_str(), sent["refresh_token"].as_str()) {
+            (REFRESH_PATH, Some("rt_live")) => refreshed_session(&issued),
+            _ => MockResponse::json(
+                "401 Unauthorized",
+                &json!({"error": "Refresh token is not valid.", "code": "INVALID_REFRESH_TOKEN"}),
+            ),
+        }
+    });
+    // The refresh token goes to the portal that issued it, whatever the environment says.
+    let other_portal = MockServer::start(|_req| MockResponse::json("200 OK", &json!({})));
+
+    write_session(&creds_path, &portal.base_url, &old_jwt, Some("rt_live"));
+    let refreshed = turnq(&creds_path, &["whoami", "--json"])
+        .env("TURNQ_PORTAL_URL", &other_portal.base_url)
+        .output()
+        .unwrap();
+    assert!(refreshed.status.success());
+    let who: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(who["authenticated"], true);
+    assert_eq!(who["expired"], false);
+    assert_eq!(who["email"], "new@moxxylabs.com");
+    assert_eq!(who["kid"], "kid-2");
+    assert_eq!(stored_session(&creds_path)["entitlement_jwt"], new_jwt);
+    assert!(other_portal.captured().is_empty());
+
+    for portal_url in [portal.base_url.as_str(), UNREACHABLE_PORTAL] {
+        let before = write_session(&creds_path, portal_url, &old_jwt, Some("rt_revoked"));
+        let failed = turnq(&creds_path, &["whoami", "--json"]).output().unwrap();
+        assert!(
+            failed.status.success(),
+            "whoami failed: {}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+        let who: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(who["authenticated"], false);
+        assert_eq!(who["expired"], true);
+        assert_eq!(who["email"], "old@moxxylabs.com");
+        assert_eq!(fs::read(&creds_path).unwrap(), before);
+    }
+}
+
+#[test]
+fn logout_revokes_the_session_and_works_offline() {
+    let tmp = TempDir::new("session-logout");
+    let creds_path = tmp.root.join("credentials.json");
+    let jwt = session_jwt("dev@moxxylabs.com", now_unix() + 3600);
+    let portal = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", LOGOUT_PATH) => MockResponse::json("200 OK", &json!({"revoked": true})),
+        _ => MockResponse::json("404 Not Found", &json!({"error": "unknown route"})),
+    });
+
+    for portal_url in [portal.base_url.as_str(), UNREACHABLE_PORTAL] {
+        write_session(&creds_path, portal_url, &jwt, Some("rt_bye"));
+        let logout = turnq(&creds_path, &["logout", "--json"]).output().unwrap();
+        assert!(
+            logout.status.success(),
+            "logout failed: {}",
+            String::from_utf8_lossy(&logout.stderr)
+        );
+        let result: Value = serde_json::from_slice(&logout.stdout).unwrap();
+        assert_eq!(result["logged_out"], true);
+        assert_eq!(result["was_logged_in"], true);
+        assert!(!creds_path.exists());
+    }
+
+    let captured = portal.captured();
+    assert_eq!(paths(&portal), [LOGOUT_PATH]);
+    let sent: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(sent, json!({"refresh_token": "rt_bye"}));
+
+    // Nothing is sent when there is no session to revoke.
+    write_session(&creds_path, &portal.base_url, &jwt, None);
+    let logout = turnq(&creds_path, &["logout"]).output().unwrap();
+    assert!(logout.status.success());
+    assert!(!creds_path.exists());
+    assert_eq!(paths(&portal), [LOGOUT_PATH]);
+}
+
+#[test]
+fn the_refresh_token_does_not_follow_a_redirect() {
+    let tmp = TempDir::new("session-redirect");
+    let creds_path = tmp.root.join("credentials.json");
+    let expired = session_jwt("dev@moxxylabs.com", now_unix() - 60);
+    let elsewhere = MockServer::start(|_req| MockResponse::json("200 OK", &json!({})));
+    let target = format!("{}{REFRESH_PATH}", elsewhere.base_url);
+    let logout_target = format!("{}{LOGOUT_PATH}", elsewhere.base_url);
+    let portal = MockServer::start(move |req| match req.path.as_str() {
+        REFRESH_PATH => MockResponse::redirect(&target),
+        _ => MockResponse::redirect(&logout_target),
+    });
+    let before = write_session(&creds_path, &portal.base_url, &expired, Some("rt_live"));
+
+    let list = turnq(&creds_path, &["adapter", "list"]).output().unwrap();
+    assert!(!list.status.success());
+    let stderr = String::from_utf8_lossy(&list.stderr);
+    assert!(
+        stderr.contains("Could not refresh your MoxxyLabs session"),
+        "stderr={stderr}"
+    );
+    assert_eq!(fs::read(&creds_path).unwrap(), before);
+
+    let logout = turnq(&creds_path, &["logout"]).output().unwrap();
+    assert!(logout.status.success());
+    assert_eq!(paths(&portal), [REFRESH_PATH, LOGOUT_PATH]);
+    assert!(elsewhere.captured().is_empty());
 }
