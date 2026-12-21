@@ -437,7 +437,7 @@ fn resolve_existing_image_path(raw: &str) -> Option<PathBuf> {
             decoded
         }
     } else if let Some(rest) = unquoted.strip_prefix("~/") {
-        let home = env::var_os("HOME")?;
+        let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
         let mut p = PathBuf::from(home);
         p.push(rest);
         return check_image_file(p);

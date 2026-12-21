@@ -3339,7 +3339,7 @@ pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
             provider::daemon::effective_context_tokens_for_model(
                 *context_tokens,
-                provider::daemon::host_ram_bytes(),
+                provider::daemon::model_memory_bytes(),
                 model_bytes,
                 &selection.profile.model,
                 options,

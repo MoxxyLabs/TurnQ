@@ -61,6 +61,20 @@ pub(crate) fn enabled() -> bool {
         && io::stderr().is_terminal()
         && env::var_os("TERM").is_none_or(|term| term != "dumb")
         && env::var_os("TURNQ_PLAIN").is_none_or(|value| value != "1")
+        && escapes_supported()
+}
+
+/// Whether the console acts on escape sequences. A Windows console in legacy
+/// mode prints them. Asking switches them on where the console can.
+pub(crate) fn escapes_supported() -> bool {
+    #[cfg(windows)]
+    {
+        crossterm::ansi_support::supports_ansi()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn color_enabled() -> bool {
@@ -199,8 +213,15 @@ impl Glyphs {
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
             .into_iter()
             .find_map(env::var_os);
+        // The classic Windows console has no font fallback and shows these
+        // glyphs as boxes. Windows Terminal, VS Code and others name themselves.
+        let classic_console = cfg!(windows)
+            && ["WT_SESSION", "TERM_PROGRAM", "TERM"]
+                .into_iter()
+                .all(|name| env::var_os(name).is_none());
         if env::var_os("TURNQ_ASCII").is_some_and(|value| value == "1")
             || locale.is_some_and(|locale| locale == "C" || locale == "POSIX")
+            || classic_console
         {
             Self::ASCII
         } else {
@@ -1758,7 +1779,14 @@ impl Chat {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Char('v' | 'V') if super_key || control => self.paste_from_clipboard(),
+            // Windows terminals keep Ctrl+V for their own paste of text.
+            KeyCode::Char('v' | 'V')
+                if super_key
+                    || control
+                    || (cfg!(windows) && key.modifiers.contains(KeyModifiers::ALT)) =>
+            {
+                self.paste_from_clipboard()
+            }
             KeyCode::Char('c' | 'C') if super_key || (control && shift) => {
                 if let Some(text) = self.editor.selected_text() {
                     let _ = clipboard::copy(text);

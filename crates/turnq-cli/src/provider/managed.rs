@@ -414,7 +414,7 @@ impl Managed {
 
         let effective_ctx = daemon::effective_context_tokens_for_model(
             *context_tokens,
-            daemon::host_ram_bytes(),
+            daemon::model_memory_bytes(),
             Some(artifacts[0].stamp.size),
             model,
             options,
@@ -423,7 +423,7 @@ impl Managed {
             Some(options.parallel_sessions.unwrap_or_else(|| {
                 crate::hardware::default_parallel_sessions(
                     crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size)),
-                    daemon::host_ram_bytes(),
+                    daemon::model_memory_bytes(),
                     Some(artifacts[0].stamp.size),
                     effective_ctx,
                     options.kv_cache_type.as_deref(),
@@ -1297,11 +1297,14 @@ pub(super) fn isolate_engine_signals(command: &mut Command) {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // Without a console of its own the engine would end with the window of the
+    // TurnQ that started it, also while another window still uses it.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 }
 

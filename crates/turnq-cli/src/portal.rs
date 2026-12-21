@@ -1255,7 +1255,7 @@ fn load_cached_pull(
 }
 
 pub(crate) fn host_ram() -> Option<u64> {
-    crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test))
+    crate::provider::daemon::model_memory_bytes().filter(|_| !cfg!(test))
 }
 
 fn resolve_base_model_release<'a>(

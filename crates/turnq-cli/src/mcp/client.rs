@@ -298,6 +298,21 @@ fn answer_server_request(message: &Value) -> Option<Value> {
     })
 }
 
+/// `program.cmd` or `program.bat` on PATH, for a command given without an extension.
+#[cfg(windows)]
+fn batch_launcher(program: &str) -> Option<std::path::PathBuf> {
+    if std::path::Path::new(program).extension().is_some() {
+        return None;
+    }
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search).find_map(|dir| {
+        ["cmd", "bat"]
+            .into_iter()
+            .map(|extension| dir.join(format!("{program}.{extension}")))
+            .find(|script| script.is_file())
+    })
+}
+
 struct StdioPipe {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -307,7 +322,7 @@ struct StdioPipe {
 
 impl StdioPipe {
     fn spawn(program: &str, config: &ServerConfig) -> Result<Self, Error> {
-        let build = |program: &str, args: &[String]| {
+        let build = |program: &std::ffi::OsStr, args: &[String]| {
             let mut command = Command::new(program);
             command
                 .args(args)
@@ -320,14 +335,17 @@ impl StdioPipe {
             }
             command
         };
-        let spawned = build(program, &config.args).spawn();
-        // npx and other launchers are .cmd scripts on Windows, which only cmd.exe runs.
+        let spawned = build(program.as_ref(), &config.args).spawn();
+        // npx and other launchers are .cmd scripts on Windows. Started by their
+        // full path, the standard library quotes their arguments for cmd.exe,
+        // which a plain `cmd /C npx ...` would split at `&` or `|`.
         #[cfg(windows)]
         let spawned = match spawned {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut args = vec!["/C".to_owned(), program.to_owned()];
-                args.extend(config.args.iter().cloned());
-                build("cmd.exe", &args).spawn()
+                match batch_launcher(program) {
+                    Some(script) => build(script.as_os_str(), &config.args).spawn(),
+                    None => Err(error),
+                }
             }
             other => other,
         };

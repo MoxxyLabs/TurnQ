@@ -6,6 +6,8 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $InstallDir,
 
+    [switch] $NoPathUpdate,
+
     [switch] $Help
 )
 
@@ -13,12 +15,13 @@ $ErrorActionPreference = 'Stop'
 
 if ($Help) {
     @'
-Usage: .\install.ps1 [-Version TAG] [-InstallDir DIR]
+Usage: .\install.ps1 [-Version TAG] [-InstallDir DIR] [-NoPathUpdate]
 
 Install TurnQ for the current user on x64 Windows.
   -Version TAG     Use this release tag, including the leading v.
                    Default: the latest stable release.
   -InstallDir DIR  Destination directory. Default: $env:LOCALAPPDATA\TurnQ\bin.
+  -NoPathUpdate    Do not add the destination directory to your user Path.
   -Help            Show this help.
 '@
     return
@@ -159,4 +162,35 @@ try {
     "Installed TurnQ $Version to $destination"
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
+}
+
+if (-not $NoPathUpdate) {
+    # The value is read and written unexpanded, so entries such as %USERPROFILE%\bin stay as they are.
+    $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try {
+        $userPath = [string] $environment.GetValue(
+            'Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $entries = @($userPath -split ';' | Where-Object { $_ })
+        $wanted = $InstallDir.TrimEnd('\')
+        $present = @($entries | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $wanted
+        })
+        if ($present.Count -eq 0) {
+            $kind = if ($environment.GetValueNames() -contains 'Path') {
+                $environment.GetValueKind('Path')
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            $environment.SetValue('Path', (($entries + $wanted) -join ';'), $kind)
+            # Open programs learn of the change from the broadcast that setting a user variable sends.
+            [Environment]::SetEnvironmentVariable('TURNQ_PATH_UPDATED', '1', 'User')
+            [Environment]::SetEnvironmentVariable(
+                'TURNQ_PATH_UPDATED', [System.Management.Automation.Language.NullString]::Value, 'User'
+            )
+            "Added $wanted to your user Path. Open a new terminal to run turnq."
+        }
+    } finally {
+        $environment.Dispose()
+    }
 }

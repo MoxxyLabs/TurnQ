@@ -3421,7 +3421,7 @@ fn context_bounds(current: &Selection<'_>) -> ContextBounds {
             ..
         } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
-            let ram = crate::provider::daemon::host_ram_bytes();
+            let ram = crate::provider::daemon::model_memory_bytes();
             let family =
                 crate::hardware::ModelFamily::from_hint(&current.profile.model, model_bytes);
             let native_max = family.native_max_context();
@@ -3572,7 +3572,7 @@ fn set_context(
         Backend::Llama { options, .. } => {
             crate::provider::daemon::effective_context_tokens_for_model(
                 requested,
-                crate::provider::daemon::host_ram_bytes(),
+                crate::provider::daemon::model_memory_bytes(),
                 bounds.model_bytes,
                 &current.profile.model,
                 options,
@@ -4165,8 +4165,14 @@ fn help_text() -> String {
         .map(|(command, description)| format!("{command:<11} {description}"))
         .collect::<Vec<_>>()
         .join("\n");
+    // Windows terminals take Alt+Enter for full screen and Ctrl+V for their own paste.
+    let keys = if cfg!(windows) {
+        "Shift+Enter adds a line. Alt+V pastes an image from the clipboard."
+    } else {
+        "Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor."
+    };
     format!(
-        "{commands}\n\nEnter sends. Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor.\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: type and press Enter to queue a steering message (injected before the next step); /status, /goal status, /queue, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
+        "{commands}\n\nEnter sends. {keys}\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: type and press Enter to queue a steering message (injected before the next step); /status, /goal status, /queue, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
     )
 }
 

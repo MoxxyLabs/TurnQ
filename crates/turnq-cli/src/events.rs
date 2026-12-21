@@ -86,7 +86,8 @@ impl<'a> TurnOutput<'a> {
 
     fn with_sink(sink: Target<'a>, number: u64) -> Self {
         let links = (matches!(sink, Target::Writer(_, OutputMode::Terminal))
-            && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+            && crate::terminal::escapes_supported())
         .then(StreamingLinks::new);
         Self {
             sink,

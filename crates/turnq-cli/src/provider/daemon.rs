@@ -134,6 +134,27 @@ pub(crate) fn host_ram_bytes() -> Option<u64> {
     *CACHED.get_or_init(detect_host_ram_bytes)
 }
 
+/// The memory models are sized by: system memory, and with it the memory of a
+/// graphics card that has its own.
+pub(crate) fn model_memory_bytes() -> Option<u64> {
+    host_ram_bytes()
+        .map(|ram| crate::hardware::model_memory_bytes(ram, crate::gpu::dedicated_vram_bytes()))
+}
+
+/// "32 GB RAM", with the graphics cards that have memory of their own.
+pub(crate) fn memory_summary() -> Option<String> {
+    let ram_gb = host_ram_bytes().map(|bytes| (bytes + GIB / 2) / GIB)?;
+    let mut summary = format!("{ram_gb} GB RAM");
+    for gpu in crate::gpu::dedicated() {
+        summary.push_str(&format!(
+            " + {} ({} GB)",
+            gpu.name,
+            (gpu.vram_bytes + GIB / 2) / GIB
+        ));
+    }
+    Some(summary)
+}
+
 fn detect_host_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -274,7 +295,7 @@ pub(crate) fn recommended_context_tokens_for_ram(
 }
 
 pub(crate) fn recommended_context_tokens(model_size_bytes: Option<u64>) -> u32 {
-    recommended_context_tokens_for_ram(host_ram_bytes(), model_size_bytes)
+    recommended_context_tokens_for_ram(model_memory_bytes(), model_size_bytes)
 }
 
 /// Whether the host has enough unified RAM headroom to run the ~1.1 GB DFlash 2
@@ -314,7 +335,7 @@ pub(crate) fn auto_context_tokens_for_model(
 ) -> u32 {
     let model_bytes = model_file.metadata().ok().map(|m| m.len());
     crate::hardware::auto_context_tokens(
-        host_ram_bytes(),
+        model_memory_bytes(),
         model_bytes,
         crate::hardware::ModelFamily::from_hint(model_hint, model_bytes),
         options.kv_cache_type.as_deref(),
@@ -604,19 +625,41 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
-            })
+        windows_pid_alive(pid)
     }
     #[cfg(not(any(unix, windows)))]
     {
         false
+    }
+}
+
+/// Asks the system directly. The watchdog checks every client several times a
+/// minute, which is too often to start `tasklist` for each.
+#[cfg(windows)]
+fn windows_pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // SAFETY: OpenProcess takes plain values and returns null on failure. The
+    // handle it returns is used for one query with a live out pointer and closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // A process this user may not open still exists.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code = 0;
+        let known = GetExitCodeProcess(process, &mut exit_code) != 0;
+        CloseHandle(process);
+        !known || exit_code == STILL_ACTIVE
     }
 }
 

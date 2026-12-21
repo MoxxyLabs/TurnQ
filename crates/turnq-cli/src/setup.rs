@@ -64,9 +64,16 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
     ),
 ];
 
+/// The memory models are sized by, in GB. With a graphics card that has its
+/// own memory this is more than the system memory alone.
 fn host_ram_gb() -> Option<u64> {
     const GIB: u64 = 1024 * 1024 * 1024;
-    provider::daemon::host_ram_bytes().map(|b| (b + (GIB / 2)) / GIB)
+    provider::daemon::model_memory_bytes().map(|b| (b + (GIB / 2)) / GIB)
+}
+
+/// What the machine has, for display: "32 GB RAM + NVIDIA GeForce RTX 4090 (24 GB)".
+fn detected_memory() -> String {
+    provider::daemon::memory_summary().unwrap_or_else(|| "unknown memory".into())
 }
 
 fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
@@ -85,7 +92,8 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
         Some(gb) => {
             let rec = crate::hardware::recommend_for_ram(Some(gb * crate::hardware::GIB));
             format!(
-                "Detected machine: {gb} GB RAM · recommended: {} @ {}K ctx",
+                "Detected machine: {} · recommended: {} @ {}K ctx",
+                detected_memory(),
                 rec.label,
                 rec.default_context_tokens / 1024
             )
@@ -456,23 +464,23 @@ fn guide(
                 choices.push("Back");
                 let details = match ram_gb {
                     Some(gb) if gb <= 18 => vec![
-                        format!("Detected {gb} GB RAM: KERN-14B Q4_K_M is recommended for smooth zero-swap coding."),
+                        format!("Detected {}: KERN-14B Q4_K_M is recommended for smooth zero-swap coding.", detected_memory()),
                         "Context size is automatically sized to your laptop RAM.".into(),
                     ],
                     Some(gb) if gb <= 26 => vec![
-                        format!("Detected {gb} GB RAM: KERN-27B Q3_K_M (32K ctx) is safest until Qwen4 2-bit passes 24 GB validation."),
+                        format!("Detected {}: KERN-27B Q3_K_M (32K ctx) is safest until Qwen4 2-bit passes 24 GB validation.", detected_memory()),
                         "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
                     ],
                     Some(gb) if gb <= 34 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended."),
+                        format!("Detected {}: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
                         "Engram shard stays CPU-mmap (-ot per_layer_token_embd=CPU); UD-Q3_K_XL saves +1 GB wired RAM.".into(),
                     ],
                     Some(gb) if gb <= 44 => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-Q4_K_M (64K ctx, bounded thinking 1024) is recommended."),
+                        format!("Detected {}: Qwen4-35B-A3B UD-Q4_K_M (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
                         "Engram shard stays CPU-mmap with full 64K Sparse Attention context.".into(),
                     ],
-                    Some(gb) => vec![
-                        format!("Detected {gb} GB RAM: Qwen4-35B-A3B UD-Q5_K_M (64K ctx, bounded thinking 1024) is recommended."),
+                    Some(_) => vec![
+                        format!("Detected {}: Qwen4-35B-A3B UD-Q5_K_M (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
                         "Context size and --cache-ram are tuned automatically for your RAM.".into(),
                     ],
                     None => vec![
@@ -587,13 +595,14 @@ fn guide(
                     ),
                 };
                 let safe_ctx = crate::hardware::recommended_context_tokens(
-                    provider::daemon::host_ram_bytes(),
+                    provider::daemon::model_memory_bytes(),
                     Some(kern.approx_bytes),
                     crate::hardware::ModelFamily::from_hint(kern.spec, Some(kern.approx_bytes)),
                 );
                 let ram_ctx_line = match host_ram_gb() {
-                    Some(gb) => format!(
-                        "Memory tuning: {gb} GB RAM -> {safe_ctx} token safe context (prevents swapping)"
+                    Some(_) => format!(
+                        "Memory tuning: {} -> {safe_ctx} token safe context (prevents swapping)",
+                        detected_memory()
                     ),
                     None => format!("Memory tuning: {safe_ctx} token safe context + q8_0 KV cache"),
                 };

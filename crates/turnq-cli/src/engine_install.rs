@@ -257,7 +257,7 @@ fn stage_build(backend: Backend, stage: &Path, cancel: &AtomicBool) -> Result<Pa
             asset.name
         );
         crate::download::fetch_verified(&url, &archive, asset.sha256, true, cancel)?;
-        unpack(&archive, &files)?;
+        crate::download::unpack_zip(&archive, &files)?;
         let _ = fs::remove_file(&archive);
     }
     let server = files.join(SERVER);
@@ -274,31 +274,6 @@ fn stage_build(backend: Backend, stage: &Path, cancel: &AtomicBool) -> Result<Pa
         ));
     }
     Ok(files)
-}
-
-/// Windows ships bsdtar, which reads zip archives. A `tar` earlier on PATH may
-/// be GNU tar, which does not.
-fn unpack(archive: &Path, into: &Path) -> Result<(), String> {
-    let tar = env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("tar.exe"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("tar"));
-    let unpacked = std::process::Command::new(tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if unpacked {
-        Ok(())
-    } else {
-        Err(format!(
-            "Could not unpack {}. TurnQ needs tar.exe, which Windows 10 and later include.",
-            archive.display()
-        ))
-    }
 }
 
 fn write_record(root: &Path, record: &Record) -> Result<(), String> {

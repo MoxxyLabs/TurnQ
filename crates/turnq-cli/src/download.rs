@@ -2,7 +2,8 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -25,6 +26,31 @@ pub(crate) fn fetch_verified(
         let _ = fs::remove_file(dest);
     }
     result
+}
+
+/// Unpacks a zip archive on Windows, which ships bsdtar. A `tar` earlier on
+/// PATH may be GNU tar, which does not read zip.
+pub(crate) fn unpack_zip(archive: &Path, into: &Path) -> Result<(), String> {
+    let tar = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("tar.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("tar"));
+    let unpacked = Command::new(tar)
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(into)
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if unpacked {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not unpack {}. TurnQ needs tar.exe, which Windows 10 and later include.",
+            archive.display()
+        ))
+    }
 }
 
 fn fetch(

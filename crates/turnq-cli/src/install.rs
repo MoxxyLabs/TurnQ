@@ -1385,7 +1385,7 @@ fn register_in_config(
                     (*context_tokens).min(family.native_max_context())
                 } else {
                     crate::hardware::recommended_context_tokens(
-                        crate::provider::daemon::host_ram_bytes(),
+                        crate::provider::daemon::model_memory_bytes(),
                         model_bytes,
                         family,
                     )

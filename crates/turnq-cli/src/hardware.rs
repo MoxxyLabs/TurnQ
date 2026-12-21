@@ -318,6 +318,29 @@ fn memory_needed_gib(gpu_gib: f64) -> f64 {
     (gpu_gib / GPU_SHARE).max(gpu_gib + QWEN4_SHARD_RESIDENT_GIB + SYSTEM_RESERVE_GIB)
 }
 
+// What the engine leaves free on a graphics card (1 GiB), plus the desktop's share.
+const VRAM_MARGIN_GIB: f64 = 1.5;
+
+/// The memory to size models by on a host whose graphics card has its own
+/// memory: the size of a unified-memory machine that fits the same models.
+///
+/// The engine keeps what the card cannot hold in system memory, so a model
+/// fits when its GPU part is at most the card plus the system memory left
+/// after the reserve. `memory_needed_gib` is inverted for that amount, which
+/// lets every sizing rule written for unified memory apply unchanged.
+pub(crate) fn model_memory_bytes(ram_bytes: u64, vram_bytes: Option<u64>) -> u64 {
+    let Some(vram) = vram_bytes else {
+        return ram_bytes;
+    };
+    let gib = |bytes: u64| bytes as f64 / GIB as f64;
+    let spare_ram = gib(ram_bytes) - QWEN4_SHARD_RESIDENT_GIB - SYSTEM_RESERVE_GIB;
+    if spare_ram < 0.0 {
+        return ram_bytes;
+    }
+    let gpu_part = (gib(vram) - VRAM_MARGIN_GIB).max(0.0) + spare_ram;
+    (memory_needed_gib(gpu_part) * GIB as f64) as u64
+}
+
 fn kv_bytes_per_value(kv_cache_type: Option<&str>) -> f64 {
     match kv_cache_type.map(str::to_ascii_lowercase).as_deref() {
         Some("q8_0") => 34.0 / 32.0,
@@ -566,6 +589,37 @@ mod tests {
         assert!(!fits(iq4xs, 24) && !fits(q3xl, 24) && !fits(q2xl, 24));
         assert!(fits(iq2m, 24));
         assert!(!fits(q2xl, 18) && !fits(iq2m, 18));
+    }
+
+    #[test]
+    fn a_graphics_card_adds_its_memory_to_what_models_are_sized_by() {
+        let mib = |n: u64| n * 1024 * 1024;
+        let (q5km, iq4xs) = (mib(25_764), mib(19_566));
+        let fits = |core: u64, ram_gb: u64, vram_gb: Option<u64>| {
+            let memory = model_memory_bytes(ram_gb * GIB, vram_gb.map(|gb| gb * GIB));
+            qwen4_memory_needed_gib(core) <= memory as f64 / GIB as f64
+        };
+        // Without a card the system memory is all there is.
+        assert_eq!(model_memory_bytes(32 * GIB, None), 32 * GIB);
+        assert!(!fits(iq4xs, 16, None));
+        // 16 GB of system memory is enough once a 24 GB card holds the model.
+        assert!(fits(iq4xs, 16, Some(24)));
+        assert!(fits(q5km, 16, Some(24)));
+        // A 12 GB card holds part of it, and 32 GB of system memory the rest.
+        assert!(fits(iq4xs, 32, Some(12)));
+        assert!(!fits(iq4xs, 16, Some(12)));
+        // The Engram table and the system still need their share of system memory.
+        assert!(!fits(iq4xs, 6, Some(48)));
+        assert_eq!(
+            auto_context_tokens(
+                Some(model_memory_bytes(16 * GIB, Some(24 * GIB))),
+                Some(iq4xs),
+                ModelFamily::KernQwen4,
+                Some("q8_0"),
+                None,
+            ),
+            131_072
+        );
     }
 
     #[test]

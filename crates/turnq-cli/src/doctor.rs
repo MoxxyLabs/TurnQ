@@ -57,8 +57,9 @@ fn fail(id: &str, detail: impl Into<String>, fix: impl Into<String>) -> DoctorCh
 
 pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> DoctorReport {
     let mut checks = Vec::new();
-    let ram_bytes = daemon::host_ram_bytes();
-    let host_ram_gb = ram_bytes.map(|b| (b + (GIB / 2)) / GIB);
+    let host_ram_gb = daemon::host_ram_bytes().map(|b| (b + (GIB / 2)) / GIB);
+    // Models are sized by system memory plus a graphics card's own.
+    let ram_bytes = daemon::model_memory_bytes();
     let state_dir = daemon::state_dir().map(|p| p.display().to_string());
 
     let resolved_path = match config::resolve_path(explicit_config) {
@@ -84,14 +85,20 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
     // 1. Hardware summary
     let hw_rec = hardware::recommend_for_ram(ram_bytes);
     match host_ram_gb {
-        Some(gb) => checks.push(ok(
-            "hardware",
-            format!(
-                "{gb} GB unified RAM detected · recommended: {} @ {}K ctx",
-                hw_rec.label,
-                hw_rec.default_context_tokens / 1024
-            ),
-        )),
+        Some(gb) => {
+            let detected = match daemon::memory_summary() {
+                Some(summary) if !crate::gpu::dedicated().is_empty() => summary,
+                _ => format!("{gb} GB unified RAM"),
+            };
+            checks.push(ok(
+                "hardware",
+                format!(
+                    "{detected} detected · recommended: {} @ {}K ctx",
+                    hw_rec.label,
+                    hw_rec.default_context_tokens / 1024
+                ),
+            ))
+        }
         None => checks.push(warn(
             "hardware",
             "Could not detect host RAM; using conservative 32K context fallback.",
