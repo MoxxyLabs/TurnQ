@@ -1,0 +1,38 @@
+name: Windows engine
+
+# Downloads the llama.cpp build TurnQ pins for Windows and answers one prompt with it.
+# It needs the network, so it stays out of the offline public checks.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/windows-engine.yml
+      - tests/test_windows_engine.ps1
+      - crates/turnq-cli/src/engine_install.rs
+      - crates/turnq-cli/src/download.rs
+      - crates/turnq-cli/src/gpu.rs
+      - crates/turnq-cli/src/provider/managed.rs
+      - crates/turnq-cli/src/provider/daemon.rs
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  engine:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 build --workspace --locked
+      - name: Install the engine and answer a prompt
+        shell: powershell
+        run: ./tests/test_windows_engine.ps1 -TurnQ "$env:GITHUB_WORKSPACE\target\debug\turnq.exe"
