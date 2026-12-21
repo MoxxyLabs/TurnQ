@@ -1064,7 +1064,12 @@ fn grouped_help_subcommand_help_and_doctor_json_work_offline() {
 
     let missing_dir = ConfigFile::new("");
     let missing_cfg = missing_dir.root.join("does-not-exist.toml");
+    // Doctor refreshes an expired login: keep it off the developer's own.
     let bad = binary()
+        .env(
+            "TURNQ_CREDENTIALS_PATH",
+            missing_dir.root.join("credentials.json"),
+        )
         .args([
             "doctor",
             "--config",
@@ -1083,6 +1088,10 @@ fn grouped_help_subcommand_help_and_doctor_json_work_offline() {
         "schema = 1\ndefault_profile = \"demo\"\n\n[profiles.demo]\nprovider = \"demo\"\nmodel = \"offline-demo\"\n",
     );
     let good = binary()
+        .env(
+            "TURNQ_CREDENTIALS_PATH",
+            ok_cfg.root.join("credentials.json"),
+        )
         .args([
             "doctor",
             "--config",

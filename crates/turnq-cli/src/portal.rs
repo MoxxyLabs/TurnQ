@@ -15,12 +15,23 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORTAL_URL: &str = "https://app.moxxylabs.com";
 const CLIENT_NAME: &str = "turnq-cli";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_API_TIMEOUT: Duration = Duration::from_secs(30);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
+// A refresh can run inside a chat turn, so a portal that does not answer must
+// not hold the turn for the full API timeout.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
+const REFRESH_WINDOW_SECS: u64 = 120;
+// A chat session checks Foundry access several times per turn. A failed refresh
+// is reused for this long, so an unreachable portal or an ended session costs
+// one request per minute, not one per check.
+const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(60);
+static LAST_REFRESH_FAILURE: Mutex<Option<(Instant, RefreshError)>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct LoginOptions {
@@ -380,6 +391,40 @@ struct DevicePollResponse {
     has_foundry_access: Option<bool>,
     #[serde(default)]
     message: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SessionRequest<'a> {
+    refresh_token: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SessionRefreshResponse {
+    #[serde(default)]
+    entitlement_jwt: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    kid: Option<String>,
+    #[serde(default)]
+    public_key_pem: Option<String>,
+    #[serde(default)]
+    org_slug: Option<String>,
+    #[serde(default)]
+    has_dev_seat: Option<bool>,
+    #[serde(default)]
+    has_foundry_access: Option<bool>,
+}
+
+#[derive(Clone)]
+enum RefreshError {
+    /// The portal ended the session. The message is shown to the user as is.
+    SessionEnded(String),
+    /// The portal could not be asked or did not give a usable answer. Holds a
+    /// short cause; the stored session may still be good.
+    Transient(String),
 }
 
 #[derive(Serialize)]
@@ -750,12 +795,167 @@ fn load_valid_credentials() -> Result<(PathBuf, Credentials, Option<JwtClaims>),
         .as_ref()
         .and_then(|c| c.exp)
         .or(creds.expires_at_unix);
+    if exp.is_some_and(|e| now_unix().saturating_add(REFRESH_WINDOW_SECS) >= e) {
+        match refresh_session(&path, &creds) {
+            Some(Ok((fresh, fresh_claims))) => return Ok((path, fresh, Some(fresh_claims))),
+            Some(Err(RefreshError::SessionEnded(message))) => return Err(message),
+            Some(Err(RefreshError::Transient(cause))) if exp.is_some_and(|e| now_unix() >= e) => {
+                return Err(format!(
+                    "Could not refresh your MoxxyLabs session: {cause}. Check your connection or run `turnq login`."
+                ));
+            }
+            Some(Err(RefreshError::Transient(_))) | None => {}
+        }
+    }
     if exp.is_some_and(|e| now_unix() >= e) {
         return Err(
             "Your MoxxyLabs session has expired. Run `turnq login` to re-authenticate.".into(),
         );
     }
     Ok((path, creds, claims))
+}
+
+/// The portal that issued the stored refresh token, and the token. The token
+/// is sent nowhere else: `TURNQ_PORTAL_URL` and `--portal` do not apply here.
+fn session_endpoint(creds: &Credentials) -> Option<(String, &str)> {
+    // Unit tests read the developer's own credentials file. They must not send
+    // its token anywhere or rewrite it.
+    if cfg!(test) {
+        return None;
+    }
+    let refresh_token = creds
+        .refresh_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())?;
+    if creds.portal_url.trim().is_empty() {
+        return None;
+    }
+    let portal_url = resolve_portal_url_inner(None, None, Some(&creds.portal_url)).ok()?;
+    Some((portal_url, refresh_token))
+}
+
+/// Trades the stored refresh token for a new entitlement JWT and saves it.
+/// `None` when the credentials hold nothing to refresh with.
+fn refresh_session(
+    path: &Path,
+    creds: &Credentials,
+) -> Option<Result<(Credentials, JwtClaims), RefreshError>> {
+    let (portal_url, refresh_token) = session_endpoint(creds)?;
+    if let Some(recent) = recent_refresh_failure() {
+        return Some(Err(recent));
+    }
+    let refreshed = request_refresh(&portal_url, refresh_token)
+        .and_then(|issued| save_refreshed(path, creds, issued, &portal_url));
+    if let Err(error) = &refreshed {
+        if let Ok(mut last) = LAST_REFRESH_FAILURE.lock() {
+            *last = Some((Instant::now(), error.clone()));
+        }
+    }
+    Some(refreshed)
+}
+
+fn recent_refresh_failure() -> Option<RefreshError> {
+    let last = LAST_REFRESH_FAILURE.lock().ok()?;
+    let (at, error) = last.as_ref()?;
+    (at.elapsed() < REFRESH_RETRY_AFTER).then(|| error.clone())
+}
+
+fn request_refresh(
+    portal_url: &str,
+    refresh_token: &str,
+) -> Result<SessionRefreshResponse, RefreshError> {
+    let no_client = |_| RefreshError::Transient("cannot start the HTTP client".into());
+    block_on_session(async {
+        let client = build_session_client(REFRESH_TIMEOUT).map_err(no_client)?;
+        let resp = client
+            .post(format!("{portal_url}/api/registry/session/refresh"))
+            .json(&SessionRequest { refresh_token })
+            .send()
+            .await
+            .map_err(|e| {
+                RefreshError::Transient(if e.is_timeout() {
+                    format!("{portal_url} did not answer in time")
+                } else {
+                    format!("cannot reach {portal_url}")
+                })
+            })?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|_| unreadable(portal_url))?;
+        if status == StatusCode::OK {
+            return serde_json::from_str(&body).map_err(|_| unreadable(portal_url));
+        }
+        let code = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_owned));
+        Err(match (status, code.as_deref()) {
+            (StatusCode::UNAUTHORIZED, Some("INVALID_REFRESH_TOKEN")) => {
+                RefreshError::SessionEnded(
+                    "Your MoxxyLabs session is no longer valid. Run `turnq login` to re-authenticate."
+                        .into(),
+                )
+            }
+            (StatusCode::FORBIDDEN, Some("NO_ORG_MEMBERSHIP")) => {
+                RefreshError::SessionEnded(
+                    "Your MoxxyLabs session is no longer valid: your workspace membership is not active. Ask your admin, then run `turnq login`."
+                        .into(),
+                )
+            }
+            // A 401 or 403 without the portal's own code may come from a
+            // firewall or proxy in front of it, so it does not end the session.
+            _ => RefreshError::Transient(format!(
+                "{portal_url} answered HTTP {}",
+                status.as_u16()
+            )),
+        })
+    })
+    .map_err(no_client)?
+}
+
+fn unreadable(portal_url: &str) -> RefreshError {
+    RefreshError::Transient(format!("{portal_url} sent an unreadable response"))
+}
+
+fn save_refreshed(
+    path: &Path,
+    creds: &Credentials,
+    issued: SessionRefreshResponse,
+    portal_url: &str,
+) -> Result<(Credentials, JwtClaims), RefreshError> {
+    let jwt = issued
+        .entitlement_jwt
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| unreadable(portal_url))?;
+    let claims = decode_jwt_claims(&jwt).map_err(|_| unreadable(portal_url))?;
+    let saved_at = now_unix();
+    let fresh = Credentials {
+        entitlement_jwt: jwt,
+        refresh_token: issued
+            .refresh_token
+            .filter(|token| !token.trim().is_empty())
+            .or_else(|| creds.refresh_token.clone()),
+        expires_in: issued.expires_in,
+        expires_at_unix: claims
+            .exp
+            .or_else(|| issued.expires_in.map(|d| saved_at.saturating_add(d))),
+        saved_at_unix: saved_at,
+        kid: issued.kid.or_else(|| creds.kid.clone()),
+        public_key_pem: issued
+            .public_key_pem
+            .or_else(|| creds.public_key_pem.clone()),
+        org_slug: issued.org_slug.or_else(|| creds.org_slug.clone()),
+        has_dev_seat: issued.has_dev_seat.unwrap_or(creds.has_dev_seat),
+        has_foundry_access: issued
+            .has_foundry_access
+            .unwrap_or(creds.has_foundry_access),
+        ..creds.clone()
+    };
+    save_credentials(path, &fresh).map_err(|e| {
+        RefreshError::Transient(format!(
+            "the new session could not be saved ({})",
+            e.trim_end_matches('.')
+        ))
+    })?;
+    Ok((fresh, claims))
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -780,6 +980,27 @@ fn build_download_client() -> Result<reqwest::Client, String> {
         .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Cannot build download HTTP client: {e}."))
+}
+
+// The refresh token travels in the request body, which a followed redirect
+// would resend to another host.
+fn build_session_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Cannot build HTTP client: {e}."))
+}
+
+/// Runs one session request and returns when its own timeout allows. Dropping
+/// the runtime instead would also wait for a DNS lookup still in flight.
+fn block_on_session<T>(request: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let rt = build_runtime()?;
+    let answer = rt.block_on(request);
+    rt.shutdown_background();
+    Ok(answer)
 }
 
 fn poll_delay(interval_secs: u64) -> Duration {
@@ -1004,6 +1225,9 @@ pub fn login(opts: &LoginOptions, cancel: &AtomicBool) -> Result<LoginResult, St
 
 pub fn logout() -> Result<LogoutResult, String> {
     let path = credentials_path()?;
+    if let Ok(creds) = load_credentials(&path) {
+        revoke_session(&creds);
+    }
     let was_logged_in = match fs::remove_file(&path) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
@@ -1021,10 +1245,34 @@ pub fn logout() -> Result<LogoutResult, String> {
     })
 }
 
+/// Asks the portal to revoke the stored refresh token. Every failure is
+/// ignored: logout has to work offline.
+fn revoke_session(creds: &Credentials) {
+    let Some((portal_url, refresh_token)) = session_endpoint(creds) else {
+        return;
+    };
+    let _ = block_on_session(async {
+        let Ok(client) = build_session_client(LOGOUT_TIMEOUT) else {
+            return;
+        };
+        let _ = client
+            .post(format!("{portal_url}/api/registry/session/logout"))
+            .json(&SessionRequest { refresh_token })
+            .send()
+            .await;
+    });
+}
+
 pub fn whoami() -> Result<WhoamiResult, String> {
     let path = credentials_path()?;
-    let creds = load_credentials(&path)?;
-    let claims = decode_jwt_claims(&creds.entitlement_jwt)?;
+    let mut creds = load_credentials(&path)?;
+    let mut claims = decode_jwt_claims(&creds.entitlement_jwt)?;
+    let stored_exp = claims.exp.or(creds.expires_at_unix);
+    if stored_exp.is_some_and(|exp| now_unix() >= exp) {
+        if let Some(Ok(refreshed)) = refresh_session(&path, &creds) {
+            (creds, claims) = refreshed;
+        }
+    }
     let expires_at_unix = claims.exp.or(creds.expires_at_unix);
     let expired = expires_at_unix.is_some_and(|exp| now_unix() >= exp);
     let org_slug = claims.org_slug.clone().or(creds.org_slug.clone());
