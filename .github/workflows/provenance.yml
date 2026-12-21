@@ -1,10 +1,12 @@
 name: Provenance
 
-# A fork pull request is judged by the script from the base branch, so it
-# cannot relax the check in the same change. The head is read as data and
-# never executed. Same-repository branches run the check in ci.yml.
+# A fork pull request is judged by the script from the base commit, so it
+# cannot relax the check by editing the script in the same change. The head is
+# read as data and never executed. Same-repository branches run the check in
+# ci.yml. GitHub blocks pull_request_target on public repositories, so this
+# runs on pull_request: a fork can still edit this file, which shows in review.
 on:
-  pull_request_target:
+  pull_request:
 
 permissions:
   contents: read
@@ -21,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

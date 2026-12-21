@@ -7,6 +7,7 @@ $turnqTestRoot = Join-Path ([IO.Path]::GetTempPath()) ('TurnQ installer test ' +
 $turnqTestAssets = Join-Path $turnqTestRoot 'release assets'
 $turnqTestReleases = 'https://github.com/MoxxyLabs/TurnQ/releases'
 $turnqTestLatest = ''
+$turnqTestNewest = ''
 $previousLocalAppData = $env:LOCALAPPDATA
 $previousExitCode = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
 $env:LOCALAPPDATA = Join-Path $turnqTestRoot 'local app data'
@@ -36,6 +37,14 @@ function curl.exe {
             "$turnqTestReleases/tag/$turnqTestLatest"
         } else {
             $turnqTestReleases
+        }
+        return
+    }
+    if ($url -ceq 'https://api.github.com/repos/MoxxyLabs/TurnQ/releases?per_page=1') {
+        if ($turnqTestNewest) {
+            "[{`"tag_name`": `"$turnqTestNewest`", `"prerelease`": true}]"
+        } else {
+            $global:LASTEXITCODE = 22
         }
         return
     }
@@ -128,12 +137,22 @@ try {
     }
     Assert-InstallerFailure @{ Version = 'v1.2.3-alpha.01' } 'Invalid release tag'
     Assert-InstallerFailure @{ Version = 'v../outside' } 'Invalid release tag'
+    Assert-InstallerFailure @{ Version = '' } '-Version must not be empty'
+    Assert-InstallerFailure @{ InstallDir = '' } '-InstallDir must not be empty'
     Assert-InstallerFailure @{} 'pass -Version TAG'
     $turnqTestLatest = $prerelease
     Assert-InstallerFailure @{} 'pass -Version TAG'
+    $turnqTestNewest = 'v1.2.3-alpha.01'
+    Assert-InstallerFailure @{} 'pass -Version TAG'
     if (Test-Path -LiteralPath $env:LOCALAPPDATA) {
-        throw 'Stable lookup failure created an install directory.'
+        throw 'Release lookup failure created an install directory.'
     }
+
+    $turnqTestLatest = ''
+    $turnqTestNewest = $prerelease
+    $null = New-ReleaseFixture -Payload 'newest prerelease'
+    $null = & $installer -NoPathUpdate
+    Assert-Installation (Join-Path $env:LOCALAPPDATA 'TurnQ\bin\turnq.exe') 'newest prerelease'
 
     $turnqTestLatest = 'v1.2.3%2Bbuild.1'
     $null = New-ReleaseFixture -Tag 'v1.2.3+build.1' -Payload 'stable binary'
@@ -205,6 +224,12 @@ try {
                 $environment.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
                 throw "Unexpected user Path '$userPath'."
             }
+
+            # `irm ... | iex` runs the installer text itself, with no parameters.
+            $turnqTestLatest = ''
+            $null = New-ReleaseFixture -Payload 'piped binary'
+            $null = & { Invoke-Expression ([IO.File]::ReadAllText($installer)) }
+            Assert-Installation (Join-Path $env:LOCALAPPDATA 'TurnQ\bin\turnq.exe') 'piped binary'
         } finally {
             if ($hadPath) {
                 $environment.SetValue('Path', $savedPath, $savedKind)

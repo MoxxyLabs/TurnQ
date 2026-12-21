@@ -3898,12 +3898,12 @@ system_prompt = "Instructions"
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         // The model would go on reading files for as long as it is asked.
+        let turn_over = std::sync::Arc::new(AtomicBool::new(false));
+        let server_stop = std::sync::Arc::clone(&turn_over);
         let handle = std::thread::spawn(move || {
             let mut served = 0;
             listener.set_nonblocking(true).unwrap();
-            let idle = std::time::Duration::from_millis(600);
-            let mut last = std::time::Instant::now();
-            while last.elapsed() < idle {
+            while !server_stop.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
@@ -3936,7 +3936,6 @@ system_prompt = "Instructions"
                     payload.len()
                 );
                 served += 1;
-                last = std::time::Instant::now();
             }
             served
         });
@@ -3971,14 +3970,14 @@ system_prompt = "Instructions"
         session.goal = Some(crate::goal::ActiveGoal::new(state, false));
         let cancel = AtomicBool::new(false);
         let mut log = Vec::new();
-        let report = session
-            .generate(
-                &selection,
-                "Read everything.",
-                &cancel,
-                &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
-            )
-            .unwrap();
+        let report = session.generate(
+            &selection,
+            "Read everything.",
+            &cancel,
+            &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+        );
+        turn_over.store(true, Ordering::Relaxed);
+        let report = report.unwrap();
 
         assert!(report.truncated);
         assert_eq!(handle.join().unwrap(), 3);

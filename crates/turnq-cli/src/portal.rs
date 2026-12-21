@@ -3414,15 +3414,16 @@ mod tests {
         // Between the needs of the largest and the next one.
         let core = qwen4_core_for_ram(&all, Some(28 * GIB)).unwrap();
         assert_eq!(core.slug, "kern-qwen4-q3xl-core");
-        for ram_gb in [16, 24] {
-            assert!(qwen4_core_for_ram(&all, Some(ram_gb * GIB)).is_none());
-        }
-        let note = qwen4_memory_note(&all, Some(24 * GIB)).unwrap();
+        // A 24 GB machine takes the 24 GB tier core.
+        let core = qwen4_core_for_ram(&all, Some(24 * GIB)).unwrap();
+        assert_eq!(core.slug, "kern-qwen4-q2xl-core");
+        assert!(qwen4_core_for_ram(&all, Some(16 * GIB)).is_none());
+        let note = qwen4_memory_note(&all, Some(16 * GIB)).unwrap();
         assert!(
-            note.contains("kern-qwen4-q2xl-core needs about 25 GB and this machine has 24 GB"),
+            note.contains("kern-qwen4-q2xl-core needs about 24 GB and this machine has 16 GB"),
             "{note}"
         );
-        assert!(note.contains("`turnq install kern@27B`"), "{note}");
+        assert!(note.contains("`turnq install kern@14B`"), "{note}");
         // Without a size a core is taken as fitting.
         all.push(sized("kern-qwen4-mystery-core", 0.0));
         let core = qwen4_core_for_ram(&all, Some(16 * GIB)).unwrap();

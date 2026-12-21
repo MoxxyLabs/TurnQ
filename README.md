@@ -25,12 +25,10 @@ Recorded on an M4 Mac with 24 GB. The model's work is shown 6x faster; the timer
 brew install moxxylabs/tap/turnq
 ```
 
-**Windows PowerShell**
+**Windows (PowerShell or Command Prompt)**
 
 ```powershell
-$version = (curl.exe -fsSL 'https://api.github.com/repos/MoxxyLabs/TurnQ/releases?per_page=1' | Out-String | ConvertFrom-Json)[0].tag_name
-curl.exe -q --proto '=https' --proto-redir '=https' -fL -o install.ps1 "https://raw.githubusercontent.com/MoxxyLabs/TurnQ/$version/install.ps1"
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install.ps1 -Version $version
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MoxxyLabs/TurnQ/main/install.ps1 | iex"
 ```
 
 TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. On Windows, the first run downloads the build for your graphics card (NVIDIA, AMD, Intel or none), and `turnq engine install` does the same from the shell. See the [installation guide](docs/install.md) for executable locations and release selection.
