@@ -2,7 +2,9 @@ name: Public checks
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
   workflow_call:
     inputs:
       commit:
