@@ -1700,6 +1700,9 @@ impl Session {
                             current,
                             out,
                         )? {
+                            if !text.is_empty() {
+                                let _ = out.text("\n\n");
+                            }
                             continue;
                         }
                         return Err(error.into());
