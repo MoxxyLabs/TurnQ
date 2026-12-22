@@ -126,7 +126,7 @@ turnq engine stop
 
 With `coding_tools = true` the model can work in the directory where you started TurnQ. It can read files, list and search them (with a parallel `.gitignore`-aware ripgrep-backed engine), edit or write them and run commands. When `rtk` is on `PATH` (installed automatically with Homebrew), shell commands are transparently rewritten through `rtk rewrite` to keep noisy command output compact; set `TURNQ_NO_RTK=1` to disable it. Profiles installed with `turnq install` have this on. `/tools` lists what the model can call, and each call appears in the conversation with its target and how long it took.
 
-A turn has no fixed step or tool-call limit while the model makes progress. If the model keeps repeating the same tool calls or fails repeatedly without progress, TurnQ steers it once and stops with `tool_loop` if it continues looping. `max_tool_output_bytes` limits how much of a tool's output the model receives.
+A turn has no fixed step or tool-call limit while the model makes progress. If the model keeps repeating the same tool calls or fails repeatedly without progress, TurnQ steers it once and stops with `tool_loop` if it continues looping. A single `turnq run` gets two more tries after such a stop before the turn ends. `max_tool_output_bytes` limits how much of a tool's output the model receives.
 
 A command has 30 seconds unless the model asks for more, up to 300. At that limit TurnQ stops it together with every process it started. A process the command leaves running in the background, such as a dev server, keeps running, and TurnQ does not wait for it.
 
@@ -313,7 +313,7 @@ coding_tools = true
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
 | `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |
 | `parallel_sessions` | How many TurnQ sessions the shared `llama-server` serves at once, 1 to 8. Each one keeps the full `context_tokens` and its own KV cache. Defaults to 2 for KERN-35B, or 1 when the context does not fit twice, and 1 for other models. A session over the limit waits for a free one. |
-| `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
+| `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. A KERN-35B install leaves it off. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
 | `extra_args` | More arguments for `llama-server`. |
 
 Options from earlier versions that no longer exist are reported by name when the file is loaded.
@@ -331,6 +331,7 @@ Options from earlier versions that no longer exist are reported by name when the
 | `TURNQ_EPHEMERAL_ENGINE=1` | Give each TurnQ its own engine instead of a shared one. |
 | `TURNQ_NO_UPDATE_CHECK=1` | Skip the check for a newer release. |
 | `TURNQ_NO_RTK=1` | Run shell commands directly without `rtk rewrite` output compaction. |
+| `TURNQ_SOFT_LOOP=0` | End a single `turnq run` at the first loop stop, without the two extra tries. |
 | `TURNQ_SHELL=cmd` | Windows: run the model's commands in `cmd.exe` even when Git Bash is installed. |
 | `TURNQ_LOG=off` | Disable writing to `~/.turnq/turnq.log`. |
 | `TURNQ_LOG_FILE` | Override the path of TurnQ's diagnostic log file. |
