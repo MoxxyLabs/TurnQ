@@ -1426,12 +1426,13 @@ fn register_in_config(
                     )
                     .min(*context_tokens)
                 };
-                let (default_spec, default_n_max) = if is_qwen4 {
-                    // Qwen4's 2B MTP head costs 1.87 GiB wired (off on <=36 GB Macs);
-                    // default to zero-RAM ngram-simple until an Apache-2.0 drafter lands.
-                    ("ngram-simple", Some(16))
+                let default_spec = if is_qwen4 {
+                    // Qwen4's 2B MTP head costs 1.87 GiB wired (off on <=36 GB Macs), and
+                    // on real agent steps ngram-simple decoded 6% slower than no speculation
+                    // (paired runs, Mac mini M4, 2026-12-22).
+                    None
                 } else {
-                    crate::hardware::default_spec_for_artifact(artifact_path)
+                    Some(crate::hardware::default_spec_for_artifact(artifact_path))
                 };
                 let mut combined_extra_args = engine_args.to_vec();
                 if is_qwen4 {
@@ -1472,9 +1473,11 @@ fn register_in_config(
                     prof["temperature"] = value(crate::config::KERN_QWEN4_DEFAULT_TEMPERATURE);
                 }
                 prof["reasoning"] = value(if is_qwen4 { "on" } else { "off" });
-                prof["spec_type"] = value(default_spec);
-                if let Some(n_max) = default_n_max {
-                    prof["spec_draft_n_max"] = value(n_max as i64);
+                if let Some((spec, n_max)) = default_spec {
+                    prof["spec_type"] = value(spec);
+                    if let Some(n_max) = n_max {
+                        prof["spec_draft_n_max"] = value(n_max as i64);
+                    }
                 }
                 if !combined_extra_args.is_empty() {
                     prof["extra_args"] = value(combined_extra_args.iter().collect::<Array>());

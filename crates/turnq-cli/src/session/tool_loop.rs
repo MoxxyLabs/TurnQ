@@ -6,6 +6,7 @@
 //! - repeating the exact same step or short cycle even when results vary
 //!   (for example timestamps),
 //! - consecutive steps where every tool call fails without progress.
+use crate::config::Thinking;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -85,6 +86,38 @@ pub(super) struct ToolLoopGuard {
     same_file_missing_symbol_streak: usize,
     steered_missing_symbol_file: Option<Fingerprint>,
     compaction_resets: usize,
+}
+
+const MAX_RECOVERIES: usize = 2;
+pub(super) const RECOVERY_STEER: &str = "Stop repeating the previous approach. \
+    Use the evidence already gathered to take a different concrete action, or finish with a brief account of what you verified.";
+
+/// Second chances after a guard would end the turn, shared by the tool loop
+/// guard and the repeated text guard.
+#[derive(Default)]
+pub(super) struct Recovery {
+    used: usize,
+    quiet_next: bool,
+}
+
+impl Recovery {
+    pub(super) fn take(&mut self, enabled: bool) -> Option<usize> {
+        if !enabled || self.used >= MAX_RECOVERIES {
+            return None;
+        }
+        self.used += 1;
+        self.quiet_next = true;
+        Some(self.used)
+    }
+
+    /// The request right after a recovery runs without thinking.
+    pub(super) fn thinking(&mut self, normal: Thinking) -> Thinking {
+        if std::mem::take(&mut self.quiet_next) {
+            Thinking::Off
+        } else {
+            normal
+        }
+    }
 }
 
 impl ToolLoopGuard {
@@ -1294,6 +1327,18 @@ mod tests {
             ok: true,
             hard_error: false,
         }
+    }
+
+    #[test]
+    fn recovery_is_granted_twice_and_quiets_only_the_next_request() {
+        let mut recovery = Recovery::default();
+        assert_eq!(recovery.take(false), None);
+        for attempt in 1..=MAX_RECOVERIES {
+            assert_eq!(recovery.take(true), Some(attempt));
+            assert_eq!(recovery.thinking(Thinking::On), Thinking::Off);
+            assert_eq!(recovery.thinking(Thinking::On), Thinking::On);
+        }
+        assert_eq!(recovery.take(true), None);
     }
 
     fn error_outcome(content: &str) -> ToolOutcome<'_> {

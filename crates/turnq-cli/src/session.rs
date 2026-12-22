@@ -315,6 +315,8 @@ pub struct Session {
     pub(crate) mcp_read_only: bool,
     pub(crate) computer: crate::computer_control::ComputerState,
     pub(crate) yolo_mode: bool,
+    /// A single unattended run gets two more tries after a loop guard would end the turn.
+    pub(crate) soft_loop: bool,
     pub(crate) goal: Option<crate::goal::ActiveGoal>,
     pub(crate) memory: crate::memory::ChatMemory,
     memory_nudged: bool,
@@ -1406,6 +1408,28 @@ impl Session {
         }
     }
 
+    /// Steer once more where a guard would end the turn. Unlike a rewind this
+    /// keeps the edits made so far.
+    fn recover_loop(
+        &mut self,
+        recovery: &mut tool_loop::Recovery,
+        guard: &mut tool_loop::ToolLoopGuard,
+        kind: &str,
+        current: &mut Vec<Value>,
+        out: &mut TurnOutput<'_>,
+    ) -> Result<bool, Failure> {
+        let Some(attempt) = recovery.take(self.soft_loop) else {
+            return Ok(false);
+        };
+        *guard = Default::default();
+        self.anchor = None;
+        self.step_journal.clear();
+        self.last_attempt_stats.guard_steers += 1;
+        current.push(json!({"role": "user", "content": tool_loop::RECOVERY_STEER}));
+        out.event("run.recovered", json!({"guard": kind, "attempt": attempt}))?;
+        Ok(true)
+    }
+
     /// Run the model and its tools until it answers. `current` is the turn so
     /// far and ends with the reply.
     #[allow(clippy::too_many_arguments)]
@@ -1433,6 +1457,7 @@ impl Session {
         let mut loop_steers = 0;
         let mut transient_retries = 0;
         let mut tool_loop = tool_loop::ToolLoopGuard::default();
+        let mut recovery = tool_loop::Recovery::default();
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
         // KERN and Qwen templates keep reasoning across tool calls within the active
@@ -1576,7 +1601,7 @@ impl Session {
                         seed: profile.seed,
                         include_usage,
                         include_reasoning: carries_reasoning || shows_reasoning,
-                        thinking: selection.thinking,
+                        thinking: recovery.thinking(selection.thinking),
                         reasoning_budget_tokens: None,
                         loop_guard: true,
                         escape_control_tags: selection.effective_escape_control_tags(),
@@ -1667,6 +1692,18 @@ impl Session {
                     continue;
                 }
                 Err(error) if error.code == "loop_detected" => {
+                    if self.soft_loop {
+                        if self.recover_loop(
+                            &mut recovery,
+                            &mut tool_loop,
+                            "loop_detected",
+                            current,
+                            out,
+                        )? {
+                            continue;
+                        }
+                        return Err(error.into());
+                    }
                     if loop_steers >= MAX_LOOP_STEERS {
                         return Err(error.into());
                     }
@@ -1820,7 +1857,18 @@ impl Session {
                 tool_loop::Action::Run => (None, 0),
                 tool_loop::Action::Steer(message) => (Some(message), 0),
                 tool_loop::Action::Rewind { steps, message } => (Some(message), steps),
-                tool_loop::Action::Stop(reason) => return Err(Failure::new("tool_loop", reason)),
+                tool_loop::Action::Stop(reason) => {
+                    if self.recover_loop(
+                        &mut recovery,
+                        &mut tool_loop,
+                        "tool_loop",
+                        current,
+                        out,
+                    )? {
+                        continue;
+                    }
+                    return Err(Failure::new("tool_loop", reason));
+                }
             };
             // Steps that only repeated an earlier one leave the turn, and their
             // edits with them, so the model does not read its own loop again.
@@ -1907,6 +1955,9 @@ impl Session {
                 })
                 .collect();
             if let Err(reason) = tool_loop.after_step(&tool_calls, &outcomes) {
+                if self.recover_loop(&mut recovery, &mut tool_loop, "tool_loop", current, out)? {
+                    continue;
+                }
                 return Err(Failure::new("tool_loop", reason));
             }
             if outcomes.iter().any(|o| o.ok) {
@@ -4130,6 +4181,131 @@ system_prompt = "Instructions"
                     .as_str()
                     .is_some_and(|s| s.contains("Stop thinking out loud"))
         }));
+    }
+
+    /// Serves one canned SSE reply per request and records the request bodies.
+    fn serve_sse(
+        replies: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&captured);
+        std::thread::spawn(move || {
+            for payload in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.trim().split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(payload.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (addr, captured)
+    }
+
+    #[test]
+    fn a_single_run_gets_two_more_tries_after_repeated_text_then_stops() {
+        let chunk = |content: &str, finish: Value| {
+            let delta = json!({
+                "choices":[{"index":0,"delta":{"content": content},"finish_reason": finish}]
+            });
+            format!("data: {delta}\n\n")
+        };
+        let p1 = "Wait let me reconsider why the mock spy assertion fired twice after moving initialization into the shared helper.";
+        let p2 = "Actually maybe the singleton captured the original global fetch before the test replaced it in beforeEach.";
+        let p3 = "Let me check whether removing the internal spy assertion makes the test accurately assert observable queue behavior.";
+        let prefix = "Inspecting the queue download helper across modules before making changes. "
+            .repeat(12);
+        let repeating = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(
+                &format!("{prefix}\n\n{p1}\n\n{p2}\n\n{p3}\n\n{p1}\n\n{p2}\n\n{p3}\n\n{p1}\n\n"),
+                Value::Null
+            ),
+            chunk(p2, json!("stop"))
+        );
+        let answer = format!("{}data: [DONE]\n\n", chunk("Fixed cleanly.", json!("stop")));
+
+        let run = |replies: Vec<String>| {
+            let (addr, captured) = serve_sse(replies);
+            let profile: Profile = toml::from_str(&format!(
+                "provider='llama.cpp'\nmodel='kern-qwen4'\ncontext_tokens=32768\nmax_output_tokens=32768\ncoding_tools=true\nbase_url='http://{addr}/v1'"
+            ))
+            .unwrap();
+            let selection = Selection {
+                backend: Backend::LocalEndpoint {
+                    base_url: format!("http://{addr}/v1"),
+                    api_key_env: None,
+                    reasoning_effort: false,
+                    vision: None,
+                    allow_remote: false,
+                    adapters: Vec::new(),
+                },
+                ..selection(&profile)
+            };
+            let mut session = Session::new();
+            session.soft_loop = true;
+            let cancel = AtomicBool::new(false);
+            let mut log = Vec::new();
+            let result = session
+                .generate(
+                    &selection,
+                    "Fix the failing test.",
+                    &cancel,
+                    &mut TurnOutput::new(&mut log, OutputMode::Jsonl, 1),
+                )
+                .map(|_| ());
+            let requests = captured.lock().unwrap().clone();
+            (result, requests, String::from_utf8(log).unwrap())
+        };
+        let quiet = |request: &Value| request["chat_template_kwargs"]["enable_thinking"] == false;
+
+        let (result, requests, log) = run(vec![repeating.clone(), answer]);
+        assert!(result.is_ok());
+        assert_eq!(requests.len(), 2);
+        assert!(!quiet(&requests[0]));
+        assert!(quiet(&requests[1]));
+        let messages = requests[1]["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], tool_loop::RECOVERY_STEER);
+        assert!(messages
+            .iter()
+            .all(|m| m["content"] != "[Stopped repetitive output.]"));
+        assert!(log.contains("run.recovered"));
+
+        let (result, requests, _) = run(vec![repeating.clone(), repeating.clone(), repeating]);
+        assert_eq!(result.unwrap_err().code, "loop_detected");
+        assert_eq!(requests.len(), 3);
+        assert!(quiet(&requests[2]));
     }
 
     #[test]

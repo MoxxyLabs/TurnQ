@@ -1153,7 +1153,8 @@ mod tests {
         assert!(prof.coding_tools);
         assert_eq!(prof.kv_cache_type.as_deref(), Some("q8_0"));
         assert_eq!(prof.reasoning.as_deref(), Some("on"));
-        assert_eq!(prof.spec_type.as_deref(), Some("ngram-simple"));
+        assert_eq!(prof.spec_type, None);
+        assert_eq!(prof.spec_draft_n_max, None);
         assert_eq!(prof.temperature, Some(0.2));
         assert!(prof
             .extra_args

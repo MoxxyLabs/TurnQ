@@ -367,19 +367,43 @@ fn repeated_identical_tool_calls_steer_once_and_can_recover_or_stop() {
         "{last_tool}"
     );
 
-    // Model ignores the steer and keeps repeating -> stops with tool_loop.
-    let replies: Vec<_> = (0..6).map(same_read).collect();
+    // Model ignores the steer and keeps repeating -> a single run gets two more
+    // tries, each with a fresh guard, then stops with tool_loop.
+    let replies: Vec<_> = (0..18).map(same_read).collect();
     let (url, server) = mocked_endpoint("200 OK", replies);
     let config = coding_config(&url);
     let result = run(&config.path(), &["run", "--jsonl", "Read notes."], None);
     assert!(!result.status.success());
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
+    assert_eq!(
+        stdout.matches("\"type\":\"run.recovered\"").count(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(server.join().unwrap().len(), 18);
+
+    // TURNQ_SOFT_LOOP=0 keeps the first stop final.
+    let replies: Vec<_> = (0..6).map(same_read).collect();
+    let (url, server) = mocked_endpoint("200 OK", replies);
+    let config = coding_config(&url);
+    let result = binary()
+        .current_dir(&config.root)
+        .env("TURNQ_SOFT_LOOP", "0")
+        .arg("--config")
+        .arg(config.path())
+        .args(["run", "--jsonl", "Read notes."])
+        .output()
+        .expect("start turnq");
+    assert!(!result.status.success());
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
+    assert!(!stdout.contains("run.recovered"), "{stdout}");
     assert_eq!(server.join().unwrap().len(), 6);
 }
 
 #[test]
-fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
+fn grep_loop_varying_only_context_steers_then_gets_another_try() {
     let grep_call = |id: usize, ctx: usize| -> &'static str {
         Box::leak(
             format!(
@@ -396,6 +420,7 @@ fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
         grep_call(4, 20),
         grep_call(5, 25),
         grep_call(6, 30),
+        STREAM,
     ];
     let (url, server) = mocked_endpoint("200 OK", replies);
     let config = coding_config(&url);
@@ -409,17 +434,28 @@ fn grep_loop_varying_only_context_steers_and_stops_with_tool_loop() {
         &["run", "--jsonl", "Fix the CSS card layout."],
         None,
     );
-    assert!(!result.status.success());
+    assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("\"code\":\"tool_loop\""), "{stdout}");
+    assert!(stdout.contains("\"guard\":\"tool_loop\""), "{stdout}");
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     let steered = requests[6]["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
     assert!(
         steered.contains("Skipped repeated search call"),
         "{steered}"
+    );
+    // The seventh call would have ended the turn: it is not sent back, the
+    // model is asked for a different action instead.
+    let recovered = requests[7]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(recovered["role"], "user");
+    assert!(
+        recovered["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Stop repeating the previous approach."),
+        "{recovered}"
     );
 }
 
