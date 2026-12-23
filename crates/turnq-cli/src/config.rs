@@ -97,6 +97,8 @@ pub struct Config {
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfig>,
     #[serde(default)]
+    cartridges: BTreeMap<String, CartridgeConfig>,
+    #[serde(default)]
     pub mcp_servers: BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
@@ -365,6 +367,20 @@ struct AdapterConfig {
     workspace_files: Vec<String>,
 }
 
+/// A copy of a base model file with a patch cartridge written in. It runs in
+/// place of the base in projects that match one of its doc packs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CartridgeConfig {
+    file: PathBuf,
+    base: String,
+    sha256: String,
+    base_sha256: String,
+    patch_sha256: Option<String>,
+    #[serde(default)]
+    packs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdapterSelection {
     pub alias: String,
@@ -442,6 +458,9 @@ impl Config {
         }
         for adapter in config.adapters.values_mut() {
             adapter.file = directory.join(&adapter.file);
+        }
+        for cartridge in config.cartridges.values_mut() {
+            cartridge.file = directory.join(&cartridge.file);
         }
         for (name, server) in &mut config.mcp_servers {
             server.resolve(name, directory).map_err(|error| {
@@ -587,6 +606,79 @@ impl Config {
         Ok(adapters)
     }
 
+    /// The cartridge that runs in place of model `id` in the current directory:
+    /// the one whose doc packs match most of the project, the first by name on
+    /// a tie. A cartridge made from another file of the model is left out.
+    fn mounted_cartridge(&self, id: &str) -> Option<&CartridgeConfig> {
+        let base_sha = self.models.get(id)?.sha256.as_deref()?;
+        let fitting: Vec<_> = self
+            .cartridges
+            .values()
+            .filter(|cartridge| {
+                cartridge.base == id
+                    && !cartridge.packs.is_empty()
+                    && cartridge.base_sha256.eq_ignore_ascii_case(base_sha)
+                    && cartridge.file.is_file()
+            })
+            .collect();
+        if fitting.is_empty() {
+            return None;
+        }
+        let active = crate::foundry_packs::resolve_active_packs(
+            &env::current_dir().ok()?,
+            &crate::foundry_packs::DocPacksMode::Auto,
+        );
+        let mut best = None;
+        let mut best_count = 0;
+        for cartridge in fitting {
+            let count = cartridge
+                .packs
+                .iter()
+                .filter(|name| active.iter().any(|pack| pack.eq_ignore_ascii_case(name)))
+                .count();
+            if count > best_count {
+                best_count = count;
+                best = Some(cartridge);
+            }
+        }
+        best
+    }
+
+    /// The name of the cartridge `backend` runs, if it runs one.
+    pub(crate) fn cartridge_of(&self, backend: &Backend) -> Option<&str> {
+        let Backend::Llama { model_file, .. } = backend else {
+            return None;
+        };
+        self.cartridges
+            .iter()
+            .find(|(_, cartridge)| &cartridge.file == model_file)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The file and SHA-256 of cartridge `alias`, when it was built from the
+    /// base file `base_sha` and the patch `patch_sha`.
+    pub(crate) fn cartridge_file(
+        &self,
+        alias: &str,
+        base_sha: &str,
+        patch_sha: &str,
+    ) -> Option<(&Path, &str)> {
+        let cartridge = self.cartridges.get(alias)?;
+        (cartridge.base_sha256.eq_ignore_ascii_case(base_sha)
+            && cartridge
+                .patch_sha256
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(patch_sha)))
+        .then_some((cartridge.file.as_path(), cartridge.sha256.as_str()))
+    }
+
+    /// The file and recorded SHA-256 of a registered model.
+    pub(crate) fn model_file(&self, id: &str) -> Option<(&Path, Option<&str>)> {
+        self.models
+            .get(id)
+            .map(|model| (model.file.as_path(), model.sha256.as_deref()))
+    }
+
     fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
         let model = self.models.get(&profile.model).ok_or_else(|| {
             format!(
@@ -594,6 +686,7 @@ impl Config {
                 profile.model
             )
         })?;
+        let cartridge = self.mounted_cartridge(&profile.model);
         let mut adapters = Vec::new();
         for alias in &profile.adapters {
             if adapters
@@ -612,11 +705,21 @@ impl Config {
                     adapter.base, profile.model
                 ));
             }
+            // A cartridge replaces whole expert tensors of its base and keeps
+            // every shape, so an adapter made for that base fits it too.
+            let base_digest = match (&adapter.base_sha256, cartridge) {
+                (Some(pinned), Some(cartridge))
+                    if pinned.eq_ignore_ascii_case(&cartridge.base_sha256) =>
+                {
+                    Some(cartridge.sha256.clone())
+                }
+                (pinned, _) => pinned.clone(),
+            };
             adapters.push(LocalAdapter {
                 alias: alias.clone(),
                 path: adapter.file.clone(),
                 digest: adapter.sha256.clone(),
-                base_digest: adapter.base_sha256.clone(),
+                base_digest,
             });
         }
         let options = LlamaOptions {
@@ -636,8 +739,11 @@ impl Config {
         };
         Ok(Backend::Llama {
             engine: crate::engine_install::resolve(engine),
-            model_file: model.file.clone(),
-            model_digest: model.sha256.clone(),
+            model_file: cartridge.map_or(&model.file, |c| &c.file).clone(),
+            model_digest: match cartridge {
+                Some(cartridge) => Some(cartridge.sha256.clone()),
+                None => model.sha256.clone(),
+            },
             context_tokens,
             adapters,
             options,

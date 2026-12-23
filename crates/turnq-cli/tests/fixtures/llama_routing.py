@@ -14,6 +14,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--host")
 parser.add_argument("--port", type=int)
 parser.add_argument("--lora", action="append", default=[])
+parser.add_argument("--model")
 args, _ = parser.parse_known_args()
 key = os.environ["LLAMA_API_KEY"]
 log = Path(__file__).with_name("requests.jsonl")
@@ -61,7 +62,7 @@ class Server(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert isinstance(body["cache_prompt"], bool)
         with log.open("a", encoding="utf-8") as file:
-            file.write(json.dumps({"pid": os.getpid(), "body": body, "adapters": adapters}) + "\n")
+            file.write(json.dumps({"pid": os.getpid(), "model": args.model, "body": body, "adapters": adapters}) + "\n")
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
         offers_selection = "select_adapter" in names
         user_index = max(i for i, msg in enumerate(body["messages"]) if msg["role"] == "user")

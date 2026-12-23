@@ -353,6 +353,109 @@ adapter = "documentation"
 }
 
 #[test]
+fn a_patch_cartridge_runs_in_place_of_the_base_file_in_projects_that_match_its_packs() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new("", "base");
+    let sha = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    fs::write(fixture.0.join("patched.gguf"), b"GGUF patched").unwrap();
+    let base_sha = sha(b"GGUF fixture");
+    let config_path = fixture.0.join("config.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "file = \"base.gguf\"",
+            &format!("file = \"base.gguf\"\nsha256 = \"{base_sha}\""),
+        )
+        // An adapter pinned to the base file still loads when a cartridge is mounted.
+        .replace(
+            "file = \"docs.gguf\"",
+            &format!("file = \"docs.gguf\"\nbase_sha256 = \"{base_sha}\""),
+        );
+    fs::write(
+        &config_path,
+        format!(
+            r#"{config}
+[cartridges.react]
+file = "patched.gguf"
+base = "base"
+sha256 = "{}"
+base_sha256 = "{base_sha}"
+packs = ["react19"]
+
+[cartridges.other-quant]
+file = "patched.gguf"
+base = "base"
+sha256 = "{}"
+base_sha256 = "0000"
+packs = ["react18"]
+"#,
+            sha(b"GGUF patched"),
+            sha(b"GGUF patched"),
+        ),
+    )
+    .unwrap();
+    let foundry = fixture.0.join("foundry");
+    fs::create_dir_all(foundry.join("packs")).unwrap();
+    for (name, range) in [
+        ("react19", ">=19.0.0 <20.0.0"),
+        ("react18", ">=18.0.0 <19.0.0"),
+    ] {
+        fs::write(
+            foundry.join(format!("packs/{name}.json")),
+            json!({
+                "name": name,
+                "title": name,
+                "version": "x",
+                "ecosystem": "npm",
+                "semver_range": range,
+                "packages": ["react"],
+                "chunks": [{
+                    "path": "packs/react.md",
+                    "kind": "doc",
+                    "symbol": "useActionState",
+                    "start_line": 0,
+                    "end_line": 0,
+                    "content": "React replaces useFormState with useActionState."
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let model_in = |name: &str, react: &str| {
+        let dir = fixture.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            json!({"dependencies": {"react": react}}).to_string(),
+        )
+        .unwrap();
+        let output = fixture
+            .command()
+            .env("TURNQ_FOUNDRY_DIR", &foundry)
+            .current_dir(&dir)
+            .args(["run", "--profile", "local", "--jsonl", "Fix the form"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let model = fixture.requests().last().unwrap()["model"].clone();
+        PathBuf::from(model.as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(model_in("new", "^19.1.0"), "patched.gguf");
+    // The React 18 cartridge was made from another file of the model.
+    assert_eq!(model_in("old", "^18.2.0"), "base.gguf");
+    assert_eq!(fixture.requests().len(), 2);
+}
+
+#[test]
 fn pinning_an_adapter_meant_for_another_kind_of_project_warns() {
     let fixture = Fixture::new(
         r#"

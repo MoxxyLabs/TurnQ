@@ -100,6 +100,8 @@ pub struct Selection<'a> {
     pub name: &'a str,
     pub profile: &'a Profile,
     pub backend: Backend,
+    /// The patch cartridge the backend runs in place of the base model file.
+    pub cartridge: Option<String>,
     pub adapter: Option<AdapterSelection>,
     pub manual_adapter: bool,
     pub disabled_adapters: BTreeSet<String>,
@@ -125,10 +127,12 @@ impl<'a> Selection<'a> {
             _ => None,
         };
         let thinking = profile.effective_thinking_for(name, model_file);
+        let cartridge = config.cartridge_of(&backend).map(str::to_owned);
         Ok(Self {
             name,
             profile,
             backend,
+            cartridge,
             adapter: None,
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
@@ -141,6 +145,14 @@ impl<'a> Selection<'a> {
             nav_policy_override: None,
             attempt_budget: None,
         })
+    }
+
+    /// The model as the status shows it, with the mounted cartridge.
+    pub(crate) fn model_label(&self) -> String {
+        match &self.cartridge {
+            Some(cartridge) => format!("{} + cartridge {cartridge}", self.profile.model),
+            None => self.profile.model.clone(),
+        }
     }
 
     pub(crate) fn effective_nav_policy(&self) -> crate::code_nav::ReadPolicy {
@@ -3419,6 +3431,7 @@ mod tests {
             name: "fixture",
             profile,
             backend: Backend::Demo,
+            cartridge: None,
             adapter: None,
             manual_adapter: false,
             disabled_adapters: BTreeSet::new(),
@@ -4126,6 +4139,7 @@ system_prompt = "Instructions"
         let selection = Selection {
             name: "kern-qwen4",
             profile: &profile,
+            cartridge: None,
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
@@ -4585,6 +4599,7 @@ system_prompt = "Instructions"
         let sel = Selection {
             name: "kern-qwen4",
             profile: &profile,
+            cartridge: None,
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
@@ -4699,6 +4714,7 @@ system_prompt = "Instructions"
 
         let sel = Selection {
             backend: make_llama(vec![]),
+            cartridge: None,
             ..selection(&profile)
         };
         let mut session = Session::new();
@@ -5219,6 +5235,7 @@ computer_control = true
         let sel = Selection {
             name: "mock-queue",
             profile: &profile,
+            cartridge: None,
             backend: Backend::LocalEndpoint {
                 base_url: format!("http://{addr}/v1"),
                 api_key_env: None,
