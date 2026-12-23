@@ -2,6 +2,8 @@ use crate::hardware::ModelFamily;
 use crate::provider::{self, Backend, LlamaOptions, LocalAdapter};
 
 pub(crate) const KERN_QWEN4_DEFAULT_TEMPERATURE: f64 = 0.2;
+/// The temperature the KERN-9B benchmarks ran with.
+pub(crate) const KERN_9B_DEFAULT_TEMPERATURE: f64 = 0.4;
 /// Locked SWE / agent-turn reasoning budget (confirmed by P1.M21 think-sweep `KEEP_1024`).
 pub(crate) const KERN_QWEN4_DEFAULT_SWE_REASONING_BUDGET: i64 = 1_024;
 /// Gentle anti-repetition defaults for Qwen4 / `kern@35B` at low temperature.

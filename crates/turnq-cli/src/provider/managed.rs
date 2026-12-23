@@ -2050,6 +2050,39 @@ mod tests {
         assert!(!no_cache_args.iter().any(|arg| arg == "--no-warmup"));
         assert!(no_cache_args.iter().any(|arg| arg == "--warmup"));
 
+        // The model's own MTP head drafts: no draft model, and the draft length the profile sets.
+        let mtp = |n_max: Option<u32>| -> Vec<String> {
+            build_llama_args(
+                8192,
+                &PathBuf::from("/models/Qwen3.5-9B-Q4_K_M.gguf"),
+                "kern-9b",
+                32_768,
+                &adapters,
+                &LlamaOptions {
+                    cache_prompt: true,
+                    kv_cache_type: Some("q8_0".into()),
+                    spec_type: Some("draft-mtp".into()),
+                    spec_draft_n_max: n_max,
+                    ..LlamaOptions::default()
+                },
+            )
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+        };
+        let mtp_args = mtp(Some(6));
+        assert!(mtp_args
+            .windows(2)
+            .any(|w| w == ["--spec-type", "draft-mtp"]));
+        assert!(mtp_args
+            .windows(2)
+            .any(|w| w == ["--spec-draft-n-max", "6"]));
+        assert!(!mtp_args.iter().any(|arg| arg == "--model-draft"));
+        assert!(mtp_args
+            .iter()
+            .any(|arg| arg == "--lora-init-without-apply"));
+        assert!(!mtp(None).iter().any(|arg| arg == "--spec-draft-n-max"));
+
         let draft = PathBuf::from("/models/Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
         let dflash_args: Vec<String> = build_llama_args(
             8192,

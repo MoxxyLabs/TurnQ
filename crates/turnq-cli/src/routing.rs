@@ -35,6 +35,10 @@ struct Rule {
     files: Vec<String>,
     #[serde(default)]
     packages: Vec<String>,
+    /// Doc packs, one of which has to match the workspace. This is how a
+    /// knowledge cartridge follows the libraries and versions a project uses.
+    #[serde(default)]
+    packs: Vec<String>,
     adapter: String,
     scale: Option<f64>,
 }
@@ -85,7 +89,10 @@ impl Routing {
             return Err("A profile may configure at most 64 LoRA routing rules.".into());
         }
         for rule in &self.rules {
-            if (rule.contains.is_empty() && rule.files.is_empty() && rule.packages.is_empty())
+            if (rule.contains.is_empty()
+                && rule.files.is_empty()
+                && rule.packages.is_empty()
+                && rule.packs.is_empty())
                 || rule.contains.len() > 16
                 || rule
                     .contains
@@ -105,9 +112,15 @@ impl Routing {
                         || name.len() > 214
                         || name.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
+                || rule.packs.len() > 16
+                || rule.packs.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() > 64
+                        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
             {
                 return Err(
-                    "A LoRA routing rule needs up to 16 nonempty contains phrases, workspace-relative files patterns or npm package names."
+                    "A LoRA routing rule needs up to 16 nonempty contains phrases, workspace-relative files patterns, npm package names or doc pack names."
                         .into(),
                 );
             }
@@ -137,13 +150,14 @@ impl Routing {
             prompt.to_lowercase()
         };
         let projects = self.projects(workspace);
+        let packs = self.packs(workspace);
         let decision = if manual {
             Decision {
                 adapter: manual_adapter.cloned(),
                 reason: "manual",
             }
         } else {
-            let matched = self.matching_rule(&prompt, workspace, &projects, aliases);
+            let matched = self.matching_rule(&prompt, workspace, &projects, &packs, aliases);
             let (alias, scale, reason) = matched.map_or_else(
                 || {
                     (
@@ -167,7 +181,7 @@ impl Routing {
         };
         let selectable: Vec<String> = aliases
             .iter()
-            .filter(|alias| self.fits(alias, workspace, &projects) != Some(false))
+            .filter(|alias| self.fits(alias, workspace, &projects, &packs) != Some(false))
             .cloned()
             .collect();
         Turn {
@@ -182,21 +196,34 @@ impl Routing {
     /// Whether `alias` suits `workspace`, judged by the rules that look at the workspace.
     /// `None` when no such rule names the adapter.
     pub(crate) fn fits_workspace(&self, alias: &str, workspace: Option<&Path>) -> Option<bool> {
-        self.fits(alias, workspace, &self.projects(workspace))
+        self.fits(
+            alias,
+            workspace,
+            &self.projects(workspace),
+            &self.packs(workspace),
+        )
     }
 
-    fn fits(&self, alias: &str, workspace: Option<&Path>, projects: &[PathBuf]) -> Option<bool> {
+    fn fits(
+        &self,
+        alias: &str,
+        workspace: Option<&Path>,
+        projects: &[PathBuf],
+        packs: &[String],
+    ) -> Option<bool> {
         let mut rules = self
             .rules
             .iter()
             .filter(|rule| {
                 rule.adapter == alias
                     && rule.contains.is_empty()
-                    && (!rule.files.is_empty() || !rule.packages.is_empty())
+                    && (!rule.files.is_empty()
+                        || !rule.packages.is_empty()
+                        || !rule.packs.is_empty())
             })
             .peekable();
         rules.peek()?;
-        Some(rules.any(|rule| workspace_matches(rule, workspace, projects)))
+        Some(rules.any(|rule| workspace_matches(rule, workspace, projects, packs)))
     }
 
     /// The folders holding a package.json, read only when a rule names packages.
@@ -208,22 +235,58 @@ impl Routing {
         }
     }
 
+    /// The doc packs that match the workspace, read only when a rule names packs.
+    fn packs(&self, workspace: Option<&Path>) -> Vec<String> {
+        if self.rules.iter().any(|rule| !rule.packs.is_empty()) {
+            workspace
+                .map(|dir| {
+                    crate::foundry_packs::resolve_active_packs(
+                        dir,
+                        &crate::foundry_packs::DocPacksMode::Auto,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn matching_rule(
         &self,
         prompt: &str,
         workspace: Option<&Path>,
         projects: &[PathBuf],
+        packs: &[String],
         enabled_aliases: &[String],
     ) -> Option<&Rule> {
-        self.rules.iter().find(|rule| {
+        let matches = |rule: &&Rule| {
             (rule.adapter == OFF || enabled_aliases.contains(&rule.adapter))
                 && (rule.contains.is_empty()
                     || rule
                         .contains
                         .iter()
                         .any(|phrase| prompt.contains(&phrase.to_lowercase())))
-                && workspace_matches(rule, workspace, projects)
-        })
+                && workspace_matches(rule, workspace, projects, packs)
+        };
+        let first = self.rules.iter().find(matches)?;
+        if first.packs.is_empty() {
+            return Some(first);
+        }
+        // One cartridge is mounted at a time. When several fit a project, the one
+        // that covers most of its libraries wins, and the earlier rule on a tie.
+        Some(
+            self.rules
+                .iter()
+                .filter(|rule| !rule.packs.is_empty())
+                .filter(matches)
+                .fold(first, |best, rule| {
+                    if matching_packs(rule, packs) > matching_packs(best, packs) {
+                        rule
+                    } else {
+                        best
+                    }
+                }),
+        )
     }
 
     pub(crate) fn tool_definition(&self, aliases: &[String]) -> Value {
@@ -400,7 +463,19 @@ fn target(
     }))
 }
 
-fn workspace_matches(rule: &Rule, workspace: Option<&Path>, projects: &[PathBuf]) -> bool {
+fn matching_packs(rule: &Rule, active: &[String]) -> usize {
+    rule.packs
+        .iter()
+        .filter(|name| active.iter().any(|pack| pack.eq_ignore_ascii_case(name)))
+        .count()
+}
+
+fn workspace_matches(
+    rule: &Rule,
+    workspace: Option<&Path>,
+    projects: &[PathBuf],
+    packs: &[String],
+) -> bool {
     (rule.files.is_empty()
         || workspace.is_some_and(|dir| {
             rule.files
@@ -411,6 +486,7 @@ fn workspace_matches(rule: &Rule, workspace: Option<&Path>, projects: &[PathBuf]
             || projects
                 .iter()
                 .any(|project| uses_package(project, &rule.packages)))
+        && (rule.packs.is_empty() || matching_packs(rule, packs) > 0)
 }
 
 const PROJECT_DEPTH: usize = 2;
@@ -540,6 +616,52 @@ mod tests {
         let file = dir.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, text).unwrap();
+    }
+
+    #[test]
+    fn a_pack_rule_mounts_the_cartridge_that_covers_most_of_the_project() {
+        let routing: Routing = toml::from_str(
+            r#"
+            default = "off"
+            [[rules]]
+            packs = ["react19", "vitest3"]
+            adapter = "domain-a"
+            [[rules]]
+            packs = ["drizzle", "vite6", "tailwind4"]
+            adapter = "domain-b"
+            "#,
+        )
+        .unwrap();
+        let both = vec!["domain-a".to_owned(), "domain-b".to_owned()];
+        let pick = |active: &[&str], enabled: &[String]| {
+            let packs: Vec<String> = active.iter().map(|name| (*name).to_owned()).collect();
+            routing
+                .matching_rule("", None, &[], &packs, enabled)
+                .map(|rule| rule.adapter.clone())
+        };
+        assert_eq!(pick(&[], &both), None);
+        assert_eq!(pick(&["zod4"], &both), None);
+        assert_eq!(pick(&["react19"], &both).as_deref(), Some("domain-a"));
+        assert_eq!(pick(&["Tailwind4"], &both).as_deref(), Some("domain-b"));
+        assert_eq!(
+            pick(&["react19", "vite6", "tailwind4"], &both).as_deref(),
+            Some("domain-b")
+        );
+        // A tie goes to the earlier rule.
+        assert_eq!(
+            pick(&["react19", "tailwind4"], &both).as_deref(),
+            Some("domain-a")
+        );
+        // A cartridge that is switched off is never picked.
+        assert_eq!(
+            pick(&["react19", "tailwind4"], &both[1..]).as_deref(),
+            Some("domain-b")
+        );
+        assert_eq!(pick(&["react19"], &both[1..]), None);
+
+        let active = vec!["tailwind4".to_owned()];
+        assert_eq!(routing.fits("domain-a", None, &[], &active), Some(false));
+        assert_eq!(routing.fits("domain-b", None, &[], &active), Some(true));
     }
 
     fn next_routing() -> Routing {

@@ -1397,6 +1397,7 @@ pub fn is_base_model_slug(slug: &str) -> bool {
     let lower = slug.trim().to_ascii_lowercase();
     lower.starts_with("kern-27b")
         || lower.starts_with("kern-14b")
+        || lower.starts_with("kern-9b")
         || lower.starts_with("kern-qwen4")
         || lower.starts_with("qwen")
         || lower.starts_with("base-")
@@ -1404,8 +1405,12 @@ pub fn is_base_model_slug(slug: &str) -> bool {
 
 /// The release holding the second shard of a split base model. The engine
 /// cannot load `kern-qwen4-iq4xs-core` without `kern-qwen4-iq4xs-engram`.
+/// Only Qwen4 is split: a `kern-9b-*-core` release is one whole file.
 pub fn shard_slug(slug: &str) -> Option<String> {
     let lower = slug.trim().to_ascii_lowercase();
+    if !lower.starts_with("kern-qwen4") {
+        return None;
+    }
     let stem = lower.strip_suffix("-core")?;
     Some(format!("{stem}-engram"))
 }
@@ -1678,6 +1683,16 @@ fn resolve_base_model_release_for_ram<'a>(
             return Some(found);
         }
     }
+    if crate::hardware::ModelFamily::from_hint(&bm_lower, None)
+        == crate::hardware::ModelFamily::Kern9B
+    {
+        if let Some(found) = releases.iter().find(|r| {
+            !r.slug.eq_ignore_ascii_case(requested_slug)
+                && r.slug.to_ascii_lowercase().starts_with("kern-9b")
+        }) {
+            return Some(found);
+        }
+    }
 
     // 2. Fallback: any base-model slug matching the normalized base_model token
     let bm_norm: String = bm_lower
@@ -1736,6 +1751,7 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
     }
 
     if !opts.pull_base || primary.base_model.trim().is_empty() {
+        pull_adapter_packs(&mut primary, opts, None, cancel);
         return Ok(primary);
     }
 
@@ -1746,6 +1762,7 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
 
     match adapter_list(opts.portal_override.as_deref()) {
         Ok(catalog) => {
+            pull_adapter_packs(&mut primary, opts, Some(&catalog.releases), cancel);
             if let Some(base_rel) =
                 resolve_base_model_release(&primary.slug, &primary.base_model, &catalog.releases)
             {
@@ -1826,6 +1843,7 @@ pub fn adapter_pull(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullResul
             }
         }
         Err(err) => {
+            pull_adapter_packs(&mut primary, opts, Some(&[]), cancel);
             primary.base_model_note = Some(format!("Skipped base model lookup ({err})."));
         }
     }
@@ -2182,42 +2200,11 @@ fn pull_recommended_companions(
     if is_shard_slug(&model.slug) {
         return;
     }
-    let manifest_p = Path::new(&model.manifest_path);
-    let (mut rec_packs, mut rec_adapters) =
-        resolve_model_recommendations(&model.slug, &model.version, manifest_p, catalog_hint);
-    if rec_packs.is_empty() && rec_adapters.is_empty() && catalog_hint.is_none() {
-        if let Ok(cat) = adapter_list(opts.portal_override.as_deref()) {
-            let (p, a) = resolve_model_recommendations(
-                &model.slug,
-                &model.version,
-                manifest_p,
-                Some(&cat.releases),
-            );
-            rec_packs = p;
-            rec_adapters = a;
-        }
-    }
+    let (rec_packs, rec_adapters) = companion_specs(model, opts, catalog_hint);
     if rec_packs.is_empty() && rec_adapters.is_empty() {
         return;
     }
-
-    for pack_spec in rec_packs {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let p_opts = PackPullOptions {
-            spec: pack_spec.clone(),
-            portal_override: opts.portal_override.clone(),
-            with_lora: false,
-            json: opts.json,
-        };
-        match pack_pull(&p_opts, cancel) {
-            Ok(pulled) => model.recommended_pack_pulls.push(pulled),
-            Err(err) => model.companion_notes.push(format!(
-                "Recommended doc pack '{pack_spec}' skipped ({err}); retry later with `turnq pack pull {pack_spec}`."
-            )),
-        }
-    }
+    pull_recommended_packs(model, rec_packs, opts, cancel);
 
     let out_dir = match &opts.dir {
         Some(dir) => Some(dir.clone()),
@@ -2231,7 +2218,8 @@ fn pull_recommended_companions(
             (out_dir.as_ref(), parse_adapter_spec(&adapter_spec))
         {
             let cached_manifest = dir.join(&a_slug).join(&a_ver).join("manifest.json");
-            if let Some(cached) = load_cached_pull(&cached_manifest, &a_slug, &a_ver) {
+            if let Some(mut cached) = load_cached_pull(&cached_manifest, &a_slug, &a_ver) {
+                pull_adapter_packs(&mut cached, opts, catalog_hint, cancel);
                 model.recommended_adapter_pulls.push(cached);
                 continue;
             }
@@ -2244,12 +2232,79 @@ fn pull_recommended_companions(
             json: opts.json,
         };
         match adapter_pull_single(&a_opts, cancel) {
-            Ok(pulled) => model.recommended_adapter_pulls.push(pulled),
+            Ok(mut pulled) => {
+                pull_adapter_packs(&mut pulled, opts, catalog_hint, cancel);
+                model.recommended_adapter_pulls.push(pulled);
+            }
             Err(err) => model.companion_notes.push(format!(
                 "Recommended adapter '{adapter_spec}' skipped ({err}); retry later with `turnq pull {adapter_spec}`."
             )),
         }
     }
+}
+
+/// The doc packs and adapters a pulled release recommends, from its manifest
+/// or else from the catalog.
+fn companion_specs(
+    release: &PullResult,
+    opts: &PullOptions,
+    catalog_hint: Option<&[CatalogRelease]>,
+) -> (Vec<String>, Vec<String>) {
+    let manifest_p = Path::new(&release.manifest_path);
+    let found =
+        resolve_model_recommendations(&release.slug, &release.version, manifest_p, catalog_hint);
+    if found.0.is_empty() && found.1.is_empty() && catalog_hint.is_none() {
+        if let Ok(cat) = adapter_list(opts.portal_override.as_deref()) {
+            return resolve_model_recommendations(
+                &release.slug,
+                &release.version,
+                manifest_p,
+                Some(&cat.releases),
+            );
+        }
+    }
+    found
+}
+
+fn pull_recommended_packs(
+    release: &mut PullResult,
+    rec_packs: Vec<String>,
+    opts: &PullOptions,
+    cancel: &AtomicBool,
+) {
+    for pack_spec in rec_packs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let p_opts = PackPullOptions {
+            spec: pack_spec.clone(),
+            portal_override: opts.portal_override.clone(),
+            with_lora: false,
+            json: opts.json,
+        };
+        match pack_pull(&p_opts, cancel) {
+            Ok(pulled) => release.recommended_pack_pulls.push(pulled),
+            Err(err) => release.companion_notes.push(format!(
+                "Recommended doc pack '{pack_spec}' skipped ({err}); retry later with `turnq pack pull {pack_spec}`."
+            )),
+        }
+    }
+}
+
+/// Pulls the doc packs an adapter release recommends. A knowledge cartridge is
+/// certified together with the packs of its domain, and those packs decide
+/// which workspaces it is mounted in.
+fn pull_adapter_packs(
+    adapter: &mut PullResult,
+    opts: &PullOptions,
+    catalog_hint: Option<&[CatalogRelease]>,
+    cancel: &AtomicBool,
+) {
+    if is_base_model_slug(&adapter.slug) || is_shard_slug(&adapter.slug) {
+        return;
+    }
+    let (rec_packs, _) = companion_specs(adapter, opts, catalog_hint);
+    pull_recommended_packs(adapter, rec_packs, opts, cancel);
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3423,7 +3478,7 @@ mod tests {
             note.contains("kern-qwen4-q2xl-core needs about 24 GB and this machine has 16 GB"),
             "{note}"
         );
-        assert!(note.contains("`turnq install kern@14B`"), "{note}");
+        assert!(note.contains("`turnq install kern@9B`"), "{note}");
         // Without a size a core is taken as fitting.
         all.push(sized("kern-qwen4-mystery-core", 0.0));
         let core = qwen4_core_for_ram(&all, Some(16 * GIB)).unwrap();
@@ -3447,6 +3502,18 @@ mod tests {
         assert_eq!(shard_slug("kern-27b-q3"), None);
         assert!(is_base_model_slug("kern-qwen4-iq4xs-core"));
         assert!(is_shard_slug("kern-qwen4-iq4xs-engram"));
+        // The small model is one file: it is a base model and has no second shard.
+        assert!(is_base_model_slug("kern-9b-q4km-mtp-core"));
+        assert_eq!(shard_slug("kern-9b-q4km-mtp-core"), None);
+        let small = vec![
+            release("kern-qwen4-iq4xs-core"),
+            release("kern-9b-q4km-mtp-core"),
+        ];
+        assert_eq!(
+            resolve_base_model_release("mod-kern9b-domain-a", "Qwen/Qwen3.5-9B (Q4_K_M)", &small)
+                .map(|r| r.slug.as_str()),
+            Some("kern-9b-q4km-mtp-core")
+        );
     }
 
     #[test]

@@ -280,6 +280,79 @@ adapter = "frontend"
 }
 
 #[test]
+fn a_pack_rule_mounts_the_cartridge_for_the_library_version_the_project_uses() {
+    let fixture = Fixture::new(
+        r#"
+[profiles.local.lora_routing]
+default = "off"
+
+[[profiles.local.lora_routing.rules]]
+packs = ["react19"]
+adapter = "frontend"
+
+[[profiles.local.lora_routing.rules]]
+packs = ["fastapi"]
+adapter = "documentation"
+"#,
+        "base",
+    );
+    let foundry = fixture.0.join("foundry");
+    fs::create_dir_all(foundry.join("packs")).unwrap();
+    fs::write(
+        foundry.join("packs/react19.json"),
+        json!({
+            "name": "react19",
+            "title": "React 19.x",
+            "version": "19.x",
+            "ecosystem": "npm",
+            "semver_range": ">=19.0.0 <20.0.0",
+            "packages": ["react"],
+            "chunks": [{
+                "path": "packs/react19.md",
+                "kind": "doc",
+                "symbol": "useActionState",
+                "start_line": 0,
+                "end_line": 0,
+                "content": "React 19 replaces useFormState with useActionState."
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let project = |name: &str, react: &str| {
+        let dir = fixture.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            json!({"dependencies": {"react": react}}).to_string(),
+        )
+        .unwrap();
+        dir
+    };
+    let run_in = |dir: &Path| {
+        fixture
+            .command()
+            .env("TURNQ_FOUNDRY_DIR", &foundry)
+            .current_dir(dir)
+            .args(["run", "--profile", "local", "--jsonl", "Fix the form"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        selected(&run_in(&project("new", "^19.1.0"))),
+        [json!({"alias":"frontend", "scale":1.0, "reason":"workspace"})],
+    );
+    assert_eq!(
+        selected(&run_in(&project("old", "^18.2.0"))),
+        [json!({"alias":null, "scale":0.0, "reason":"default"})],
+    );
+    assert_eq!(
+        fixture.requests().iter().map(scales).collect::<Vec<_>>(),
+        [(1.0, 0.0), (0.0, 0.0)]
+    );
+}
+
+#[test]
 fn pinning_an_adapter_meant_for_another_kind_of_project_warns() {
     let fixture = Fixture::new(
         r#"

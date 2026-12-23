@@ -33,6 +33,10 @@ scale = 1.0
 [[profiles.local.lora_routing.rules]]
 packages = ["next"]
 adapter = "frontend"
+
+[[profiles.local.lora_routing.rules]]
+packs = ["react19", "tailwind4"]
+adapter = "frontend"
 ```
 
 [Complete configuration example](../examples/lora-routing.toml)
@@ -42,7 +46,7 @@ adapter = "frontend"
 | Priority | Selection |
 | --- | --- |
 | Manual | `/adapter NAME [SCALE]` pins an adapter for the profile in the current session. `/adapter off` pins the base model. Use `/adapter auto` to return to automatic routing. For one scripted turn, use `--adapter NAME --scale 0.8` or `--adapter off`. |
-| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). A rule's `packages` list matches when a `package.json` in the workspace, or in a folder up to two levels below it such as a monorepo's `apps/web`, depends on one of the npm packages (`dependencies`, `devDependencies` or `peerDependencies`; `node_modules` is not searched). A rule needs at least one of the three, and every list it has must match. |
+| Rule | The first matching rule in configuration order wins. A rule's `contains` list matches any of its case-insensitive phrases in the user's prompt. A rule's `files` list matches any workspace-relative file path or wildcard pattern (such as `next.config.*` or `Cargo.toml`). A rule's `packages` list matches when a `package.json` in the workspace, or in a folder up to two levels below it such as a monorepo's `apps/web`, depends on one of the npm packages (`dependencies`, `devDependencies` or `peerDependencies`; `node_modules` is not searched). A rule's `packs` list matches when one of the named doc packs fits the workspace, which also checks the version the project declares (a React 19 pack does not match a React 18 project). `turnq pull` writes this rule for an adapter whose release recommends doc packs and that has no file or package rule of its own. When several `packs` rules match, the adapter whose rule names the most matching packs is used. A rule needs at least one of the four, and every list it has must match. |
 | Default | The value of `default` applies when no rule matches. Omit it or use `"off"` for the base model. Set `default_scale` for an adapter default. |
 
 Adapter scales are finite numbers from 0 to 2. A named adapter defaults to scale 1. The base selection uses scale 0. Rules and defaults may refer only to adapters enabled for the profile and registered against its base model.

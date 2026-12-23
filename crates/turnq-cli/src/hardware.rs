@@ -5,7 +5,7 @@
 //! so every command recommends and enforces identical, swap-safe hardware limits.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
@@ -21,6 +21,7 @@ pub(crate) enum ModelFamily {
     KernQwen4,
     Kern27B,
     Kern14B,
+    Kern9B,
     Other,
 }
 
@@ -33,6 +34,11 @@ impl ModelFamily {
             Self::Kern14B
         } else if lower.contains("27b") {
             Self::Kern27B
+        } else if lower.contains("kern-9b")
+            || lower.contains("kern@9b")
+            || lower.contains("qwen3.5-9b")
+        {
+            Self::Kern9B
         } else if let Some(sz) = model_size_bytes {
             if (6 * GIB..=11 * GIB + (GIB / 2)).contains(&sz) {
                 Self::Kern14B
@@ -49,7 +55,7 @@ impl ModelFamily {
     pub(crate) fn native_max_context(self) -> u32 {
         match self {
             Self::Kern14B => QWEN3_14B_NATIVE_MAX_CTX,
-            Self::KernQwen4 | Self::Kern27B | Self::Other => KERN_27B_SAFE_MAX_CTX,
+            Self::KernQwen4 | Self::Kern27B | Self::Kern9B | Self::Other => KERN_27B_SAFE_MAX_CTX,
         }
     }
 }
@@ -63,7 +69,7 @@ pub(crate) struct HardwareRecommendation {
 }
 
 /// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
-/// - <= 18 GB (16 GB laptops): KERN-14B Q4_K_M @ 16K
+/// - <= 18 GB (16 GB laptops): KERN-9B Q4_K_M with its MTP head @ 32K (5.5 GB)
 /// - 19..=26 GB (24 GB Macs):  Qwen4-35B-A3B UD-Q2_K_XL @ 32K (15.1 GB core + 10.7 GB CPU Engram)
 /// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 128K (19.1 GB core + 10.7 GB CPU Engram)
 /// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 128K (22.0 GB core + 10.7 GB CPU Engram)
@@ -80,10 +86,10 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
     let ram_gb = ram / GIB;
     if ram_gb <= 18 {
         HardwareRecommendation {
-            spec: "kern@14B",
+            spec: "kern@9B",
             quant: "Q4_K_M",
-            label: "kern-14b Q4 (8.4 GB)",
-            default_context_tokens: 16_384,
+            label: "kern-9b Q4_K_M (5.5 GB)",
+            default_context_tokens: 32_768,
         }
     } else if ram_gb <= 26 {
         HardwareRecommendation {
@@ -134,7 +140,10 @@ pub(crate) fn default_parallel_sessions(
             1
         }
         (ModelFamily::KernQwen4, ..) => 2,
-        (ModelFamily::Kern27B | ModelFamily::Kern14B | ModelFamily::Other, ..) => 1,
+        (
+            ModelFamily::Kern27B | ModelFamily::Kern14B | ModelFamily::Kern9B | ModelFamily::Other,
+            ..,
+        ) => 1,
     }
 }
 
@@ -207,6 +216,16 @@ pub(crate) fn recommended_context_tokens(
             } else {
                 // Qwen3-14B is 32K/40K native; never default above 32K without explicit YaRN.
                 32_768
+            }
+        }
+        ModelFamily::Kern9B => {
+            // Measured at 32K with MTP on a Mac mini M4 32 GB: 8.0 GiB peak, which
+            // leaves a 16 GB machine about 8 GiB. 8 attention layers with 4 KV heads
+            // add about 0.5 GiB per further 32K in q8_0.
+            if ram_gb <= 18 {
+                32_768
+            } else {
+                65_536
             }
         }
         ModelFamily::Kern27B | ModelFamily::Other => {
@@ -393,29 +412,127 @@ fn qwen4_context_cap(
         .unwrap_or_else(|| limit.min(CONTEXT_STEPS[CONTEXT_STEPS.len() - 1]))
 }
 
-/// Fast (<2 ms), zero-dependency GGUF header scan checking whether a GGUF file
-/// contains built-in Multi-Token Prediction (`blk.*.nextn.*`) tensors for `--spec-type draft-mtp`.
+/// Whether a GGUF file carries a built-in Multi-Token Prediction head for
+/// `--spec-type draft-mtp`: a `*.nextn_predict_layers` count above zero, or
+/// `blk.*.nextn.*` tensors. The tensor names follow the tokenizer metadata
+/// (10 MiB into a Qwen3.5 file), so the header is parsed, not sampled.
 pub(crate) fn gguf_has_mtp_tensors(path: &Path) -> bool {
-    const HEADER_SCAN_BYTES: usize = 4 * 1024 * 1024;
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
-        return false;
-    }
-    let mut buf = vec![0u8; HEADER_SCAN_BYTES];
-    let n = file.read(&mut buf).unwrap_or(0);
-    let hay = &buf[..n];
-    hay.windows(7).any(|w| w == b".nextn.") || hay.windows(6).any(|w| w == b"nextn.")
+    gguf_mtp_scan(&mut BufReader::with_capacity(1 << 16, file)).unwrap_or(false)
 }
+
+const GGUF_MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
+const GGUF_MAX_ENTRIES: u64 = 1 << 24;
+const GGUF_MAX_ARRAY_DEPTH: u32 = 4;
+
+fn gguf_mtp_scan(reader: &mut impl Read) -> Option<bool> {
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" || gguf_u32(reader)? < 2 {
+        return None;
+    }
+    let tensors = gguf_u64(reader)?;
+    let metadata = gguf_u64(reader)?;
+    if tensors > GGUF_MAX_ENTRIES || metadata > GGUF_MAX_ENTRIES {
+        return None;
+    }
+    for _ in 0..metadata {
+        let key = gguf_string(reader)?;
+        let kind = gguf_u32(reader)?;
+        if key.ends_with(b".nextn_predict_layers") && matches!(kind, 4 | 5) {
+            if gguf_u32(reader)? > 0 {
+                return Some(true);
+            }
+            continue;
+        }
+        gguf_skip_value(reader, kind, 0)?;
+    }
+    for _ in 0..tensors {
+        let name = gguf_string(reader)?;
+        if name.windows(7).any(|w| w == b".nextn.") {
+            return Some(true);
+        }
+        let dims = gguf_u32(reader)?;
+        // Dimensions, the tensor type and its offset.
+        gguf_skip(reader, u64::from(dims) * 8 + 4 + 8)?;
+    }
+    Some(false)
+}
+
+fn gguf_u32(reader: &mut impl Read) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf).ok()?;
+    Some(u32::from_le_bytes(buf))
+}
+
+fn gguf_u64(reader: &mut impl Read) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+fn gguf_string(reader: &mut impl Read) -> Option<Vec<u8>> {
+    let len = gguf_u64(reader)?;
+    if len > GGUF_MAX_STRING_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    reader.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn gguf_skip(reader: &mut impl Read, bytes: u64) -> Option<()> {
+    (std::io::copy(&mut reader.take(bytes), &mut std::io::sink()).ok()? == bytes).then_some(())
+}
+
+fn gguf_skip_value(reader: &mut impl Read, kind: u32, depth: u32) -> Option<()> {
+    match kind {
+        0 | 1 | 7 => gguf_skip(reader, 1),
+        2 | 3 => gguf_skip(reader, 2),
+        4..=6 => gguf_skip(reader, 4),
+        10..=12 => gguf_skip(reader, 8),
+        8 => {
+            let len = gguf_u64(reader)?;
+            gguf_skip(reader, len)
+        }
+        9 if depth < GGUF_MAX_ARRAY_DEPTH => {
+            let element = gguf_u32(reader)?;
+            let count = gguf_u64(reader)?;
+            match element {
+                0 | 1 | 7 => gguf_skip(reader, count),
+                2 | 3 => gguf_skip(reader, count.checked_mul(2)?),
+                4..=6 => gguf_skip(reader, count.checked_mul(4)?),
+                10..=12 => gguf_skip(reader, count.checked_mul(8)?),
+                _ => {
+                    for _ in 0..count {
+                        gguf_skip_value(reader, element, depth + 1)?;
+                    }
+                    Some(())
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+// Draft length for the KERN-9B MTP head. Paired runs on a Mac mini M4 32 GB
+// (2026-12-22) decoded 36.3 tok/s at 6 and 33.7 at 3, against 18.1 without.
+const KERN_9B_MTP_DRAFT_N_MAX: u32 = 6;
 
 /// Default speculative decoding configuration for a newly installed GGUF artifact:
 /// - Built-in `draft-mtp` (0 extra download, +29 MB, 2.43x verified) when `nextn` tensors exist;
 /// - `ngram-simple` (0 MB extra RAM, 2.02x on code edits) otherwise.
-pub(crate) fn default_spec_for_artifact(path: &Path) -> (&'static str, Option<u32>) {
+pub(crate) fn default_spec_for_artifact(
+    path: &Path,
+    family: ModelFamily,
+) -> (&'static str, Option<u32>) {
     if gguf_has_mtp_tensors(path) {
-        ("draft-mtp", None)
+        (
+            "draft-mtp",
+            (family == ModelFamily::Kern9B).then_some(KERN_9B_MTP_DRAFT_N_MAX),
+        )
     } else {
         ("ngram-simple", Some(16))
     }
@@ -435,6 +552,7 @@ mod tests {
         for family in [
             ModelFamily::Kern27B,
             ModelFamily::Kern14B,
+            ModelFamily::Kern9B,
             ModelFamily::Other,
         ] {
             assert_eq!(
@@ -509,10 +627,25 @@ mod tests {
 
     #[test]
     fn enforces_model_aware_ram_and_native_context_matrix() {
-        // 16 GB Mac -> 14B Q4 @ 16K
+        // 16 GB machine -> KERN-9B Q4_K_M @ 32K, and 64K where memory allows
         let r16 = recommend_for_ram(Some(16 * GIB));
-        assert_eq!(r16.spec, "kern@14B");
-        assert_eq!(r16.default_context_tokens, 16_384);
+        assert_eq!(r16.spec, "kern@9B");
+        assert_eq!(r16.quant, "Q4_K_M");
+        assert_eq!(r16.default_context_tokens, 32_768);
+        for hint in ["kern@9B", "kern-9b", "Qwen3.5-9B-Q4_K_M.gguf"] {
+            assert_eq!(
+                ModelFamily::from_hint(hint, Some(6 * GIB)),
+                ModelFamily::Kern9B
+            );
+        }
+        assert_eq!(
+            recommended_context_tokens(Some(16 * GIB), Some(6 * GIB), ModelFamily::Kern9B),
+            32_768
+        );
+        assert_eq!(
+            recommended_context_tokens(Some(24 * GIB), Some(6 * GIB), ModelFamily::Kern9B),
+            65_536
+        );
         assert_eq!(
             recommended_context_tokens(Some(16 * GIB), Some(9 * GIB), ModelFamily::Kern14B),
             16_384
@@ -639,6 +772,40 @@ mod tests {
         assert_eq!(context(32, 12), 131_072);
     }
 
+    fn gguf_string(out: &mut Vec<u8>, text: &str) {
+        out.extend((text.len() as u64).to_le_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    /// A GGUF v3 header: a token list of `tokens` entries, then `counts` as
+    /// u32 metadata, then one tensor entry per name.
+    fn gguf_header(tokens: usize, counts: &[(&str, u32)], tensors: &[&str]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((1 + counts.len() as u64).to_le_bytes());
+        gguf_string(&mut out, "tokenizer.ggml.tokens");
+        out.extend(9u32.to_le_bytes());
+        out.extend(8u32.to_le_bytes());
+        out.extend((tokens as u64).to_le_bytes());
+        for index in 0..tokens {
+            gguf_string(&mut out, &format!("token-{index:06}-padding-padding"));
+        }
+        for (key, count) in counts {
+            gguf_string(&mut out, key);
+            out.extend(4u32.to_le_bytes());
+            out.extend(count.to_le_bytes());
+        }
+        for name in tensors {
+            gguf_string(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4096u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
+    }
+
     #[test]
     fn detects_gguf_mtp_nextn_tensors_for_default_spec() {
         let mut r = [0u8; 4];
@@ -647,17 +814,54 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let plain = dir.join("plain.gguf");
-        fs::write(&plain, b"GGUF\x03\x00\x00\x00blk.0.attn_q.weight").unwrap();
+        fs::write(
+            &plain,
+            gguf_header(8, &[("qwen35.block_count", 32)], &["blk.0.attn_q.weight"]),
+        )
+        .unwrap();
         assert!(!gguf_has_mtp_tensors(&plain));
         assert_eq!(
-            default_spec_for_artifact(&plain),
+            default_spec_for_artifact(&plain, ModelFamily::Kern9B),
             ("ngram-simple", Some(16))
         );
 
+        // The tensor names of a real Qwen3.5 file start 10 MiB in, after its 248K tokens.
         let mtp = dir.join("mtp.gguf");
-        fs::write(&mtp, b"GGUF\x03\x00\x00\x00blk.64.nextn.eh_proj.weight").unwrap();
+        let header = gguf_header(
+            160_000,
+            &[],
+            &["blk.0.attn_q.weight", "blk.32.nextn.eh_proj.weight"],
+        );
+        assert!(header.len() > 5 * 1024 * 1024);
+        fs::write(&mtp, header).unwrap();
         assert!(gguf_has_mtp_tensors(&mtp));
-        assert_eq!(default_spec_for_artifact(&mtp), ("draft-mtp", None));
+        assert_eq!(
+            default_spec_for_artifact(&mtp, ModelFamily::Kern27B),
+            ("draft-mtp", None)
+        );
+        assert_eq!(
+            default_spec_for_artifact(&mtp, ModelFamily::Kern9B),
+            ("draft-mtp", Some(6))
+        );
+
+        let counted = dir.join("counted.gguf");
+        fs::write(
+            &counted,
+            gguf_header(8, &[("qwen35.nextn_predict_layers", 1)], &[]),
+        )
+        .unwrap();
+        assert!(gguf_has_mtp_tensors(&counted));
+        let no_head = dir.join("no-head.gguf");
+        fs::write(
+            &no_head,
+            gguf_header(8, &[("qwen35.nextn_predict_layers", 0)], &[]),
+        )
+        .unwrap();
+        assert!(!gguf_has_mtp_tensors(&no_head));
+
+        let cut = dir.join("cut.gguf");
+        fs::write(&cut, b"GGUF\x03\x00\x00\x00blk.64.nextn.eh_proj.weight").unwrap();
+        assert!(!gguf_has_mtp_tensors(&cut));
 
         let _ = fs::remove_dir_all(&dir);
     }
