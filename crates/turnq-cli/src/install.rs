@@ -72,6 +72,9 @@ pub enum ResolvedSpec {
         workspace_files: Vec<String>,
         /// npm packages whose presence in a workspace package.json turns the adapter on.
         workspace_packages: Vec<String>,
+        /// Doc packs that turn the adapter on in the workspaces they match, for
+        /// an adapter with no file or package trigger of its own.
+        workspace_packs: Vec<String>,
     },
 }
 
@@ -102,6 +105,9 @@ Flagship Qwen4-35B-A3B Bundle (Apache-2.0 · 3B active MoE · bounded thinking 1
                          --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs)
                          --quant UD-Q4_K_M (22.0 GB core + 10.7 GB CPU Engram · 36 GB Macs)
                          --quant UD-Q5_K_M (25.2 GB core + 14.3 GB CPU Engram · 48 GB+ Macs)
+
+Small KERN-9B (Apache-2.0 Qwen3.5-9B · 16 GB machines):
+  kern@9B              Q4_K_M with its MTP head (5.5 GB · 32K context · about 8 GB in use)
 
 Legacy KERN Models (local --from-file / compatibility):
   kern@27B             Legacy 27B coding model (Q3_K_M 13.1 GB · Q4_K_M 16.7 GB · Q6_K 22.1 GB)
@@ -288,6 +294,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             registry_slugs: vec!["mod-nextjs16-jsts-qwen4".into()],
             workspace_files: Vec::new(),
             workspace_packages: vec!["next".into()],
+            workspace_packs: Vec::new(),
         }),
         "kern@27b" | "kern-27b" | "kern@27b-q4" | "kern@27b-q3" | "kern@27b-q6" => {
             let inferred = if normalized.ends_with("-q3") {
@@ -331,6 +338,29 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 context_tokens: 65_536,
                 max_output_tokens: 8_192,
                 ram_note: ram_note.into(),
+            })
+        }
+        "kern@9b" | "kern-9b" => {
+            let quant = normalize_quant(quant_override.unwrap_or("Q4_K_M"))?;
+            if quant != "Q4_K_M" {
+                return Err(format!(
+                    "Unsupported quant {quant:?} for kern@9B. It ships as Q4_K_M."
+                ));
+            }
+            Ok(ResolvedSpec::Model {
+                id: "kern-9b".into(),
+                profile_name: "kern-9b".into(),
+                repo: "unsloth/Qwen3.5-9B-MTP-GGUF".into(),
+                filename: "Qwen3.5-9B-Q4_K_M.gguf".into(),
+                registry_slugs: vec![
+                    "kern-9b-q4km-mtp-core".into(),
+                    "kern-9b-q4km-mtp".into(),
+                    "kern-9b-core".into(),
+                    "kern-9b".into(),
+                ],
+                context_tokens: 65_536,
+                max_output_tokens: 8_192,
+                ram_note: "5.5 GB weights · 16 GB machines at 32K".into(),
             })
         }
         "kern@14b" | "kern-14b" | "kern@14b-q4" | "kern@14b-q6" => {
@@ -377,6 +407,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             ],
             workspace_files: Vec::new(),
             workspace_packages: vec!["next".into()],
+            workspace_packs: Vec::new(),
         }),
         "kern@27b:polyglot-py" | "kern-27b:polyglot-py" | "kern@27b:python" => {
             Ok(ResolvedSpec::Adapter {
@@ -392,6 +423,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 ],
                 workspace_files: vec!["pyproject.toml".into(), "setup.py".into()],
                 workspace_packages: Vec::new(),
+                workspace_packs: Vec::new(),
             })
         }
         "kern@14b:nextjs16" | "kern-14b:nextjs16" => Ok(ResolvedSpec::Adapter {
@@ -403,6 +435,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             registry_slugs: vec!["mod-nextjs16-14b".into(), "mod-nextjs16".into()],
             workspace_files: Vec::new(),
             workspace_packages: vec!["next".into()],
+            workspace_packs: Vec::new(),
         }),
         _ => Err(format!(
             "Unknown model spec {spec:?}. Run `turnq install --list` to see supported KERN models and adapters, or pass `hf:<org>/<repo>:<file.gguf>`."
@@ -600,31 +633,19 @@ fn install_qwen4_bundle(
             },
             cancel,
         )?;
-        let adapter_path = PathBuf::from(&pulled_adapter.artifact_path);
-        if adapter_path.extension().and_then(|e| e.to_str()) != Some("gguf")
-            || !adapter_path.is_file()
-        {
-            continue;
-        }
-        let adapter_fname = adapter_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("adapter.gguf");
-        let adapter_spec = infer_adapter_spec(
-            &pulled_adapter.slug,
-            &pulled_adapter.base_model,
-            adapter_fname,
-        );
-        let attached = register_in_config(
+        let Some(attached) = attach_pulled_adapter(
             &options.config_path,
-            &adapter_spec,
-            &adapter_path,
-            &pulled_adapter.sha256,
+            &pulled_adapter,
             Some(&result.profile_name),
             engine_bin,
-            false,
-            &[],
-        )?;
+        )?
+        else {
+            eprintln!(
+                "Skipped {}@{}: it is not a LoRA file, and this TurnQ version cannot mount it.",
+                pulled_adapter.slug, pulled_adapter.version
+            );
+            continue;
+        };
         result.installed_adapters.push(attached.model_or_adapter);
     }
 
@@ -677,12 +698,14 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         } => (repo.as_str(), filename.as_str(), registry_slugs.as_slice()),
     };
 
-    let (artifact_path, sha256, engine_args) = if let Some(local_src) = &options.from_file {
+    let (artifact_path, sha256, engine_args, companions) = if let Some(local_src) =
+        &options.from_file
+    {
         let canonical = local_src
             .canonical()
             .map_err(|e| format!("Cannot access local GGUF {}: {e}.", local_src.display()))?;
         let digest = verify_gguf_and_hash(&canonical, cancel)?;
-        (canonical, digest, Vec::new())
+        (canonical, digest, Vec::new(), Vec::new())
     } else if !registry_slugs.is_empty() {
         let dest = target_dir.join(filename);
         let is_split_core = registry_slugs
@@ -691,7 +714,7 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         if dest.is_file() && !is_split_core {
             eprintln!("Using existing GGUF at {} ...", dest.display());
             let digest = verify_gguf_and_hash(&dest, cancel)?;
-            (dest, digest, Vec::new())
+            (dest, digest, Vec::new(), Vec::new())
         } else {
             pull_from_moxxy_registry(registry_slugs, &options.spec, options.dir.clone(), cancel)?
         }
@@ -703,19 +726,34 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         } else {
             download_hf_gguf(repo, filename, &dest, &options.spec, cancel)?
         };
-        (dest, digest, Vec::new())
+        (dest, digest, Vec::new(), Vec::new())
     };
 
-    let result = register_in_config(
+    let engine = options.engine.as_deref().unwrap_or("llama-server");
+    let mut result = register_in_config(
         &options.config_path,
         &resolved,
         &artifact_path,
         &sha256,
         options.profile_override.as_deref(),
-        options.engine.as_deref().unwrap_or("llama-server"),
+        engine,
         options.set_default,
         &engine_args,
     )?;
+    // The adapters a model release recommends, such as its knowledge cartridges.
+    for adapter in &companions {
+        if portal::is_base_model_slug(&adapter.slug) {
+            continue;
+        }
+        if let Some(attached) = attach_or_explain(
+            &options.config_path,
+            adapter,
+            Some(&result.profile_name),
+            engine,
+        ) {
+            result.installed_adapters.push(attached.model_or_adapter);
+        }
+    }
 
     // Validate the resulting config through TurnQ's real Config parser.
     Config::load(Some(options.config_path.clone()))
@@ -770,6 +808,19 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             max_output_tokens: 4_096,
             ram_note: "KERN-14B Compact".into(),
         }
+    } else if crate::hardware::ModelFamily::from_hint(&hint, None)
+        == crate::hardware::ModelFamily::Kern9B
+    {
+        ResolvedSpec::Model {
+            id: "kern-9b".into(),
+            profile_name: "kern-9b".into(),
+            repo: String::new(),
+            filename: filename.to_owned(),
+            registry_slugs: Vec::new(),
+            context_tokens: 65_536,
+            max_output_tokens: 8_192,
+            ram_note: "KERN-9B".into(),
+        }
     } else {
         ResolvedSpec::Model {
             id: "kern-27b".into(),
@@ -788,10 +839,14 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
     let lower = slug.to_ascii_lowercase();
     let is_14b = lower.contains("14b") || base_model.to_ascii_lowercase().contains("14b");
     let is_qwen4 = lower.contains("qwen4") || base_model.to_ascii_lowercase().contains("qwen4");
+    let is_9b = crate::hardware::ModelFamily::from_hint(&format!("{lower} {base_model}"), None)
+        == crate::hardware::ModelFamily::Kern9B;
     let base_id = if is_qwen4 {
         "kern-qwen4"
     } else if is_14b {
         "kern-14b"
+    } else if is_9b {
+        "kern-9b"
     } else {
         "kern-27b"
     };
@@ -828,6 +883,9 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
     if is_qwen4 && !alias.ends_with("qwen4") {
         alias.push_str("-qwen4");
     }
+    if is_9b && !alias.contains("9b") {
+        alias.push_str("-9b");
+    }
     ResolvedSpec::Adapter {
         alias,
         base_model: base_id.to_owned(),
@@ -837,6 +895,89 @@ fn infer_adapter_spec(slug: &str, base_model: &str, filename: &str) -> ResolvedS
         registry_slugs: Vec::new(),
         workspace_files,
         workspace_packages,
+        workspace_packs: Vec::new(),
+    }
+}
+
+/// The alias a pulled adapter release is registered under.
+pub(crate) fn adapter_alias_for_slug(slug: &str) -> String {
+    match infer_adapter_spec(slug, "", "") {
+        ResolvedSpec::Adapter { alias, .. } => alias,
+        ResolvedSpec::Model { id, .. } => id,
+    }
+}
+
+/// The spec of a pulled adapter release. The doc packs its release recommends
+/// are the workspaces it is mounted in.
+fn pulled_adapter_spec(pulled: &portal::PullResult, filename: &str) -> ResolvedSpec {
+    let mut spec = infer_adapter_spec(&pulled.slug, &pulled.base_model, filename);
+    if let ResolvedSpec::Adapter {
+        workspace_packs, ..
+    } = &mut spec
+    {
+        for pack in &pulled.recommended_pack_pulls {
+            if !workspace_packs.contains(&pack.pack_name) {
+                workspace_packs.push(pack.pack_name.clone());
+            }
+        }
+    }
+    spec
+}
+
+/// Registers a pulled LoRA on `profile`, or on its base profile. `None` when the
+/// artifact is not a GGUF LoRA, which the engine cannot mount.
+fn attach_pulled_adapter(
+    config_path: &Path,
+    pulled: &portal::PullResult,
+    profile: Option<&str>,
+    engine: &str,
+) -> Result<Option<InstallResult>, String> {
+    let adapter_path = Path::new(&pulled.artifact_path);
+    if adapter_path.extension().and_then(|e| e.to_str()) != Some("gguf") || !adapter_path.is_file()
+    {
+        return Ok(None);
+    }
+    let fname = adapter_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("adapter.gguf");
+    let spec = pulled_adapter_spec(pulled, fname);
+    register_in_config(
+        config_path,
+        &spec,
+        adapter_path,
+        &pulled.sha256,
+        profile,
+        engine,
+        false,
+        &[],
+    )
+    .map(Some)
+}
+
+/// Like `attach_pulled_adapter`, and says on stderr why an adapter was left out.
+fn attach_or_explain(
+    config_path: &Path,
+    pulled: &portal::PullResult,
+    profile: Option<&str>,
+    engine: &str,
+) -> Option<InstallResult> {
+    match attach_pulled_adapter(config_path, pulled, profile, engine) {
+        Ok(Some(attached)) => Some(attached),
+        Ok(None) => {
+            eprintln!(
+                "Skipped {}@{}: it is not a LoRA file, and this TurnQ version cannot mount it.",
+                pulled.slug, pulled.version
+            );
+            None
+        }
+        Err(err) => {
+            eprintln!(
+                "{}@{} was downloaded but not added to your config: {err}",
+                pulled.slug, pulled.version
+            );
+            None
+        }
     }
 }
 
@@ -892,27 +1033,8 @@ pub fn register_pulled_result(
 
     // 2. If the primary pull is a GGUF LoRA adapter, register it onto its base profile
     if !portal::is_base_model_slug(&pulled.slug) {
-        let adapter_path = Path::new(&pulled.artifact_path);
-        if adapter_path.extension().and_then(|e| e.to_str()) == Some("gguf")
-            && adapter_path.is_file()
-        {
-            let fname = adapter_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("adapter.gguf");
-            let spec = infer_adapter_spec(&pulled.slug, &pulled.base_model, fname);
-            if let Ok(reg) = register_in_config(
-                config_path,
-                &spec,
-                adapter_path,
-                &pulled.sha256,
-                None,
-                "llama-server",
-                false,
-                &[],
-            ) {
-                configured_profile = Some(reg.profile_name);
-            }
+        if let Some(reg) = attach_or_explain(config_path, pulled, None, "llama-server") {
+            configured_profile = Some(reg.profile_name);
         }
     }
 
@@ -928,26 +1050,7 @@ pub fn register_pulled_result(
         if portal::is_base_model_slug(&adapter.slug) {
             continue;
         }
-        let adapter_path = Path::new(&adapter.artifact_path);
-        if adapter_path.extension().and_then(|e| e.to_str()) == Some("gguf")
-            && adapter_path.is_file()
-        {
-            let fname = adapter_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("adapter.gguf");
-            let spec = infer_adapter_spec(&adapter.slug, &adapter.base_model, fname);
-            let _ = register_in_config(
-                config_path,
-                &spec,
-                adapter_path,
-                &adapter.sha256,
-                None,
-                "llama-server",
-                false,
-                &[],
-            );
-        }
+        attach_or_explain(config_path, adapter, None, "llama-server");
     }
 
     if configured_profile.is_some() {
@@ -1109,7 +1212,7 @@ fn pull_from_moxxy_registry(
     spec: &str,
     dir: Option<PathBuf>,
     cancel: &AtomicBool,
-) -> Result<(PathBuf, String, Vec<String>), String> {
+) -> Result<(PathBuf, String, Vec<String>, Vec<portal::PullResult>), String> {
     match portal::whoami() {
         Ok(w) if w.authenticated && !w.expired => {}
         _ => {
@@ -1160,6 +1263,7 @@ fn pull_from_moxxy_registry(
         PathBuf::from(pulled.artifact_path),
         pulled.sha256,
         engine_args,
+        pulled.recommended_adapter_pulls,
     ))
 }
 
@@ -1416,6 +1520,7 @@ fn register_in_config(
                 let model_bytes = artifact_path.metadata().ok().map(|m| m.len());
                 let family = crate::hardware::ModelFamily::from_hint(id, model_bytes);
                 let is_qwen4 = family == crate::hardware::ModelFamily::KernQwen4;
+                let is_9b = family == crate::hardware::ModelFamily::Kern9B;
                 let safe_ctx = if cfg!(test) {
                     (*context_tokens).min(family.native_max_context())
                 } else {
@@ -1432,10 +1537,13 @@ fn register_in_config(
                     // (paired runs, Mac mini M4, 2026-12-22).
                     None
                 } else {
-                    Some(crate::hardware::default_spec_for_artifact(artifact_path))
+                    Some(crate::hardware::default_spec_for_artifact(
+                        artifact_path,
+                        family,
+                    ))
                 };
                 let mut combined_extra_args = engine_args.to_vec();
-                if is_qwen4 {
+                if is_qwen4 || is_9b {
                     let has_arg = |args: &[String], flag: &str| {
                         args.iter()
                             .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
@@ -1450,6 +1558,11 @@ fn register_in_config(
                         );
                         combined_extra_args.push("--cache-ram".into());
                         combined_extra_args.push(cache_mib.to_string());
+                    }
+                    // The sampling the KERN-9B benchmarks ran with.
+                    if is_9b && !has_arg(&combined_extra_args, "--top-k") {
+                        combined_extra_args.push("--top-k".into());
+                        combined_extra_args.push("20".into());
                     }
                 }
                 let mut prof = Table::new();
@@ -1471,8 +1584,10 @@ fn register_in_config(
                     prof.insert("temperature", temp);
                 } else if is_qwen4 {
                     prof["temperature"] = value(crate::config::KERN_QWEN4_DEFAULT_TEMPERATURE);
+                } else if is_9b {
+                    prof["temperature"] = value(crate::config::KERN_9B_DEFAULT_TEMPERATURE);
                 }
-                prof["reasoning"] = value(if is_qwen4 { "on" } else { "off" });
+                prof["reasoning"] = value(if is_qwen4 || is_9b { "on" } else { "off" });
                 if let Some((spec, n_max)) = default_spec {
                     prof["spec_type"] = value(spec);
                     if let Some(n_max) = n_max {
@@ -1508,6 +1623,7 @@ fn register_in_config(
                 base_profile,
                 workspace_files,
                 workspace_packages,
+                workspace_packs,
                 ..
             } => {
                 let profile_key = profile_override.unwrap_or(base_profile.as_str()).to_owned();
@@ -1559,11 +1675,14 @@ fn register_in_config(
                 }
                 prof_tbl["adapters"] = value(list);
 
-                if !workspace_files.is_empty() || !workspace_packages.is_empty() {
+                let by_packs_only = workspace_files.is_empty() && workspace_packages.is_empty();
+                if !by_packs_only || !workspace_packs.is_empty() {
                     if !prof_tbl.contains_key("lora_routing") {
                         let mut routing = Table::new();
                         routing["default"] = value("off");
-                        routing["model_select"] = value(true);
+                        // A knowledge cartridge is picked from the project's
+                        // manifest alone, never by the model.
+                        routing["model_select"] = value(!by_packs_only);
                         prof_tbl.insert("lora_routing", Item::Table(routing));
                     }
                     if let Some(routing_tbl) = prof_tbl
@@ -1592,6 +1711,13 @@ fn register_in_config(
                                         packages.push(name.as_str());
                                     }
                                     rule["packages"] = value(packages);
+                                }
+                                if by_packs_only {
+                                    let mut packs = Array::new();
+                                    for name in workspace_packs {
+                                        packs.push(name.as_str());
+                                    }
+                                    rule["packs"] = value(packs);
                                 }
                                 rule["adapter"] = value(alias.as_str());
                                 rule["scale"] = value(1.0);
@@ -1760,6 +1886,147 @@ mod tests {
             &catalog,
         );
         assert_eq!(matched.map(|r| r.slug.as_str()), Some("kern-27b-v0.1"));
+    }
+
+    #[test]
+    fn installs_kern_9b_with_mtp_and_mounts_its_cartridges_by_doc_pack() {
+        match resolve_spec("kern@9B", None).unwrap() {
+            ResolvedSpec::Model {
+                id,
+                filename,
+                registry_slugs,
+                ..
+            } => {
+                assert_eq!(id, "kern-9b");
+                assert_eq!(filename, "Qwen3.5-9B-Q4_K_M.gguf");
+                assert_eq!(registry_slugs[0], "kern-9b-q4km-mtp-core");
+            }
+            ResolvedSpec::Adapter { .. } => panic!("expected model"),
+        }
+        assert!(resolve_spec("kern@9B", Some("Q6_K")).is_err());
+
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "turnq-install-9b-{:016x}",
+            u64::from_ne_bytes(rand)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.toml");
+        // A GGUF header whose metadata declares one MTP layer.
+        let key = b"qwen35.nextn_predict_layers";
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        header.extend(1u64.to_le_bytes());
+        header.extend((key.len() as u64).to_le_bytes());
+        header.extend(key);
+        header.extend(4u32.to_le_bytes());
+        header.extend(1u32.to_le_bytes());
+        let base_gguf = root.join("Qwen3.5-9B-Q4_K_M.gguf");
+        fs::write(&base_gguf, header).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = run(
+            &InstallOptions {
+                spec: "kern@9B".into(),
+                config_path: cfg_path.clone(),
+                profile_override: None,
+                quant: None,
+                dir: Some(root.join("models")),
+                from_file: Some(base_gguf),
+                engine: Some("llama-server".into()),
+                set_default: true,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(res.profile_name, "kern-9b");
+        let loaded = Config::load(Some(cfg_path.clone())).unwrap();
+        let prof = &loaded.profiles["kern-9b"];
+        assert_eq!(prof.spec_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(prof.spec_draft_n_max, Some(6));
+        assert_eq!(prof.temperature, Some(0.4));
+        assert_eq!(prof.reasoning.as_deref(), Some("on"));
+        for pair in [["--reasoning-budget", "1024"], ["--top-k", "20"]] {
+            assert!(prof.extra_args.windows(2).any(|w| w == pair), "{pair:?}");
+        }
+        assert!(prof.extra_args.iter().any(|arg| arg == "--cache-ram"));
+
+        let pack = |name: &str| portal::PackPullResult {
+            slug: format!("pack-{name}"),
+            pack_name: name.into(),
+            version: "1.x".into(),
+            ecosystem: "npm".into(),
+            cards_count: 1,
+            pack_path: String::new(),
+            sig_path: String::new(),
+            sha256: String::new(),
+            bytes: 0,
+            verified_ed25519: true,
+            kid: String::new(),
+            key_fingerprint_sha256: String::new(),
+            provenance_id: String::new(),
+            downloaded_at: String::new(),
+            cached: false,
+            recommended_lora: None,
+            lora_pull: None,
+            lora_note: None,
+        };
+        let release =
+            |slug: &str, file: &Path, packs: Vec<portal::PackPullResult>| portal::PullResult {
+                slug: slug.into(),
+                version: "0.1.0".into(),
+                base_model: "Qwen/Qwen3.5-9B (Q4_K_M)".into(),
+                artifact_path: file.display().to_string(),
+                manifest_path: root.join("manifest.json").display().to_string(),
+                sha256: verify_gguf_and_hash(file, &cancel).unwrap_or_default(),
+                bytes: 24,
+                provenance_id: "prov-9b".into(),
+                downloaded_at: "2026-12-23T02:00:00Z".into(),
+                base_model_pull: None,
+                base_model_note: None,
+                shard_pull: None,
+                recommended_pack_pulls: packs,
+                recommended_adapter_pulls: Vec::new(),
+                companion_notes: Vec::new(),
+            };
+        let lora = root.join("adapter.gguf");
+        fs::write(&lora, b"GGUF fake cartridge bytes").unwrap();
+        let cartridge = release(
+            "mod-kern9b-domain-a",
+            &lora,
+            vec![pack("react19"), pack("vitest3")],
+        );
+        assert_eq!(
+            register_pulled_result(&cfg_path, &cartridge)
+                .unwrap()
+                .as_deref(),
+            Some("kern-9b")
+        );
+        let loaded = Config::load(Some(cfg_path.clone())).unwrap();
+        let prof = &loaded.profiles["kern-9b"];
+        assert_eq!(prof.adapters, vec!["kern9b-domain-a"]);
+        loaded.backend(prof).unwrap();
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            text.contains("packs = [\"react19\", \"vitest3\"]"),
+            "{text}"
+        );
+        assert!(text.contains("model_select = false"), "{text}");
+
+        // A patch cartridge is not a LoRA file, so it is never handed to the engine.
+        let patch = root.join("adapter.tar");
+        fs::write(&patch, b"not a gguf").unwrap();
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        let unmountable = release("mod-kern9b-esft-a", &patch, vec![pack("react19")]);
+        assert_eq!(
+            register_pulled_result(&cfg_path, &unmountable).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

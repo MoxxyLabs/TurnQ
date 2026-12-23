@@ -1796,6 +1796,21 @@ fn run_adapter(args: Args) -> Result<(), CliError> {
     }
 }
 
+/// Adds the LoRA a pack pulled with `--with-lora` to the config, so it is mounted.
+fn register_pack_loras(packs: &[portal::PackPullResult]) {
+    let Ok(cfg_path) = config::resolve_path(None) else {
+        return;
+    };
+    for lora in packs.iter().filter_map(|pack| pack.lora_pull.as_deref()) {
+        if let Err(err) = install::register_pulled_result(&cfg_path, lora) {
+            eprintln!(
+                "{}@{} was downloaded but not added to your config: {err}",
+                lora.slug, lora.version
+            );
+        }
+    }
+}
+
 fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
     if raw
         .first()
@@ -1958,6 +1973,7 @@ fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
                 &cancel,
             )
             .map_err(CliError::runtime)?;
+            register_pack_loras(std::slice::from_ref(&res));
             if as_json {
                 write_pretty_json(&res)?;
             } else {
@@ -2011,6 +2027,7 @@ fn run_pack_cli(raw: &[&str]) -> Result<(), CliError> {
                 &cancel,
             )
             .map_err(CliError::runtime)?;
+            register_pack_loras(&res.pulled);
             if as_json {
                 write_pretty_json(&res)?;
             } else {

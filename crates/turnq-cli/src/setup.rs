@@ -63,10 +63,10 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
         "KERN-27B · Legacy Compact Q3_K_M (13.1 GB · 24 GB fallback)",
     ),
     (
-        "kern@14B",
+        "kern@9B",
         "Q4_K_M",
-        9 * 1024 * 1024 * 1024,
-        "KERN-14B · Fast Q4_K_M (8.4 GB · 16 GB RAM)",
+        5_597 * 1024 * 1024,
+        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM)",
     ),
 ];
 
@@ -84,7 +84,7 @@ fn detected_memory() -> String {
 
 fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
     match ram_gb {
-        Some(gb) if gb <= 18 => 7, // KERN-14B Q4_K_M
+        Some(gb) if gb <= 18 => 7, // KERN-9B Q4_K_M with MTP
         Some(gb) if gb <= 26 => 4, // Qwen4-35B-A3B UD-Q2_K_XL (24 GB tier)
         Some(gb) if gb <= 34 => 2, // Qwen4-35B-A3B UD-IQ4_XS (32 GB M1/M2/M3 Max)
         Some(gb) if gb <= 44 => 1, // Qwen4-35B-A3B UD-Q4_K_M (36 GB M3/M4 Pro/Max)
@@ -470,7 +470,7 @@ fn guide(
                 choices.push("Back");
                 let details = match ram_gb {
                     Some(gb) if gb <= 18 => vec![
-                        format!("Detected {}: KERN-14B Q4_K_M is recommended for smooth zero-swap coding.", detected_memory()),
+                        format!("Detected {}: KERN-9B Q4_K_M (32K ctx, MTP decoding) is recommended for smooth zero-swap coding.", detected_memory()),
                         "Context size is automatically sized to your laptop RAM.".into(),
                     ],
                     Some(gb) if gb <= 26 => vec![
@@ -1165,7 +1165,7 @@ mod tests {
 
     #[test]
     fn recommends_ram_appropriate_kern_model_and_context_labels() {
-        assert_eq!(recommended_kern_index(Some(16)), 7); // KERN-14B Q4
+        assert_eq!(recommended_kern_index(Some(16)), 7); // KERN-9B Q4_K_M with MTP
         assert_eq!(recommended_kern_index(Some(24)), 4); // Qwen4 UD-Q2_K_XL (24 GB tier)
         assert_eq!(recommended_kern_index(Some(32)), 2); // Qwen4 UD-IQ4_XS (32 GB M1/M2/M3 Max)
         assert_eq!(recommended_kern_index(Some(36)), 1); // Qwen4 UD-Q4_K_M (36 GB M3/M4 Pro/Max)
@@ -1194,6 +1194,10 @@ mod tests {
         assert!(choices_64[0].contains("UD-Q5_K_M"));
         assert!(choices_64[0].contains("128K ctx"));
         assert!(choices_64[0].contains("[Recommended]"));
-        assert!(choices_64[7].contains("32K ctx"));
+        assert!(choices_64[7].contains("KERN-9B"));
+        assert!(choices_64[7].contains("64K ctx"));
+        let choices_16 = format_kern_model_choices(Some(16));
+        assert!(choices_16[7].contains("32K ctx"));
+        assert!(choices_16[7].contains("[Recommended]"));
     }
 }

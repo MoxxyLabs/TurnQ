@@ -562,9 +562,11 @@ fn match_enabled_adapter_alias(
     let slug_no_mod = slug_l.strip_prefix("mod-").unwrap_or(&slug_l);
     let pack_l = pack_name.to_ascii_lowercase();
 
+    // The alias `turnq pull` registers the release under, such as `nextjs16-qwen4`.
+    let installed = crate::install::adapter_alias_for_slug(slug);
     for alias in enabled_adapters {
         let al = alias.to_ascii_lowercase();
-        if al == slug_l || al == slug_no_mod || al == pack_l {
+        if al == slug_l || al == slug_no_mod || al == pack_l || al == installed {
             return Some(alias.clone());
         }
     }
@@ -2272,6 +2274,73 @@ SQLAlchemy = "^2.0.35"
             .expect("should match loaded nextjs16 adapter");
         assert_eq!(resolved.0, "nextjs16");
         assert_eq!(resolved.1.alias, "nextjs16");
+
+        // The alias `turnq install kern@35B` gives that release.
+        let enabled = vec!["polyglot-py-qwen4".to_owned(), "nextjs16-qwen4".to_owned()];
+        let resolved = resolve_pack_recommended_lora(&["nextjs16".to_owned()], &enabled, false)
+            .expect("should match the installed Qwen4 adapter");
+        assert_eq!(resolved.1.alias, "nextjs16-qwen4");
+    }
+
+    #[test]
+    fn a_cartridge_follows_the_library_versions_in_the_project_manifest() {
+        let env = TempPacksEnv::new("cartridge");
+        env.seed_standard_fixtures();
+        let routing: crate::routing::Routing = toml::from_str(
+            r#"
+            default = "off"
+            [[rules]]
+            packs = ["react19", "vitest3"]
+            adapter = "domain-a-9b"
+            [[rules]]
+            packs = ["tailwind4"]
+            adapter = "domain-b-9b"
+            "#,
+        )
+        .unwrap();
+        let aliases = vec!["domain-a-9b".to_owned(), "domain-b-9b".to_owned()];
+        let mounted = |name: &str, manifest: &str| {
+            let repo = env.root.join(name);
+            fs::create_dir_all(&repo).unwrap();
+            fs::write(repo.join("package.json"), manifest).unwrap();
+            let turn = routing.start(&aliases, "fix the failing test", Some(&repo), false, None);
+            turn.adapter().map(|adapter| adapter.alias.clone())
+        };
+
+        assert_eq!(
+            mounted("react19", r#"{"dependencies":{"react":"^19.0.0"}}"#).as_deref(),
+            Some("domain-a-9b")
+        );
+        // React 18 is a different library to know: the cartridge stays off.
+        assert_eq!(
+            mounted("react18", r#"{"dependencies":{"react":"^18.2.0"}}"#),
+            None
+        );
+        assert_eq!(
+            mounted(
+                "tailwind",
+                r#"{"devDependencies":{"tailwindcss":"^4.0.0"}}"#
+            )
+            .as_deref(),
+            Some("domain-b-9b")
+        );
+        // Both fit: the cartridge that covers two of the project's libraries wins.
+        assert_eq!(
+            mounted(
+                "both",
+                r#"{"dependencies":{"react":"^19.0.0"},"devDependencies":{"vitest":"^3.1.0","tailwindcss":"^4.0.0"}}"#
+            )
+            .as_deref(),
+            Some("domain-a-9b")
+        );
+        assert_eq!(
+            mounted("other", r#"{"dependencies":{"express":"^5.0.0"}}"#),
+            None
+        );
+        assert_eq!(
+            routing.fits_workspace("domain-b-9b", Some(&env.root.join("react19"))),
+            Some(false)
+        );
     }
 
     #[test]

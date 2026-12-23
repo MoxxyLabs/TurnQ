@@ -6,7 +6,7 @@ Use the arrow keys to choose, Enter to continue, Esc to go back and Ctrl+C to ca
 
 ## KERN
 
-Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's unified memory (or a compact fallback on 16 GB laptops). Setup shows the memory it detected and recommends the model and context size that fit.
+Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's unified memory (or the small `KERN-9B` on 16 GB machines). Setup shows the memory it detected and recommends the model and context size that fit.
 
 | Host RAM | Model & Quant | Core + Engram (CPU `--ple`) | Default Context | Notes |
 | --- | --- | --- | --- | --- |
@@ -14,7 +14,7 @@ Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's un
 | 36 GB | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
 | 32 GB | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB | 64K | Verified flagship; `UD-Q3_K_XL` (18.0 GB) adds +1 GB headroom |
 | 24 GB | `kern@35B` `UD-Q2_K_XL` | 15.1 GB + 10.7 GB | 32K | Tight on memory: one session, `--cache-ram 1024` |
-| 16 GB | `kern@14B` `Q4_K_M` | 8.4 GB | 16K | Compact fallback for 16 GB machines |
+| 16 GB | `kern@9B` `Q4_K_M` | 5.5 GB, no Engram | 32K | Small `Qwen3.5-9B` with its MTP head for faster decoding, `--cache-ram 1024` |
 
 The table is for Apple silicon, where the graphics processor shares the system memory. On a PC with a graphics card that has its own memory, TurnQ counts both:
 
