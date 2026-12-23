@@ -1,6 +1,7 @@
 mod attachments;
 mod bg_tasks;
 mod candidates;
+mod cartridge;
 mod cli_help;
 mod code_nav;
 mod coding_tools;

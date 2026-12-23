@@ -933,9 +933,14 @@ fn attach_pulled_adapter(
     engine: &str,
 ) -> Result<Option<InstallResult>, String> {
     let adapter_path = Path::new(&pulled.artifact_path);
-    if adapter_path.extension().and_then(|e| e.to_str()) != Some("gguf") || !adapter_path.is_file()
-    {
+    if !adapter_path.is_file() {
         return Ok(None);
+    }
+    if adapter_path.extension().and_then(|e| e.to_str()) != Some("gguf") {
+        return match crate::cartridge::Patch::open(adapter_path)? {
+            Some(patch) => mount_patch_cartridge(config_path, pulled, &patch).map(Some),
+            None => Ok(None),
+        };
     }
     let fname = adapter_path
         .file_name()
@@ -953,6 +958,90 @@ fn attach_pulled_adapter(
         &[],
     )
     .map(Some)
+}
+
+/// Builds the model file a patch cartridge runs as, next to the cartridge, and
+/// registers it under `[cartridges]` with the doc packs its release recommends.
+fn mount_patch_cartridge(
+    config_path: &Path,
+    pulled: &portal::PullResult,
+    patch: &crate::cartridge::Patch,
+) -> Result<InstallResult, String> {
+    let ResolvedSpec::Adapter {
+        alias,
+        base_model,
+        base_profile,
+        workspace_packs,
+        ..
+    } = pulled_adapter_spec(pulled, "")
+    else {
+        unreachable!("an adapter release resolves to an adapter spec");
+    };
+    let config = crate::config::Config::load(Some(config_path.to_path_buf()))?;
+    let Some((base_file, base_sha)) = config.model_file(&base_model) else {
+        return Err(format!(
+            "Base model {base_model:?} is not installed yet. Install it first."
+        ));
+    };
+    if !base_sha.is_some_and(|sha| sha.eq_ignore_ascii_case(patch.base_sha256())) {
+        return Err(format!(
+            "it was made for another file of {base_model} than the one installed (SHA-256 {}). Install that quantization of the model, then pull the cartridge again.",
+            patch.base_sha256()
+        ));
+    }
+    let base_sha = base_sha.unwrap_or_default().to_owned();
+    let cartridge_path = Path::new(&pulled.artifact_path);
+    let out = cartridge_path
+        .parent()
+        .zip(base_file.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .ok_or("The cartridge or its base model has no usable path.")?;
+    let done = config.cartridge_file(&alias, &base_sha, &pulled.sha256);
+    let sha256 = match done {
+        Some((file, sha256)) if file == out && out.is_file() => sha256.to_owned(),
+        _ => {
+            eprintln!(
+                "Building the model file for {}@{} ...",
+                pulled.slug, pulled.version
+            );
+            patch.apply(base_file, &out)?;
+            verify_gguf_and_hash(&out, &AtomicBool::new(false))?
+        }
+    };
+    let out_str = out.to_string_lossy().into_owned();
+    crate::config_store::update(config_path, Some(&base_profile), |doc| {
+        let cartridges = crate::config_store::ensure_table(doc, "cartridges");
+        let mut table = Table::new();
+        table["file"] = value(out_str.clone());
+        table["base"] = value(base_model.clone());
+        table["sha256"] = value(sha256.clone());
+        table["base_sha256"] = value(base_sha.clone());
+        table["patch_sha256"] = value(pulled.sha256.clone());
+        let mut packs = Array::new();
+        for name in &workspace_packs {
+            packs.push(name.as_str());
+        }
+        table["packs"] = value(packs);
+        cartridges.insert(&alias, Item::Table(table));
+        Ok(())
+    })?;
+    if workspace_packs.is_empty() {
+        eprintln!(
+            "{}@{} names no doc packs, so TurnQ will not mount it in any project.",
+            pulled.slug, pulled.version
+        );
+    }
+    Ok(InstallResult {
+        profile_name: base_profile,
+        model_or_adapter: alias,
+        artifact_path: out,
+        sha256,
+        config_path: config_path.to_path_buf(),
+        is_adapter: true,
+        core_release: None,
+        engram_path: None,
+        installed_adapters: Vec::new(),
+    })
 }
 
 /// Like `attach_pulled_adapter`, and says on stderr why an adapter was left out.
@@ -2015,7 +2104,7 @@ mod tests {
         );
         assert!(text.contains("model_select = false"), "{text}");
 
-        // A patch cartridge is not a LoRA file, so it is never handed to the engine.
+        // A file that is neither a LoRA nor a patch cartridge is left out.
         let patch = root.join("adapter.tar");
         fs::write(&patch, b"not a gguf").unwrap();
         let before = fs::read_to_string(&cfg_path).unwrap();
@@ -2025,6 +2114,122 @@ mod tests {
             None
         );
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_patch_cartridge_is_installed_as_a_patched_copy_of_its_base_file() {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "turnq-install-patch-{:016x}",
+            u64::from_ne_bytes(rand)
+        ));
+        fs::create_dir_all(root.join("release")).unwrap();
+        let cfg_path = root.join("config.toml");
+        let mut base_bytes = b"GGUF".to_vec();
+        base_bytes.extend(3u32.to_le_bytes());
+        base_bytes.extend([0u8; 16]);
+        base_bytes.extend((0..2048u32).map(|n| (n % 251) as u8));
+        let source = root.join("Qwen3.5-9B-Q4_K_M.gguf");
+        fs::write(&source, &base_bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let base = run(
+            &InstallOptions {
+                spec: "kern@9B".into(),
+                config_path: cfg_path.clone(),
+                profile_override: None,
+                quant: None,
+                dir: Some(root.join("models")),
+                from_file: Some(source),
+                engine: Some("llama-server".into()),
+                set_default: true,
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        let release = |file: &str, base_sha: &str, packs: &[&str]| {
+            let archive = root.join("release").join(file);
+            fs::write(
+                &archive,
+                crate::cartridge::tests::patch_archive(base_sha, &[(100, b"EXPERT")]),
+            )
+            .unwrap();
+            portal::PullResult {
+                slug: "mod-kern9b-esft-a".into(),
+                version: "0.1.0".into(),
+                base_model: "Qwen/Qwen3.5-9B (Q4_K_M)".into(),
+                artifact_path: archive.display().to_string(),
+                manifest_path: root.join("manifest.json").display().to_string(),
+                sha256: "c0ffee".into(),
+                bytes: 0,
+                provenance_id: String::new(),
+                downloaded_at: String::new(),
+                base_model_pull: None,
+                base_model_note: None,
+                shard_pull: None,
+                recommended_pack_pulls: packs
+                    .iter()
+                    .map(|name| portal::PackPullResult {
+                        slug: format!("pack-{name}"),
+                        pack_name: (*name).into(),
+                        version: "1.x".into(),
+                        ecosystem: "npm".into(),
+                        cards_count: 1,
+                        pack_path: String::new(),
+                        sig_path: String::new(),
+                        sha256: String::new(),
+                        bytes: 0,
+                        verified_ed25519: true,
+                        kid: String::new(),
+                        key_fingerprint_sha256: String::new(),
+                        provenance_id: String::new(),
+                        downloaded_at: String::new(),
+                        cached: false,
+                        recommended_lora: None,
+                        lora_pull: None,
+                        lora_note: None,
+                    })
+                    .collect(),
+                recommended_adapter_pulls: Vec::new(),
+                companion_notes: Vec::new(),
+            }
+        };
+
+        // A cartridge made for another file of the model is not installed.
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        let foreign = release("foreign.tar", "0000", &["react19"]);
+        assert_eq!(register_pulled_result(&cfg_path, &foreign).unwrap(), None);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+
+        let cartridge = release("cartridge.tar", &base.sha256.to_uppercase(), &["react19"]);
+        assert_eq!(
+            register_pulled_result(&cfg_path, &cartridge)
+                .unwrap()
+                .as_deref(),
+            Some("kern-9b")
+        );
+        let patched = root.join("release/Qwen3.5-9B-Q4_K_M.gguf");
+        let mut expected = base_bytes.clone();
+        expected[100..106].copy_from_slice(b"EXPERT");
+        assert_eq!(fs::read(&patched).unwrap(), expected);
+        assert_eq!(fs::read(&base.artifact_path).unwrap(), base_bytes);
+        let loaded = Config::load(Some(cfg_path.clone())).unwrap();
+        assert!(loaded.profiles["kern-9b"].adapters.is_empty());
+        let (file, sha256) = loaded
+            .cartridge_file("kern9b-esft-a", &base.sha256, "c0ffee")
+            .expect("the cartridge is registered");
+        assert_eq!(file, patched);
+        assert_eq!(sha256, verify_gguf_and_hash(&patched, &cancel).unwrap());
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(text.contains("packs = [\"react19\"]"), "{text}");
+
+        // A second pull of the same release keeps the file it built.
+        fs::write(&patched, b"GGUF kept").unwrap();
+        register_pulled_result(&cfg_path, &cartridge).unwrap();
+        assert_eq!(fs::read(&patched).unwrap(), b"GGUF kept");
 
         let _ = fs::remove_dir_all(&root);
     }

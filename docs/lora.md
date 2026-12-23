@@ -68,3 +68,20 @@ With `--jsonl`, an automatic-routing profile emits `adapter.selected` before a m
 ```
 
 Profiles without a `lora_routing` section continue to use their existing explicit adapter selection.
+
+## Patch cartridges
+
+Some cartridges are not LoRA files. A patch cartridge replaces chosen experts inside the base model, so the engine cannot switch it per request. `turnq pull` builds a copy of the base model file with the patch written in and registers it under `[cartridges]`:
+
+```toml
+[cartridges.react-esft]
+file = "registry/mod-react-esft/0.1.0/model.gguf"
+base = "kern-qwen4"
+sha256 = "..."
+base_sha256 = "..."
+packs = ["react19"]
+```
+
+TurnQ starts the patched file in place of the base model when the folder it runs in matches one of the cartridge's doc packs. When several cartridges match, the one with the most matching packs wins. Other folders keep the base model, and `/status` names the mounted cartridge on its `Model` line. Adapters registered for the base model load on the patched file too.
+
+A patch fits one exact base file. TurnQ refuses a cartridge made for another quantization, and stops mounting a cartridge after you install a different file for its base model. On APFS and other file systems that share blocks between copies, the copy costs only the size of the patch (about 1 GiB for KERN-35B). Elsewhere it needs room for a second copy of the model. Opening a project that changes the mounted file restarts the engine, like a model switch does.

@@ -1166,6 +1166,7 @@ fn candidate_selection<'a>(base: &Selection<'_>, profile: &'a Profile) -> Select
         name: "",
         profile,
         backend: base.backend.clone(),
+        cartridge: base.cartridge.clone(),
         adapter: base.adapter.clone(),
         manual_adapter: base.manual_adapter,
         disabled_adapters: base.disabled_adapters.clone(),
