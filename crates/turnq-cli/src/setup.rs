@@ -2,6 +2,7 @@ use crate::config::{Config, ProviderKind};
 use crate::engine_install;
 use crate::events::terminal_text;
 use crate::install::{self, InstallOptions};
+use crate::ollama;
 use crate::portal;
 use crate::provider::{self, Backend};
 use crate::{terminal, CliError};
@@ -90,6 +91,32 @@ fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
         Some(gb) if gb <= 44 => 1, // Qwen4-35B-A3B UD-Q4_K_M (36 GB M3/M4 Pro/Max)
         Some(_) => 0,              // Qwen4-35B-A3B UD-Q5_K_M (48-64+ GB Macs)
         None => 2,                 // Qwen4-35B-A3B UD-IQ4_XS flagship default
+    }
+}
+
+/// How many of a server's models the first screen lists.
+const FOUND_MODELS_SHOWN: usize = 5;
+const SERVER_CONTEXT_LIMIT: u32 = 32_768;
+
+/// The context a model on the user's own server gets: sized to this machine,
+/// and no longer than the weights take.
+fn server_context_tokens(ram_bytes: Option<u64>, model: &ollama::Model) -> u32 {
+    let sized = crate::hardware::recommended_context_tokens(
+        ram_bytes,
+        Some(model.size_bytes),
+        crate::hardware::ModelFamily::Other,
+    )
+    .min(SERVER_CONTEXT_LIMIT);
+    model.max_context.map_or(sized, |max| sized.min(max))
+}
+
+fn found_model_choice(model: &ollama::Model) -> String {
+    let size = model.size_bytes as f64 / 1e9;
+    let name = terminal_text(&model.name);
+    if model.tools {
+        format!("Ollama · {name} · {size:.1} GB, ready now")
+    } else {
+        format!("Ollama · {name} · {size:.1} GB, chat only: this model does not call tools")
     }
 }
 
@@ -194,6 +221,7 @@ enum SetupOutcome {
 enum Source {
     Gguf,
     Server,
+    Ollama,
 }
 
 struct Answers {
@@ -203,6 +231,8 @@ struct Answers {
     base_url: String,
     model: String,
     key_variable: String,
+    context_tokens: Option<u32>,
+    coding_tools: bool,
 }
 
 impl Answers {
@@ -214,6 +244,8 @@ impl Answers {
             base_url: "http://127.0.0.1:11434/v1".into(),
             model: String::new(),
             key_variable: String::new(),
+            context_tokens: None,
+            coding_tools: false,
         }
     }
 
@@ -221,8 +253,25 @@ impl Answers {
         match self.source {
             Source::Gguf => "local",
             Source::Server => "local-server",
+            Source::Ollama => "ollama",
         }
     }
+}
+
+/// The model name an Ollama profile runs on: a variant with the context the
+/// profile counts on, since Ollama cuts a longer prompt to the model's own.
+fn ollama_variant(answers: &Answers) -> Result<String, String> {
+    let tokens = answers.context_tokens.unwrap_or(SERVER_CONTEXT_LIMIT);
+    eprintln!(
+        "Giving {} a {} context in Ollama (no download) ...",
+        terminal_text(&answers.model),
+        crate::config::format_context_tokens(tokens)
+    );
+    ollama::with_context(
+        answers.base_url.trim_end_matches("/v1"),
+        &answers.model,
+        tokens,
+    )
 }
 
 pub(crate) fn has_terminal() -> bool {
@@ -307,7 +356,10 @@ fn run_wizard(
         Err(error) => return Err(error.into()),
     };
     match outcome {
-        SetupOutcome::Standard(answers) => {
+        SetupOutcome::Standard(mut answers) => {
+            if answers.source == Source::Ollama {
+                answers.model = ollama_variant(&answers).map_err(CliError::runtime)?;
+            }
             let engine = (answers.source == Source::Gguf).then(|| answers.engine.clone());
             let name = add_profile(&mut document, requested, answers).map_err(CliError::usage)?;
             let config = save(&path, original.as_deref(), &document, &name)?;
@@ -432,18 +484,50 @@ fn guide(
     let mut kern = KernSetup::default();
     // An engine found on PATH is used as is. Only a missing one is asked about.
     let ask_engine = !engine_settled(&answers.engine);
+    let server = ollama::server_url();
+    let mut found = if validate_url(&format!("{server}/v1")).is_ok() {
+        ollama::chat_models(&server)
+    } else {
+        Vec::new()
+    };
+    found.truncate(FOUND_MODELS_SHOWN);
+    let found_choices: Vec<String> = found.iter().map(found_model_choice).collect();
     let mut step = Step::Source;
     loop {
         step = match step {
             Step::Source => {
-                let details = hardware_readiness_lines("llama-server");
-                let source = match choose(
+                let mut details = hardware_readiness_lines("llama-server");
+                if !found.is_empty() {
+                    details.insert(
+                        0,
+                        "Ollama is running. Pick one of its models to start now: TurnQ adds a variant of it with a larger context to Ollama, with no download.".into(),
+                    );
+                }
+                let choices: Vec<&str> = found_choices
+                    .iter()
+                    .map(String::as_str)
+                    .chain(SOURCES.iter().copied())
+                    .collect();
+                let chosen = choose(
                     view,
                     "1 · Choose a model",
                     "Models run on this machine or on a server in your own network. Nothing goes to a cloud service.",
                     &details,
-                    SOURCES,
-                )? {
+                    &choices,
+                )?;
+                if let Some(model) = chosen.and_then(|index| found.get(index)) {
+                    return Ok(Some(SetupOutcome::Standard(Answers {
+                        base_url: format!("{server}/v1"),
+                        model: model.name.clone(),
+                        context_tokens: Some(server_context_tokens(
+                            provider::daemon::model_memory_bytes(),
+                            model,
+                        )),
+                        coding_tools: model.tools,
+                        ..Answers::new(Source::Ollama)
+                    })));
+                }
+                let source = match chosen.map(|index| index - found.len()) {
                     Some(0) => None,
                     Some(1) => Some(Source::Gguf),
                     Some(2) => Some(Source::Server),
@@ -458,7 +542,7 @@ fn guide(
                         match source {
                             Source::Gguf if ask_engine => Step::Engine,
                             Source::Gguf => Step::Gguf,
-                            Source::Server => Step::Endpoint,
+                            Source::Server | Source::Ollama => Step::Endpoint,
                         }
                     }
                 }
@@ -747,7 +831,7 @@ fn guide(
                         details.push("Engine: managed llama-server".into());
                         details.push(format!("Model: {}", terminal_text(&answers.gguf)));
                     }
-                    Source::Server => {
+                    Source::Server | Source::Ollama => {
                         details.push(format!("Server: {}", terminal_text(&answers.base_url)));
                         details.push(format!("Model: {}", terminal_text(&answers.model)));
                         if !answers.key_variable.is_empty() {
@@ -1012,12 +1096,23 @@ fn add_profile(
             profile.insert("model", value(&alias));
             profile.insert("engine", value(answers.engine));
         }
-        Source::Server => {
+        Source::Server | Source::Ollama => {
             profile.insert("provider", value(ProviderKind::LocalCompatible.config_id()));
             profile.insert("model", value(answers.model));
             profile.insert("base_url", value(answers.base_url));
             if !answers.key_variable.is_empty() {
                 profile.insert("api_key_env", value(answers.key_variable));
+            }
+            if let Some(tokens) = answers.context_tokens {
+                profile.insert("context_tokens", value(i64::from(tokens)));
+                profile.insert(
+                    "max_output_tokens",
+                    value(i64::from((tokens / 4).min(8192))),
+                );
+            }
+            if answers.coding_tools {
+                profile.insert("tools", value(true));
+                profile.insert("coding_tools", value(true));
             }
         }
     }
@@ -1091,6 +1186,45 @@ mod tests {
         assert!(serialized.contains("[profiles.demo]\n"));
         assert!(serialized.contains("provider = \"local-openai-compatible\""));
         assert!(Config::from_toml("config.toml".into(), &serialized).is_ok());
+    }
+
+    #[test]
+    fn an_ollama_model_gets_a_context_that_fits_and_the_coding_tools() {
+        let model = |size_gb: u64, max_context| ollama::Model {
+            name: "coder:14b".into(),
+            size_bytes: size_gb << 30,
+            max_context,
+            tools: true,
+        };
+        let long = Some(131_072);
+        assert_eq!(
+            server_context_tokens(Some(16 << 30), &model(9, long)),
+            16_384
+        );
+        assert_eq!(
+            server_context_tokens(Some(64 << 30), &model(20, long)),
+            32_768
+        );
+        assert_eq!(
+            server_context_tokens(Some(64 << 30), &model(20, Some(8_192))),
+            8_192
+        );
+        assert_eq!(server_context_tokens(None, &model(20, None)), 32_768);
+
+        let mut document: DocumentMut = ORIGINAL.parse().unwrap();
+        let answers = Answers {
+            model: "coder-turnq:14b".into(),
+            context_tokens: Some(16_384),
+            coding_tools: true,
+            ..Answers::new(Source::Ollama)
+        };
+        assert_eq!(add_profile(&mut document, None, answers).unwrap(), "ollama");
+        let config = Config::from_toml("config.toml".into(), &document.to_string()).unwrap();
+        let profile = &config.profiles["ollama"];
+        assert_eq!(profile.model, "coder-turnq:14b");
+        assert_eq!(profile.context_tokens(), 16_384);
+        assert_eq!(profile.max_output_tokens(), 4_096);
+        assert!(profile.coding_tools);
     }
 
     #[test]

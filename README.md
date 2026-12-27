@@ -39,7 +39,7 @@ TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-o
 turnq
 ```
 
-The first run opens a short setup. Choose **KERN** to sign in and download the model that fits this machine's memory, **GGUF file** to use a model you already have, or **Local or LAN server** for Ollama, LM Studio or another OpenAI-compatible server on this computer or your network. The chat opens when setup is saved. [Setup guide](docs/setup.md)
+The first run opens a short setup. When Ollama is running, its models come first and one Enter opens the chat. Choose **KERN** to sign in and download the model that fits this machine's memory, **GGUF file** to use a model you already have, or **Local or LAN server** for Ollama, LM Studio or another OpenAI-compatible server on this computer or your network. The chat opens when setup is saved. [Setup guide](docs/setup.md)
 
 The same steps from the shell:
 

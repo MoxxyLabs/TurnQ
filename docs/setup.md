@@ -44,6 +44,14 @@ turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`. If it is missing, setup on Windows downloads it, and on macOS and Linux setup asks for its location. Install it there with `brew install llama.cpp` or from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases).
 
+## A running Ollama
+
+When Ollama is running, setup lists its chat models first. Choose one and the chat opens, with no account, no download and no engine to install. TurnQ finds the server through `OLLAMA_HOST`, the way Ollama does.
+
+Ollama sizes the context per model, and a request through its OpenAI-compatible API cannot change it. With less than 24 GiB of graphics memory its default is 4,096 tokens, and a longer prompt is cut without an error. So setup adds a variant of the model to Ollama with a context sized to this machine's memory, up to 32K. The variant is named with `-turnq` (`qwen3:14b` becomes `qwen3-turnq:14b`), shares the model's files and takes no extra disk space. `ollama rm qwen3-turnq:14b` removes it.
+
+A model that Ollama reports as able to call tools gets TurnQ's coding tools. Any other opens as a plain chat.
+
 ## Local or LAN server
 
 Choose **Local or LAN server** to use a server that is already running on this computer or on another machine in your network. Enter its URL and the model name it uses. Ollama listens on `http://127.0.0.1:11434/v1` and LM Studio on `http://127.0.0.1:1234/v1`. A `llama-server` on another machine is reached at an address such as `http://192.168.1.20:8080/v1` or `http://macbook.local:8080/v1`. TurnQ accepts loopback and private network addresses and `.local` hostnames. Any other host needs `allow_remote = true` in the profile and an `https://` URL.

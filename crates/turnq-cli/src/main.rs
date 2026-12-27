@@ -27,6 +27,7 @@ mod logging;
 mod mcp;
 mod memory;
 mod models;
+mod ollama;
 mod paths;
 mod portal;
 mod provider;
