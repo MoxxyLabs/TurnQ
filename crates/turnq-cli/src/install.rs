@@ -648,6 +648,15 @@ fn install_qwen4_bundle(
         };
         result.installed_adapters.push(attached.model_or_adapter);
     }
+    if catalog
+        .releases
+        .iter()
+        .any(|rel| portal::is_cartridge_slug(&rel.slug))
+    {
+        eprintln!(
+            "Patch cartridges are added on demand: `turnq adapter list` shows them and `turnq pull SLUG` adds one."
+        );
+    }
 
     Config::load(Some(options.config_path.clone()))
         .map_err(|e| format!("Installed bundle but configuration validation failed: {e}"))?;
@@ -2488,6 +2497,7 @@ mod tests {
             release("kern-qwen4-iq4xs-engram", "Qwen4-35B-A3B", 10_987.0),
             release("mod-nextjs16-jsts-qwen4", "Qwen4-35B-A3B", 87.0),
             release("mod-python-qwen4", "Qwen4-35B-A3B", 92.0),
+            release("mod-fastify5-esft-qwen4", "Qwen4-35B-A3B", 1_040.0),
             release("mod-legacy-27b", "Qwen3.8-27B", 210.0),
         ];
 
@@ -2534,7 +2544,7 @@ mod tests {
             "kern-qwen4-iq4xs-core"
         );
 
-        // Adapter discovery gathers every published Qwen4 adapter and excludes bases, shards, and 27B modules.
+        // Adapter discovery gathers every published Qwen4 LoRA and excludes bases, shards, patch cartridges and 27B modules.
         let adapters: Vec<&str> = portal::qwen4_adapters(&full_catalog)
             .into_iter()
             .map(|r| r.slug.as_str())

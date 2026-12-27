@@ -36,7 +36,7 @@ turnq install kern@35B:nextjs16
 turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 ```
 
-`turnq install kern@35B` is a one-line bundle installer: it picks the largest published Qwen4 core that fits your machine's memory, pulls its CPU Engram shard, and installs all available Qwen4 VELM adapters onto the profile. Re-running it reuses verified cached weights and pulls any newly published adapters.
+`turnq install kern@35B` is a one-line bundle installer: it picks the largest published Qwen4 core that fits your machine's memory, pulls its CPU Engram shard, and installs all available Qwen4 VELM adapters onto the profile. Re-running it reuses verified cached weights and pulls any newly published adapters. Patch cartridges are not part of it, because each builds its own copy of the model file. Add one with `turnq pull SLUG` when a project needs it.
 
 `turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. Pulling an adapter also downloads the base model it needs and adds a profile for it. A base published in two parts, such as Qwen4, comes with both. Of the Qwen4 variants TurnQ takes the largest that fits the machine's memory. When none fits, it downloads only the adapter and says how much memory the base needs. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
 

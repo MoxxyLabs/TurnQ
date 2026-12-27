@@ -1477,6 +1477,11 @@ pub fn is_shard_slug(slug: &str) -> bool {
     slug.trim().to_ascii_lowercase().ends_with("-engram")
 }
 
+/// A patch cartridge. Mounting one builds its own copy of the base model file.
+pub fn is_cartridge_slug(slug: &str) -> bool {
+    slug.to_ascii_lowercase().contains("-esft-")
+}
+
 fn load_cached_pull(
     manifest_path: &Path,
     expected_slug: &str,
@@ -1569,6 +1574,7 @@ pub(crate) fn qwen4_adapters(releases: &[CatalogRelease]) -> Vec<&CatalogRelease
         .filter(|r| {
             !is_base_model_slug(&r.slug)
                 && !is_shard_slug(&r.slug)
+                && !is_cartridge_slug(&r.slug)
                 && (r.base_model.to_ascii_lowercase().contains("qwen4")
                     || r.slug.to_ascii_lowercase().contains("qwen4"))
         })
