@@ -2,47 +2,44 @@
 
 Run `turnq` in a terminal. When there is no configuration yet, TurnQ opens setup, saves a profile and opens the chat. Run `turnq setup` to add another model later, or choose **Add a model…** under `/model` in the chat.
 
-Use the arrow keys to choose, Enter to continue, Esc to go back and Ctrl+C to cancel. Nothing is written until you confirm the review screen.
+Use the arrow keys to choose, Enter to continue, Esc to go back and Ctrl+C to cancel. Picking a detected local server model saves the profile and opens the chat right away; all other paths show a review screen before writing anything.
+
+## Running local servers (Ollama, LM Studio, llama-server)
+
+When Ollama (`127.0.0.1:11434`), LM Studio (`127.0.0.1:1234`), or a local `llama-server` (`127.0.0.1:8080`) is already running, setup lists its chat models first. Choose one and the chat opens immediately, with no account, no download, and no engine to install.
+
+- **Ollama:** discovered through `OLLAMA_HOST` (default `127.0.0.1:11434`). Because Ollama defaults to a 4K context on machines below 24 GiB VRAM and cuts longer prompts silently, setup creates a zero-copy `-turnq` variant sized to your machine's memory (up to 32K). `ollama rm <model>-turnq` removes it.
+- **LM Studio:** discovered through `LMSTUDIO_HOST` (default `127.0.0.1:1234`), prioritizing loaded models and preserving their loaded context length.
+- **llama-server:** discovered through `LLAMA_SERVER_HOST` (default `127.0.0.1:8080`) after validating `/props`.
 
 ## KERN
 
-Choose **KERN**, then pick the `Qwen4-35B-A3B` quant sized for your machine's unified memory (or the small `KERN-9B` on 16 GB machines). Setup shows the memory it detected and recommends the model and context size that fit.
+If you do not already have a model running, pick the recommended **KERN** option right on the first screen. Setup sizes the default recommendation to your **GPU VRAM** on PCs (Windows and Linux) or **unified RAM** on Apple Silicon:
 
-| Host RAM | Model & Quant | Core + Engram (CPU `--ple`) | Default Context | Notes |
-| --- | --- | --- | --- | --- |
-| 48 GB+ | `kern@35B` `UD-Q5_K_M` | 25.2 GB + 14.3 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
-| 36 GB | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB | 64K | Bounded thinking (`1024`), `--cache-ram 4096` |
-| 32 GB | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB | 64K | Verified flagship; `UD-Q3_K_XL` (18.0 GB) adds +1 GB headroom |
-| 24 GB | `kern@35B` `UD-Q2_K_XL` | 15.1 GB + 10.7 GB | 32K | Tight on memory: one session, `--cache-ram 1024` |
-| 16 GB | `kern@9B` `Q4_K_M` | 5.5 GB, no Engram | 32K | Small `Qwen3.5-9B` with its MTP head for faster decoding, `--cache-ram 1024` |
+| Hardware | Recommended Model | Size | Default Context |
+| --- | --- | --- | --- |
+| 16 GB GPU (e.g. RTX 4070 Ti Super / 4080) or 16 GB laptop | `kern@9B` `Q4_K_M` | 5.5 GB, no Engram | 32K |
+| 24 GB Mac (unified RAM) | `kern@35B` `UD-Q2_K_XL` | 15.1 GB + 10.7 GB CPU Engram | 32K |
+| 24 GB GPU (e.g. RTX 3090 / 4090) or 32 GB Mac | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB CPU Engram | 64K-128K |
+| 32 GB GPU or 36 GB Mac | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB CPU Engram | 64K-128K |
+| 48 GB+ GPU or 48 GB+ Mac | `kern@35B` `UD-Q5_K_M` | 25.2 GB + 14.3 GB CPU Engram | 64K-128K |
 
-The table is for Apple silicon, where the graphics processor shares the system memory. On a PC with a graphics card that has its own memory, TurnQ counts both:
-
-- A model that fits the card entirely runs on the card. A 24 GB card gets `UD-IQ4_XS` with 16 GB of RAM or more, and a 32 GB card holds the larger models.
-- When no model fits the card, `UD-IQ4_XS` is shared between the card and system memory. That takes about 24 GB of RAM with an 8 or 12 GB card, and 16 GB of RAM with a 16 GB card. The part outside the card runs on the processor, so replies are slower than on a card that holds the model.
-- Without a graphics card the table applies as it is, and the model runs on the processor.
-
-TurnQ detects NVIDIA cards and AMD or Intel cards with their own memory on Windows. On Linux it sizes by system memory. `--quant` picks a model yourself, and `turnq doctor` shows what TurnQ detected.
-
-**Download from MoxxyLabs Registry** opens a browser sign-in once and downloads the model. TurnQ checks the file against its published SHA-256 before using it. **Use a GGUF file already saved on this computer** registers a copy you already have.
+Downloads resume automatically with HTTP `Range` if interrupted and never build per-cartridge model copies during install. On Windows, macOS (Apple Silicon), and Linux (x64/arm64), TurnQ downloads a pinned `llama.cpp` build automatically if `llama-server` is not already on `PATH`.
 
 The same from the shell:
 
 ```sh
-turnq login
+turnq install kern@9B
 turnq install kern@35B
 turnq install kern@35B --quant UD-Q4_K_M
-turnq install kern@35B:nextjs16
-turnq install kern@35B --from-file ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+turnq engine install
 ```
 
-`turnq install kern@35B` is a one-line bundle installer: it picks the largest published Qwen4 core that fits your machine's memory, pulls its CPU Engram shard, and installs all available Qwen4 VELM adapters onto the profile. Re-running it reuses verified cached weights and pulls any newly published adapters.
-
-`turnq install --list` shows the models and the VELM LoRA adapters. `turnq pull SLUG[@VERSION]` downloads any signed model or adapter from the registry by its name. Pulling an adapter also downloads the base model it needs and adds a profile for it. A base published in two parts, such as Qwen4, comes with both. Of the Qwen4 variants TurnQ takes the largest that fits the machine's memory. When none fits, it downloads only the adapter and says how much memory the base needs. `turnq whoami` shows the signed-in account and `turnq logout` removes the saved sign-in.
+`turnq install --list` shows the available KERN models. Patch cartridges are not pulled or built during install; if a project explicitly needs one, pull it by name with `turnq pull SLUG`.
 
 ## GGUF file
 
-Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`. If it is missing, setup on Windows downloads it, and on macOS and Linux setup asks for its location. Install it there with `brew install llama.cpp` or from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases).
+Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`, or downloads a pinned `llama.cpp` build automatically on Windows, macOS (Apple Silicon), and Linux.
 
 ## Local or LAN server
 

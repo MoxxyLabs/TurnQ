@@ -31,7 +31,7 @@ brew install moxxylabs/tap/turnq
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MoxxyLabs/TurnQ/main/install.ps1 | iex"
 ```
 
-TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp). Homebrew installs it together with TurnQ. On Windows, the first run downloads the build for your graphics card (NVIDIA, AMD, Intel or none), and `turnq engine install` does the same from the shell. See the [installation guide](docs/install.md) for executable locations and release selection.
+TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp), or connects directly to an Ollama, LM Studio, or local OpenAI-compatible server you already run. If `llama-server` is not on `PATH`, TurnQ downloads a pinned build for your machine automatically (Windows, macOS Apple Silicon, Linux x64/arm64), and `turnq engine install` does the same from the shell. See the [installation guide](docs/install.md) for executable locations and release selection.
 
 ## Start
 
@@ -39,16 +39,17 @@ TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-o
 turnq
 ```
 
-The first run opens a short setup. Choose **KERN** to sign in and download the model that fits this machine's memory, **GGUF file** to use a model you already have, or **Local or LAN server** for Ollama, LM Studio or another OpenAI-compatible server on this computer or your network. The chat opens when setup is saved. [Setup guide](docs/setup.md)
+The first run opens a one-screen setup. When Ollama, LM Studio, or a local `llama-server` is running, its models come first and one Enter opens the chat with no account and no download. Otherwise pick the recommended **KERN** model (sized to fit your GPU VRAM on PCs or unified RAM on Macs, with resumable downloads and no per-cartridge builds), **GGUF file** to use a local file, or **Local or LAN server** to connect another server. [Setup guide](docs/setup.md)
 
 The same steps from the shell:
 
 ```sh
 turnq login
-turnq install kern@35B        # turnq install --list shows everything
+turnq install kern@9B         # 5.5 GB · recommended for 16 GB GPUs & laptops
+turnq install kern@35B        # flagship · 24 GB+ GPUs & 24-64 GB Macs
 ```
 
-`turnq install kern@35B` picks the largest KERN model that fits this machine's memory and adds all of its LoRA adapters. On a PC with a graphics card it counts the card's memory too. The context size is set from the memory that is left. The [setup guide](docs/setup.md) shows which model each memory size gets.
+`turnq install kern@9B` and `turnq install kern@35B` download the model sized for your GPU VRAM or unified RAM without building patch cartridges locally. The [setup guide](docs/setup.md) shows which model each memory tier gets.
 
 ## Chat
 

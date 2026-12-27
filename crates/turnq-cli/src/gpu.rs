@@ -1,6 +1,6 @@
 //! Graphics cards that have memory of their own, as opposed to integrated
 //! graphics that borrow system memory. Used to pick an engine build and to size
-//! models on Windows. Other systems report none and keep their existing sizing.
+//! models on Windows and Linux. macOS uses unified memory and reports none.
 
 use std::sync::OnceLock;
 
@@ -27,8 +27,15 @@ pub(crate) fn dedicated_vram_bytes() -> Option<u64> {
     (total > 0).then_some(total)
 }
 
+/// Memory of the largest single dedicated card. Used for default model
+/// recommendations so multi-GPU or small-GPU + large-RAM hosts do not default
+/// to spilling across PCIe.
+pub(crate) fn primary_vram_bytes() -> Option<u64> {
+    dedicated().iter().map(|gpu| gpu.vram_bytes).max()
+}
+
 fn detect() -> Vec<Gpu> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let nvidia = run("nvidia-smi", NVIDIA_SMI_ARGS)
             .map(|text| parse_nvidia_smi(&text))
@@ -36,17 +43,28 @@ fn detect() -> Vec<Gpu> {
         if !nvidia.is_empty() {
             return nvidia;
         }
-        run("reg", &["query", DISPLAY_CLASS_KEY, "/s"])
-            .map(|text| parse_registry_adapters(&text))
-            .unwrap_or_default()
+        #[cfg(windows)]
+        {
+            return run("reg", &["query", DISPLAY_CLASS_KEY, "/s"])
+                .map(|text| parse_registry_adapters(&text))
+                .unwrap_or_default();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return detect_linux_drm_gpus(std::path::Path::new("/sys/class/drm"));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Vec::new()
+        }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const NVIDIA_SMI_ARGS: &[&str] = &[
     "--query-gpu=name,memory.total",
     "--format=csv,noheader,nounits",
@@ -57,7 +75,7 @@ const NVIDIA_SMI_ARGS: &[&str] = &[
 const DISPLAY_CLASS_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run(program: &str, args: &[&str]) -> Option<String> {
     use std::process::{Command, Stdio};
     let output = Command::new(program)
@@ -72,9 +90,56 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Reads discrete AMD GPUs from Linux sysfs (`/sys/class/drm/card*/device`).
+/// Only cards with vendor `0x1002` (AMD) and dedicated `mem_info_vram_total`
+/// >= `MIN_DEDICATED_BYTES` are included so integrated graphics are skipped.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn detect_linux_drm_gpus(drm_root: &std::path::Path) -> Vec<Gpu> {
+    let Ok(entries) = std::fs::read_dir(drm_root) else {
+        return Vec::new();
+    };
+    let mut gpus = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(card) = name.to_str() else {
+            continue;
+        };
+        if !card.starts_with("card")
+            || card.contains('-')
+            || !card[4..].bytes().all(|b| b.is_ascii_digit())
+            || card.len() == 4
+        {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Ok(vendor) = std::fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        let Ok(vram_raw) = std::fs::read_to_string(dev.join("mem_info_vram_total")) else {
+            continue;
+        };
+        let Ok(vram_bytes) = vram_raw.trim().parse::<u64>() else {
+            continue;
+        };
+        if vram_bytes < MIN_DEDICATED_BYTES {
+            continue;
+        }
+        gpus.push(Gpu {
+            name: format!("AMD Radeon ({card})"),
+            vram_bytes,
+            nvidia: false,
+        });
+    }
+    gpus.sort_by(|a, b| b.vram_bytes.cmp(&a.vram_bytes).then(a.name.cmp(&b.name)));
+    gpus
+}
+
 /// `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`:
 /// one `name, MiB` line per card.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn parse_nvidia_smi(text: &str) -> Vec<Gpu> {
     text.lines()
         .filter_map(|line| {
@@ -165,6 +230,43 @@ mod tests {
             parse_nvidia_smi("NVIDIA-SMI has failed because it couldn't communicate\n").is_empty()
         );
         assert!(parse_nvidia_smi("").is_empty());
+    }
+
+    #[test]
+    fn reads_discrete_amd_gpus_from_linux_drm_sysfs_and_skips_igpus() {
+        let mut r = [0u8; 4];
+        getrandom::fill(&mut r).unwrap();
+        let root = std::env::temp_dir().join(format!("turnq-drm-{:08x}", u32::from_ne_bytes(r)));
+        let discrete = root.join("card0/device");
+        let igpu = root.join("card1/device");
+        let intel = root.join("card2/device");
+        std::fs::create_dir_all(&discrete).unwrap();
+        std::fs::create_dir_all(&igpu).unwrap();
+        std::fs::create_dir_all(&intel).unwrap();
+        std::fs::write(discrete.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(
+            discrete.join("mem_info_vram_total"),
+            format!("{}\n", 16 * GIB),
+        )
+        .unwrap();
+        std::fs::write(igpu.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(
+            igpu.join("mem_info_vram_total"),
+            format!("{}\n", 512 * 1024 * 1024u64),
+        )
+        .unwrap();
+        std::fs::write(intel.join("vendor"), "0x8086\n").unwrap();
+
+        let gpus = detect_linux_drm_gpus(&root);
+        assert_eq!(
+            gpus,
+            vec![Gpu {
+                name: "AMD Radeon (card0)".into(),
+                vram_bytes: 16 * GIB,
+                nvidia: false,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

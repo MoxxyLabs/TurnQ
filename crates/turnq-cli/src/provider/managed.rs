@@ -412,9 +412,10 @@ impl Managed {
         }
         check_cancel(cancel)?;
 
+        let family = crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size));
         let effective_ctx = daemon::effective_context_tokens_for_model(
             *context_tokens,
-            daemon::model_memory_bytes(),
+            daemon::context_memory_for_family(family),
             Some(artifacts[0].stamp.size),
             model,
             options,

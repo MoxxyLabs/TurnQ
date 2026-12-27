@@ -83,7 +83,7 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
     let config_path_str = resolved_path.display().to_string();
 
     // 1. Hardware summary
-    let hw_rec = hardware::recommend_for_ram(ram_bytes);
+    let hw_rec = daemon::recommended_hardware();
     match host_ram_gb {
         Some(gb) => {
             let detected = match daemon::memory_summary() {
