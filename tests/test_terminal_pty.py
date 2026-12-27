@@ -118,8 +118,10 @@ class Terminal:
             env = {
                 key: value for key, value in os.environ.items() if not key.startswith("TURNQ_")
             }
-            # No Ollama answers here, whatever runs on the machine under test.
+            # No local servers answer here, whatever runs on the machine under test.
             env["OLLAMA_HOST"] = "127.0.0.1:1"
+            env["LMSTUDIO_HOST"] = "127.0.0.1:1"
+            env["LLAMA_SERVER_HOST"] = "127.0.0.1:1"
             env.update(
                 HOME=str(self.root),
                 XDG_CONFIG_HOME=str(self.root / "config"),
@@ -206,7 +208,7 @@ class Model:
     With `ollama_models` it also answers as an Ollama that holds those models.
     """
 
-    def __init__(self, *replies, usage=None, ollama_models=()):
+    def __init__(self, *replies, usage=None, ollama_models=(), lmstudio_models=()):
         self.requests = []
         self.created = []
         pending = list(replies)
@@ -223,6 +225,8 @@ class Model:
                 self.wfile.write(payload)
 
             def do_GET(self):
+                if self.path == "/api/v0/models" and lmstudio_models:
+                    return self.reply({"data": list(lmstudio_models)})
                 self.reply({"models": list(ollama_models)})
 
             def do_POST(self):
@@ -283,7 +287,7 @@ class TerminalTests(unittest.TestCase):
             with Terminal(root) as terminal:
                 terminal.expect("1 · Choose a model", "Local or LAN server", "Enter continue")
                 self.assertIn("›  KERN", terminal.screen.text())
-                terminal.send(b"\x1b[B\x1b[B")
+                terminal.send(b"\x1b[B\x1b[B\x1b[B")
                 terminal.expect("›  Local or LAN server")
                 terminal.send(b"\r")
                 terminal.expect("2 · Server URL")
@@ -292,8 +296,6 @@ class TerminalTests(unittest.TestCase):
                 terminal.send(model.url + "\r")
                 terminal.expect("3 · Model name")
                 terminal.send("fixture\r")
-                terminal.expect("4 · API key variable")
-                terminal.send(b"\r")
                 terminal.expect("Review setup", f"Server: {model.url}", "Model: fixture")
                 terminal.send(b"\r")
                 terminal.expect("fixture is ready", "Message TurnQ", "Enter send")
@@ -324,7 +326,7 @@ class TerminalTests(unittest.TestCase):
                 tempfile.TemporaryDirectory(prefix="turnq-setup-") as temporary:
             root = Path(temporary)
             with Terminal(root, env={"OLLAMA_HOST": model.host}) as terminal:
-                text = terminal.expect("1 · Choose a model", "Ollama is running", "KERN")
+                text = terminal.expect("1 · Choose a model", "Local server detected", "KERN")
                 self.assertIn("›  Ollama · coder:14b · 9.3 GB, ready now", text)
                 self.assertNotIn("embed", text)
                 terminal.send(b"\r")
@@ -351,6 +353,39 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("read_file", [
                 tool["function"]["name"] for tool in model.requests[0]["tools"]
             ])
+
+    def test_first_run_starts_on_a_running_lm_studio_model(self):
+        models = [
+            {"id": "text-embedding-nomic", "type": "embeddings", "state": "loaded"},
+            {
+                "id": "qwen3.5-9b",
+                "type": "llm",
+                "state": "loaded",
+                "max_context_length": 131072,
+                "loaded_context_length": 32768,
+            },
+        ]
+        with Model([{"content": "Hello from LM Studio."}], lmstudio_models=models) as model, \
+                tempfile.TemporaryDirectory(prefix="turnq-lmstudio-") as temporary:
+            root = Path(temporary)
+            with Terminal(root, env={"LMSTUDIO_HOST": model.host}) as terminal:
+                text = terminal.expect("1 · Choose a model", "Local server detected", "KERN")
+                self.assertIn("›  LM Studio · qwen3.5-9b · 32K ctx, loaded, ready now", text)
+                self.assertNotIn("embedding", text)
+                terminal.send(b"\r")
+                terminal.expect("qwen3.5-9b is ready", "Message TurnQ", "Enter send")
+                terminal.send("Hi\r")
+                terminal.expect("▌ Hi", "Hello from LM Studio.", "Enter send")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+            config = tomllib.loads((root / "config/turnq/config.toml").read_text())
+            self.assertEqual(config["default_profile"], "lmstudio")
+            profile = config["profiles"]["lmstudio"]
+            self.assertEqual(profile["provider"], "local-openai-compatible")
+            self.assertEqual(profile["base_url"], model.url)
+            self.assertEqual(profile["model"], "qwen3.5-9b")
+            self.assertEqual(profile["context_tokens"], 32768)
+            self.assertTrue(profile["coding_tools"])
 
     def test_thinking_switch_reaches_the_model_shows_reasoning_and_is_saved(self):
         reply = [

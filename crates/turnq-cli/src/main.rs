@@ -23,6 +23,7 @@ mod hardware;
 mod hex;
 mod images;
 mod install;
+mod local_servers;
 mod logging;
 mod mcp;
 mod memory;

@@ -10,17 +10,13 @@
 use crate::config::Config;
 use crate::paths::PathExt;
 use crate::portal;
-use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use toml_edit::{value, Array, ArrayOfTables, Item, Table};
-
-const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Official Apache-2.0 DFlash 2 block-diffusion speculative drafter for Qwen3.8-27B (~1.06 GB).
 pub const DFLASH2_27B_REPO: &str = "incoai/Qwen3.8-27B-DFlash2-GGUF";
@@ -93,40 +89,27 @@ pub struct InstallResult {
 
 pub fn render_catalog() -> String {
     "\
-TurnQ KERN / VELM Local Model Catalog (Private MoxxyLabs Registry)
+TurnQ KERN Local Model Catalog (MoxxyLabs Registry)
 
-Flagship Qwen4-35B-A3B Bundle (Apache-2.0 · 3B active MoE · bounded thinking 1024):
-  kern@35B             One-line recommended bundle: picks the largest published Qwen4 core
-                       that fits host RAM + CPU Engram shard + all available Qwen4 VELM adapters
+Small KERN-9B (Apache-2.0 Qwen3.5-9B · recommended for 16 GB RAM or 16 GB GPUs):
+  kern@9B              Q4_K_M with MTP (5.5 GB · 32K context · fits in 16 GB VRAM, no Engram)
+
+Flagship KERN-35B (Apache-2.0 Qwen4-35B-A3B · 3B active MoE · 24 GB+ GPU or 24-64 GB Mac):
+  kern@35B             Picks the largest Qwen4 core that fits host memory + CPU Engram shard
                        Optional --quant override:
-                         --quant UD-Q2_K_XL(15.1 GB core + 10.7 GB CPU Engram · 24 GB Macs)
-                         --quant UD-IQ2_M  (14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs, experimental)
-                         --quant UD-Q3_K_XL(18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs, +1 GB headroom)
-                         --quant UD-IQ4_XS (19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs)
-                         --quant UD-Q4_K_M (22.0 GB core + 10.7 GB CPU Engram · 36 GB Macs)
-                         --quant UD-Q5_K_M (25.2 GB core + 14.3 GB CPU Engram · 48 GB+ Macs)
-
-Small KERN-9B (Apache-2.0 Qwen3.5-9B · 16 GB machines):
-  kern@9B              Q4_K_M with its MTP head (5.5 GB · 32K context · about 8 GB in use)
-
-Legacy KERN Models (local --from-file / compatibility):
-  kern@27B             Legacy 27B coding model (Q3_K_M 13.1 GB · Q4_K_M 16.7 GB · Q6_K 22.1 GB)
-  kern@14B             Compact 14B coding model (8.4 GB Q4_K_M · 16-24 GB RAM)
-
-VELM LoRA Modules (<1 ms hot-swap):
-  kern@35B:nextjs16    Next.js 16 App Router expert for Qwen4-35B-A3B (included in kern@35B bundle)
-  kern@27B:nextjs16    Next.js 16 App Router expert for legacy KERN-27B (auto-routes next.config.*)
-  kern@27B:polyglot-py Joint JS/TS + Python expert for legacy KERN-27B (auto-routes pyproject.toml)
-  kern@14B:nextjs16    Next.js 16 expert for KERN-14B (257 MB · auto-routes next.config.*)
+                         --quant UD-Q2_K_XL (15.1 GB + 10.7 GB Engram · 24 GB unified RAM)
+                         --quant UD-IQ4_XS  (19.1 GB + 10.7 GB Engram · 32 GB RAM or 24 GB GPU)
+                         --quant UD-Q4_K_M  (22.0 GB + 10.7 GB Engram · 36 GB RAM or 32 GB GPU)
+                         --quant UD-Q5_K_M  (25.2 GB + 14.3 GB Engram · 48 GB+ RAM or 48 GB+ GPU)
 
 Custom Hugging Face GGUF (BYO open weights):
   hf:<org>/<repo>:<file.gguf>
 
 Examples:
-  turnq login
+  turnq setup
+  turnq install kern@9B
   turnq install kern@35B
   turnq install kern@35B --quant UD-Q4_K_M
-  turnq install kern@35B:nextjs16
 "
     .to_owned()
 }
@@ -135,7 +118,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(
-            "Specify a model spec such as kern@27B or kern@14B. Run turnq install --list.".into(),
+            "Specify a model spec such as kern@9B or kern@35B. Run turnq install --list.".into(),
         );
     }
 
@@ -558,6 +541,16 @@ fn install_qwen4_bundle(
         &options.spec,
     )?;
 
+    if let Some(vram) = crate::gpu::primary_vram_bytes() {
+        let vram_gib = vram as f64 / crate::hardware::GIB as f64;
+        if vram_gib < 22.0 {
+            eprintln!(
+                "Note: KERN-35B exceeds your {:.0} GB GPU, so part of it will offload to system RAM. For full GPU speed, `turnq install kern@9B` installs the 5.5 GB model.",
+                vram_gib.round()
+            );
+        }
+    }
+
     eprintln!(
         "Installing Qwen4 bundle: core {}@{} ({:.1} MB) ...",
         core_release.slug, core_release.version, core_release.size_mb
@@ -749,9 +742,9 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         options.set_default,
         &engine_args,
     )?;
-    // The adapters a model release recommends, such as its knowledge cartridges.
+    // The LoRA adapters a model release recommends (never patch cartridges that copy the core).
     for adapter in &companions {
-        if portal::is_base_model_slug(&adapter.slug) {
+        if portal::is_base_model_slug(&adapter.slug) || portal::is_cartridge_slug(&adapter.slug) {
             continue;
         }
         if let Some(attached) = attach_or_explain(
@@ -1436,114 +1429,52 @@ fn download_hf_gguf(
         .map_err(|e| format!("Cannot start download runtime: {e}."))?;
 
     let part_path = dest.with_extension("gguf.part");
-    let download_result = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-            .user_agent(concat!("turnq/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("Cannot build HTTP client: {e}."))?;
-
-        let mut req = client.get(&url);
-        if let Some(token) = &hf_token {
-            req = req.bearer_auth(token);
-        }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Download request failed for {url}: {e}."))?;
-
-        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            let hint = if repo.starts_with("MoxxyLabsAI/KERN-") {
+    let label = format!("{repo}/{filename}");
+    let url_clone = url.clone();
+    let (sha, _bytes, _part_lock) = rt
+        .block_on(crate::download::stream_resumable(
+            move |_refresh| {
+                let u = url_clone.clone();
+                async move { Ok(u) }
+            },
+            &part_path,
+            hf_token.as_deref(),
+            &label,
+            true,
+            cancel,
+        ))
+        .map_err(|err| {
+            let auth_or_missing =
+                err.contains("HTTP 404") || err.contains("HTTP 401") || err.contains("HTTP 403");
+            if auth_or_missing && repo.starts_with("MoxxyLabsAI/KERN-") {
                 format!(
-                    "Artifact {repo}/{filename} is not publicly available yet (HTTP {}). Public KERN weights publish to https://huggingface.co/MoxxyLabsAI once M3 release gates pass. If you have local or early-access GGUF weights, install immediately with:\n  turnq install {spec} --from-file /path/to/{filename}\nOr set HF_TOKEN for private organization access.",
-                    resp.status().as_u16()
+                    "Artifact {repo}/{filename} is not publicly available ({err}). Install from a local file with:\n  turnq install {spec} --from-file /path/to/{filename}\nOr set HF_TOKEN for private organization access."
+                )
+            } else if auth_or_missing {
+                format!(
+                    "Could not download {url} ({err}). Check the repository/filename or set HF_TOKEN for private repos."
                 )
             } else {
-                format!(
-                    "Could not download {url} (HTTP {}). Check the repository/filename or set HF_TOKEN for private repos.",
-                    resp.status().as_u16()
-                )
-            };
-            return Err(hint);
-        }
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Download failed for {url} with HTTP {}.",
-                resp.status().as_u16()
-            ));
-        }
-
-        let total = resp.content_length();
-        eprintln!("Downloading {repo}/{filename} -> {} ...", dest.display());
-        let mut file = File::create(&part_path)
-            .map_err(|e| format!("Cannot create {}: {e}.", part_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut header_checked = false;
-        let mut header_buf = Vec::with_capacity(4);
-        let mut last_report: u64 = 0;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("Download interrupted: {e}."))?
-        {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Download cancelled.".into());
+                err
             }
-            if !header_checked {
-                for &b in chunk.iter() {
-                    if header_buf.len() < 4 {
-                        header_buf.push(b);
-                    }
-                }
-                if header_buf.len() == 4 {
-                    if header_buf.as_slice() != b"GGUF" {
-                        return Err(format!(
-                            "Downloaded stream from {url} is not a valid GGUF file."
-                        ));
-                    }
-                    header_checked = true;
-                }
-            }
-            file.write_all(&chunk)
-                .map_err(|e| format!("Failed writing {}: {e}.", part_path.display()))?;
-            hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
-            if downloaded.saturating_sub(last_report) >= 64 * 1024 * 1024 {
-                last_report = downloaded;
-                if let Some(total) = total {
-                    let pct = (downloaded as f64 / total.max(1) as f64) * 100.0;
-                    eprintln!(
-                        "  {:.1} MB / {:.1} MB ({pct:.0}%)",
-                        downloaded as f64 / 1_048_576.0,
-                        total as f64 / 1_048_576.0
-                    );
-                } else {
-                    eprintln!("  {:.1} MB downloaded", downloaded as f64 / 1_048_576.0);
-                }
-            }
-        }
-        if !header_checked {
-            return Err("Downloaded file was smaller than 4 bytes (invalid GGUF).".into());
-        }
-        file.flush()
-            .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
-        Ok(crate::hex::encode(&hasher.finalize()))
-    });
+        })?;
 
-    match download_result {
-        Ok(sha) => {
-            fs::rename(&part_path, dest)
-                .map_err(|e| format!("Cannot move downloaded GGUF to {}: {e}.", dest.display()))?;
-            crate::provider::record_verified_artifact(dest, &sha);
-            Ok(sha)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&part_path);
-            Err(err)
-        }
+    let mut magic = [0u8; 4];
+    let valid_gguf = File::open(&part_path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"GGUF";
+    if !valid_gguf {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "Downloaded stream from {url} is not a valid GGUF file."
+        ));
     }
+
+    crate::paths::replace_file(&part_path, dest)
+        .map_err(|e| format!("Cannot move downloaded GGUF to {}: {e}.", dest.display()))?;
+    crate::provider::record_verified_artifact(dest, &sha);
+    Ok(sha)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1623,7 +1554,7 @@ fn register_in_config(
                     (*context_tokens).min(family.native_max_context())
                 } else {
                     crate::hardware::recommended_context_tokens(
-                        crate::provider::daemon::model_memory_bytes(),
+                        crate::provider::daemon::context_memory_for_family(family),
                         model_bytes,
                         family,
                     )

@@ -68,6 +68,87 @@ pub(crate) struct HardwareRecommendation {
     pub default_context_tokens: u32,
 }
 
+/// Default model recommendation sized for the host's hardware:
+/// - Unified memory (`primary_vram_bytes == None`, e.g. Apple Silicon): uses `recommend_for_ram`.
+/// - Discrete GPU (`Some(vram)`): recommends the best model that fits completely
+///   inside the largest single card's VRAM without spilling layers over PCIe into
+///   system RAM. Cards often report slightly below nominal size (e.g. 15.99 GiB
+///   for 16 GB, 23.99 GiB for 24 GB), so thresholds leave margin.
+pub(crate) fn recommend_for_hardware(
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+) -> HardwareRecommendation {
+    let Some(vram) = primary_vram_bytes else {
+        return recommend_for_ram(ram_bytes);
+    };
+    let vram_gib = vram as f64 / GIB as f64;
+    // Qwen4 keeps its Engram shard in system memory alongside the OS (10.7 GB for
+    // IQ4_XS/Q4_K_M, 14.3 GB for Q5_K_M).
+    let ram_gib = ram_bytes.map(|ram| ram as f64 / GIB as f64);
+    let ram_fits_engram_11g = ram_gib.is_none_or(|g| g >= 14.0);
+    let ram_fits_engram_14g = ram_gib.is_none_or(|g| g >= 20.0);
+    if vram_gib < 22.0 || !ram_fits_engram_11g {
+        HardwareRecommendation {
+            spec: "kern@9B",
+            quant: "Q4_K_M",
+            label: "kern-9b Q4_K_M (5.5 GB)",
+            default_context_tokens: 32_768,
+        }
+    } else if vram_gib < 29.0 {
+        HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-IQ4_XS",
+            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
+            default_context_tokens: 131_072,
+        }
+    } else if vram_gib < 35.0 || !ram_fits_engram_14g {
+        HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-Q4_K_M",
+            label: "kern-qwen4 UD-Q4_K_M (22.0 GB core + 10.7 GB Engram)",
+            default_context_tokens: 131_072,
+        }
+    } else {
+        HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-Q5_K_M",
+            label: "kern-qwen4 UD-Q5_K_M (25.2 GB core + 14.3 GB Engram)",
+            default_context_tokens: 131_072,
+        }
+    }
+}
+
+/// Memory budget used to size context for a model family so VRAM-resident models
+/// (like `kern@9B` on an 8-16 GB GPU with 64 GB system RAM) size their KV cache
+/// against VRAM instead of spilling KV cache out of the GPU.
+pub(crate) fn context_memory_for_family(
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+    family: ModelFamily,
+) -> Option<u64> {
+    if family == ModelFamily::Kern9B {
+        if let Some(vram) = primary_vram_bytes {
+            return Some(vram);
+        }
+    }
+    match (ram_bytes, primary_vram_bytes) {
+        (Some(ram), vram) => Some(model_memory_bytes(ram, vram)),
+        (None, vram) => vram,
+    }
+}
+
+pub(crate) fn context_memory_for_kern(
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+    spec: &str,
+) -> Option<u64> {
+    context_memory_for_family(
+        ram_bytes,
+        primary_vram_bytes,
+        ModelFamily::from_hint(spec, None),
+    )
+}
+
 /// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
 /// - <= 18 GB (16 GB laptops): KERN-9B Q4_K_M with its MTP head @ 32K (5.5 GB)
 /// - 19..=26 GB (24 GB Macs):  Qwen4-35B-A3B UD-Q2_K_XL @ 32K (15.1 GB core + 10.7 GB CPU Engram)
@@ -772,6 +853,76 @@ mod tests {
         assert_eq!(context(32, 12), 131_072);
     }
 
+    #[test]
+    fn discrete_gpu_recommendations_fit_in_vram_without_pcie_spill() {
+        // RTX 4070 Ti Super (16 GB VRAM reports ~16376 MiB) + 32 GB RAM -> KERN-9B (5.5 GB)
+        let rtx_4070_ti_super = 16_376 * 1024 * 1024;
+        let rec = recommend_for_hardware(Some(32 * GIB), Some(rtx_4070_ti_super));
+        assert_eq!(rec.spec, "kern@9B");
+        assert_eq!(rec.quant, "Q4_K_M");
+        assert_eq!(rec.default_context_tokens, 32_768);
+
+        // Even with 64 GB system RAM, a 16 GB card defaults to KERN-9B (no CPU spill).
+        assert_eq!(
+            recommend_for_hardware(Some(64 * GIB), Some(16 * GIB)).spec,
+            "kern@9B"
+        );
+        assert_eq!(
+            recommend_for_hardware(Some(32 * GIB), Some(12 * GIB)).spec,
+            "kern@9B"
+        );
+
+        // RTX 4090 (24 GB VRAM reports ~24564 MiB) + 32 GB RAM -> KERN-35B UD-IQ4_XS
+        let rtx_4090 = 24_564 * 1024 * 1024;
+        let rec_4090 = recommend_for_hardware(Some(32 * GIB), Some(rtx_4090));
+        assert_eq!(rec_4090.spec, "kern@35B");
+        assert_eq!(rec_4090.quant, "UD-IQ4_XS");
+
+        // 24 GB card with only 8 GB system RAM cannot hold Qwen4 Engram -> falls back to KERN-9B.
+        assert_eq!(
+            recommend_for_hardware(Some(8 * GIB), Some(rtx_4090)).spec,
+            "kern@9B"
+        );
+
+        // 32 GB card (RTX 5090) -> UD-Q4_K_M; 48 GB card + 64 GB RAM -> UD-Q5_K_M
+        assert_eq!(
+            recommend_for_hardware(Some(32 * GIB), Some(32 * GIB)).quant,
+            "UD-Q4_K_M"
+        );
+        assert_eq!(
+            recommend_for_hardware(Some(64 * GIB), Some(48 * GIB)).quant,
+            "UD-Q5_K_M"
+        );
+        // 48 GB GPU with only 16 GB system RAM stays on 10.7 GB Engram (UD-Q4_K_M), not 14.3 GB Q5_K_M.
+        assert_eq!(
+            recommend_for_hardware(Some(16 * GIB), Some(48 * GIB)).quant,
+            "UD-Q4_K_M"
+        );
+
+        // 8 GB GPU + 64 GB RAM recommends KERN-9B and sizes its context from 8 GB VRAM (32K, not 64K).
+        let rec_8g = recommend_for_hardware(Some(64 * GIB), Some(8 * GIB));
+        assert_eq!(rec_8g.spec, "kern@9B");
+        assert_eq!(
+            recommended_context_tokens(
+                context_memory_for_kern(Some(64 * GIB), Some(8 * GIB), "kern@9B"),
+                Some(6 * GIB),
+                ModelFamily::Kern9B,
+            ),
+            32_768
+        );
+
+        // Unified memory (Apple Silicon, no discrete VRAM) keeps the unified RAM matrix.
+        assert_eq!(
+            recommend_for_hardware(Some(24 * GIB), None).quant,
+            "UD-Q2_K_XL"
+        );
+        assert_eq!(
+            recommend_for_hardware(Some(32 * GIB), None).quant,
+            "UD-IQ4_XS"
+        );
+        assert_eq!(recommend_for_hardware(Some(16 * GIB), None).spec, "kern@9B");
+    }
+
     fn gguf_string(out: &mut Vec<u8>, text: &str) {
         out.extend((text.len() as u64).to_le_bytes());
         out.extend(text.as_bytes());
@@ -864,5 +1015,35 @@ mod tests {
         assert!(!gguf_has_mtp_tensors(&cut));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kern9b_context_sizing_uses_primary_vram_for_install_and_auto() {
+        let model_bytes = Some(5_597 * 1024 * 1024);
+        let fam = ModelFamily::from_hint("kern-9b", model_bytes);
+        assert_eq!(fam, ModelFamily::Kern9B);
+
+        // 8 GB discrete GPU + 64 GB RAM: install & auto must stay at 32K, not 64K.
+        let mem_8g = context_memory_for_family(Some(64 * GIB), Some(8 * GIB), fam);
+        assert_eq!(mem_8g, Some(8 * GIB));
+        assert_eq!(recommended_context_tokens(mem_8g, model_bytes, fam), 32_768);
+        assert_eq!(
+            auto_context_tokens(mem_8g, model_bytes, fam, Some("q8_0"), Some(1)),
+            32_768
+        );
+
+        // 16 GB discrete GPU + 64 GB RAM: also stays at 32K.
+        let mem_16g = context_memory_for_family(Some(64 * GIB), Some(16 * GIB), fam);
+        assert_eq!(
+            recommended_context_tokens(mem_16g, model_bytes, fam),
+            32_768
+        );
+
+        // 24 GB discrete GPU + 64 GB RAM: fits 64K comfortably in VRAM.
+        let mem_24g = context_memory_for_family(Some(64 * GIB), Some(24 * GIB), fam);
+        assert_eq!(
+            recommended_context_tokens(mem_24g, model_bytes, fam),
+            65_536
+        );
     }
 }

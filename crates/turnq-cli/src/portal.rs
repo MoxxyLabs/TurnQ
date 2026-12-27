@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1980,102 +1980,62 @@ fn adapter_pull_single(opts: &PullOptions, cancel: &AtomicBool) -> Result<PullRe
             }
         }
 
-        let dl_client = build_download_client()?;
-        let stream_res: Result<(String, u64), String> = async {
-            let mut dl_resp = dl_client
-                .get(&download_url)
-                .send()
-                .await
-                .map_err(|e| format!("Failed downloading adapter artifact: {e}."))?;
+        let initial_url = download_url.clone();
+        let refresh_api = api_client.clone();
+        let refresh_endpoint = url.clone();
+        let refresh_jwt = creds.entitlement_jwt.clone();
+        let refresh_slug = resolved_slug.clone();
+        let refresh_version = resolved_version.clone();
+        let label = format!("{resolved_slug}@{resolved_version}");
 
-            if !dl_resp.status().is_success() {
-                return Err(format!(
-                    "Artifact download failed with HTTP {}.",
-                    dl_resp.status().as_u16()
-                ));
-            }
-
-            let expected_total = dl_resp.content_length();
-            if !opts.json {
-                if let Some(total) = expected_total {
-                    eprintln!(
-                        "Downloading {}@{} ({:.1} MB) -> {} ...",
-                        resolved_slug,
-                        resolved_version,
-                        total as f64 / 1_048_576.0,
-                        final_path.display()
-                    );
-                } else {
-                    eprintln!(
-                        "Downloading {}@{} -> {} ...",
-                        resolved_slug,
-                        resolved_version,
-                        final_path.display()
-                    );
-                }
-            }
-
-            let mut file = File::create(&part_path)
-                .map_err(|e| format!("Cannot create {}: {e}.", part_path.display()))?;
-            let mut hasher = Sha256::new();
-            let mut total_bytes: u64 = 0;
-            let started = Instant::now();
-            let mut last_progress = Instant::now();
-            let mut showed_progress = false;
-
-            while let Some(chunk) = dl_resp
-                .chunk()
-                .await
-                .map_err(|e| format!("Artifact download interrupted: {e}."))?
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Download cancelled.".into());
-                }
-                file.write_all(&chunk)
-                    .map_err(|e| format!("Failed writing {}: {e}.", part_path.display()))?;
-                hasher.update(&chunk);
-                total_bytes += chunk.len() as u64;
-
-                if !opts.json && last_progress.elapsed() >= Duration::from_millis(250) {
-                    last_progress = Instant::now();
-                    let secs = started.elapsed().as_secs_f64().max(0.01);
-                    let mb_s = (total_bytes as f64 / 1_048_576.0) / secs;
-                    if let Some(total) = expected_total.filter(|&t| t > 0) {
-                        let pct = ((total_bytes as f64 / total as f64) * 100.0).min(100.0);
-                        eprint!(
-                            "\r  {:.1} MB / {:.1} MB ({pct:3.0}%) · {:.1} MB/s   ",
-                            total_bytes as f64 / 1_048_576.0,
-                            total as f64 / 1_048_576.0,
-                            mb_s
-                        );
-                    } else {
-                        eprint!(
-                            "\r  {:.1} MB downloaded · {:.1} MB/s   ",
-                            total_bytes as f64 / 1_048_576.0,
-                            mb_s
-                        );
+        let (actual_sha256, total_bytes, _part_lock) = crate::download::stream_resumable(
+            move |refresh| {
+                let initial = initial_url.clone();
+                let api = refresh_api.clone();
+                let endpoint = refresh_endpoint.clone();
+                let jwt = refresh_jwt.clone();
+                let slug = refresh_slug.clone();
+                let ver = refresh_version.clone();
+                async move {
+                    if !refresh {
+                        return Ok(initial);
                     }
-                    let _ = io::stderr().flush();
-                    showed_progress = true;
+                    let resp = api
+                        .post(&endpoint)
+                        .bearer_auth(&jwt)
+                        .json(&DownloadRequest {
+                            slug: &slug,
+                            version: Some(ver.as_str()),
+                        })
+                        .send()
+                        .await
+                        .map_err(|e| format!("Failed refreshing download URL: {e}."))?;
+                    if !resp.status().is_success() {
+                        return Err(format!(
+                            "Could not refresh download URL (HTTP {}).",
+                            resp.status().as_u16()
+                        ));
+                    }
+                    let json: Value = resp
+                        .json()
+                        .await
+                        .map_err(|e| format!("Invalid refresh JSON: {e}."))?;
+                    json.get("downloadUrl")
+                        .or_else(|| json.get("download_url"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Refresh response missing downloadUrl.".to_owned())
                 }
-            }
-            if showed_progress && !opts.json {
-                eprintln!();
-            }
-            file.flush()
-                .map_err(|e| format!("Failed flushing {}: {e}.", part_path.display()))?;
-            let _ = file.sync_all();
-            Ok((crate::hex::encode(&hasher.finalize()), total_bytes))
-        }
-        .await;
-
-        let (actual_sha256, total_bytes) = match stream_res {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = fs::remove_file(&part_path);
-                return Err(err);
-            }
-        };
+            },
+            &part_path,
+            None,
+            &label,
+            !opts.json,
+            cancel,
+        )
+        .await?;
 
         if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
             let _ = fs::remove_file(&part_path);

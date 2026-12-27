@@ -18,7 +18,19 @@ pub(crate) struct Model {
     pub(crate) size_bytes: u64,
     /// The longest context the weights take, when Ollama reports it.
     pub(crate) max_context: Option<u32>,
+    pub(crate) loaded: bool,
     pub(crate) tools: bool,
+}
+
+#[derive(Deserialize)]
+struct Running {
+    #[serde(default)]
+    models: Vec<RunningModel>,
+}
+
+#[derive(Deserialize)]
+struct RunningModel {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +78,7 @@ fn server_url_from(host: Option<&str>) -> String {
 
 /// The chat models held by the Ollama at `server`, best choice first. Empty when
 /// no server answers there.
+#[cfg(test)]
 pub(crate) fn chat_models(server: &str) -> Vec<Model> {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -73,45 +86,55 @@ pub(crate) fn chat_models(server: &str) -> Vec<Model> {
     else {
         return Vec::new();
     };
-    runtime.block_on(async {
-        let Ok(client) = client(LIST_TIMEOUT) else {
-            return Vec::new();
-        };
-        let Some(tags) = get_json::<Tags>(&client, &format!("{server}/api/tags")).await else {
-            return Vec::new();
-        };
-        let mut models = Vec::new();
-        for tag in tags.models {
-            // A model with a remote host answers from Ollama's cloud.
-            if tag
-                .remote_host
-                .as_deref()
-                .is_some_and(|host| !host.is_empty())
-                || is_variant(&tag.name)
-            {
-                continue;
-            }
-            let (capabilities, max_context) = match tag.capabilities {
-                Some(capabilities) => (capabilities, tag.details.context_length),
-                // Before Ollama listed capabilities with the tags.
-                None => match shown(&client, server, &tag.name).await {
-                    Some(shown) => shown,
-                    None => continue,
-                },
-            };
-            if !capabilities.iter().any(|name| name == "completion") {
-                continue;
-            }
-            models.push(Model {
-                tools: capabilities.iter().any(|name| name == "tools"),
-                name: tag.name,
-                size_bytes: tag.size,
-                max_context: max_context.filter(|tokens| *tokens > 0),
-            });
+    runtime.block_on(chat_models_async(server))
+}
+
+/// Async version of `chat_models` for concurrent multi-server discovery.
+pub(crate) async fn chat_models_async(server: &str) -> Vec<Model> {
+    let Ok(client) = client(LIST_TIMEOUT) else {
+        return Vec::new();
+    };
+    let Some(tags) = get_json::<Tags>(&client, &format!("{server}/api/tags")).await else {
+        return Vec::new();
+    };
+    let loaded_names: std::collections::HashSet<String> =
+        get_json::<Running>(&client, &format!("{server}/api/ps"))
+            .await
+            .map(|r| r.models.into_iter().map(|m| m.name).collect())
+            .unwrap_or_default();
+    let mut models = Vec::new();
+    for tag in tags.models {
+        // A model with a remote host answers from Ollama's cloud.
+        if tag
+            .remote_host
+            .as_deref()
+            .is_some_and(|host| !host.is_empty())
+            || is_variant(&tag.name)
+        {
+            continue;
         }
-        rank(&mut models);
-        models
-    })
+        let (capabilities, max_context) = match tag.capabilities {
+            Some(capabilities) => (capabilities, tag.details.context_length),
+            // Before Ollama listed capabilities with the tags.
+            None => match shown(&client, server, &tag.name).await {
+                Some(shown) => shown,
+                None => continue,
+            },
+        };
+        if !capabilities.iter().any(|name| name == "completion") {
+            continue;
+        }
+        let loaded = loaded_names.contains(&tag.name);
+        models.push(Model {
+            tools: capabilities.iter().any(|name| name == "tools"),
+            name: tag.name,
+            size_bytes: tag.size,
+            max_context: max_context.filter(|tokens| *tokens > 0),
+            loaded,
+        });
+    }
+    rank(&mut models);
+    models
 }
 
 /// Models that call tools come first, then the larger ones.
@@ -196,6 +219,8 @@ fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 
@@ -332,7 +357,10 @@ mod tests {
             { "name": "coder:32b", "size": 7, "details": { "context_length": 0 },
               "capabilities": ["completion", "tools"] },
         ]});
-        let (server, handle) = serve(vec![(200, tags.to_string())]);
+        let (server, handle) = serve(vec![
+            (200, tags.to_string()),
+            (200, json!({ "models": [] }).to_string()),
+        ]);
         let models = chat_models(&server);
         handle.join().unwrap();
         assert_eq!(
@@ -342,18 +370,21 @@ mod tests {
                     name: "coder:32b".into(),
                     size_bytes: 7,
                     max_context: None,
+                    loaded: false,
                     tools: true
                 },
                 Model {
                     name: "coder:14b".into(),
                     size_bytes: 5,
                     max_context: Some(40960),
+                    loaded: false,
                     tools: true
                 },
                 Model {
                     name: "small:1b".into(),
                     size_bytes: 1,
                     max_context: Some(8192),
+                    loaded: false,
                     tools: false
                 },
             ]
@@ -372,6 +403,7 @@ mod tests {
         });
         let (server, handle) = serve(vec![
             (200, tags.to_string()),
+            (200, json!({ "models": [] }).to_string()),
             (200, shown.to_string()),
             (
                 404,
@@ -380,14 +412,15 @@ mod tests {
         ]);
         let models = chat_models(&server);
         let requests = handle.join().unwrap();
-        assert!(requests[1].starts_with("POST /api/show "));
-        assert!(requests[1].ends_with(r#"{"model":"coder:14b"}"#));
+        assert!(requests[2].starts_with("POST /api/show "));
+        assert!(requests[2].ends_with(r#"{"model":"coder:14b"}"#));
         assert_eq!(
             models,
             [Model {
                 name: "coder:14b".into(),
                 size_bytes: 5,
                 max_context: Some(40960),
+                loaded: false,
                 tools: true
             }]
         );

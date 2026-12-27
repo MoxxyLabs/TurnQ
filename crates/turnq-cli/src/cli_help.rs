@@ -1,53 +1,35 @@
 //! Top-level CLI help and per-command `--help` pages.
 
 pub const PRIMARY_HELP: &str = "\
-TurnQ | Local chat and coding terminal for KERN models
+TurnQ | Local coding terminal for Ollama, LM Studio, llama.cpp and KERN
 
-Chat:
-  turnq                              Start a chat (the first run sets up a model)
-  turnq --continue (-c)              Continue the most recent saved session
-  turnq resume [ID | --last]         Pick or resume a saved session
-  turnq sessions [list | rm | clear] List or clean up saved sessions
-  turnq run PROMPT                   Answer one prompt and exit (pass - to read stdin)
-  turnq goal OBJECTIVE               Run autonomous Goal Mode until verified completion
-  turnq eval --suite FILE            Evaluate a suite in isolated git worktrees
+Start:
+  turnq                              Open chat (first run connects Ollama/LM Studio or installs KERN)
+  turnq setup                        Add or switch models with guided setup
+  turnq --continue (-c)              Continue the most recent session
+  turnq run PROMPT                   Answer one prompt and exit (pass - for stdin)
+  turnq goal OBJECTIVE               Run autonomous Goal Mode until checks pass
 
-Models:
-  turnq setup                        Add a model with the guided setup
-  turnq install kern@35B             Install the KERN Qwen4 bundle for this machine (--list shows all)
-  turnq pull SLUG[@VERSION]          Download a signed model or adapter from the registry
-  turnq adapter list                 List VELM adapters in the registry
-  turnq models [list | rm NAME | prune]
+Models & Engine:
+  turnq install kern@9B | kern@35B   Install a KERN model (--list shows sizes)
+  turnq models [list | rm | prune]   Inspect or clean up local model files
+  turnq engine [status|stop|install] Manage the local llama-server engine
+  turnq doctor                       Check config, model, engine and GPU/RAM sizing
 
-Tools:
-  turnq mcp add NAME -- COMMAND      Connect an MCP server (--url URL for a remote one)
-  turnq mcp [list | get | login]     Check MCP servers or sign in to one
-  turnq foundry [status | packs | install | index | search]
-                                     Local BM25 RAG indexer & curated Doc Packs (0 GPU)
-  turnq pack [list | pull | sync | search]
-                                     Manage signed Foundry Doc Packs (0 GPU)
-
-Account:
-  turnq login | logout | whoami      Sign in to the MoxxyLabs registry
-
-Engine:
-  turnq engine status | stop         Inspect or stop the local llama-server
-  turnq engine install               Download llama.cpp for this machine (Windows)
-  turnq logs [--engine] [-n N]       Show TurnQ or engine diagnostic logs
-  turnq doctor                       Check the config, model file, engine and memory
+Tools & Docs:
+  turnq pack [list | pull | sync]    Manage offline Foundry Doc Packs (0 GPU)
+  turnq mcp [add | list | login]     Connect MCP tool servers
+  turnq login | logout | whoami      Sign in to MoxxyLabs Registry (optional)
   turnq update                       Install a newer TurnQ release
 
 Options:
-  --config FILE       Configuration path (or TURNQ_CONFIG)
-  --profile NAME      Model profile (or TURNQ_PROFILE, or default_profile)
-  --context TOKENS    Override context window size for this run (e.g. 16k, 32768)
-  --yolo              Auto-approve all tool and app access prompts (alias --auto-approve;
-                      always enabled in Goal Mode)
-  -h, --help          Show this help (turnq COMMAND --help for one command,
-                      turnq --help-all for every option)
+  --profile NAME      Model profile (or TURNQ_PROFILE)
+  --context TOKENS    Override context window size (e.g. 16k, 32768)
+  --yolo              Auto-approve tool prompts
+  -h, --help          Show this help (turnq COMMAND --help, or turnq --help-all for every command)
   -V, --version       Print the version
 
-In the chat, type / to see the commands. /think switches model thinking, /context resizes the context window.";
+In chat, type / for commands. /think sets reasoning depth, /model switches models.";
 
 pub const FULL_HELP: &str = "\
 TurnQ | Local chat and coding terminal for KERN models (all commands)
@@ -304,8 +286,9 @@ Inspect or control the persistent local llama-server daemon.
 Subcommands:
   status [--json]                     Show live PID, port, context, and RAM recommendation
   stop [--json]                       Stop the resident daemon cleanly
-  install [cuda|vulkan|cpu] [--json]  Windows: download llama.cpp and use it as the engine.
-                                      Without a build, picks the one for the graphics card
+  install [metal|cuda|vulkan|cpu] [--json]
+                                      Download llama.cpp for this machine and use it as the engine.
+                                      Without a build, picks the one for this OS and graphics card
   dflash [--profile NAME] [--dir DIR] Opt-in: attach Apache-2.0 DFlash 2 drafter (1.06 GB)",
         ),
         "doctor" => Some(

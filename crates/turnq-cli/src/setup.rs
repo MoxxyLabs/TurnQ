@@ -1,7 +1,9 @@
 use crate::config::{Config, ProviderKind};
 use crate::engine_install;
 use crate::events::terminal_text;
+use crate::hardware::HardwareRecommendation;
 use crate::install::{self, InstallOptions};
+use crate::local_servers::{self, DiscoveredModel, ServerKind, ServerProbe};
 use crate::ollama;
 use crate::portal;
 use crate::provider::{self, Backend};
@@ -13,66 +15,40 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
-const SOURCES: &[&str] = &[
-    "KERN · Recommended coding model, sized for this machine's memory",
-    "GGUF file · A model file already on this computer",
-    "Local or LAN server · Ollama, LM Studio or another OpenAI-compatible server",
-    "Cancel setup",
-];
-
 const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
     (
-        "kern@35B",
-        "UD-Q5_K_M",
-        25 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q5_K_M (25.2 GB core + 14.3 GB Engram · 48 GB+ RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-Q4_K_M",
-        22 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q4_K_M (22.0 GB core + 10.7 GB Engram · 36 GB+ RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-IQ4_XS",
-        19 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-IQ4_XS (19.1 GB core + 10.7 GB Engram · 32 GB RAM)",
-    ),
-    (
-        "kern@35B",
-        "UD-Q3_K_XL",
-        18 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram · 32 GB compact)",
+        "kern@9B",
+        "Q4_K_M",
+        5_597 * 1024 * 1024,
+        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM or 16 GB GPU)",
     ),
     (
         "kern@35B",
         "UD-Q2_K_XL",
         15_413 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-Q2_K_XL (15.1 GB core + 10.7 GB Engram · 24 GB RAM)",
+        "KERN-35B · UD-Q2_K_XL (15.1 GB + 10.7 GB Engram · 24 GB unified RAM)",
     ),
     (
         "kern@35B",
-        "UD-IQ2_M",
-        14 * 1024 * 1024 * 1024,
-        "KERN Qwen4-35B-A3B · UD-IQ2_M (14.1 GB core + 10.7 GB Engram · 24 GB experimental)",
+        "UD-IQ4_XS",
+        19 * 1024 * 1024 * 1024,
+        "KERN-35B · UD-IQ4_XS (19.1 GB + 10.7 GB Engram · 32 GB RAM or 24 GB GPU)",
     ),
     (
-        "kern@27B",
-        "Q3_K_M",
-        13 * 1024 * 1024 * 1024,
-        "KERN-27B · Legacy Compact Q3_K_M (13.1 GB · 24 GB fallback)",
+        "kern@35B",
+        "UD-Q4_K_M",
+        22 * 1024 * 1024 * 1024,
+        "KERN-35B · UD-Q4_K_M (22.0 GB + 10.7 GB Engram · 36 GB RAM or 32 GB GPU)",
     ),
     (
-        "kern@9B",
-        "Q4_K_M",
-        5_597 * 1024 * 1024,
-        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM)",
+        "kern@35B",
+        "UD-Q5_K_M",
+        25 * 1024 * 1024 * 1024,
+        "KERN-35B · UD-Q5_K_M (25.2 GB + 14.3 GB Engram · 48 GB+ RAM or 48 GB+ GPU)",
     ),
 ];
 
-/// The memory models are sized by, in GB. With a graphics card that has its
-/// own memory this is more than the system memory alone.
+/// The memory models are sized by at runtime, in GB.
 fn host_ram_gb() -> Option<u64> {
     const GIB: u64 = 1024 * 1024 * 1024;
     provider::daemon::model_memory_bytes().map(|b| (b + (GIB / 2)) / GIB)
@@ -83,55 +59,117 @@ fn detected_memory() -> String {
     provider::daemon::memory_summary().unwrap_or_else(|| "unknown memory".into())
 }
 
-fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
-    match ram_gb {
-        Some(gb) if gb <= 18 => 7, // KERN-9B Q4_K_M with MTP
-        Some(gb) if gb <= 26 => 4, // Qwen4-35B-A3B UD-Q2_K_XL (24 GB tier)
-        Some(gb) if gb <= 34 => 2, // Qwen4-35B-A3B UD-IQ4_XS (32 GB M1/M2/M3 Max)
-        Some(gb) if gb <= 44 => 1, // Qwen4-35B-A3B UD-Q4_K_M (36 GB M3/M4 Pro/Max)
-        Some(_) => 0,              // Qwen4-35B-A3B UD-Q5_K_M (48-64+ GB Macs)
-        None => 2,                 // Qwen4-35B-A3B UD-IQ4_XS flagship default
-    }
+fn recommended_kern_index_for(rec: &HardwareRecommendation) -> usize {
+    KERN_MODELS
+        .iter()
+        .position(|(spec, quant, _, _)| {
+            spec.eq_ignore_ascii_case(rec.spec) && quant.eq_ignore_ascii_case(rec.quant)
+        })
+        .unwrap_or(0)
 }
 
-/// How many of a server's models the first screen lists.
+#[cfg(test)]
+fn recommended_kern_index(ram_gb: Option<u64>) -> usize {
+    let rec = crate::hardware::recommend_for_ram(ram_gb.map(|g| g * crate::hardware::GIB));
+    recommended_kern_index_for(&rec)
+}
+
+/// How many of the detected local servers' models the first screen lists.
 const FOUND_MODELS_SHOWN: usize = 5;
 const SERVER_CONTEXT_LIMIT: u32 = 32_768;
+const MIN_CODING_TOOLS_CONTEXT: u32 = 8_192;
 
-/// The context a model on the user's own server gets: sized to this machine,
-/// and no longer than the weights take.
-fn server_context_tokens(ram_bytes: Option<u64>, model: &ollama::Model) -> u32 {
+fn discovered_coding_tools(model: &DiscoveredModel) -> bool {
+    model.tools
+        && model
+            .loaded_context
+            .is_none_or(|ctx| ctx >= MIN_CODING_TOOLS_CONTEXT)
+}
+
+/// The context a model on the user's own server gets: uses the server's reported
+/// loaded context when available, otherwise sized to this machine up to 32K.
+fn server_context_tokens(ram_bytes: Option<u64>, model: &DiscoveredModel) -> u32 {
+    if let Some(loaded) = model.loaded_context.filter(|&c| c > 0) {
+        return loaded;
+    }
     let sized = crate::hardware::recommended_context_tokens(
         ram_bytes,
-        Some(model.size_bytes),
+        model.size_bytes,
         crate::hardware::ModelFamily::Other,
     )
     .min(SERVER_CONTEXT_LIMIT);
     model.max_context.map_or(sized, |max| sized.min(max))
 }
 
-fn found_model_choice(model: &ollama::Model) -> String {
-    let size = model.size_bytes as f64 / 1e9;
+fn found_model_choice(model: &DiscoveredModel) -> String {
+    let server = model.kind.label();
     let name = terminal_text(&model.name);
-    if model.tools {
-        format!("Ollama · {name} · {size:.1} GB, ready now")
-    } else {
-        format!("Ollama · {name} · {size:.1} GB, chat only: this model does not call tools")
+    match model.kind {
+        ServerKind::Ollama => {
+            let size = model.size_bytes.unwrap_or(0) as f64 / 1e9;
+            if model.tools {
+                format!("{server} · {name} · {size:.1} GB, ready now")
+            } else {
+                format!(
+                    "{server} · {name} · {size:.1} GB, chat only: this model does not call tools"
+                )
+            }
+        }
+        ServerKind::LmStudio => {
+            if !model.loaded {
+                if let Some(ctx) = model.loaded_context {
+                    format!(
+                        "{server} · {name} · {} ctx, not loaded (set context in LM Studio)",
+                        crate::config::format_context_tokens(ctx)
+                    )
+                } else {
+                    format!("{server} · {name} · not loaded (set context in LM Studio)")
+                }
+            } else if let Some(ctx) = model.loaded_context {
+                if ctx < MIN_CODING_TOOLS_CONTEXT {
+                    format!(
+                        "{server} · {name} · {} ctx (raise to 8K+ for coding tools), loaded",
+                        crate::config::format_context_tokens(ctx)
+                    )
+                } else {
+                    format!(
+                        "{server} · {name} · {} ctx, loaded, ready now",
+                        crate::config::format_context_tokens(ctx)
+                    )
+                }
+            } else {
+                format!("{server} · {name} · loaded, ready now")
+            }
+        }
+        ServerKind::LlamaServer => {
+            if let Some(ctx) = model.loaded_context {
+                if ctx < MIN_CODING_TOOLS_CONTEXT {
+                    format!(
+                        "{server} · {name} · {} ctx (raise to 8K+ for coding tools), ready now",
+                        crate::config::format_context_tokens(ctx)
+                    )
+                } else {
+                    format!(
+                        "{server} · {name} · {} ctx, ready now",
+                        crate::config::format_context_tokens(ctx)
+                    )
+                }
+            } else {
+                format!("{server} · {name} · ready now")
+            }
+        }
     }
 }
 
-fn hardware_readiness_lines(engine: &str) -> Vec<String> {
+fn hardware_readiness_lines(engine: &str, rec: &HardwareRecommendation) -> Vec<String> {
     let ram_note = match host_ram_gb() {
-        Some(gb) => {
-            let rec = crate::hardware::recommend_for_ram(Some(gb * crate::hardware::GIB));
-            format!(
-                "Detected machine: {} · recommended: {} @ {}K ctx",
-                detected_memory(),
-                rec.label,
-                rec.default_context_tokens / 1024
-            )
-        }
-        None => "Safe default context: auto-sized for your laptop to prevent swapping".into(),
+        Some(_) => format!(
+            "Detected machine: {} · recommended: {} @ {}K ctx",
+            detected_memory(),
+            rec.label,
+            rec.default_context_tokens / 1024
+        ),
+        None => "Safe default context: auto-sized for your machine to prevent swapping".into(),
     };
     let engine_note = if install::is_engine_on_path(engine) {
         format!("Local engine: {engine} found on PATH (ready)")
@@ -139,34 +177,30 @@ fn hardware_readiness_lines(engine: &str) -> Vec<String> {
         format!("Local engine: {engine} installed by TurnQ (ready)")
     } else if engine_install::supported() {
         format!(
-            "Local engine: setup downloads llama.cpp {} for this machine",
+            "Local engine: setup downloads llama.cpp {} automatically if needed",
             engine_install::LLAMA_VERSION
         )
     } else {
         format!("Local engine: {engine} not found yet (install once: brew install llama.cpp)")
     };
-    vec![
-        ram_note,
-        engine_note,
-        "Local daemon: pre-warms when TurnQ opens, stops when TurnQ closes or after 30m idle."
-            .into(),
-    ]
+    vec![ram_note, engine_note]
 }
 
-fn format_kern_model_choices(ram_gb: Option<u64>) -> Vec<String> {
-    let rec = recommended_kern_index(ram_gb);
+fn format_kern_model_choices_for(
+    rec: &HardwareRecommendation,
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+) -> Vec<String> {
+    let rec_idx = recommended_kern_index_for(rec);
     KERN_MODELS
         .iter()
         .enumerate()
         .map(|(i, (spec, _, size_bytes, base))| {
+            let mem = crate::hardware::context_memory_for_kern(ram_bytes, primary_vram_bytes, spec);
             let family = crate::hardware::ModelFamily::from_hint(spec, Some(*size_bytes));
-            let ctx = crate::hardware::recommended_context_tokens(
-                ram_gb.map(|g| g * crate::hardware::GIB),
-                Some(*size_bytes),
-                family,
-            );
+            let ctx = crate::hardware::recommended_context_tokens(mem, Some(*size_bytes), family);
             let ctx_k = ctx / 1024;
-            if i == rec {
+            if i == rec_idx {
                 format!("{base} · {ctx_k}K ctx  [Recommended]")
             } else {
                 format!("{base} · {ctx_k}K ctx")
@@ -178,13 +212,12 @@ fn format_kern_model_choices(ram_gb: Option<u64>) -> Vec<String> {
 enum Step {
     Source,
     KernModel,
-    KernSource,
-    KernFile,
     KernEngine,
     KernReview,
     Engine,
     Gguf,
     Endpoint,
+    ServerModelPick,
     Model,
     KeyVariable,
     Review,
@@ -197,18 +230,27 @@ struct KernSetup {
     label: &'static str,
     from_file: Option<PathBuf>,
     engine: String,
+    from_recommended_shortcut: bool,
+}
+
+impl KernSetup {
+    fn from_index(idx: usize, from_recommended_shortcut: bool) -> Self {
+        let (spec, quant, approx_bytes, label) = KERN_MODELS[idx.min(KERN_MODELS.len() - 1)];
+        Self {
+            spec,
+            quant,
+            approx_bytes,
+            label,
+            from_file: None,
+            engine: "llama-server".into(),
+            from_recommended_shortcut,
+        }
+    }
 }
 
 impl Default for KernSetup {
     fn default() -> Self {
-        Self {
-            spec: KERN_MODELS[0].0,
-            quant: KERN_MODELS[0].1,
-            approx_bytes: KERN_MODELS[0].2,
-            label: KERN_MODELS[0].3,
-            from_file: None,
-            engine: "llama-server".into(),
-        }
+        Self::from_index(0, false)
     }
 }
 
@@ -221,7 +263,7 @@ enum SetupOutcome {
 enum Source {
     Gguf,
     Server,
-    Ollama,
+    Discovered(ServerKind),
 }
 
 struct Answers {
@@ -253,8 +295,16 @@ impl Answers {
         match self.source {
             Source::Gguf => "local",
             Source::Server => "local-server",
-            Source::Ollama => "ollama",
+            Source::Discovered(kind) => kind.profile_base(),
         }
+    }
+}
+
+fn set_server_endpoint(answers: &mut Answers, url: String) {
+    if answers.base_url != url {
+        answers.base_url = url;
+        answers.model.clear();
+        answers.key_variable.clear();
     }
 }
 
@@ -357,7 +407,7 @@ fn run_wizard(
     };
     match outcome {
         SetupOutcome::Standard(mut answers) => {
-            if answers.source == Source::Ollama {
+            if answers.source == Source::Discovered(ServerKind::Ollama) {
                 answers.model = ollama_variant(&answers).map_err(CliError::runtime)?;
             }
             let engine = (answers.source == Source::Gguf).then(|| answers.engine.clone());
@@ -442,7 +492,7 @@ fn complete_kern_setup(
         };
         if needs_login {
             eprintln!(
-                "\nAuthenticating with MoxxyLabs Private Registry ({}) ...",
+                "\nAuthenticating with MoxxyLabs Registry ({}) ...",
                 portal::DEFAULT_PORTAL_URL
             );
             portal::login(
@@ -480,33 +530,43 @@ fn guide(
     document: &DocumentMut,
     requested: Option<&str>,
 ) -> io::Result<Option<SetupOutcome>> {
+    let rec = provider::daemon::recommended_hardware();
+    let rec_idx = recommended_kern_index_for(&rec);
     let mut answers = Answers::new(Source::Gguf);
-    let mut kern = KernSetup::default();
-    // An engine found on PATH is used as is. Only a missing one is asked about.
+    let mut kern = KernSetup::from_index(rec_idx, true);
+    let mut probed_models: Vec<String> = Vec::new();
+    let mut key_from_auth_error = false;
+    // An engine found on PATH or auto-installable is used as is.
     let ask_engine = !engine_settled(&answers.engine);
-    let server = ollama::server_url();
-    let mut found = if validate_url(&format!("{server}/v1")).is_ok() {
-        ollama::chat_models(&server)
-    } else {
-        Vec::new()
-    };
-    found.truncate(FOUND_MODELS_SHOWN);
+    let found =
+        local_servers::select_top_models(local_servers::discover_local(), FOUND_MODELS_SHOWN);
     let found_choices: Vec<String> = found.iter().map(found_model_choice).collect();
+    let rec_choice = format!("KERN · {}  [Recommended]", rec.label);
     let mut step = Step::Source;
     loop {
         step = match step {
             Step::Source => {
-                let mut details = hardware_readiness_lines("llama-server");
+                let mut details = hardware_readiness_lines("llama-server", &rec);
                 if !found.is_empty() {
-                    details.insert(
-                        0,
-                        "Ollama is running. Pick one of its models to start now: TurnQ adds a variant of it with a larger context to Ollama, with no download.".into(),
-                    );
+                    let has_ollama = found.iter().any(|m| m.kind == ServerKind::Ollama);
+                    let notice = if has_ollama {
+                        "Local server detected. Pick one of its models to start now (no download, no account; Ollama gets a larger context variant automatically)."
+                    } else {
+                        "Local server detected. Pick one of its models to start now (no download, no account)."
+                    };
+                    details.insert(0, notice.into());
                 }
+                let static_choices: [&str; 5] = [
+                    &rec_choice,
+                    "Other KERN models · Pick another size or quantization",
+                    "GGUF file · A model file already on this computer",
+                    "Local or LAN server · Ollama, LM Studio or another OpenAI-compatible server",
+                    "Cancel setup",
+                ];
                 let choices: Vec<&str> = found_choices
                     .iter()
                     .map(String::as_str)
-                    .chain(SOURCES.iter().copied())
+                    .chain(static_choices)
                     .collect();
                 let chosen = choose(
                     view,
@@ -517,155 +577,112 @@ fn guide(
                 )?;
                 if let Some(model) = chosen.and_then(|index| found.get(index)) {
                     return Ok(Some(SetupOutcome::Standard(Answers {
-                        base_url: format!("{server}/v1"),
+                        base_url: model.base_url.clone(),
                         model: model.name.clone(),
                         context_tokens: Some(server_context_tokens(
                             provider::daemon::model_memory_bytes(),
                             model,
                         )),
-                        coding_tools: model.tools,
-                        ..Answers::new(Source::Ollama)
+                        coding_tools: discovered_coding_tools(model),
+                        ..Answers::new(Source::Discovered(model.kind))
                     })));
                 }
-                let source = match chosen.map(|index| index - found.len()) {
-                    Some(0) => None,
-                    Some(1) => Some(Source::Gguf),
-                    Some(2) => Some(Source::Server),
-                    _ => return Ok(None),
-                };
-                match source {
-                    None => Step::KernModel,
-                    Some(source) => {
-                        if answers.source != source {
-                            answers = Answers::new(source);
-                        }
-                        match source {
-                            Source::Gguf if ask_engine => Step::Engine,
-                            Source::Gguf => Step::Gguf,
-                            Source::Server | Source::Ollama => Step::Endpoint,
-                        }
-                    }
-                }
-            }
-            Step::KernModel => {
-                let ram_gb = host_ram_gb();
-                let formatted = format_kern_model_choices(ram_gb);
-                let mut choices: Vec<&str> = formatted.iter().map(String::as_str).collect();
-                choices.push("Back");
-                let details = match ram_gb {
-                    Some(gb) if gb <= 18 => vec![
-                        format!("Detected {}: KERN-9B Q4_K_M (32K ctx, MTP decoding) is recommended for smooth zero-swap coding.", detected_memory()),
-                        "Context size is automatically sized to your laptop RAM.".into(),
-                    ],
-                    Some(gb) if gb <= 26 => vec![
-                        format!("Detected {}: Qwen4-35B-A3B UD-Q2_K_XL (32K ctx, bounded thinking 1024) is recommended.", detected_memory()),
-                        "Experimental Qwen4-35B-A3B UD-IQ2_M (14.1 GB core + CPU Engram) is also listed below.".into(),
-                    ],
-                    Some(gb) if gb <= 34 => vec![
-                        format!("Detected {}: Qwen4-35B-A3B UD-IQ4_XS (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
-                        "Engram shard stays CPU-mmap (-ot per_layer_token_embd=CPU); UD-Q3_K_XL saves +1 GB wired RAM.".into(),
-                    ],
-                    Some(gb) if gb <= 44 => vec![
-                        format!("Detected {}: Qwen4-35B-A3B UD-Q4_K_M (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
-                        "Engram shard stays CPU-mmap with full 64K Sparse Attention context.".into(),
-                    ],
-                    Some(_) => vec![
-                        format!("Detected {}: Qwen4-35B-A3B UD-Q5_K_M (64K ctx, bounded thinking 1024) is recommended.", detected_memory()),
-                        "Context size and --cache-ram are tuned automatically for your RAM.".into(),
-                    ],
-                    None => vec![
-                        "TurnQ automatically configures KV cache quantization, bounded thinking, and safe context limits."
-                            .into(),
-                    ],
-                };
-                match choose(
-                    view,
-                    "2 · Choose a local KERN model",
-                    "Pick the model that best fits your laptop's unified RAM. You can add VELM adapters later.",
-                    &details,
-                    &choices,
-                )? {
-                    Some(idx) if idx < KERN_MODELS.len() => {
-                        let (spec, quant, approx_bytes, label) = KERN_MODELS[idx];
-                        kern.spec = spec;
-                        kern.quant = quant;
-                        kern.approx_bytes = approx_bytes;
-                        kern.label = label;
-                        Step::KernSource
-                    }
-                    _ => Step::Source,
-                }
-            }
-            Step::KernSource => match choose(
-                view,
-                "3 · Where should TurnQ get the model?",
-                "Download directly from your MoxxyLabs account (opens browser login once), or pick a local GGUF file.",
-                &[],
-                &[
-                    "Download from MoxxyLabs Registry (recommended · verifies integrity automatically)",
-                    "Use a GGUF file already saved on this computer",
-                    "Back",
-                ],
-            )? {
-                Some(0) => {
-                    kern.from_file = None;
-                    if engine_settled(&kern.engine) {
-                        Step::KernReview
-                    } else {
-                        Step::KernEngine
-                    }
-                }
-                Some(1) => Step::KernFile,
-                _ => Step::KernModel,
-            },
-            Step::KernFile => {
-                let current = kern
-                    .from_file
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                match field(
-                    view,
-                    "3 · Local KERN GGUF file path",
-                    "Enter the path to an existing GGUF file (integrity is verified once and cached).",
-                    &current,
-                    gguf_path,
-                )? {
-                    Some(file) => {
-                        kern.from_file = Some(PathBuf::from(file));
+                match chosen.map(|index| index - found.len()) {
+                    Some(0) => {
+                        kern = KernSetup::from_index(rec_idx, true);
                         if engine_settled(&kern.engine) {
                             Step::KernReview
                         } else {
                             Step::KernEngine
                         }
                     }
-                    None => Step::KernSource,
+                    Some(1) => Step::KernModel,
+                    Some(2) => {
+                        if answers.source != Source::Gguf {
+                            answers = Answers::new(Source::Gguf);
+                        }
+                        if ask_engine {
+                            Step::Engine
+                        } else {
+                            Step::Gguf
+                        }
+                    }
+                    Some(3) => {
+                        if answers.source != Source::Server {
+                            answers = Answers::new(Source::Server);
+                        }
+                        probed_models.clear();
+                        key_from_auth_error = false;
+                        Step::Endpoint
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Step::KernModel => {
+                let formatted = format_kern_model_choices_for(
+                    &rec,
+                    provider::daemon::host_ram_bytes(),
+                    crate::gpu::primary_vram_bytes(),
+                );
+                let mut choices: Vec<&str> = formatted.iter().map(String::as_str).collect();
+                choices.push("Back");
+                let details = vec![
+                    format!(
+                        "Detected {}: recommended is {}.",
+                        detected_memory(),
+                        rec.label
+                    ),
+                    "Downloads resume automatically if interrupted. No per-cartridge build step."
+                        .into(),
+                ];
+                match choose(
+                    view,
+                    "2 · Choose a local KERN model",
+                    "Pick a model that fits your GPU VRAM (PC) or unified RAM (Mac).",
+                    &details,
+                    &choices,
+                )? {
+                    Some(idx) if idx < KERN_MODELS.len() => {
+                        kern = KernSetup::from_index(idx, false);
+                        if engine_settled(&kern.engine) {
+                            Step::KernReview
+                        } else {
+                            Step::KernEngine
+                        }
+                    }
+                    _ => Step::Source,
                 }
             }
             Step::KernEngine => {
                 let hint = if install::is_engine_on_path(&kern.engine) {
                     "llama-server was detected on PATH. Press Enter to keep it or type a custom binary path."
                 } else if engine_install::supported() {
-                    "Press Enter to let TurnQ install llama.cpp, or type the path to your own llama-server.exe."
+                    "Press Enter to let TurnQ download llama.cpp automatically, or type the path to your own llama-server."
                 } else {
                     "llama-server was not found on PATH. Install with `brew install llama.cpp`, or press Enter to continue setup first."
                 };
-                match field(view, "4 · Local engine (llama-server)", hint, &kern.engine, |value| {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        return Ok("llama-server".into());
-                    }
-                    engine_path(trimmed).or_else(|_| Ok(trimmed.to_owned()))
-                })? {
+                match field(
+                    view,
+                    "Local engine (llama-server)",
+                    hint,
+                    &kern.engine,
+                    |value| {
+                        let trimmed = value.trim();
+                        if trimmed.is_empty() {
+                            return Ok("llama-server".into());
+                        }
+                        engine_path(trimmed).or_else(|_| Ok(trimmed.to_owned()))
+                    },
+                )? {
                     Some(engine) => {
                         kern.engine = engine;
                         Step::KernReview
                     }
                     None => {
-                        if kern.from_file.is_some() {
-                            Step::KernFile
+                        if kern.from_recommended_shortcut {
+                            Step::Source
                         } else {
-                            Step::KernSource
+                            Step::KernModel
                         }
                     }
                 }
@@ -674,36 +691,35 @@ fn guide(
                 let profile_label = requested
                     .map(str::to_owned)
                     .unwrap_or_else(|| kern.spec.replace('@', "-").to_ascii_lowercase());
-                let source_line = match &kern.from_file {
-                    Some(file) => format!(
-                        "Source: local file ({})",
-                        terminal_text(&file.display().to_string())
-                    ),
-                    None => format!(
-                        "Source: MoxxyLabs Registry ({} · {})",
-                        kern.spec, kern.quant
-                    ),
-                };
+                let ctx_mem = crate::hardware::context_memory_for_kern(
+                    provider::daemon::host_ram_bytes(),
+                    crate::gpu::primary_vram_bytes(),
+                    kern.spec,
+                );
                 let safe_ctx = crate::hardware::recommended_context_tokens(
-                    provider::daemon::model_memory_bytes(),
+                    ctx_mem,
                     Some(kern.approx_bytes),
                     crate::hardware::ModelFamily::from_hint(kern.spec, Some(kern.approx_bytes)),
                 );
                 let ram_ctx_line = match host_ram_gb() {
                     Some(_) => format!(
-                        "Memory tuning: {} -> {safe_ctx} token safe context (prevents swapping)",
-                        detected_memory()
+                        "Memory: {} -> {}K context",
+                        detected_memory(),
+                        safe_ctx / 1024
                     ),
-                    None => format!("Memory tuning: {safe_ctx} token safe context + q8_0 KV cache"),
+                    None => format!("Memory: {}K safe context + q8_0 KV cache", safe_ctx / 1024),
                 };
                 let engine_line = if install::is_engine_on_path(&kern.engine) {
-                    format!("Engine: {} (detected on PATH)", terminal_text(&kern.engine))
+                    format!("Engine: {} (found on PATH)", terminal_text(&kern.engine))
                 } else if engine_install::available(&kern.engine) {
-                    format!("Engine: {} (installed by TurnQ)", terminal_text(&kern.engine))
+                    format!(
+                        "Engine: {} (installed by TurnQ)",
+                        terminal_text(&kern.engine)
+                    )
                 } else if engine_install::supported() && kern.engine == "llama-server" {
                     let backend = engine_install::backend_for(crate::gpu::dedicated());
                     format!(
-                        "Engine: llama.cpp {}, downloaded with the model ({} MB, for {})",
+                        "Engine: llama.cpp {}, downloaded automatically ({} MB, for {})",
                         engine_install::LLAMA_VERSION,
                         backend.download_mb(),
                         backend.label()
@@ -714,19 +730,29 @@ fn guide(
                         terminal_text(&kern.engine)
                     )
                 };
-                let details = vec![
-                    format!("Profile: {profile_label} (default) -> {}", terminal_text(&path.display().to_string())),
+                let mut details = vec![
+                    format!(
+                        "Profile: {profile_label} (default) -> {}",
+                        terminal_text(&path.display().to_string())
+                    ),
                     format!("Model: {}", kern.label),
-                    source_line,
                     engine_line,
                     ram_ctx_line,
-                    "Lifecycle: pre-warms in background on open, stops when TurnQ closes or after 30m idle.".into(),
-                    "Tips: use `/engine status` or `/engine stop` to manage RAM; add adapters with `turnq pull mod-nextjs16-27b`.".into(),
                 ];
+                if kern.spec.eq_ignore_ascii_case("kern@35B") {
+                    if let Some(vram) = crate::gpu::primary_vram_bytes() {
+                        if (vram as f64 / crate::hardware::GIB as f64) < 22.0 {
+                            details.push(format!(
+                                "Note: KERN-35B exceeds your {} GB GPU, so part of it offloads to system RAM. KERN-9B (5.5 GB) fits fully in VRAM.",
+                                (vram + crate::hardware::GIB / 2) / crate::hardware::GIB
+                            ));
+                        }
+                    }
+                }
                 match choose(
                     view,
                     "Review KERN setup",
-                    "Everything is tuned automatically for fast local startup (~10-25s cold, <1s warm).",
+                    "Downloads resume automatically if interrupted. Browser sign-in opens once if needed.",
                     &details,
                     &[
                         "Install and start TurnQ",
@@ -739,10 +765,10 @@ fn guide(
                     Some(1) => Step::KernEngine,
                     Some(3) => return Ok(None),
                     _ => {
-                        if kern.from_file.is_some() {
-                            Step::KernFile
+                        if kern.from_recommended_shortcut {
+                            Step::Source
                         } else {
-                            Step::KernSource
+                            Step::KernModel
                         }
                     }
                 }
@@ -786,11 +812,55 @@ fn guide(
                 validate_url,
             )? {
                 Some(url) => {
-                    answers.base_url = url;
-                    Step::Model
+                    set_server_endpoint(&mut answers, url);
+                    match local_servers::probe_openai_models(&answers.base_url) {
+                        ServerProbe::Models(models) => {
+                            probed_models = models
+                                .into_iter()
+                                .filter(|m| nonempty(m).is_ok())
+                                .collect();
+                            key_from_auth_error = false;
+                            if probed_models.is_empty() {
+                                Step::Model
+                            } else {
+                                Step::ServerModelPick
+                            }
+                        }
+                        ServerProbe::NeedsAuth => {
+                            probed_models.clear();
+                            key_from_auth_error = true;
+                            Step::KeyVariable
+                        }
+                        ServerProbe::Unavailable => {
+                            probed_models.clear();
+                            key_from_auth_error = false;
+                            Step::Model
+                        }
+                    }
                 }
                 None => Step::Source,
             },
+            Step::ServerModelPick => {
+                let display_models: Vec<String> =
+                    probed_models.iter().map(|m| terminal_text(m)).collect();
+                let mut choices: Vec<&str> = display_models.iter().map(String::as_str).collect();
+                choices.push("Enter model name manually");
+                choices.push("Back");
+                match choose(
+                    view,
+                    "3 · Choose a model on this server",
+                    "Models returned by the server's /v1/models endpoint.",
+                    &[format!("Server: {}", terminal_text(&answers.base_url))],
+                    &choices,
+                )? {
+                    Some(idx) if idx < probed_models.len() => {
+                        answers.model = probed_models[idx].clone();
+                        Step::Review
+                    }
+                    Some(idx) if idx == probed_models.len() => Step::Model,
+                    _ => Step::Endpoint,
+                }
+            }
             Step::Model => match field(
                 view,
                 "3 · Model name",
@@ -800,22 +870,29 @@ fn guide(
             )? {
                 Some(model) => {
                     answers.model = model;
-                    Step::KeyVariable
+                    Step::Review
                 }
+                None if !probed_models.is_empty() => Step::ServerModelPick,
+                None if key_from_auth_error => Step::KeyVariable,
                 None => Step::Endpoint,
             },
             Step::KeyVariable => match field(
                 view,
-                "4 · API key variable (optional)",
+                "API key variable (optional)",
                 "Most local servers need no key. Press Enter to skip, or name an environment variable that holds one.",
                 &answers.key_variable,
                 key_variable,
             )? {
                 Some(variable) => {
                     answers.key_variable = variable;
-                    Step::Review
+                    if answers.model.is_empty() {
+                        Step::Model
+                    } else {
+                        Step::Review
+                    }
                 }
-                None => Step::Model,
+                None if key_from_auth_error => Step::Endpoint,
+                None => Step::Review,
             },
             Step::Review => {
                 let name = profile_name(document, requested, &answers);
@@ -831,7 +908,7 @@ fn guide(
                         details.push("Engine: managed llama-server".into());
                         details.push(format!("Model: {}", terminal_text(&answers.gguf)));
                     }
-                    Source::Server | Source::Ollama => {
+                    Source::Server | Source::Discovered(_) => {
                         details.push(format!("Server: {}", terminal_text(&answers.base_url)));
                         details.push(format!("Model: {}", terminal_text(&answers.model)));
                         if !answers.key_variable.is_empty() {
@@ -839,17 +916,40 @@ fn guide(
                         }
                     }
                 }
-                match choose(
-                    view,
-                    "Review setup",
-                    "Save this profile to open a chat.",
-                    &details,
-                    &["Save and start chat", "Back", "Cancel setup"],
-                )? {
-                    Some(0) => return Ok(Some(SetupOutcome::Standard(answers))),
-                    Some(2) => return Ok(None),
-                    _ if answers.source == Source::Gguf => Step::Gguf,
-                    _ => Step::KeyVariable,
+                if answers.source == Source::Gguf {
+                    match choose(
+                        view,
+                        "Review setup",
+                        "Save this profile to open a chat.",
+                        &details,
+                        &["Save and start chat", "Back", "Cancel setup"],
+                    )? {
+                        Some(0) => return Ok(Some(SetupOutcome::Standard(answers))),
+                        Some(2) => return Ok(None),
+                        _ => Step::Gguf,
+                    }
+                } else {
+                    match choose(
+                        view,
+                        "Review setup",
+                        "Save this profile to open a chat.",
+                        &details,
+                        &[
+                            "Save and start chat",
+                            "Set API key variable (optional)",
+                            "Back",
+                            "Cancel setup",
+                        ],
+                    )? {
+                        Some(0) => return Ok(Some(SetupOutcome::Standard(answers))),
+                        Some(1) => {
+                            key_from_auth_error = false;
+                            Step::KeyVariable
+                        }
+                        Some(3) => return Ok(None),
+                        _ if !probed_models.is_empty() => Step::ServerModelPick,
+                        _ => Step::Model,
+                    }
                 }
             }
         };
@@ -1096,7 +1196,7 @@ fn add_profile(
             profile.insert("model", value(&alias));
             profile.insert("engine", value(answers.engine));
         }
-        Source::Server | Source::Ollama => {
+        Source::Server | Source::Discovered(_) => {
             profile.insert("provider", value(ProviderKind::LocalCompatible.config_id()));
             profile.insert("model", value(answers.model));
             profile.insert("base_url", value(answers.base_url));
@@ -1189,34 +1289,42 @@ mod tests {
     }
 
     #[test]
-    fn an_ollama_model_gets_a_context_that_fits_and_the_coding_tools() {
-        let model = |size_gb: u64, max_context| ollama::Model {
+    fn a_discovered_server_model_gets_context_that_fits_and_coding_tools() {
+        let model = |size_gb: u64, max_context, loaded_context| DiscoveredModel {
+            kind: ServerKind::Ollama,
+            base_url: "http://127.0.0.1:11434/v1".into(),
             name: "coder:14b".into(),
-            size_bytes: size_gb << 30,
+            size_bytes: Some(size_gb << 30),
             max_context,
+            loaded_context,
+            loaded: true,
             tools: true,
         };
         let long = Some(131_072);
         assert_eq!(
-            server_context_tokens(Some(16 << 30), &model(9, long)),
+            server_context_tokens(Some(16 << 30), &model(9, long, None)),
             16_384
         );
         assert_eq!(
-            server_context_tokens(Some(64 << 30), &model(20, long)),
+            server_context_tokens(Some(64 << 30), &model(20, long, None)),
             32_768
         );
         assert_eq!(
-            server_context_tokens(Some(64 << 30), &model(20, Some(8_192))),
+            server_context_tokens(Some(64 << 30), &model(20, Some(8_192), None)),
             8_192
         );
-        assert_eq!(server_context_tokens(None, &model(20, None)), 32_768);
+        assert_eq!(
+            server_context_tokens(Some(64 << 30), &model(20, long, Some(65_536))),
+            65_536
+        );
+        assert_eq!(server_context_tokens(None, &model(20, None, None)), 32_768);
 
         let mut document: DocumentMut = ORIGINAL.parse().unwrap();
         let answers = Answers {
             model: "coder-turnq:14b".into(),
             context_tokens: Some(16_384),
             coding_tools: true,
-            ..Answers::new(Source::Ollama)
+            ..Answers::new(Source::Discovered(ServerKind::Ollama))
         };
         assert_eq!(add_profile(&mut document, None, answers).unwrap(), "ollama");
         let config = Config::from_toml("config.toml".into(), &document.to_string()).unwrap();
@@ -1225,6 +1333,15 @@ mod tests {
         assert_eq!(profile.context_tokens(), 16_384);
         assert_eq!(profile.max_output_tokens(), 4_096);
         assert!(profile.coding_tools);
+
+        let lm = Answers {
+            model: "qwen3.5-9b".into(),
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            context_tokens: Some(32_768),
+            coding_tools: true,
+            ..Answers::new(Source::Discovered(ServerKind::LmStudio))
+        };
+        assert_eq!(add_profile(&mut document, None, lm).unwrap(), "lmstudio");
     }
 
     #[test]
@@ -1277,7 +1394,7 @@ mod tests {
 
         let kern = KernSetup {
             from_file: Some(gguf),
-            ..KernSetup::default()
+            ..KernSetup::from_index(4, false)
         };
         let cancel = AtomicBool::new(false);
         let (config, name) = complete_kern_setup(&cfg, None, &kern, &cancel).unwrap();
@@ -1298,40 +1415,99 @@ mod tests {
     }
 
     #[test]
-    fn recommends_ram_appropriate_kern_model_and_context_labels() {
-        assert_eq!(recommended_kern_index(Some(16)), 7); // KERN-9B Q4_K_M with MTP
-        assert_eq!(recommended_kern_index(Some(24)), 4); // Qwen4 UD-Q2_K_XL (24 GB tier)
-        assert_eq!(recommended_kern_index(Some(32)), 2); // Qwen4 UD-IQ4_XS (32 GB M1/M2/M3 Max)
-        assert_eq!(recommended_kern_index(Some(36)), 1); // Qwen4 UD-Q4_K_M (36 GB M3/M4 Pro/Max)
-        assert_eq!(recommended_kern_index(Some(48)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
-        assert_eq!(recommended_kern_index(Some(64)), 0); // Qwen4 UD-Q5_K_M (48-64+ GB)
+    fn recommends_ram_and_gpu_appropriate_kern_model_and_context_labels() {
+        assert_eq!(recommended_kern_index(Some(16)), 0); // KERN-9B Q4_K_M with MTP
+        assert_eq!(recommended_kern_index(Some(24)), 1); // KERN-35B UD-Q2_K_XL
+        assert_eq!(recommended_kern_index(Some(32)), 2); // KERN-35B UD-IQ4_XS
+        assert_eq!(recommended_kern_index(Some(36)), 3); // KERN-35B UD-Q4_K_M
+        assert_eq!(recommended_kern_index(Some(48)), 4); // KERN-35B UD-Q5_K_M
+        assert_eq!(recommended_kern_index(Some(64)), 4); // KERN-35B UD-Q5_K_M
 
-        let choices_24 = format_kern_model_choices(Some(24));
-        assert!(choices_24[4].contains("UD-Q2_K_XL"));
-        assert!(choices_24[4].contains("32K ctx"));
-        assert!(choices_24[4].contains("[Recommended]"));
-        assert!(choices_24[5].contains("UD-IQ2_M"));
-        assert!(!choices_24[5].contains("[Recommended]"));
+        // RTX 4070 Ti Super (16 GB VRAM) + 32 GB RAM recommends KERN-9B (index 0).
+        let rtx_16 = crate::hardware::recommend_for_hardware(
+            Some(32 * crate::hardware::GIB),
+            Some(16_376 * 1024 * 1024),
+        );
+        assert_eq!(recommended_kern_index_for(&rtx_16), 0);
 
-        let choices_32 = format_kern_model_choices(Some(32));
+        let choices_32 = format_kern_model_choices_for(
+            &crate::hardware::recommend_for_ram(Some(32 * crate::hardware::GIB)),
+            Some(32 * crate::hardware::GIB),
+            None,
+        );
         assert!(choices_32[2].contains("UD-IQ4_XS"));
         assert!(choices_32[2].contains("128K ctx"));
         assert!(choices_32[2].contains("[Recommended]"));
-        assert!(!choices_32[1].contains("[Recommended]"));
+        assert!(choices_32.iter().all(|c| !c.contains("KERN-27B")));
 
-        let choices_36 = format_kern_model_choices(Some(36));
-        assert!(choices_36[1].contains("UD-Q4_K_M"));
-        assert!(choices_36[1].contains("128K ctx"));
-        assert!(choices_36[1].contains("[Recommended]"));
+        // 8 GB discrete GPU + 64 GB RAM sizes KERN-9B context from VRAM (32K, not 64K).
+        let gpu_8_ram_64 = crate::hardware::recommend_for_hardware(
+            Some(64 * crate::hardware::GIB),
+            Some(8 * crate::hardware::GIB),
+        );
+        let choices_8g = format_kern_model_choices_for(
+            &gpu_8_ram_64,
+            Some(64 * crate::hardware::GIB),
+            Some(8 * crate::hardware::GIB),
+        );
+        assert!(choices_8g[0].contains("KERN-9B"));
+        assert!(
+            choices_8g[0].contains("32K ctx"),
+            "expected 32K ctx from 8 GB VRAM, got: {}",
+            choices_8g[0]
+        );
+        assert!(choices_8g[0].contains("[Recommended]"));
+    }
 
-        let choices_64 = format_kern_model_choices(Some(64));
-        assert!(choices_64[0].contains("UD-Q5_K_M"));
-        assert!(choices_64[0].contains("128K ctx"));
-        assert!(choices_64[0].contains("[Recommended]"));
-        assert!(choices_64[7].contains("KERN-9B"));
-        assert!(choices_64[7].contains("64K ctx"));
-        let choices_16 = format_kern_model_choices(Some(16));
-        assert!(choices_16[7].contains("32K ctx"));
-        assert!(choices_16[7].contains("[Recommended]"));
+    #[test]
+    fn found_model_choice_warns_on_unloaded_and_small_context_models() {
+        let base = DiscoveredModel {
+            kind: ServerKind::LmStudio,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            name: "qwen3.5-9b".into(),
+            size_bytes: None,
+            max_context: Some(131_072),
+            loaded_context: None,
+            loaded: false,
+            tools: true,
+        };
+        let unloaded = found_model_choice(&base);
+        assert!(unloaded.contains("not loaded (set context in LM Studio)"));
+        assert!(discovered_coding_tools(&base));
+
+        let small_ctx = DiscoveredModel {
+            loaded: true,
+            loaded_context: Some(4_096),
+            ..base.clone()
+        };
+        let small_label = found_model_choice(&small_ctx);
+        assert!(small_label.contains("raise to 8K+ for coding tools"));
+        assert!(!discovered_coding_tools(&small_ctx));
+
+        let ready = DiscoveredModel {
+            loaded: true,
+            loaded_context: Some(32_768),
+            ..base
+        };
+        assert!(found_model_choice(&ready).contains("32K ctx, loaded, ready now"));
+        assert!(discovered_coding_tools(&ready));
+    }
+
+    #[test]
+    fn changing_server_endpoint_clears_stale_model_and_key_variable() {
+        let mut answers = Answers {
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            model: "qwen3.5-9b".into(),
+            key_variable: "OLD_KEY".into(),
+            ..Answers::new(Source::Server)
+        };
+        set_server_endpoint(&mut answers, "http://127.0.0.1:1234/v1".into());
+        assert_eq!(answers.model, "qwen3.5-9b");
+        assert_eq!(answers.key_variable, "OLD_KEY");
+
+        set_server_endpoint(&mut answers, "http://127.0.0.1:8080/v1".into());
+        assert_eq!(answers.base_url, "http://127.0.0.1:8080/v1");
+        assert!(answers.model.is_empty());
+        assert!(answers.key_variable.is_empty());
     }
 }

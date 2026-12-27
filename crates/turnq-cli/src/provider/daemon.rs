@@ -134,11 +134,28 @@ pub(crate) fn host_ram_bytes() -> Option<u64> {
     *CACHED.get_or_init(detect_host_ram_bytes)
 }
 
-/// The memory models are sized by: system memory, and with it the memory of a
-/// graphics card that has its own.
+/// The memory models are sized by at runtime: system memory, and with it the
+/// memory of a graphics card that has its own (allows explicit offload).
 pub(crate) fn model_memory_bytes() -> Option<u64> {
     host_ram_bytes()
         .map(|ram| crate::hardware::model_memory_bytes(ram, crate::gpu::dedicated_vram_bytes()))
+}
+
+/// Memory budget used to size context for `family` (e.g., VRAM-only for `kern@9B`
+/// on discrete GPUs so KV cache stays inside VRAM on 8-16 GB cards with 64 GB RAM).
+pub(crate) fn context_memory_for_family(family: crate::hardware::ModelFamily) -> Option<u64> {
+    if family == crate::hardware::ModelFamily::Kern9B {
+        if let Some(vram) = crate::gpu::primary_vram_bytes() {
+            return Some(vram);
+        }
+    }
+    model_memory_bytes()
+}
+
+/// Default KERN recommendation for this machine: on discrete GPUs picks a model
+/// that fits completely in the largest card's VRAM instead of spilling over PCIe.
+pub(crate) fn recommended_hardware() -> crate::hardware::HardwareRecommendation {
+    crate::hardware::recommend_for_hardware(host_ram_bytes(), crate::gpu::primary_vram_bytes())
 }
 
 /// "32 GB RAM", with the graphics cards that have memory of their own.
@@ -334,10 +351,11 @@ pub(crate) fn auto_context_tokens_for_model(
     options: &LlamaOptions,
 ) -> u32 {
     let model_bytes = model_file.metadata().ok().map(|m| m.len());
+    let family = crate::hardware::ModelFamily::from_hint(model_hint, model_bytes);
     crate::hardware::auto_context_tokens(
-        model_memory_bytes(),
+        context_memory_for_family(family),
         model_bytes,
-        crate::hardware::ModelFamily::from_hint(model_hint, model_bytes),
+        family,
         options.kv_cache_type.as_deref(),
         options.parallel_sessions,
     )
@@ -886,7 +904,7 @@ pub fn render_status(st: &DaemonStatus) -> String {
         out.push_str("Local Engine Daemon: stopped\n");
     }
     if let Some(ram) = st.host_ram_gb {
-        let rec = crate::hardware::recommend_for_ram(Some(ram * GIB));
+        let rec = recommended_hardware();
         out.push_str(&format!(
             "  host_ram:    {ram} GB (recommended: {}, {} ctx)\n",
             rec.label, rec.default_context_tokens
