@@ -118,6 +118,8 @@ class Terminal:
             env = {
                 key: value for key, value in os.environ.items() if not key.startswith("TURNQ_")
             }
+            # No Ollama answers here, whatever runs on the machine under test.
+            env["OLLAMA_HOST"] = "127.0.0.1:1"
             env.update(
                 HOME=str(self.root),
                 XDG_CONFIG_HOME=str(self.root / "config"),
@@ -199,16 +201,35 @@ class Terminal:
 
 
 class Model:
-    """A local OpenAI-compatible server that streams one scripted reply per request."""
+    """A local OpenAI-compatible server that streams one scripted reply per request.
 
-    def __init__(self, *replies, usage=None):
+    With `ollama_models` it also answers as an Ollama that holds those models.
+    """
+
+    def __init__(self, *replies, usage=None, ollama_models=()):
         self.requests = []
+        self.created = []
         pending = list(replies)
         requests = self.requests
+        created = self.created
 
         class Handler(BaseHTTPRequestHandler):
+            def reply(self, body):
+                payload = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self.reply({"models": list(ollama_models)})
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/create":
+                    created.append(body)
+                    return self.reply({"status": "success"})
                 requests.append(body)
                 deltas = pending.pop(0)
                 frames = [
@@ -234,7 +255,8 @@ class Model:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        self.host = f"127.0.0.1:{self.server.server_port}"
+        self.url = f"http://{self.host}/v1"
 
     def __enter__(self):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -287,6 +309,48 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(profile["base_url"], model.url)
             self.assertEqual(model.requests[0]["model"], "fixture")
             self.assertEqual(model.requests[0]["messages"], [{"role": "user", "content": "Hi"}])
+
+    def test_first_run_starts_on_a_model_a_running_ollama_already_holds(self):
+        models = [
+            {"name": "embed:latest", "size": 600_000_000, "capabilities": ["embedding"]},
+            {
+                "name": "coder:14b",
+                "size": 9_300_000_000,
+                "details": {"context_length": 8192},
+                "capabilities": ["completion", "tools"],
+            },
+        ]
+        with Model([{"content": "Hello from Ollama."}], ollama_models=models) as model, \
+                tempfile.TemporaryDirectory(prefix="turnq-setup-") as temporary:
+            root = Path(temporary)
+            with Terminal(root, env={"OLLAMA_HOST": model.host}) as terminal:
+                text = terminal.expect("1 · Choose a model", "Ollama is running", "KERN")
+                self.assertIn("›  Ollama · coder:14b · 9.3 GB, ready now", text)
+                self.assertNotIn("embed", text)
+                terminal.send(b"\r")
+                terminal.expect("coder-turnq:14b is ready", "Message TurnQ", "Enter send")
+                terminal.send("Hi\r")
+                terminal.expect("▌ Hi", "Hello from Ollama.", "Enter send")
+                terminal.send("/exit\r")
+                self.assertEqual(terminal.wait_for_exit(), 0)
+            self.assertEqual(model.created, [{
+                "model": "coder-turnq:14b",
+                "from": "coder:14b",
+                "parameters": {"num_ctx": 8192},
+                "stream": False,
+            }])
+            config = tomllib.loads((root / "config/turnq/config.toml").read_text())
+            self.assertEqual(config["default_profile"], "ollama")
+            profile = config["profiles"]["ollama"]
+            self.assertEqual(profile["provider"], "local-openai-compatible")
+            self.assertEqual(profile["base_url"], model.url)
+            self.assertEqual(profile["model"], "coder-turnq:14b")
+            self.assertEqual(profile["context_tokens"], 8192)
+            self.assertTrue(profile["coding_tools"])
+            self.assertEqual(model.requests[0]["model"], "coder-turnq:14b")
+            self.assertIn("read_file", [
+                tool["function"]["name"] for tool in model.requests[0]["tools"]
+            ])
 
     def test_thinking_switch_reaches_the_model_shows_reasoning_and_is_saved(self):
         reply = [
