@@ -254,6 +254,10 @@ impl<'a> Selection<'a> {
         self.backend.supports_vision()
     }
 
+    pub(crate) fn configured_vision(&self) -> bool {
+        self.backend.configured_vision()
+    }
+
     pub(crate) fn enabled_adapters(&self) -> Vec<String> {
         self.profile
             .adapters
@@ -497,6 +501,8 @@ impl Session {
         let adapter = selection.adapter.clone();
         let thinking = selection.thinking;
         let computer_control = selection.computer_control_enabled();
+        let vision_enabled = selection.configured_vision();
+        let nav_policy = selection.effective_nav_policy();
         let workspace = self.workspace_dir().ok();
         let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
         let mcp = self.mcp.clone();
@@ -516,6 +522,8 @@ impl Session {
                     adapter.as_ref(),
                     thinking,
                     computer_control,
+                    vision_enabled,
+                    nav_policy,
                     &foundry_indexes,
                     escape_control_tags,
                     &mcp,
@@ -727,11 +735,14 @@ impl Session {
             workspace_indexed,
             self.is_goal_running(),
         );
-        let mut reg = tools::discover(
+        let mut reg = tools::discover_with_options(
             selection.profile,
+            &selection.profile.adapters,
             computer_control,
+            selection.configured_vision(),
             &foundry_indexes,
             self.is_goal_running(),
+            selection.effective_nav_policy(),
             &self.mcp,
             Some(cancel),
         )?;
@@ -1297,10 +1308,11 @@ impl Session {
             .as_ref()
             .map_or(enabled_adapters.as_slice(), routing::Turn::selectable);
         let nav_policy = selection.effective_nav_policy();
-        let mut registry = tools::discover_with_adapters_and_nav(
+        let mut registry = tools::discover_with_options(
             profile,
             selectable_adapters,
             computer_control,
+            selection.configured_vision(),
             &foundry_sources,
             goal_active,
             nav_policy,
@@ -2738,6 +2750,8 @@ fn opening(
     adapter: Option<&AdapterSelection>,
     thinking: Thinking,
     computer_control: bool,
+    vision_enabled: bool,
+    nav_policy: crate::code_nav::ReadPolicy,
     foundry_indexes: &[String],
     escape_control_tags: bool,
     mcp: &crate::mcp::Mcp,
@@ -2746,11 +2760,14 @@ fn opening(
     if profile.lora_routing.is_some() {
         return None;
     }
-    let tools: Vec<_> = tools::discover(
+    let tools: Vec<_> = tools::discover_with_options(
         profile,
+        &profile.adapters,
         computer_control,
+        vision_enabled,
         foundry_indexes,
         false,
+        nav_policy,
         mcp,
         Some(cancel),
     )
@@ -4757,6 +4774,23 @@ coding_tools = true
         )
         .unwrap();
         assert!(!off_tools.contains_key("computer_status"));
+        assert!(
+            !off_tools.contains_key("take_screenshot"),
+            "text-only coding profile without vision should not receive take_screenshot"
+        );
+        let vision_tools = tools::discover_with_options(
+            &profile,
+            &profile.adapters,
+            false,
+            true,
+            &[],
+            false,
+            profile.effective_nav_policy(),
+            &crate::mcp::Mcp::default(),
+            None,
+        )
+        .unwrap();
+        assert!(vision_tools.contains_key("take_screenshot"));
         assert!(system_message(&profile, None, None, false, &[], false, false).is_none());
 
         profile.computer_control = true;

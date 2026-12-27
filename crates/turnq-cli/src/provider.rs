@@ -123,6 +123,17 @@ impl Backend {
             Self::Demo => true,
         }
     }
+
+    /// Pure local check (no network probe) for whether `take_screenshot` should
+    /// be included in the fixed session tool list: true when `--mmproj` is
+    /// attached on managed llama.cpp or `vision = true` is explicitly set.
+    pub fn configured_vision(&self) -> bool {
+        match self {
+            Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
+            Self::LocalEndpoint { vision, .. } => vision.unwrap_or(false),
+            Self::Demo => false,
+        }
+    }
 }
 
 /// `modalities.vision` from llama-server's `GET /props`. An answer, or the lack of

@@ -272,24 +272,27 @@ Customers may request a full SLA refund within 14 calendar days when uptime drop
 }
 
 #[test]
-fn foundry_doc_packs_list_and_search_work_offline_from_installed_cache() {
+fn foundry_doc_packs_list_and_search_work_offline_from_builtin_and_installed_cache() {
     let sb = FoundrySandbox::new("docpacks");
 
-    // 1. A clean sandbox embeds 0 built-in packs and prints the signed-registry migration hint.
-    let empty_json = sb.cmd(&["foundry", "packs", "--json"]).output().unwrap();
-    assert!(empty_json.status.success(), "{empty_json:?}");
-    let empty_packs: Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    // 1. A clean sandbox ships with 34 built-in public starter doc packs offline (0 login, 0 GPU).
+    let builtin_json = sb.cmd(&["foundry", "packs", "--json"]).output().unwrap();
+    assert!(builtin_json.status.success(), "{builtin_json:?}");
+    let builtin_packs: Value = serde_json::from_slice(&builtin_json.stdout).unwrap();
+    let builtin_arr = builtin_packs.as_array().unwrap();
     assert!(
-        empty_packs.as_array().unwrap().is_empty(),
-        "expected 0 embedded packs in clean sandbox, got {empty_packs}"
+        builtin_arr.len() >= 34,
+        "expected >= 34 built-in starter packs in clean sandbox, got {}",
+        builtin_arr.len()
     );
-    let empty_txt = sb.cmd(&["foundry", "packs"]).output().unwrap();
-    assert!(empty_txt.status.success(), "{empty_txt:?}");
-    let empty_stdout = String::from_utf8_lossy(&empty_txt.stdout);
-    assert!(empty_stdout.contains("turnq pack sync"), "{empty_stdout}");
+    assert!(
+        builtin_arr
+            .iter()
+            .any(|p| p["name"] == "vitest3" && p["source"] == "built-in"),
+        "expected built-in vitest3 pack"
+    );
 
-    // 2. Once packs are installed into TURNQ_FOUNDRY_DIR/packs/ (as `turnq pull` / `pack pull` does),
-    //    listing and BM25 search work 100% offline without login or GPU.
+    // 2. Signed registry packs in TURNQ_FOUNDRY_DIR/packs/ override built-ins with source=registry.
     let pdir = sb.foundry_dir.join("packs");
     fs::create_dir_all(&pdir).unwrap();
     fs::write(
@@ -320,9 +323,11 @@ fn foundry_doc_packs_list_and_search_work_offline_from_installed_cache() {
     assert!(list_out.status.success(), "{list_out:?}");
     let packs: Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let arr = packs.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["name"], "threejs");
-    assert_eq!(arr[0]["source"], "registry");
+    let three = arr
+        .iter()
+        .find(|p| p["name"] == "threejs")
+        .expect("missing overridden threejs pack");
+    assert_eq!(three["source"], "registry");
 
     let search_out = sb
         .cmd(&[

@@ -931,3 +931,39 @@ fn endpoint_that_does_not_answer_props_keeps_images_on() {
     drop(listener);
     assert!(local(base_url).supports_vision());
 }
+
+#[test]
+fn configured_vision_is_purely_local_and_explicit() {
+    let llama = |extra_args: Vec<String>| Backend::Llama {
+        engine: PathBuf::from("llama-server"),
+        model_file: PathBuf::from("model.gguf"),
+        model_digest: None,
+        context_tokens: 32_768,
+        adapters: Vec::new(),
+        options: LlamaOptions {
+            extra_args,
+            ..LlamaOptions::default()
+        },
+    };
+    assert!(!llama(Vec::new()).configured_vision());
+    assert!(llama(vec!["--mmproj".into(), "mmproj.gguf".into()]).configured_vision());
+    assert!(!llama(vec![
+        "--mmproj".into(),
+        "mmproj.gguf".into(),
+        "--no-mmproj".into()
+    ])
+    .configured_vision());
+
+    let endpoint = |vision: Option<bool>| Backend::LocalEndpoint {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        api_key_env: None,
+        reasoning_effort: false,
+        vision,
+        allow_remote: false,
+        adapters: Vec::new(),
+    };
+    assert!(!endpoint(None).configured_vision());
+    assert!(!endpoint(Some(false)).configured_vision());
+    assert!(endpoint(Some(true)).configured_vision());
+    assert!(!Backend::Demo.configured_vision());
+}

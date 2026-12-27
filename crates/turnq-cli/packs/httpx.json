@@ -1,0 +1,141 @@
+{
+  "name": "httpx",
+  "title": "HTTPX 0.27/0.28+",
+  "version": "0.27+",
+  "ecosystem": "pypi",
+  "semver_range": ">=0.27.0 <1.0.0",
+  "packages": [
+    "httpx"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/httpx/card-a.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(proxy=...) / httpx.HTTPTransport(proxy=...) (replaces removed proxies=)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTPX 0.28 removed the `proxies=` argument from Client, AsyncClient, and top-level functions.\n\nModern:\n```python\nimport httpx\n# Single proxy for all traffic:\nclient = httpx.Client(proxy='http://localhost:8030')\n# Per-scheme routing:\nclient = httpx.Client(mounts={\n    'https://': httpx.HTTPTransport(proxy='http://secure-proxy:8080'),\n    'http://': httpx.HTTPTransport(proxy='http://plain-proxy:8080'),\n})\n```\n\nRemoved/Deprecated vs Modern:\n- REMOVED: `httpx.Client(proxies={'https://': '...'})` — raises TypeError on 0.28+\n- MODERN: `proxy=` (single string) or `mounts=` dict with HTTPTransport(proxy=...)\n- `proxy=` accepts a URL string or httpx.Proxy instance; mounts keys are URL prefixes."
+    },
+    {
+      "path": "packs/httpx/card-b.md",
+      "kind": "doc",
+      "symbol": "httpx.ASGITransport(app=...) / WSGITransport(app=...) (replaces removed app= shortcut)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTPX 0.28 removed the `app=` keyword from Client/AsyncClient constructors.\n\nModern:\n```python\nimport httpx\nfrom myapp import asgi_app, wsgi_app\n\n# ASGI (FastAPI, Starlette):\nasync with httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi_app), base_url='http://testserver') as client:\n    r = await client.get('/health')\n\n# WSGI (Flask, Django):\nwith httpx.Client(transport=httpx.WSGITransport(app=wsgi_app), base_url='http://testserver') as client:\n    r = client.get('/status')\n```\n\nRemoved/Deprecated vs Modern:\n- REMOVED: `httpx.AsyncClient(app=my_asgi_app)` — TypeError on 0.28+\n- MODERN: `transport=httpx.ASGITransport(app=...)` or `transport=httpx.WSGITransport(app=...)`\n- Import path: `httpx.ASGITransport`, `httpx.WSGITransport` (top-level exports)."
+    },
+    {
+      "path": "packs/httpx/card-c.md",
+      "kind": "doc",
+      "symbol": "httpx.get(follow_redirects=True) default=False (differs requests auto-follow)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Unlike `requests`, HTTPX does NOT follow redirects by default at any level.\n\nModern:\n```python\nimport httpx\n# Top-level convenience — must opt in:\nr = httpx.get('https://example.com/old-path', follow_redirects=True)\nassert r.status_code == 200  # not 301\n\n# Client-level default:\nclient = httpx.Client(follow_redirects=True)\nr = client.get('https://example.com/moved')\n\n# Per-request override still works:\nr = client.get('https://no-redirect.example', follow_redirects=False)\n```\n\nRemoved/Deprecated vs Modern:\n- GOTCHA: `httpx.get(url)` returns 3xx response silently — no automatic redirect.\n- `allow_redirects=` (requests compat) was renamed to `follow_redirects=` in early httpx; only `follow_redirects` exists now.\n- Default is False everywhere: top-level, Client, AsyncClient, per-request."
+    },
+    {
+      "path": "packs/httpx/card-d.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(base_url=..., headers=...) context-manager connection pooling",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Client/AsyncClient must be used as context managers (or explicitly closed) for proper connection pool lifecycle.\n\nModern:\n```python\nimport httpx\n\nwith httpx.Client(\n    base_url='https://api.example.com/v2',\n    headers={'Authorization': 'Bearer tok', 'Accept': 'application/json'},\n    timeout=httpx.Timeout(10.0),\n) as client:\n    r = client.get('/users')  # resolves to https://api.example.com/v2/users\n    r2 = client.post('/users', json={'name': 'Ada'})\n# connections released here\n\n# Async variant:\nasync with httpx.AsyncClient(base_url='https://api.example.com') as ac:\n    r = await ac.get('/items')\n```\n\nRemoved/Deprecated vs Modern:\n- GOTCHA: `base_url` joins paths — leading `/` on request path strips base path segments. Use relative paths without leading slash to append.\n- Without context manager, call `client.close()` / `await ac.aclose()` explicitly.\n- Default headers merge with per-request headers; per-request wins on conflict."
+    },
+    {
+      "path": "packs/httpx/card-e.md",
+      "kind": "doc",
+      "symbol": "httpx.Limits(max_connections=N, max_keepalive_connections=M) pool tuning",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Connection pool limits are configured via httpx.Limits passed to Client/AsyncClient.\n\nModern:\n```python\nimport httpx\n\nlimits = httpx.Limits(\n    max_connections=100,\n    max_keepalive_connections=20,\n    keepalive_expiry=30.0,  # seconds idle before close\n)\nclient = httpx.Client(limits=limits)\n```\n\nRemoved/Deprecated vs Modern:\n- DEFAULT: max_connections=100, max_keepalive_connections=20 (not unlimited).\n- `pool_limits=` was never an httpx param — use `limits=`.\n- When pool is exhausted, requests block until a slot frees or pool timeout fires.\n- `keepalive_expiry` controls idle connection TTL (default 5s)."
+    },
+    {
+      "path": "packs/httpx/card-f.md",
+      "kind": "doc",
+      "symbol": "httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0) granular timeouts",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTPX uses a 5-second default timeout on ALL phases (connect, read, write, pool). Unlike requests which defaults to infinite.\n\nModern:\n```python\nimport httpx\n\n# Granular:\ntimeout = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)\nclient = httpx.Client(timeout=timeout)\n\n# Uniform shorthand:\nclient = httpx.Client(timeout=15.0)  # all phases = 15s\n\n# Disable timeout entirely:\nclient = httpx.Client(timeout=None)\n\n# Per-request override:\nr = client.get('/slow', timeout=httpx.Timeout(60.0, connect=5.0))\n```\n\nRemoved/Deprecated vs Modern:\n- GOTCHA: default 5s causes unexpected ReadTimeout on slow endpoints — always set explicitly.\n- `timeout=(connect, read)` tuple (requests style) is NOT supported — use Timeout object or float.\n- Raises httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout respectively."
+    },
+    {
+      "path": "packs/httpx/card-g.md",
+      "kind": "doc",
+      "symbol": "client.stream('GET', url) + iter_bytes() / aiter_lines() / aiter_text() streaming",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Streaming responses require explicit context manager; body is NOT pre-loaded.\n\nModern:\n```python\nimport httpx\n\nwith httpx.Client() as client:\n    with client.stream('GET', 'https://example.com/large.csv') as r:\n        r.raise_for_status()\n        for chunk in r.iter_bytes(chunk_size=8192):\n            process(chunk)\n\n# Async line iteration:\nasync with httpx.AsyncClient() as ac:\n    async with ac.stream('GET', 'https://example.com/events') as r:\n        async for line in r.aiter_lines():\n            handle(line)\n\n# Async text chunks:\nasync with ac.stream('GET', url) as r:\n    async for text in r.aiter_text(chunk_size=4096):\n        buf.write(text)\n```\n\nRemoved/Deprecated vs Modern:\n- `stream=True` (requests style) does NOT exist — use `client.stream(method, url)` context manager.\n- Accessing `r.content` or `r.text` inside stream context raises StreamConsumed if already iterated.\n- Must call `r.read()` to load full body if needed after streaming starts."
+    },
+    {
+      "path": "packs/httpx/card-h.md",
+      "kind": "doc",
+      "symbol": "httpx.Auth.auth_flow(request) generator yield httpx.Request / response.next_request (replaces requests AuthBase)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "import httpx\nfrom typing import Generator\n\nclass BearerRefresh(httpx.Auth):\n    requires_response_body = True  # opt-in: read body before auth_flow resumes\n\n    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:\n        request.headers['Authorization'] = f'Bearer {self._token}'\n        response = yield request\n        if response.status_code == 401:\n            self._refresh_token()\n            request.headers['Authorization'] = f'Bearer {self._token}'\n            yield request\n\nclient = httpx.Client(auth=BearerRefresh())\n\nRemoved/Deprecated vs Modern:\n- Removed: requests.auth.AuthBase.__call__(r) mutating PreparedRequest — HTTPX uses generator-based auth_flow yielding httpx.Request and receiving httpx.Response.\n- Modern: subclass httpx.Auth, override auth_flow(self, request); yield request to send, inspect yielded-back response, optionally yield again for retry.\n- Gotcha: response body is NOT read by default inside auth_flow; set requires_response_body = True or call response.read() explicitly.\n- Built-in shortcuts: httpx.BasicAuth(username, password), httpx.DigestAuth(username, password)."
+    },
+    {
+      "path": "packs/httpx/card-i.md",
+      "kind": "doc",
+      "symbol": "httpx.MockTransport(handler) httpx.Client(transport=...) offline testing (replaces responses/responses_mock)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "import httpx\n\ndef handler(request: httpx.Request) -> httpx.Response:\n    if request.url.path == '/v2/items':\n        return httpx.Response(200, json={'items': []})\n    return httpx.Response(404)\n\ntransport = httpx.MockTransport(handler)\nclient = httpx.Client(transport=transport)\nresp = client.get('https://api.example.com/v2/items')\nassert resp.status_code == 200\n\n# Async variant:\nasync_client = httpx.AsyncClient(transport=transport)\n\nRemoved/Deprecated vs Modern:\n- Removed pattern: third-party `responses` library or `requests_mock` patching socket-level calls — HTTPX provides built-in MockTransport accepting a callable handler.\n- Modern: httpx.MockTransport(handler) where handler signature is (httpx.Request) -> httpx.Response; pass via transport= kwarg to Client or AsyncClient.\n- Gotcha: handler receives fully-built httpx.Request with .url, .method, .headers, .content; return httpx.Response(status_code, json=..., text=..., headers=...).\n- No monkeypatching needed; MockTransport works identically for sync and async clients."
+    },
+    {
+      "path": "packs/httpx/card-j.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(event_hooks={'request': [...], 'response': [...]}) lifecycle hooks",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Event hooks allow logging, metrics, or mutation at request/response boundaries.\n\nModern:\n```python\nimport httpx\nimport time\n\ndef log_request(request):\n    request.extensions['start_time'] = time.monotonic()\n    print(f'→ {request.method} {request.url}')\n\ndef log_response(response):\n    elapsed = time.monotonic() - response.request.extensions['start_time']\n    print(f'← {response.status_code} ({elapsed:.3f}s)')\n\nclient = httpx.Client(event_hooks={\n    'request': [log_request],\n    'response': [log_response],\n})\n\n# Async hooks must be async functions:\nasync def async_log_req(request):\n    print(request.url)\n\nac = httpx.AsyncClient(event_hooks={'request': [async_log_req]})\n```\n\nRemoved/Deprecated vs Modern:\n- Hooks are lists of callables, not single functions.\n- Request hooks receive `httpx.Request`; response hooks receive `httpx.Response`.\n- Response hooks fire BEFORE raise_for_status — useful for logging errors.\n- `request.extensions` dict is the place to stash timing/context data."
+    },
+    {
+      "path": "packs/httpx/card-k.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(http2=True) requires httpx[http2] extra (h2 dependency)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTP/2 support requires the `h2` package installed via extras.\n\nModern:\n```python\n# Install: pip install httpx[http2]\nimport httpx\n\nclient = httpx.Client(http2=True)\nr = client.get('https://nghttp2.org/httpbin/get')\nassert r.http_version == 'HTTP/2'\n\n# Async:\nac = httpx.AsyncClient(http2=True)\n```\n\nRemoved/Deprecated vs Modern:\n- Without `h2` installed, `http2=True` raises ImportError at client creation.\n- HTTP/2 is negotiated via ALPN on TLS — plain HTTP still uses HTTP/1.1.\n- `r.http_version` returns 'HTTP/1.1' or 'HTTP/2' string.\n- Connection multiplexing is automatic when server supports h2.\n- `http2=True` does NOT force h2 — falls back to h1 if server doesn't support it."
+    },
+    {
+      "path": "packs/httpx/card-l.md",
+      "kind": "doc",
+      "symbol": "httpx exception hierarchy: RequestError > TransportError > TimeoutException vs HTTPStatusError",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTPX separates transport-level errors from HTTP status errors into distinct hierarchies.\n\nModern:\n```python\nimport httpx\n\ntry:\n    r = httpx.get('https://example.com/api', timeout=5.0)\n    r.raise_for_status()\nexcept httpx.TimeoutException as e:\n    # ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout\n    print(f'Timeout: {e}')\nexcept httpx.NetworkError as e:\n    # ConnectError, ReadError, WriteError, CloseError\n    print(f'Network: {e}')\nexcept httpx.HTTPStatusError as e:\n    # 4xx/5xx after raise_for_status()\n    print(f'HTTP {e.response.status_code}: {e.request.url}')\nexcept httpx.RequestError as e:\n    # Base for all transport errors (parent of TransportError)\n    print(f'Request failed: {e}')\n```\n\nHierarchy:\n- RequestError → TransportError → TimeoutException (ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout)\n- RequestError → TransportError → NetworkError (ConnectError, ReadError, WriteError, CloseError)\n- HTTPStatusError is NOT a RequestError — separate branch.\n\nRemoved/Deprecated vs Modern:\n- `raise_for_status()` raises HTTPStatusError (not requests.HTTPError).\n- No automatic raise on 4xx/5xx — must call raise_for_status() explicitly."
+    },
+    {
+      "path": "packs/httpx/card-m.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(transport=httpx.HTTPTransport(retries=N)) connection-level retries",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "HTTPTransport supports connection-level retries for transient network failures.\n\nModern:\n```python\nimport httpx\n\ntransport = httpx.HTTPTransport(retries=3)\nclient = httpx.Client(transport=transport)\n\n# Async:\nasync_transport = httpx.AsyncHTTPTransport(retries=3)\nac = httpx.AsyncClient(transport=async_transport)\n```\n\nRemoved/Deprecated vs Modern:\n- `retries` only covers connection establishment failures (ConnectError, ConnectTimeout).\n- Does NOT retry on read timeouts, HTTP 5xx, or other post-connection errors.\n- For application-level retry logic, use event_hooks or external libraries (tenacity).\n- Default retries=0 (no retries).\n- `httpx.HTTPTransport(retries=N, proxy=...)` combines both options."
+    },
+    {
+      "path": "packs/httpx/card-n.md",
+      "kind": "doc",
+      "symbol": "httpx.Client(verify=ssl.SSLContext) custom TLS certificate configuration",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TLS verification accepts bool, CA bundle path, or ssl.SSLContext for advanced config.\n\nModern:\n```python\nimport httpx\nimport ssl\n\n# Custom CA bundle:\nclient = httpx.Client(verify='/path/to/ca-bundle.crt')\n\n# Full SSLContext:\nctx = ssl.create_default_context(cafile='/path/to/ca.pem')\nctx.load_cert_chain(certfile='client.crt', keyfile='client.key')\nclient = httpx.Client(verify=ctx)\n\n# Disable verification (testing only):\nclient = httpx.Client(verify=False)\n\n# Client cert via cert= parameter:\nclient = httpx.Client(cert=('client.crt', 'client.key'))\n```\n\nRemoved/Deprecated vs Modern:\n- `verify=True` uses system/certifi CA bundle (default).\n- `cert=` accepts tuple (certfile, keyfile) or (certfile, keyfile, password).\n- SSLContext passed to `verify=` gives full control over protocols, ciphers, mTLS.\n- `verify=False` suppresses InsecureRequestWarning unlike requests."
+    },
+    {
+      "path": "packs/httpx/card-o.md",
+      "kind": "doc",
+      "symbol": "httpx.Response.raise_for_status() raises HTTPStatusError with .response/.request attrs",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "raise_for_status() is explicit — HTTPX never auto-raises on error status codes.\n\nModern:\n```python\nimport httpx\n\nr = httpx.get('https://api.example.com/resource')\ntry:\n    r.raise_for_status()\nexcept httpx.HTTPStatusError as exc:\n    print(exc.response.status_code)  # e.g. 404\n    print(exc.response.text)         # error body\n    print(exc.request.url)           # original request URL\n    print(exc.request.method)\n\n# Check without raising:\nif r.is_success:  # 2xx\n    data = r.json()\nelif r.is_client_error:  # 4xx\n    handle_4xx(r)\nelif r.is_server_error:  # 5xx\n    handle_5xx(r)\n```\n\nRemoved/Deprecated vs Modern:\n- `r.is_error` is True for both 4xx and 5xx.\n- `r.is_success` is True only for 2xx (not 3xx).\n- HTTPStatusError has `.response` and `.request` attributes (not `.args`).\n- Streaming: must call `r.read()` before raise_for_status() if body needed in error handler."
+    },
+    {
+      "path": "packs/httpx/card-p.md",
+      "kind": "doc",
+      "symbol": "httpx.AsyncClient concurrent requests via asyncio.gather + connection reuse",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "AsyncClient enables concurrent requests sharing a connection pool.\n\nModern:\n```python\nimport httpx\nimport asyncio\n\nasync def fetch_all(urls):\n    async with httpx.AsyncClient(\n        limits=httpx.Limits(max_connections=50),\n        timeout=httpx.Timeout(10.0),\n    ) as client:\n        tasks = [client.get(url) for url in urls]\n        responses = await asyncio.gather(*tasks, return_exceptions=True)\n        results = []\n        for r in responses:\n            if isinstance(r, Exception):\n                results.append(None)\n            else:\n                r.raise_for_status()\n                results.append(r.json())\n        return results\n\nasyncio.run(fetch_all(['https://api.example/items/1', 'https://api.example/items/2']))\n```\n\nRemoved/Deprecated vs Modern:\n- AsyncClient methods are coroutines — must await.\n- Context manager calls `aclose()` (not `close()`).\n- Connection pool is shared across all concurrent requests in same client.\n- `return_exceptions=True` in gather prevents one failure from cancelling others.\n- Do NOT create a new AsyncClient per request — defeats pooling."
+    }
+  ]
+}

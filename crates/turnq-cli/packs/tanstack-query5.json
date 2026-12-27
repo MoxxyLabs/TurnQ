@@ -1,0 +1,145 @@
+{
+  "name": "tanstack-query5",
+  "title": "TanStack Query v5",
+  "version": "5.x",
+  "ecosystem": "npm",
+  "semver_range": ">=5.0.0 <6.0.0",
+  "packages": [
+    "@tanstack/react-query",
+    "@tanstack/query-core",
+    "@tanstack/vue-query",
+    "@tanstack/solid-query",
+    "@tanstack/svelte-query"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/tanstack-query5/card-a.md",
+      "kind": "doc",
+      "symbol": "@tanstack/react-query useQuery single object signature only (removed positional queryKey/queryFn overloads)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQuery } from '@tanstack/react-query'`.\n\nv5 accepts exactly one options object; every v4 overload is gone:\n```ts\nconst q = useQuery({\n  queryKey: ['warehouse', binId] as const,\n  queryFn: ({ signal }) => fetchBin(binId, { signal }),\n  enabled: binId != null,\n});\n```\nRemoved vs Modern:\n- Removed: `useQuery(queryKey, queryFn, options)` and `useQuery(queryKey, options)` — TS error \"Expected 1 arguments, but got 3\".\n- Removed: passing a bare function or key as the first argument.\n- Modern: one object with `queryKey`, `queryFn`, plus options (`enabled`, `staleTime`, `gcTime`, `select`).\nGotcha: `queryFn` receives a QueryFunctionContext (`{ queryKey, signal, meta, pageParam }`), not your own args — close over them. The same single-object rule applies to `useInfiniteQuery`, `useQueries` entries and `queryClient.fetchQuery`."
+    },
+    {
+      "path": "packs/tanstack-query5/card-b.md",
+      "kind": "doc",
+      "symbol": "gcTime replaces cacheTime on QueryClient defaultOptions.queries and per-useQuery options",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { QueryClient, useQuery } from '@tanstack/react-query'`.\n\n```ts\nconst queryClient = new QueryClient({\n  defaultOptions: { queries: { gcTime: 15 * 60 * 1000, staleTime: 20_000 } },\n});\nuseQuery({ queryKey: ['barcode', sku], queryFn: () => lookup(sku), gcTime: 60_000 });\n```\nRemoved vs Modern:\n- Removed: `cacheTime` on `defaultOptions.queries`, on `useQuery`/`queryOptions()` and on `queryClient.setDefaultOptions` — excess-property/type error in v5.\n- Modern: `gcTime` (ms) = how long an inactive query stays in the QueryCache before garbage collection; default 5 minutes (300000). `gcTime: 0` drops data as soon as the last observer unmounts.\nGotcha: `staleTime` (freshness) is unchanged and independent of `gcTime`; set `gcTime >= staleTime` or cached data can be collected before it goes stale."
+    },
+    {
+      "path": "packs/tanstack-query5/card-c.md",
+      "kind": "doc",
+      "symbol": "useQuery isPending / status === 'pending' replaces isLoading for initial load (isLoading = isPending && isFetching)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQuery } from '@tanstack/react-query'`.\n\n```tsx\nconst { data, isPending, isFetching, isLoading, isError } = useQuery({\n  queryKey: ['board', airport], queryFn: () => fetchBoard(airport!), enabled: !!airport,\n});\nif (isPending) return <Skeleton />;        // no data yet (also true while disabled)\nif (isError) return <ErrorView />;\nreturn <Board data={data} dim={isFetching} />;\n```\nRemoved vs Modern:\n- Removed: `status: 'loading'` and `status === 'loading'` checks — v5 statuses are `'pending' | 'error' | 'success'`.\n- Removed: `isInitialLoading` (v4 alias) — use `isLoading`.\n- Modern: `isPending` means \"no data in cache yet\", regardless of fetching; `isLoading = isPending && isFetching` (first *active* fetch only).\nGotcha: with `enabled: false` and empty cache, `isPending` is true but `isLoading`/`isFetching` are false — branching on `isLoading` alone renders an empty panel forever."
+    },
+    {
+      "path": "packs/tanstack-query5/card-d.md",
+      "kind": "doc",
+      "symbol": "onSuccess/onError/onSettled removed from useQuery options (use useEffect or QueryCache callbacks)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQuery, QueryClient, QueryCache } from '@tanstack/react-query'`.\n\n```tsx\nconst { data, error } = useQuery({ queryKey: ['sensor', id], queryFn: () => readSensor(id) });\nuseEffect(() => { if (data) track('sensor_read', data); }, [data]);\nuseEffect(() => { if (error) toast.error(error.message); }, [error]);\n\nconst queryClient = new QueryClient({\n  queryCache: new QueryCache({ onError: (err, query) => toast.error(`${query.queryHash}: ${err.message}`) }),\n});\n```\nRemoved vs Modern:\n- Removed: `onSuccess`, `onError`, `onSettled` keys in `useQuery`/`useQueries`/`useSuspenseQuery` options (they ran per-observer and skipped cached results).\n- Modern: component `useEffect` on `data`/`error`, or global `QueryCache`/`MutationCache` callbacks; `useMutation` still supports all three.\nGotcha: `queryClient.fetchQuery` never had these callbacks either — handle the returned promise."
+    },
+    {
+      "path": "packs/tanstack-query5/card-e.md",
+      "kind": "doc",
+      "symbol": "queryOptions() / infiniteQueryOptions() shared type-safe option helpers from @tanstack/react-query",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { queryOptions, infiniteQueryOptions, useQuery, useSuspenseQuery, useQueries } from '@tanstack/react-query'`.\n\n```ts\nexport const deviceOptions = (id: string) => queryOptions({\n  queryKey: ['device', id] as const,\n  queryFn: () => getDevice(id),\n  staleTime: 30_000,\n});\nuseQuery(deviceOptions(id));            // data: Device | undefined\nuseSuspenseQuery(deviceOptions(id));    // data: Device\nqueryClient.prefetchQuery(deviceOptions(id));\nqueryClient.invalidateQueries({ queryKey: deviceOptions(id).queryKey });\n```\nRemoved vs Modern:\n- Removed pattern: hand-written `{ queryKey, queryFn }` objects duplicated across hooks/prefetch, which lose `TData` inference and drift.\n- Modern: `queryOptions()` returns the same object with inferred types; `infiniteQueryOptions()` additionally requires `initialPageParam` + `getNextPageParam`.\nGotcha: helpers are identity functions at runtime — no caching, no hook rules; call them anywhere (server prefetch included)."
+    },
+    {
+      "path": "packs/tanstack-query5/card-f.md",
+      "kind": "doc",
+      "symbol": "useSuspenseQuery / useSuspenseInfiniteQuery / useSuspenseQueries: data non-undefined, no enabled/isPlaceholderData",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useSuspenseQuery, useSuspenseInfiniteQuery, useSuspenseQueries } from '@tanstack/react-query'`.\n\n```tsx\nconst { data } = useSuspenseQuery({ queryKey: ['report', quarter], queryFn: () => getReport(quarter) });\n// data: Report (never undefined) — wrap in <Suspense fallback> + an ErrorBoundary\n```\nRemoved vs Modern:\n- Removed vs `useQuery`: `enabled`, `placeholderData`, `isPlaceholderData`, `isPending`, `status`, `throwOnError` — suspense hooks always fetch and always suspend; conditional fetching must move to the parent (render the child only when ready).\n- Modern: `useSuspenseQueries({ queries: [...] })` suspends on all entries; `useSuspenseInfiniteQuery` still needs `initialPageParam`/`getNextPageParam`.\nGotcha: errors are thrown to the nearest ErrorBoundary (reset with `queryClient.resetQueries`); `retry` defaults respect `throwOnError` semantics, so a failing suspense query never returns `error` inline."
+    },
+    {
+      "path": "packs/tanstack-query5/card-g.md",
+      "kind": "doc",
+      "symbol": "placeholderData: keepPreviousData helper replaces keepPreviousData: true in useQuery (isPlaceholderData)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQuery, keepPreviousData } from '@tanstack/react-query'`.\n\n```tsx\nconst { data, isPlaceholderData, isFetching } = useQuery({\n  queryKey: ['ledger', month],\n  queryFn: () => fetchLedger(month),\n  placeholderData: keepPreviousData,   // pass the function itself\n});\nreturn <Grid rows={data ?? []} style={{ opacity: isPlaceholderData ? 0.5 : 1 }} />;\n```\nRemoved vs Modern:\n- Removed: `keepPreviousData: true` boolean option and the `useQuery` `onSuccess`-based workaround.\n- Modern: `placeholderData: keepPreviousData` (identity helper `(prev, prevQuery) => prev`) or your own `(previousData, previousQuery) => ...` function.\nGotcha: `isPlaceholderData === true` while showing the previous key's data; placeholder data is NOT written to the cache and `dataUpdatedAt` belongs to the placeholder. Works with `useInfiniteQuery` too."
+    },
+    {
+      "path": "packs/tanstack-query5/card-h.md",
+      "kind": "doc",
+      "symbol": "useInfiniteQuery requires initialPageParam + getNextPageParam; maxPages bi-directional page buffer",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useInfiniteQuery } from '@tanstack/react-query'`.\n\n```ts\nconst thread = useInfiniteQuery({\n  queryKey: ['comments', postId],\n  queryFn: ({ pageParam, signal }) => fetchComments(postId, pageParam, signal),\n  initialPageParam: null as string | null,\n  getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,\n  getPreviousPageParam: (firstPage) => firstPage.prevCursor ?? undefined,\n  maxPages: 4,\n});\nthread.fetchNextPage(); thread.hasNextPage; thread.data.pages; thread.data.pageParams;\n```\nRemoved vs Modern:\n- Removed: relying on `pageParam` defaulting to `undefined` — `initialPageParam` is now REQUIRED (type error if omitted).\n- Removed: `getNextPageParam(lastPage)` only — signature is `(lastPage, allPages, lastPageParam, allPageParams)`.\n- Modern: return `undefined`/`null` from the cursors to stop; `maxPages` trims from the opposite end for both directions.\nGotcha: `hasNextPage` is derived from `getNextPageParam`, not from page length."
+    },
+    {
+      "path": "packs/tanstack-query5/card-i.md",
+      "kind": "doc",
+      "symbol": "useMutationState filters { mutationKey, status: 'pending' } and selects mutation.state.variables",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useMutation, useMutationState } from '@tanstack/react-query'`.\n\n```tsx\nuseMutation({ mutationKey: ['like', cardId], mutationFn: (input: LikeInput) => postLike(input) });\n\nconst pendingLikes = useMutationState({\n  filters: { mutationKey: ['like'], status: 'pending' },\n  select: (mutation) => mutation.state.variables as LikeInput,\n});\n```\nRemoved vs Modern:\n- Removed pattern: reading `queryClient.getMutationCache().getAll()` during render (non-reactive) or writing optimistic badges into the query cache by hand.\n- Modern: `useMutationState` subscribes to the MutationCache; `filters` accepts `mutationKey`, `exact`, `status: 'pending' | 'error' | 'success' | 'idle'`, and a `predicate`.\nGotcha: without `select` you get full `MutationState` objects; `variables` is typed `unknown` unless you assert/generic it. Only mutations declared with a `mutationKey` are matched."
+    },
+    {
+      "path": "packs/tanstack-query5/card-j.md",
+      "kind": "doc",
+      "symbol": "HydrationBoundary replaces Hydrate for SSR hydration (dehydrate, state prop, @tanstack/react-query)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Imports: `import { HydrationBoundary, dehydrate, QueryClient } from '@tanstack/react-query'`.\n\nServer (Next.js app router):\n```tsx\nconst queryClient = new QueryClient();\nawait queryClient.prefetchQuery({ queryKey: ['spec', sku], queryFn: () => getSpec(sku) });\nreturn <HydrationBoundary state={dehydrate(queryClient)}>{children}</HydrationBoundary>;\n```\nRemoved vs Modern:\n- Removed: `<Hydrate state={...}>` and `useHydrate()` from v4 — neither export exists in v5.\n- Modern: `<HydrationBoundary state={dehydratedState}>` wraps the client tree; `dehydrate(queryClient)` produces the serializable payload (pass it through RSC props or JSON).\nGotcha: HydrationBoundary is a client-boundary component — mark the file `'use client'` (or wrap it) in app router; hydration only merges queries that are newer than existing cache entries, and `dehydrate` skips errored/pending queries unless configured."
+    },
+    {
+      "path": "packs/tanstack-query5/card-k.md",
+      "kind": "doc",
+      "symbol": "throwOnError replaces useErrorBoundary (boolean or predicate) on useQuery/useQueries",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQuery, useQueryClient } from '@tanstack/react-query'`.\n\n```tsx\nconst { data, error } = useQuery({\n  queryKey: ['billing', accountId],\n  queryFn: () => getBilling(accountId),\n  throwOnError: (err: HttpError) => err.status >= 500,  // 4xx stays inline\n});\n// recovery inside the ErrorBoundary fallback:\nconst qc = useQueryClient();\n<button onClick={() => qc.resetQueries({ queryKey: ['billing'] })}>Retry</button>\n```\nRemoved vs Modern:\n- Removed: `useErrorBoundary` (boolean or fn) and `ErrorResetBoundary`/`useErrorResetBoundary` wiring for this purpose.\n- Modern: `throwOnError: boolean | (error, query) => boolean`, also settable in `defaultOptions.queries`; works on `useQueries` entries.\nGotcha: suspense hooks always throw; `resetQueries` clears the error state so the boundary can re-render children."
+    },
+    {
+      "path": "packs/tanstack-query5/card-l.md",
+      "kind": "doc",
+      "symbol": "useQueries combine option derives one memoized value from results (replaces manual results.map)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useQueries } from '@tanstack/react-query'`.\n\n```tsx\nconst summary = useQueries({\n  queries: meterIds.map((id) => ({ queryKey: ['meter', id], queryFn: () => readMeter(id) })),\n  combine: (results) => ({\n    totalKwh: results.reduce((sum, r) => sum + (r.data?.kwh ?? 0), 0),\n    ready: results.every((r) => r.isSuccess),\n  }),\n});\n// summary.totalKwh / summary.ready — not an array\n```\nRemoved vs Modern:\n- Removed pattern: mapping/reducing the returned results array outside the hook (new object each render, re-renders on any result change).\n- Modern: `combine(results)` returns one derived value; TanStack Query memoizes it structurally so identity is stable when the derived output is unchanged.\nGotcha: with `combine`, the hook returns the combined value directly; drop it to get the array of QueryResults. `queries` entries follow the same single-object v5 signature."
+    },
+    {
+      "path": "packs/tanstack-query5/card-m.md",
+      "kind": "doc",
+      "symbol": "queryClient.prefetchInfiniteQuery needs initialPageParam/getNextPageParam; pages option controls dehydrated pages",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { QueryClient, dehydrate } from '@tanstack/react-query'`.\n\n```ts\nawait queryClient.prefetchInfiniteQuery({\n  queryKey: ['feed', tag],\n  queryFn: ({ pageParam }) => fetchFeed(tag, pageParam),\n  initialPageParam: 0,\n  getNextPageParam: (last: FeedPage) => last.nextOffset,\n  pages: 3,               // how many pages to prefetch AND dehydrate\n});\nconst state = dehydrate(queryClient);\n```\nRemoved vs Modern:\n- Removed: prefetching an infinite query without `initialPageParam`/`getNextPageParam` (v4 inferred `undefined`) — required in v5.\n- Modern: `pages` (default 1) limits prefetching; `dehydrate` also accepts `{ shouldDehydrateQuery }` to filter entries.\nGotcha: `prefetchInfiniteQuery` swallows errors (returns void) — use `fetchInfiniteQuery` if you need to catch; the client hook must declare the SAME `initialPageParam`/`getNextPageParam` or the hydrated pages are refetched."
+    },
+    {
+      "path": "packs/tanstack-query5/card-n.md",
+      "kind": "doc",
+      "symbol": "retryDelay backoff fn, networkMode 'offlineFirst'|'always', structuralSharing toggle on QueryClient queries",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { QueryClient } from '@tanstack/react-query'`.\n\n```ts\nconst queryClient = new QueryClient({\n  defaultOptions: {\n    queries: {\n      retry: 3,\n      retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 30_000),\n      networkMode: 'offlineFirst',   // 'online' (default) | 'always' | 'offlineFirst'\n      structuralSharing: true,\n    },\n  },\n});\n```\nRemoved vs Modern:\n- Removed assumption: v4 paused every query while offline — v5 `networkMode: 'offlineFirst'` runs the first fetch regardless of connectivity (good for SSR/local-first), `'always'` ignores online state entirely.\n- Modern: `retryDelay(attemptIndex, error)` may be a number or function; `structuralSharing: false` disables reference-preserving merge of old/new data (use when data holds class instances/Maps).\nGotcha: with default `'online'`, a query fetched while offline stays `isPending` and `fetchStatus: 'paused'`."
+    },
+    {
+      "path": "packs/tanstack-query5/card-o.md",
+      "kind": "doc",
+      "symbol": "experimental_prefetchInRender flag enables useQuery prefetch-in-render on QueryClient (replaces render-phase fetch hacks)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { QueryClient, useQuery } from '@tanstack/react-query'`.\n\n```ts\nconst queryClient = new QueryClient({\n  defaultOptions: { queries: { experimental_prefetchInRender: true } },\n});\n// then, inside a component body (no useEffect needed):\nconst promise = queryClient.fetchQuery({ queryKey: ['chart', range], queryFn: () => loadChart(range) });\n```\nRemoved vs Modern:\n- Removed pattern: calling `queryClient.fetchQuery`/`prefetchQuery` during render (v4 warned/duplicated) or `useEffect`-only waterfalls to start a fetch early.\n- Modern: opt in with `experimental_prefetchInRender: true` (globally or per query) so render-phase prefetch is deduped and safe under StrictMode/concurrent rendering; pairs with `useQuery().promise` + `use(promise)` in React 19.\nGotcha: experimental flag — name may change; without it, render-phase fetches can loop because each render creates a new fetch."
+    },
+    {
+      "path": "packs/tanstack-query5/card-p.md",
+      "kind": "doc",
+      "symbol": "useMutation single object + onMutate/onError/onSettled context rollback (v4 positional mutationFn removed)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useMutation, useQueryClient } from '@tanstack/react-query'`.\n\n```tsx\nconst qc = useQueryClient();\nconst rename = useMutation({\n  mutationFn: (input: RenameInput) => patchName(input),\n  onMutate: async (input) => {\n    await qc.cancelQueries({ queryKey: ['doc', input.id] });\n    const previous = qc.getQueryData(['doc', input.id]);\n    qc.setQueryData(['doc', input.id], (old: Doc) => ({ ...old, name: input.name }));\n    return { previous };\n  },\n  onError: (_err, input, context) => qc.setQueryData(['doc', input.id], context?.previous),\n  onSettled: (_data, _err, input) => qc.invalidateQueries({ queryKey: ['doc', input.id] }),\n});\nrename.mutate({ id, name });\n```\nRemoved vs Modern:\n- Removed: `useMutation(mutationFn, options)` positional overload — one object only.\n- Kept (unlike useQuery): `onMutate`/`onError`/`onSettled`; `onMutate`'s return value is the `context` passed to the other callbacks.\nGotcha: `mutate` returns void — use `mutateAsync` for a promise; `isPending` replaces `isLoading`."
+    }
+  ]
+}
