@@ -1,0 +1,125 @@
+{
+  "name": "zustand5",
+  "title": "Zustand v5",
+  "version": "5.x",
+  "ecosystem": "npm",
+  "semver_range": ">=5.0.0 <6.0.0",
+  "packages": [
+    "zustand"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/zustand5/card-a.md",
+      "kind": "doc",
+      "symbol": "create named export curried TypeScript create<State>()(set, get) v5",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { create } from 'zustand'` (default export is REMOVED in v5).\n```ts\nimport { create } from 'zustand';\n\ninterface CounterState {\n  count: number;\n  inc: (by?: number) => void;\n  reset: () => void;\n}\n\nexport const useCounterStore = create<CounterState>()((set) => ({\n  count: 0,\n  inc: (by = 1) => set((state) => ({ count: state.count + by })),\n  reset: () => set({ count: 0 }),\n}));\n```\nRemoved/Deprecated vs Modern:\n- `import create from 'zustand'` (default export) is REMOVED in Zustand v5 — always use named `import { create } from 'zustand'`.\n- In TypeScript, ALWAYS use the curried form `create<State>()(...)` (with extra `()`) so middleware types (`devtools`, `persist`, `immer`) compose cleanly without losing inference.\n- Zustand v5 requires React 18+ (`useSyncExternalStore` native)."
+    },
+    {
+      "path": "packs/zustand5/card-b.md",
+      "kind": "doc",
+      "symbol": "useShallow zustand/react/shallow replacing second equalityFn argument infinite loop",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useShallow } from 'zustand/react/shallow'`.\n```tsx\nimport { useShallow } from 'zustand/react/shallow';\n\nfunction UserHeader() {\n  const { name, role } = useUserStore(\n    useShallow((s) => ({ name: s.name, role: s.role })),\n  );\n  return <span>{name} ({role})</span>;\n}\n```\nRemoved/Deprecated vs Modern:\n- In Zustand v5, `useStore(selector, shallow)` (passing a second equality function to `create`'s hook) is REMOVED and causes TypeScript/runtime errors!\n- Returning a fresh object/array from a selector without `useShallow` (`useStore((s) => ({ a: s.a, b: s.b }))`) causes an **infinite re-render loop** (`Maximum update depth exceeded` / `getSnapshot should be cached`) under `useSyncExternalStore` in v5!\n- Wrap object/array selectors with `useShallow(...)` from `'zustand/react/shallow'`, or select primitive fields individually."
+    },
+    {
+      "path": "packs/zustand5/card-c.md",
+      "kind": "doc",
+      "symbol": "createWithEqualityFn zustand/traditional custom comparator shallow deepEqual",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { createWithEqualityFn } from 'zustand/traditional'` and `import { shallow } from 'zustand/shallow'`.\n```ts\nimport { createWithEqualityFn } from 'zustand/traditional';\nimport { shallow } from 'zustand/shallow';\n\nexport const useGridStore = createWithEqualityFn<GridState>()(\n  (set) => ({ cells: [], setCells: (cells) => set({ cells }) }),\n  shallow, // optional default equality fn\n);\n// Per-call custom comparator:\nconst rows = useGridStore((s) => s.cells.slice(0, 10), customEquals);\n```\nRemoved/Deprecated vs Modern:\n- If you genuinely need a custom equality comparator (not just `useShallow`), install `use-sync-external-store` peer dependency and use `createWithEqualityFn` from `'zustand/traditional'` instead of `create` from `'zustand'`."
+    },
+    {
+      "path": "packs/zustand5/card-d.md",
+      "kind": "doc",
+      "symbol": "persist middleware createJSONStorage partialize skipHydration onRehydrateStorage v5",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { persist, createJSONStorage } from 'zustand/middleware'`.\n```ts\nimport { create } from 'zustand';\nimport { persist, createJSONStorage } from 'zustand/middleware';\n\nexport const usePrefsStore = create<PrefsState>()(\n  persist(\n    (set) => ({ theme: 'dark', draft: '', setTheme: (theme) => set({ theme }) }),\n    {\n      name: 'app-prefs-v2',\n      version: 2,\n      storage: createJSONStorage(() => localStorage),\n      partialize: (state) => ({ theme: state.theme }),\n      skipHydration: true, // for SSR/Next.js: call usePrefsStore.persist.rehydrate() in useEffect\n      onRehydrateStorage: () => (state, error) => {\n        if (error) console.error('Rehydration failed', error);\n      },\n    },\n  ),\n);\n```\nRemoved/Deprecated vs Modern:\n- Old `getStorage: () => sessionStorage` option is REMOVED in v5 — use `storage: createJSONStorage(() => sessionStorage)`.\n- In Zustand v5, `persist` no longer writes initial state to storage immediately upon store creation — storage is written when state actually changes (or on migration).\n- Use `skipHydration: true` + `useEffect(() => { usePrefsStore.persist.rehydrate(); }, [])` to avoid SSR hydration mismatches in Next.js/React 19."
+    },
+    {
+      "path": "packs/zustand5/card-e.md",
+      "kind": "doc",
+      "symbol": "immer middleware zustand/middleware/immer draft mutation nested state",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { immer } from 'zustand/middleware/immer'`.\n```ts\nimport { create } from 'zustand';\nimport { immer } from 'zustand/middleware/immer';\n\ninterface TodoState {\n  todos: Record<string, { title: string; done: boolean }>;\n  toggle: (id: string) => void;\n}\n\nexport const useTodoStore = create<TodoState>()(\n  immer((set) => ({\n    todos: {},\n    toggle: (id) =>\n      set((draft) => {\n        if (draft.todos[id]) draft.todos[id].done = !draft.todos[id].done;\n      }),\n  })),\n);\n```\nRemoved/Deprecated vs Modern:\n- `immer` middleware requires the `immer` peer package installed.\n- Inside `set((draft) => { ... })`, either mutate `draft` (returning `void`) OR return a brand-new state object — never BOTH mutate `draft` AND return a value (Immer throws an error!).\n- When composing with `devtools` and `persist`, keep `immer` innermost: `devtools(persist(immer(...)))`."
+    },
+    {
+      "path": "packs/zustand5/card-f.md",
+      "kind": "doc",
+      "symbol": "devtools middleware zustand/middleware actionName third argument set enabled",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { devtools } from 'zustand/middleware'`.\n```ts\nimport { create } from 'zustand';\nimport { devtools } from 'zustand/middleware';\n\nexport const useCartStore = create<CartState>()(\n  devtools(\n    (set) => ({\n      items: [],\n      addItem: (item) =>\n        set((s) => ({ items: [...s.items, item] }), undefined, 'cart/addItem'),\n    }),\n    { name: 'CartStore', enabled: process.env.NODE_ENV !== 'production' },\n  ),\n);\n```\nRemoved/Deprecated vs Modern:\n- Notice the second argument to `set(updater, replace, actionName)` — pass `undefined` (or `false`) for `replace` so you don't accidentally wipe the whole store while passing an action name as the 3rd arg!\n- Wrap `devtools` as the OUTERMOST middleware so Redux DevTools sees every update including `persist` and `immer`."
+    },
+    {
+      "path": "packs/zustand5/card-g.md",
+      "kind": "doc",
+      "symbol": "subscribeWithSelector middleware zustand/middleware non-React listener fireImmediately",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { subscribeWithSelector } from 'zustand/middleware'`.\n```ts\nimport { create } from 'zustand';\nimport { subscribeWithSelector } from 'zustand/middleware';\n\nexport const useAuthStore = create<AuthState>()(\n  subscribeWithSelector((set) => ({ token: null as string | null, setToken: (token) => set({ token }) })),\n);\n\nconst unsub = useAuthStore.subscribe(\n  (s) => s.token,\n  (token, prevToken) => {\n    if (token !== prevToken) syncAuthHeader(token);\n  },\n  { fireImmediately: true },\n);\n```\nRemoved/Deprecated vs Modern:\n- Plain `useStore.subscribe(listener)` ONLY accepts `(state, prevState)` without a selector; calling 2-arg `subscribe(selector, cb)` without `subscribeWithSelector` middleware fails!\n- Always keep the returned `unsub()` cleanup function to prevent listener leaks."
+    },
+    {
+      "path": "packs/zustand5/card-h.md",
+      "kind": "doc",
+      "symbol": "createStore zustand/vanilla useStore React Context SSR Next.js per-request isolation",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { createStore } from 'zustand/vanilla'` and `import { useStore } from 'zustand'`.\n```tsx\nimport { createContext, useContext, useRef } from 'react';\nimport { createStore, type StoreApi } from 'zustand/vanilla';\nimport { useStore } from 'zustand';\n\nconst createSessionStore = (init: SessionInit) =>\n  createStore<SessionState>()((set) => ({ ...init, setRole: (role) => set({ role }) }));\n\nconst StoreCtx = createContext<StoreApi<SessionState> | null>(null);\n\nexport function SessionProvider({ init, children }: { init: SessionInit; children: React.ReactNode }) {\n  const storeRef = useRef<StoreApi<SessionState> | null>(null);\n  if (!storeRef.current) storeRef.current = createSessionStore(init);\n  return <StoreCtx.Provider value={storeRef.current}>{children}</StoreCtx.Provider>;\n}\n\nexport function useSession<T>(selector: (s: SessionState) => T): T {\n  const store = useContext(StoreCtx);\n  if (!store) throw new Error('Missing SessionProvider');\n  return useStore(store, selector);\n}\n```\nRemoved/Deprecated vs Modern:\n- Global module-level `create()` stores leak state across concurrent SSR requests in Next.js/Remix!\n- Create a per-request vanilla store with `createStore` inside a Context Provider (lazy-initialized via `useRef`) and read it with `useStore(store, selector)`."
+    },
+    {
+      "path": "packs/zustand5/card-i.md",
+      "kind": "doc",
+      "symbol": "slices pattern StateCreator middleware mutators typing modular store",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { create, type StateCreator } from 'zustand'`.\n```ts\nimport { create, type StateCreator } from 'zustand';\n\ninterface AuthSlice { user: string | null; login: (u: string) => void }\ninterface UiSlice { sidebarOpen: boolean; toggleSidebar: () => void }\ntype BoundStore = AuthSlice & UiSlice;\n\nconst createAuthSlice: StateCreator<BoundStore, [['zustand/devtools', never]], [], AuthSlice> = (set) => ({\n  user: null,\n  login: (user) => set({ user }, undefined, 'auth/login'),\n});\nconst createUiSlice: StateCreator<BoundStore, [['zustand/devtools', never]], [], UiSlice> = (set) => ({\n  sidebarOpen: false,\n  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen }), undefined, 'ui/toggle'),\n});\n\nexport const useBoundStore = create<BoundStore>()(\n  devtools((...a) => ({ ...createAuthSlice(...a), ...createUiSlice(...a) })),\n);\n```\nRemoved/Deprecated vs Modern:\n- `StateCreator<FullStore, MutatorsIn, MutatorsOut, Slice>` requires listing outer middleware mutator tuples in `MutatorsIn` (e.g. `[['zustand/devtools', never]]`) so `set` accepts middleware-specific extra arguments inside each slice."
+    },
+    {
+      "path": "packs/zustand5/card-j.md",
+      "kind": "doc",
+      "symbol": "setState replace true strict typing v5 getInitialState store reset",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Zustand v5 enforces strict typing on `setState(nextState, true)` and provides `store.getInitialState()`:\n```ts\n// Reset store cleanly in v5 (including actions!) using getInitialState():\nexport function resetStore() {\n  useCounterStore.setState(useCounterStore.getInitialState(), true);\n}\n```\nRemoved/Deprecated vs Modern:\n- In Zustand v5, calling `setState(partial, true)` (replace mode with a PARTIAL state) is now a TypeScript error because `replace = true` wipes all unspecified fields AND actions!\n- Always pass the FULL state object (e.g., `store.getInitialState()`) when `replace` is `true`; `getInitialState()` is built into every v5 store (useful for test `beforeEach` resets!)."
+    },
+    {
+      "path": "packs/zustand5/card-k.md",
+      "kind": "doc",
+      "symbol": "getState setState outside React components imperative access testing",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Access or mutate a Zustand store outside React (API interceptors, WebSocket handlers, Vitest tests):\n```ts\nconst token = useAuthStore.getState().token;\nuseAuthStore.setState({ token: 'fresh-jwt' });\n```\nRemoved/Deprecated vs Modern:\n- Never call React hooks (`useAuthStore()`) inside non-component async utilities or Axios/fetch interceptors; use `.getState()` and `.setState()` directly on the store hook.\n- In unit tests, reset via `useAuthStore.setState(useAuthStore.getInitialState(), true)` in `beforeEach`."
+    },
+    {
+      "path": "packs/zustand5/card-l.md",
+      "kind": "doc",
+      "symbol": "persist migrate version upgrade storage schema safe fallback",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Handle breaking persisted schema changes cleanly with `version` + `migrate`:\n```ts\npersist(\n  (set) => ({ items: [] as { id: string; qty: number }[] }),\n  {\n    name: 'cart-storage',\n    version: 3,\n    migrate: (persisted: unknown, version: number) => {\n      const state = (persisted ?? {}) as Record<string, unknown>;\n      if (version < 3) {\n        return { items: Array.isArray(state.ids) ? state.ids.map((id) => ({ id: String(id), qty: 1 })) : [] };\n      }\n      return state as CartState;\n    },\n  },\n)\n```\nRemoved/Deprecated vs Modern:\n- Without `migrate`, bumping `version` discards the persisted state cleanly, whereas mutating field shapes without bumping `version` crashes components expecting the new shape."
+    },
+    {
+      "path": "packs/zustand5/card-m.md",
+      "kind": "doc",
+      "symbol": "useStoreWithEqualityFn zustand/traditional vanilla store custom equality",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { useStoreWithEqualityFn } from 'zustand/traditional'`.\n```tsx\nimport { useStoreWithEqualityFn } from 'zustand/traditional';\nimport { shallow } from 'zustand/shallow';\n\nconst selected = useStoreWithEqualityFn(vanillaStore, (s) => [s.min, s.max], shallow);\n```\nRemoved/Deprecated vs Modern:\n- In v5, `useStore(vanillaStore, selector, equalityFn)` from `'zustand'` no longer accepts a 3rd equality argument.\n- Either wrap the selector with `useShallow` (`useStore(vanillaStore, useShallow(...))`) or use `useStoreWithEqualityFn` from `'zustand/traditional'`."
+    },
+    {
+      "path": "packs/zustand5/card-n.md",
+      "kind": "doc",
+      "symbol": "combine middleware zustand/middleware inferred state without explicit interface",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Import: `import { combine } from 'zustand/middleware'`.\n```ts\nimport { create } from 'zustand';\nimport { combine } from 'zustand/middleware';\n\nexport const useFilterStore = create(\n  combine(\n    { query: '', page: 1, tags: [] as string[] },\n    (set) => ({\n      setQuery: (query: string) => set({ query, page: 1 }),\n      addTag: (tag: string) => set((s) => ({ tags: [...s.tags, tag] })),\n    }),\n  ),\n);\n```\nRemoved/Deprecated vs Modern:\n- `combine(initialState, actionCreator)` automatically infers the merged TypeScript store type without manually writing an interface or curried `create<State>()`.\n- Actions are cleanly separated from data state, and `combine` composes inside `persist` / `devtools`."
+    }
+  ]
+}

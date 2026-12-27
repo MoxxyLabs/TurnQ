@@ -120,6 +120,7 @@ pub(super) fn arguments(call: &Value) -> Option<Value> {
 }
 
 /// With `wait`, MCP servers still connecting are waited for, unless `wait` cancels.
+#[cfg(test)]
 pub(crate) fn discover(
     profile: &Profile,
     computer_control: bool,
@@ -139,6 +140,7 @@ pub(crate) fn discover(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_with_adapters(
     profile: &Profile,
@@ -161,11 +163,41 @@ pub(crate) fn discover_with_adapters(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_with_adapters_and_nav(
     profile: &Profile,
     enabled_adapters: &[String],
     computer_control: bool,
+    foundry_indexes: &[String],
+    goal_active: bool,
+    nav_policy: ReadPolicy,
+    servers: &Mcp,
+    wait: Option<&AtomicBool>,
+) -> Result<BTreeMap<String, RegisteredTool>, Failure> {
+    discover_with_options(
+        profile,
+        enabled_adapters,
+        computer_control,
+        profile.vision.unwrap_or(false),
+        foundry_indexes,
+        goal_active,
+        nav_policy,
+        servers,
+        wait,
+    )
+}
+
+/// Discovers the fixed tool set for a session turn. `vision_enabled` comes from
+/// the active backend (`Selection::configured_vision`) so text-only coding models
+/// do not pay prompt/schema overhead for `take_screenshot`, while keeping the
+/// tool list identical across warm-up, turns, and compaction for KV-cache hits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_with_options(
+    profile: &Profile,
+    enabled_adapters: &[String],
+    computer_control: bool,
+    vision_enabled: bool,
     foundry_indexes: &[String],
     goal_active: bool,
     nav_policy: ReadPolicy,
@@ -221,7 +253,7 @@ pub(crate) fn discover_with_adapters_and_nav(
             );
         }
     }
-    if profile.coding_tools || computer_control {
+    if computer_control || (profile.coding_tools && vision_enabled) {
         tools.insert(
             computer_control::TOOL_SCREENSHOT.to_owned(),
             RegisteredTool {
@@ -333,11 +365,14 @@ impl Session {
     pub(crate) fn tool_names(&self, selection: &Selection<'_>) -> Vec<String> {
         let workspace = self.workspace_dir().ok();
         let foundry_indexes = selection.all_active_foundry_sources(workspace.as_deref());
-        let mut reg = discover(
+        let mut reg = discover_with_options(
             selection.profile,
+            &selection.profile.adapters,
             selection.computer_control_enabled(),
+            selection.configured_vision(),
             &foundry_indexes,
             self.is_goal_running(),
+            selection.effective_nav_policy(),
             &self.mcp,
             None,
         )

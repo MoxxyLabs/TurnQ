@@ -2009,7 +2009,10 @@ fn select_packs(
             "Auto-match packs from workspace dependencies (semver-aware)",
         ),
         Choice::new("off", "Disable Foundry Doc Packs for this chat"),
-        Choice::new("list", "List installed signed registry and local packs"),
+        Choice::new(
+            "list",
+            "List available built-in, signed registry, and local packs",
+        ),
         Choice::new("sync", "Sync matching signed packs from MoxxyLabs Registry"),
         Choice::new(
             "status",
@@ -2088,7 +2091,7 @@ fn packs_status(
 fn packs_list(console: &mut Console) -> io::Result<()> {
     let packs = crate::foundry_packs::list_pack_summaries();
     let mut lines = vec![format!(
-        "Foundry Doc Packs ({} installed, 0 GPU):",
+        "Foundry Doc Packs ({} available, 0 GPU):",
         packs.len()
     )];
     for p in &packs {
@@ -4159,12 +4162,68 @@ fn switch_profile<'a>(
     Ok(true)
 }
 
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Essentials",
+        &[
+            "/model",
+            "/think",
+            "/reasoning",
+            "/activity",
+            "/context",
+            "/compact",
+            "/rewind",
+            "/resume",
+            "/new",
+            "/clear",
+            "/status",
+            "/exit",
+        ],
+    ),
+    (
+        "Coding & Docs",
+        &[
+            "/packs",
+            "/index",
+            "/mcp",
+            "/tools",
+            "/file",
+            "/yolo",
+            "/goal",
+            "/adapters",
+        ],
+    ),
+    (
+        "More",
+        &[
+            "/engine",
+            "/tasks",
+            "/processes",
+            "/memory",
+            "/scratch",
+            "/queue",
+            "/computer",
+            "/foundry",
+            "/persistent",
+            "/logs",
+            "/update",
+            "/help",
+        ],
+    ),
+];
+
 fn help_text() -> String {
-    let commands = COMMANDS
-        .iter()
-        .map(|(command, description)| format!("{command:<11} {description}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut sections = Vec::with_capacity(HELP_GROUPS.len());
+    for (title, names) in HELP_GROUPS {
+        let mut lines = vec![format!("{title}:")];
+        for name in *names {
+            if let Some((cmd, desc)) = COMMANDS.iter().find(|(c, _)| c == name) {
+                lines.push(format!("  {cmd:<12} {desc}"));
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+    let commands = sections.join("\n\n");
     // Windows terminals take Alt+Enter for full screen and Ctrl+V for their own paste.
     let keys = if cfg!(windows) {
         "Shift+Enter adds a line. Alt+V pastes an image from the clipboard."
@@ -4172,7 +4231,7 @@ fn help_text() -> String {
         "Alt+Enter adds a line. Cmd+V or Ctrl+V pastes images and text at the cursor."
     };
     format!(
-        "{commands}\n\nEnter sends. {keys}\n/ opens the commands, Tab completes one. Ctrl+C cancels a reply. Ctrl+T switches thinking.\nCtrl+R shows reasoning. Ctrl+O toggles tool calls. Page Up, Page Down and the mouse wheel scroll.\nWhile a turn is running: type and press Enter to queue a steering message (injected before the next step); /status, /goal status, /queue, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes).\nDrag over text to copy it. Click tool rows to expand. Up in an empty input recalls a message."
+        "{commands}\n\nEnter sends. {keys}\n/ opens commands, Tab completes. Ctrl+C cancels. Ctrl+T switches thinking. Ctrl+R shows reasoning. Ctrl+O toggles tool calls.\nPage Up, Page Down and the mouse wheel scroll. Drag over text to copy. Click tool rows to expand. Up in an empty input recalls a message.\nWhile a turn is running: type and press Enter to queue a steering message; /status, /goal status, /queue, /tasks, /processes, /memory, /scratch, /logs, /tools, /help open in a live modal (r refreshes, Esc closes)."
     )
 }
 
@@ -5157,7 +5216,7 @@ impl Console {
         ));
         choices.push(Choice::new(
             "/packs list",
-            "List installed signed registry and local Foundry Doc Packs",
+            "List available built-in, signed registry, and local Foundry Doc Packs",
         ));
         choices.push(Choice::new(
             "/packs auto",
@@ -5438,5 +5497,41 @@ fn read_line(input: &mut dyn BufRead) -> io::Result<Option<String>> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn help_groups_cover_every_command_exactly_once() {
+        let defined: BTreeSet<&str> = COMMANDS.iter().map(|(cmd, _)| *cmd).collect();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, names) in HELP_GROUPS {
+            for name in *names {
+                assert!(
+                    defined.contains(name),
+                    "HELP_GROUPS references unknown command {name}"
+                );
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+        for cmd in &defined {
+            assert_eq!(
+                counts.get(cmd).copied().unwrap_or(0),
+                1,
+                "command {cmd} must appear in HELP_GROUPS exactly once"
+            );
+        }
+        let rendered = help_text();
+        for cmd in &defined {
+            assert!(rendered.contains(cmd), "help_text() missing command {cmd}");
+        }
+        assert!(rendered.contains("Essentials:"));
+        assert!(rendered.contains("Coding & Docs:"));
+        assert!(rendered.contains("More:"));
+        assert!(rendered.contains("live modal"));
     }
 }

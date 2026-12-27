@@ -1,0 +1,141 @@
+{
+  "name": "fastapi",
+  "title": "FastAPI 0.115+",
+  "version": "0.115+",
+  "ecosystem": "pypi",
+  "semver_range": ">=0.115.0 <1.0.0",
+  "packages": [
+    "fastapi"
+  ],
+  "files": [],
+  "chunks": [
+    {
+      "path": "packs/fastapi/card-a.md",
+      "kind": "doc",
+      "symbol": "FastAPI(lifespan=...) @asynccontextmanager async def lifespan(app) (replaces @app.on_event startup/shutdown)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from contextlib import asynccontextmanager\nfrom fastapi import FastAPI\n\n@asynccontextmanager\nasync def lifespan(app: FastAPI):\n    app.state.pool = await create_pool()   # startup\n    yield                                  # app serves requests here\n    await app.state.pool.close()           # shutdown\n\napp = FastAPI(lifespan=lifespan)\n\nRemoved/Deprecated vs Modern:\n- Deprecated since 0.93, still present but discouraged in 0.115+: @app.on_event(\"startup\") / @app.on_event(\"shutdown\"), app.router.on_startup / on_shutdown lists.\n- Modern: single async generator passed as FastAPI(lifespan=...); APIRouter(lifespan=...) is NOT supported — only the top-level app.\nGotchas: exactly one `yield`; code after yield runs on graceful shutdown only; if startup raises before yield the app refuses to boot and shutdown code never runs. State must be stored on app.state (or a dict yielded as `yield {\"pool\": pool}` -> request.state.pool). Lifespan does NOT run under TestClient unless used as a context manager (`with TestClient(app) as client:`)."
+    },
+    {
+      "path": "packs/fastapi/card-b.md",
+      "kind": "doc",
+      "symbol": "Annotated[str, Depends(get_db)] Annotated[int, Query(ge=1)] (replaces default-value Depends()/Query() injection)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom fastapi import Depends, FastAPI, Query\n\nasync def get_db(): ...\n\nDbDep = Annotated[Session, Depends(get_db)]\n\n@app.get(\"/items\")\nasync def read_items(db: DbDep, limit: Annotated[int, Query(ge=1, le=100)] = 10):\n    ...\n\nRemoved/Deprecated vs Modern:\n- Old style `db: Session = Depends(get_db)` / `limit: int = Query(10, ge=1)` still works but is deprecated-in-docs since 0.95 and removed from all 0.115+ examples.\n- Modern: metadata lives in Annotated; the Python default stays a plain value (`= 10`) or is omitted for required params.\nGotchas: do NOT repeat the marker inside Annotated AND as default (`x: Annotated[int, Query()] = Query()` is an error). Reusable aliases (`DbDep`) avoid re-declaring Depends. `Annotated` must come from typing (py>=3.9) or typing_extensions. Non-annotated scalar defaults are still interpreted as query params, so mixing styles silently changes which params are body vs query."
+    },
+    {
+      "path": "packs/fastapi/card-c.md",
+      "kind": "doc",
+      "symbol": "Annotated[FilterParams, Query()] Pydantic BaseModel query-parameter model (replaces scalar Query defaults)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "FastAPI >=0.115 supports Pydantic models as query-parameter groups.\n\nfrom typing import Annotated, Literal\nfrom fastapi import FastAPI, Query\nfrom pydantic import BaseModel, ConfigDict, Field\n\nclass FilterParams(BaseModel):\n    model_config = ConfigDict(extra=\"forbid\")\n    limit: int = Field(100, gt=0, le=100)\n    offset: int = Field(0, ge=0)\n    order_by: Literal[\"created_at\", \"updated_at\"] = \"created_at\"\n    tags: list[str] = []\n\napp = FastAPI()\n\n@app.get(\"/items/\")\nasync def read_items(filters: Annotated[FilterParams, Query()]):\n    return filters\n\n- Removed/Deprecated vs Modern: pre-0.115 had no query-model support; the workaround was `filters: FilterParams = Depends()` or a dozen repeated scalar `limit: int = Query(100)` params. Modern form is `Annotated[FilterParams, Query()]` — each model field becomes its own query key (/items/?limit=10&tags=a&tags=b).\n- Gotcha: extra=\"forbid\" makes unknown query keys return 422 instead of being silently ignored; without it they are dropped.\n- Gotcha: only query strings arrive here — never mix a JSON body model into the same signature expecting it to fill this model."
+    },
+    {
+      "path": "packs/fastapi/card-d.md",
+      "kind": "doc",
+      "symbol": "Annotated[Pagination, Cookie()] Annotated[ClientHeaders, Header()] Pydantic cookie/header models",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "FastAPI >=0.115 accepts Pydantic models for Cookie and Header parameter groups.\n\nfrom typing import Annotated\nfrom fastapi import Cookie, FastAPI, Header\nfrom pydantic import BaseModel\n\nclass Pagination(BaseModel):\n    page: int = 1\n    page_size: int = 20\n\nclass ClientHeaders(BaseModel):\n    x_trace_id: str | None = None\n    accept_language: str | None = None\n\napp = FastAPI()\n\n@app.get(\"/shipments/\")\nasync def read_shipments(\n    paging: Annotated[Pagination, Cookie()],\n    hdrs: Annotated[ClientHeaders, Header()],\n):\n    return {\"paging\": paging, \"hdrs\": hdrs}\n\n- Removed/Deprecated vs Modern: before 0.115 you faked grouped cookies/headers with `paging: Pagination = Depends()` or many scalar `page: int = Cookie(1)` declarations; modern code annotates the model with Cookie()/Header().\n- Gotcha: Header() maps underscores to hyphens by default (x_trace_id <- x-trace-id); disable per-field with Header(convert_underscores=False) or Field(alias=...).\n- Gotcha: cookie/header names are case-insensitive; missing optional fields fall back to model defaults, not 422."
+    },
+    {
+      "path": "packs/fastapi/card-e.md",
+      "kind": "doc",
+      "symbol": "Depends(session_scope) yield teardown runs before BackgroundTasks.add_task (pre-0.106 exit timing)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Since FastAPI 0.106 (still true in 0.115+), dependencies with yield run their teardown BEFORE the response is sent and BEFORE background tasks execute.\n\nfrom typing import Annotated\nfrom fastapi import BackgroundTasks, Depends, FastAPI\n\nasync def session_scope():\n    async with AsyncSession(engine) as session:\n        yield session          # teardown right after the route returns\n\napp = FastAPI()\n\ndef write_receipt(invoice_id: int):   # primitives only\n    ...\n\n@app.post(\"/invoices/\")\nasync def create_invoice(\n    bg: BackgroundTasks,\n    session: Annotated[AsyncSession, Depends(session_scope)],\n):\n    invoice = await persist(session)\n    bg.add_task(write_receipt, invoice.id)\n    return {\"id\": invoice.id}\n\n- Removed/Deprecated vs Modern: pre-0.106 the exit code ran AFTER background tasks, so `bg.add_task(write_receipt, session)` worked; on 0.115+ that raises InterfaceError/ClosedResourceError. Pass IDs and open a fresh session inside the task, or use a lifespan-managed pool.\n- Gotcha: there is NO `scope=` keyword on Depends()/Security() — do not invent one.\n- Gotcha: raising HTTPException after yield is no longer caught by your exception handlers (see the 0.106 propagation change)."
+    },
+    {
+      "path": "packs/fastapi/card-f.md",
+      "kind": "doc",
+      "symbol": "yield Depends + HTTPException raised after yield handled by exception_handler (0.106+ propagation change)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom fastapi import Depends, FastAPI, HTTPException\n\nasync def tenant_ctx():\n    ctx = open_ctx()\n    try:\n        yield ctx\n    except ValidationError as e:      # endpoint exceptions ARE thrown into the dep\n        raise HTTPException(409, \"conflict\") from e\n    finally:\n        ctx.rollback()\n\nRemoved/Deprecated vs Modern:\n- Before 0.106, exceptions raised in the endpoint were NOT propagated into `yield` dependencies' except blocks (only background-task errors were); code written for that era silently skips rollback logic.\n- 0.106+/0.115+: endpoint exceptions are thrown into the generator, so `except Exception` around yield catches them; raising HTTPException from the exit block replaces the original error and IS handled by app.exception_handler(HTTPException).\nGotchas: use try/finally (or try/except/finally) — a bare `yield` with code after it is skipped on exception. Do not catch-and-swallow HTTPException in the dependency unless you intend to mask 4xx responses. Dependencies with yield are cached per-request (use_cache=False to re-run)."
+    },
+    {
+      "path": "packs/fastapi/card-g.md",
+      "kind": "doc",
+      "symbol": "response_model=Item vs -> Item return annotation, response_model_exclude_unset, Response/JSONResponse bypass",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import FastAPI, Response\nfrom fastapi.responses import JSONResponse, StreamingResponse\nfrom pydantic import BaseModel\n\nclass Item(BaseModel):\n    name: str\n    price: float\n    secret: str | None = None\n\n@app.get(\"/item\", response_model=Item, response_model_exclude_unset=True)\nasync def read_item() -> dict:      # response_model WINS over annotation\n    return {\"name\": \"a\", \"price\": 1.0, \"secret\": \"leak\"}\n\n@app.get(\"/raw\")\nasync def raw() -> Item:\n    return JSONResponse({\"unfiltered\": True})   # serialization/validation SKIPPED\n\nRemoved/Deprecated vs Modern:\n- Old: response_model was the only way to declare output schema. Modern 0.115+: return type annotation `-> Item` is used as response_model automatically; explicit response_model overrides it. Use `response_model=None` to disable inference for non-Pydantic returns.\nGotchas: returning a Response/JSONResponse/StreamingResponse/RedirectResponse instance short-circuits response_model filtering, validation and exclude_unset — secrets can leak. response_model_exclude_unset only drops fields never explicitly set; exclude_none/exclude_defaults are separate flags. `-> Response` annotations are ignored for schema generation."
+    },
+    {
+      "path": "packs/fastapi/card-h.md",
+      "kind": "doc",
+      "symbol": "APIRouter(prefix, tags, dependencies, responses) + app.dependency_overrides[dep] TestClient isolation",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import APIRouter, Depends, FastAPI, HTTPException\nfrom fastapi.testclient import TestClient\n\nasync def current_user():\n    raise HTTPException(401)\n\nrouter = APIRouter(\n    prefix=\"/admin\",\n    tags=[\"admin\"],\n    dependencies=[Depends(current_user)],\n    responses={404: {\"description\": \"Not found\"}},\n)\n\n@router.get(\"/stats\")\nasync def stats(): return {}\n\napp = FastAPI()\napp.include_router(router, prefix=\"/v1\")   # final path: /v1/admin/stats\n\nasync def fake_user(): return {\"id\": 1}\napp.dependency_overrides[current_user] = fake_user\nwith TestClient(app) as client:\n    assert client.get(\"/v1/admin/stats\").status_code == 200\napp.dependency_overrides.clear()\n\nRemoved/Deprecated vs Modern:\n- Old testing hacks: monkeypatching module globals or `@app.route` re-registration. Modern: app.dependency_overrides keyed by the ORIGINAL callable object (not its name/string).\nGotchas: router prefix must NOT end with '/'; include_router prefix stacks. Overrides apply to sub-dependencies too, but NOT to dependencies already resolved at import time. Always clear() between tests; overriding a `Depends(x, use_cache=False)` still keys on x."
+    },
+    {
+      "path": "packs/fastapi/card-i.md",
+      "kind": "doc",
+      "symbol": "async def endpoint event-loop vs def endpoint anyio threadpool (blocking sync I/O starvation gotcha)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "import httpx, time\nfrom fastapi import FastAPI\nfrom fastapi.concurrency import run_in_threadpool\n\n@app.get(\"/sync-ok\")\ndef sync_ok():                 # plain def -> runs in AnyIO worker threadpool\n    time.sleep(2)              # safe: does not block the event loop\n    return {}\n\n@app.get(\"/async-bad\")\nasync def async_bad():\n    time.sleep(2)              # WRONG: blocks the whole event loop / all workers\n    return {}\n\n@app.get(\"/async-ok\")\nasync def async_ok():\n    rows = await run_in_threadpool(blocking_db_call)   # offload sync lib\n    async with httpx.AsyncClient() as c:\n        r = await c.get(\"https://x\")                   # true async I/O\n    return rows\n\nRemoved/Deprecated vs Modern:\n- Legacy advice 'always use async def for speed' is wrong on 0.115+. Rule: `async def` only when every I/O call is awaited; otherwise plain `def` (FastAPI auto-threadpools it) or explicit fastapi.concurrency.run_in_threadpool.\nGotchas: default AnyIO threadpool capacity is 40 tokens; long blocking `def` endpoints exhaust it and queue requests. `def` dependencies also run in the threadpool; `async def` dependencies run on the loop. Never call requests/time.sleep/psycopg2 inside async def."
+    },
+    {
+      "path": "packs/fastapi/card-j.md",
+      "kind": "doc",
+      "symbol": "HTTPException(status_code=status.HTTP_409_CONFLICT, detail, headers) + @app.exception_handler(HTTPException)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import FastAPI, HTTPException, Request, status\nfrom fastapi.responses import JSONResponse\n\n@app.exception_handler(HTTPException)\nasync def http_exc_handler(request: Request, exc: HTTPException):\n    return JSONResponse(\n        status_code=exc.status_code,\n        content={\"error\": exc.detail, \"path\": request.url.path},\n        headers=exc.headers,\n    )\n\nraise HTTPException(\n    status_code=status.HTTP_409_CONFLICT,\n    detail=\"version mismatch\",\n    headers={\"X-Owner\": \"team-a\"},\n)\n\nRemoved/Deprecated vs Modern:\n- Old: bare ints (404) and starlette.exceptions.HTTPException imported directly. Modern: fastapi.HTTPException (supports `headers`) + fastapi.status constants (HTTP_422_UNPROCESSABLE_ENTITY, HTTP_401_UNAUTHORIZED, HTTP_204_NO_CONTENT).\nGotchas: registering a handler for starlette.exceptions.HTTPException also catches routing 404s; fastapi.HTTPException handler does not. Handler must return a Response, not raise. 204 responses must have NO body — returning {} with status 204 breaks clients. WWW-Authenticate header is required on 401 for OAuth2 flows."
+    },
+    {
+      "path": "packs/fastapi/card-k.md",
+      "kind": "doc",
+      "symbol": "@app.exception_handler(RequestValidationError) exc.errors() JSONResponse 422 (replaces raw default handler)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import FastAPI, Request, status\nfrom fastapi.exceptions import RequestValidationError, ResponseValidationError\nfrom fastapi.encoders import jsonable_encoder\nfrom fastapi.responses import JSONResponse\n\n@app.exception_handler(RequestValidationError)\nasync def validation_handler(request: Request, exc: RequestValidationError):\n    return JSONResponse(\n        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,\n        content={\"detail\": jsonable_encoder(exc.errors()), \"body\": jsonable_encoder(exc.body)},\n    )\n\nRemoved/Deprecated vs Modern:\n- Old: overriding `app.router.validation_exception_handler` or catching pydantic.ValidationError inside endpoints. Modern: import RequestValidationError from fastapi.exceptions and register via decorator or FastAPI(exception_handlers={RequestValidationError: handler}).\nGotchas: exc.errors() may contain non-JSON-serializable objects (ValueError instances in `ctx`, Pydantic v2 `url`) — always wrap with jsonable_encoder or str(). Distinct ResponseValidationError (500) fires when the RETURN value fails response_model; it is not caught by the RequestValidationError handler. Override StarletteHTTPException separately for 404/405 shape."
+    },
+    {
+      "path": "packs/fastapi/card-l.md",
+      "kind": "doc",
+      "symbol": "OAuth2PasswordBearer(tokenUrl, scopes) Security(check_scopes) SecurityScopes vs HTTPBearer auto_error",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom fastapi import Depends, FastAPI, HTTPException, Security, status\nfrom fastapi.security import OAuth2PasswordBearer, SecurityScopes, HTTPBearer, HTTPAuthorizationCredentials\n\noauth2 = OAuth2PasswordBearer(tokenUrl=\"token\", scopes={\"items:read\": \"Read items\", \"items:write\": \"Write\"}, auto_error=False)\n\nasync def get_user(security_scopes: SecurityScopes, token: Annotated[str | None, Depends(oauth2)]):\n    if token is None:\n        raise HTTPException(status.HTTP_401_UNAUTHORIZED, \"Not authenticated\",\n                            {\"WWW-Authenticate\": security_scopes.authenticate_header_value or \"Bearer\"})\n    return decode(token, required=security_scopes.scopes)\n\n@app.get(\"/items\", dependencies=[Security(get_user, scopes=[\"items:read\"])])\nasync def items(): ...\n\nRemoved/Deprecated vs Modern:\n- Old: `token: str = Depends(oauth2_scheme)` with manual scope strings. Modern: Security(..., scopes=[...]) + SecurityScopes parameter; OpenAPI securitySchemes now emits the scope map.\nGotchas: OAuth2PasswordBearer reads form fields username/password at tokenUrl (application/x-www-form-urlencoded), NOT JSON. HTTPBearer(auto_error=False) returns None instead of raising 403; with auto_error=True missing header yields 403 (not 401) in older Starlette — set explicitly. Security() is required for scopes; Depends() ignores the scopes kwarg."
+    },
+    {
+      "path": "packs/fastapi/card-m.md",
+      "kind": "doc",
+      "symbol": "Annotated[UploadFile, File()] Annotated[str, Form()] multipart (replaces File(...)/Form(...) defaults)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom fastapi import FastAPI, File, Form, UploadFile\n\n@app.post(\"/upload\")\nasync def upload(\n    file: Annotated[UploadFile, File(description=\"CSV\")],\n    owner: Annotated[str, Form()],\n    tags: Annotated[list[str], Form()] = [],\n):\n    data = await file.read()        # async API; .file is the SpooledTemporaryFile\n    await file.seek(0)\n    return {\"name\": file.filename, \"type\": file.content_type, \"n\": len(data), \"owner\": owner}\n\nRemoved/Deprecated vs Modern:\n- Old: `file: bytes = File(...)`, `owner: str = Form(...)`. Modern: Annotated[UploadFile, File()] / Annotated[str, Form()]. `bytes = File()` still loads whole body into RAM — prefer UploadFile streaming.\nGotchas: requires `python-multipart` installed (pip install fastapi[standard] or python-multipart) else RuntimeError at route registration. You CANNOT mix a Pydantic Body model with Form/File in the same endpoint — form endpoints take Form fields (0.115+ allows Annotated[Model, Form()]). UploadFile.size may be None; use await file.read(chunk) loops for large files. Mixing JSON Body + Form silently makes the body a form field."
+    },
+    {
+      "path": "packs/fastapi/card-n.md",
+      "kind": "doc",
+      "symbol": "WebSocket.accept/receive_text/send_json + WebSocketDisconnect handler (replaces bare receive loop)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import FastAPI, WebSocket, WebSocketDisconnect, WebSocketException, status\n\n@app.websocket(\"/ws/{room}\")\nasync def ws(websocket: WebSocket, room: str):\n    await websocket.accept()\n    try:\n        while True:\n            msg = await websocket.receive_text()\n            await websocket.send_json({\"room\": room, \"echo\": msg})\n    except WebSocketDisconnect:\n        registry.remove(room, websocket)     # client gone; do NOT send here\n\nRemoved/Deprecated vs Modern:\n- Old: unguarded `while True: await websocket.receive_text()` leaks connections and logs RuntimeError on disconnect. Modern: catch fastapi.WebSocketDisconnect (has .code, .reason).\nGotchas: HTTPException raised inside a websocket route is NOT handled by HTTP exception handlers — use WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason=...) or `await websocket.close(code=...)`. Must call accept() before send/receive; to reject before accept use `await websocket.close(code=1008)`. Path/query params and Depends work; `websocket.state` exists but request-scoped yield deps close when the socket closes. TestClient.websocket_connect is a context manager."
+    },
+    {
+      "path": "packs/fastapi/card-o.md",
+      "kind": "doc",
+      "symbol": "with TestClient(app) as client triggers lifespan (replaces bare TestClient(app) startup assumptions)",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from fastapi import FastAPI\nfrom fastapi.testclient import TestClient\n\napp = FastAPI(lifespan=lifespan)\n\ndef test_pool_ready():\n    with TestClient(app) as client:      # __enter__ runs lifespan startup\n        r = client.get(\"/health\")\n        assert r.status_code == 200\n    # __exit__ runs lifespan shutdown\n\nRemoved/Deprecated vs Modern:\n- Old: `client = TestClient(app)` then calling client.get() — with @app.on_event this historically fired startup via portal lazily in some versions; with lifespan it does NOT. On 0.115+ a bare TestClient instance never runs lifespan, so app.state.pool is missing -> AttributeError.\n- Deprecated helpers: `client.__enter__` alternatives like `app.router.startup()`; also `TestClient(app).get()` outside a with-block for stateful apps.\nGotchas: TestClient is sync (httpx-based, requires httpx>=0.23); for async tests use httpx.AsyncClient(transport=ASGITransport(app=app), base_url=\"http://test\") plus LifespanManager. raise_server_exceptions=False to assert on 500 bodies. Each `with` block re-runs lifespan — use a module-scoped fixture to avoid reconnecting DBs per test."
+    },
+    {
+      "path": "packs/fastapi/card-p.md",
+      "kind": "doc",
+      "symbol": "Annotated[str, Path(gt=0)] Annotated[str | None, Header(convert_underscores=False)] explicit param sources",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "from typing import Annotated\nfrom fastapi import FastAPI, Header, Path, Query\n\n@app.get(\"/users/{user_id}/logs\")\nasync def logs(\n    user_id: Annotated[int, Path(gt=0, title=\"User ID\")],\n    q: Annotated[str | None, Query(max_length=50, alias=\"search\")] = None,\n    x_trace: Annotated[str | None, Header()] = None,          # -> x-trace\n    x_raw: Annotated[str | None, Header(convert_underscores=False)] = None,  # -> x_raw\n):\n    return {}\n\nRemoved/Deprecated vs Modern:\n- Old: `user_id: int = Path(..., gt=0)`, `x_trace: str | None = Header(None)`. Modern: Annotated metadata + plain Python defaults; `...` (Ellipsis) is unnecessary — omit the default for required.\nGotchas: a path param name MUST appear in the route template or FastAPI asserts at startup. Header auto-converts underscores to hyphens; disable per-param with convert_underscores=False. Singular vs list: `Annotated[list[str], Header()]` collects repeated headers (X-Tag: a, X-Tag: b). Untyped/unsourced scalars default to Query — forgetting Body() on a POST scalar silently turns a body field into a query param. Use `embed=True` on Body for single-scalar JSON wrapping."
+    }
+  ]
+}

@@ -1,0 +1,128 @@
+{
+  "name": "typescript58",
+  "title": "TypeScript 5.8+",
+  "version": "5.8.x",
+  "ecosystem": "npm",
+  "semver_range": ">=5.8.0 <6.0.0",
+  "packages": [
+    "typescript"
+  ],
+  "files": [
+    "tsconfig.json",
+    "tsconfig.base.json"
+  ],
+  "chunks": [
+    {
+      "path": "packs/typescript58/card-a.md",
+      "kind": "doc",
+      "symbol": "erasableSyntaxOnly tsconfig Node 22 strip-types enum namespace parameter properties",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "`tsconfig.json` compiler option introduced in TypeScript 5.8 for Node.js `--experimental-strip-types` compatibility:\n```json\n{\n  \"compilerOptions\": {\n    \"target\": \"ES2024\",\n    \"module\": \"nodenext\",\n    \"erasableSyntaxOnly\": true,\n    \"verbatimModuleSyntax\": true\n  }\n}\n```\n```ts\n// VALID under erasableSyntaxOnly: as const object + union type\nexport const Status = { Open: 'open', Closed: 'closed' } as const;\nexport type Status = (typeof Status)[keyof typeof Status];\n// VALID class fields: declare field explicitly instead of parameter property\nexport class Client {\n  readonly baseUrl: string;\n  constructor(baseUrl: string) { this.baseUrl = baseUrl; }\n}\n```\nRemoved/Deprecated vs Modern:\n- Under `erasableSyntaxOnly: true`, TypeScript errors on any construct requiring runtime code emit: `enum`, runtime `namespace`, constructor parameter properties (`constructor(public x: number)`), and `import =` aliases.\n- `declare namespace` and `type` / `interface` remain valid because they erase completely."
+    },
+    {
+      "path": "packs/typescript58/card-b.md",
+      "kind": "doc",
+      "symbol": "checked returns in conditional expressions TypeScript 5.8 generic return narrowing",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TypeScript 5.8 checks each branch of a conditional expression directly against a function's conditional return type:\n```ts\ntype ModeResult<M extends 'json' | 'text'> = M extends 'json' ? Record<string, unknown> : string;\nexport function decodePayload<M extends 'json' | 'text'>(raw: string, mode: M): ModeResult<M> {\n  return (mode === 'json' ? JSON.parse(raw) : raw) as ModeResult<M>;\n}\n// Even better when branch types are already statically sound in TS 5.8:\nfunction pickValue<T extends boolean>(flag: T): T extends true ? number : string {\n  return flag ? 42 : 'fallback'; // Checked per branch in TS 5.8!\n}\n```\nRemoved/Deprecated vs Modern:\n- Before TS 5.8, returning `cond ? a : b` from a function returning a generic conditional type often failed with `Type 'number | string' is not assignable to type 'T extends true ? number : string'` even when branches were valid.\n- TS 5.8 instantiates the conditional return type per branch when the condition correlates with the generic type parameter (while still catching swapped branches like `flag ? 'wrong' : 42`)."
+    },
+    {
+      "path": "packs/typescript58/card-c.md",
+      "kind": "doc",
+      "symbol": "module nodenext require(esm) support module node18 node20 TypeScript 5.8",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TypeScript 5.8 adds full support for Node 22's `require()` of synchronous ESM modules under `module: 'nodenext'` and introduces stable `module: 'node18'`.\n```json\n{\n  \"compilerOptions\": {\n    \"module\": \"nodenext\",\n    \"moduleResolution\": \"nodenext\",\n    \"target\": \"ES2023\"\n  }\n}\n```\nRemoved/Deprecated vs Modern:\n- Previously, CJS files under `module: 'nodenext'` got `TS1479` when calling `require()` on an ESM dependency; TS 5.8 allows `require()` of ESM modules under `nodenext` (and disallows it under `node18` to match Node 18 LTS).\n- Remember: `module: 'nodenext'` is a rolling target; pin `module: 'node18'` when targeting Node 18 specifically without `require(esm)`."
+    },
+    {
+      "path": "packs/typescript58/card-d.md",
+      "kind": "doc",
+      "symbol": "isolatedDeclarations explicit return types const annotations fast d.ts emit",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Enable `isolatedDeclarations: true` (TS 5.5+) so tools like oxc/swc/tsgo can emit `.d.ts` files in parallel without a full type checker:\n```ts\nexport function computeRate(base: number, tax: number): number {\n  return base * (1 + tax);\n}\nexport const LIMITS: { readonly maxRetries: number; readonly timeoutMs: number } = {\n  maxRetries: 3,\n  timeoutMs: 5000,\n};\n```\nRemoved/Deprecated vs Modern:\n- Under `isolatedDeclarations: true`, EVERY exported function, method, and non-literal-primitive exported variable/property must have an explicit type annotation (`TS9007`, `TS9010`).\n- `export const cfg = { a: 1 } as const` is allowed for simple literal `as const` expressions, but computed properties, spreads, or function-call initializers require an explicit annotation.\n- Requires `declaration: true` or `composite: true` in `tsconfig.json`."
+    },
+    {
+      "path": "packs/typescript58/card-e.md",
+      "kind": "doc",
+      "symbol": "NoInfer<T> intrinsic utility type block inference site generic default",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Built-in TypeScript utility type `NoInfer<T>` (TS 5.4+, standard in 5.8):\n```ts\nexport function createMachine<S extends string>(\n  states: readonly S[],\n  initial: NoInfer<S>,\n): { states: readonly S[]; current: S } {\n  return { states, current: initial };\n}\n// createMachine(['idle', 'running'], 'typo') -> TS Error! Without NoInfer, S widens to 'idle'|'running'|'typo'.\n```\nRemoved/Deprecated vs Modern:\n- Replaces hacky `T & {}` or `[T][T extends any ? 0 : never]` tricks to prevent a secondary parameter from widening a generic type parameter.\n- `NoInfer<T>` is an intrinsic compiler type with zero runtime cost."
+    },
+    {
+      "path": "packs/typescript58/card-f.md",
+      "kind": "doc",
+      "symbol": "import attributes with type json replacing deprecated assert syntax",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Standard ES/TS 5.8 import attributes use the `with` keyword:\n```ts\nimport pkg from './package.json' with { type: 'json' };\nconst dyn = await import('./manifest.json', { with: { type: 'json' } });\n```\nRemoved/Deprecated vs Modern:\n- Old `import pkg from './package.json' assert { type: 'json' }` (`assert` keyword) is REMOVED in Node 22 and rejected under modern `module: 'nodenext'` / `esnext`.\n- Always use `with { type: 'json' }` for static imports and `{ with: { type: 'json' } }` as the second argument to dynamic `import()`.\n- Requires `resolveJsonModule: true` in `tsconfig.json`."
+    },
+    {
+      "path": "packs/typescript58/card-g.md",
+      "kind": "doc",
+      "symbol": "using await using Symbol.dispose Symbol.asyncDispose DisposableStack AsyncDisposableStack",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Explicit Resource Management (`using` / `await using`, TS 5.2+ & ESNext lib):\n```ts\nexport class FileLock implements Disposable {\n  released = false;\n  [Symbol.dispose](): void { this.released = true; }\n}\nexport function withLock<T>(fn: () => T): T {\n  using _lock = new FileLock();\n  return fn(); // _lock[Symbol.dispose]() runs deterministically on return OR throw\n}\nexport async function withSession<T>(fn: (s: AsyncDisposableStack) => Promise<T>): Promise<T> {\n  await using stack = new AsyncDisposableStack();\n  stack.defer(async () => { /* cleanup */ });\n  return await fn(stack);\n}\n```\nRemoved/Deprecated vs Modern:\n- Replaces error-prone nested `try { ... } finally { resource.close(); }` blocks.\n- `using` calls `[Symbol.dispose]()` synchronously at block exit in LIFO order; `await using` requires an `async` scope and awaits `[Symbol.asyncDispose]()` (falling back to `[Symbol.dispose]()`).\n- Include `\"esnext.disposable\"` (or `\"esnext\"`) in `tsconfig.json` `lib` when targeting older runtimes."
+    },
+    {
+      "path": "packs/typescript58/card-h.md",
+      "kind": "doc",
+      "symbol": "rewriteRelativeImportExtensions allowImportingTsExtensions ts to js emit",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TypeScript 5.7/5.8 `rewriteRelativeImportExtensions: true` lets you write `.ts` extensions in relative imports AND still emit working `.js`:\n```json\n{\n  \"compilerOptions\": {\n    \"module\": \"nodenext\",\n    \"rewriteRelativeImportExtensions\": true,\n    \"erasableSyntaxOnly\": true\n  }\n}\n```\n```ts\nimport { parseConfig } from './config.ts'; // emitted as './config.js' by tsc, runs directly in Node 22!\n```\nRemoved/Deprecated vs Modern:\n- Previously `allowImportingTsExtensions: true` required `noEmit: true` and could not produce runnable `.js` output.\n- `rewriteRelativeImportExtensions: true` rewrites relative `.ts`/`.tsx`/`.mts`/`.cts` paths to `.js`/`.mjs`/`.cjs` at emit time, while leaving dynamic non-literal paths untouched (warning: dynamic `import(variable)` is NOT rewritten)."
+    },
+    {
+      "path": "packs/typescript58/card-i.md",
+      "kind": "doc",
+      "symbol": "noUncheckedSideEffectImports tsconfig catch typos in CSS polyfill imports",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TypeScript 5.6/5.8 compiler option `noUncheckedSideEffectImports: true`:\n```json\n{\n  \"compilerOptions\": {\n    \"noUncheckedSideEffectImports\": true\n  }\n}\n```\n```ts\nimport './styles/theme.css'; // Requires ambient `declare module '*.css';` or real file; catches typos!\n```\nRemoved/Deprecated vs Modern:\n- Previously, side-effect-only imports (`import './does-not-exist';`) were silently ignored by TypeScript even when the target file was missing.\n- With `noUncheckedSideEffectImports: true`, TypeScript resolves every side-effect import and reports `TS2882` if missing; add `declare module '*.css';` in a `.d.ts` file for non-JS assets."
+    },
+    {
+      "path": "packs/typescript58/card-j.md",
+      "kind": "doc",
+      "symbol": "verbatimModuleSyntax import type export type type-only elision",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "`verbatimModuleSyntax: true` enforces explicit `import type` / `export type` for all type-only imports:\n```ts\nimport type { UserRecord } from './types.ts';\nimport { validateUser, type ValidationOptions } from './validator.ts';\nexport type { UserRecord };\n```\nRemoved/Deprecated vs Modern:\n- Replaces deprecated `importsNotUsedAsValues` and `preserveValueImports` (both removed/error in TS 5.5+).\n- Without `type` modifier, value imports are NEVER elided — if `./types.ts` only exports interfaces, `import { UserRecord }` fails with `TS1484` under `verbatimModuleSyntax: true`.\n- Essential when pairing `tsc` with single-file transpilers (esbuild, SWC, Vite, Node 22 strip-types)."
+    },
+    {
+      "path": "packs/typescript58/card-k.md",
+      "kind": "doc",
+      "symbol": "inferred type predicates array.filter Boolean narrowing TypeScript 5.5+",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "TypeScript 5.5+ automatically infers type predicates from simple filter callbacks:\n```ts\nconst raw: Array<string | null | undefined> = ['a', null, 'b', undefined];\nconst clean: string[] = raw.filter((x) => x !== null && x !== undefined);\n// Also works with named arrow functions returning a single narrowing expression:\nconst isPresent = (v: string | undefined) => v !== undefined;\nconst present: string[] = raw.map((x) => x ?? undefined).filter(isPresent);\n```\nRemoved/Deprecated vs Modern:\n- Replaces boilerplate `.filter((x): x is string => x !== null)`.\n- Gotcha: `.filter(Boolean)` still does NOT narrow `Array<string | undefined>` in standard TS `lib` (use `(x) => x != null` or explicit guard); inferred predicates only trigger when a function has NO explicit return type annotation, NO multiple conflicting returns, and returns a boolean narrowing its parameter."
+    },
+    {
+      "path": "packs/typescript58/card-l.md",
+      "kind": "doc",
+      "symbol": "const type parameters satisfies operator literal preservation validation",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Combine `const` type parameters and `satisfies` to validate structure without widening literal types:\n```ts\nexport function defineRoutes<const T extends readonly { path: string; method: 'GET' | 'POST' }[]>(routes: T): T {\n  return routes;\n}\nconst routes = defineRoutes([{ path: '/health', method: 'GET' }]); // path inferred as literal '/health'\n\nconst palette = {\n  primary: [15, 23, 42],\n  accent: '#38bdf8',\n} satisfies Record<string, string | [number, number, number]>;\npalette.accent.toUpperCase(); // Still known to be string, not string | tuple!\n```\nRemoved/Deprecated vs Modern:\n- Annotating `const palette: Record<string, string | number[]> = ...` widens every property and loses literal/per-key types; `satisfies` checks the contract while keeping narrowest inferred types.\n- `<const T>` on a function eliminates forcing every caller to write `as const` at call sites."
+    },
+    {
+      "path": "packs/typescript58/card-m.md",
+      "kind": "doc",
+      "symbol": "Uint8Array<ArrayBuffer> generic typed arrays TypeScript 5.7+ SharedArrayBuffer",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Starting in TypeScript 5.7/5.8, `Uint8Array` and all `TypedArray`s are generic over their backing buffer (`Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike>`):\n```ts\nexport function toStrictBytes(input: Uint8Array<ArrayBuffer>): Blob {\n  return new Blob([input]);\n}\nconst owned: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(8));\nconst copy: Uint8Array<ArrayBuffer> = Uint8Array.from([1, 2, 3]);\n```\nRemoved/Deprecated vs Modern:\n- Under TS 5.7/5.8, a bare `Uint8Array` defaults to `Uint8Array<ArrayBufferLike>` (which may be a `SharedArrayBuffer`), causing `TS2322` when passed to Web APIs (`new Blob([bytes])`, `crypto.subtle.digest`, `TextDecoder`) that require `ArrayBuffer` (non-shared).\n- Annotate `Uint8Array<ArrayBuffer>` (or copy via `new Uint8Array(src)` / `src.slice()`) to satisfy strict DOM/WebCrypto buffer signatures."
+    },
+    {
+      "path": "packs/typescript58/card-n.md",
+      "kind": "doc",
+      "symbol": "exactOptionalPropertyTypes noUncheckedIndexedAccess libReplacement tsconfig",
+      "start_line": 0,
+      "end_line": 0,
+      "content": "Strictness flags and TS 5.8 `--libReplacement`:\n```json\n{\n  \"compilerOptions\": {\n    \"strict\": true,\n    \"noUncheckedIndexedAccess\": true,\n    \"exactOptionalPropertyTypes\": true,\n    \"libReplacement\": false\n  }\n}\n```\n```ts\ninterface Opts { retries?: number } // Under exactOptionalPropertyTypes, { retries: undefined } is an ERROR unless retries?: number | undefined!\nconst first = items[0]; // Under noUncheckedIndexedAccess, type is T | undefined (must guard before use)\n```\nRemoved/Deprecated vs Modern:\n- `exactOptionalPropertyTypes: true` distinguishes omitted keys (`{}`) from keys explicitly set to `undefined` (`{ retries: undefined }`); add `| undefined` explicitly if callers may pass `undefined`.\n- `libReplacement: false` (TS 5.8) disables implicit `@typescript/lib-*` node_modules lookups for faster, deterministic builds."
+    }
+  ]
+}
