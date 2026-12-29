@@ -352,12 +352,13 @@ pub(crate) fn auto_context_tokens_for_model(
 ) -> u32 {
     let model_bytes = model_file.metadata().ok().map(|m| m.len());
     let family = crate::hardware::ModelFamily::from_hint(model_hint, model_bytes);
-    crate::hardware::auto_context_tokens(
+    crate::hardware::auto_context_tokens_with_spec(
         context_memory_for_family(family),
         model_bytes,
         family,
         options.kv_cache_type.as_deref(),
         options.parallel_sessions,
+        options.spec_type.as_deref(),
     )
 }
 
@@ -371,13 +372,14 @@ pub(crate) fn effective_context_tokens_for_model(
     options: &LlamaOptions,
 ) -> u32 {
     let family = crate::hardware::ModelFamily::from_hint(model_hint, model_size_bytes);
-    crate::hardware::effective_context_tokens(
+    crate::hardware::effective_context_tokens_with_spec(
         configured,
         ram_bytes,
         model_size_bytes,
         family,
         options.kv_cache_type.as_deref(),
         options.parallel_sessions,
+        options.spec_type.as_deref(),
     )
 }
 

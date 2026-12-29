@@ -20,31 +20,25 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
         "kern@9B",
         "Q4_K_M",
         5_597 * 1024 * 1024,
-        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM or 16 GB GPU)",
+        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM or 8-12 GB GPU)",
     ),
     (
         "kern@35B",
-        "UD-Q2_K_XL",
-        15_413 * 1024 * 1024,
-        "KERN-35B · UD-Q2_K_XL (15.1 GB + 10.7 GB Engram · 24 GB unified RAM)",
+        "UD-IQ2_XS",
+        12_400 * 1024 * 1024,
+        "KERN-35B · UD-IQ2_XS with MTP (12.1 GB + 10.7 GB Engram · 24 GB RAM or 16 GB GPU)",
     ),
     (
         "kern@35B",
-        "UD-IQ4_XS",
-        19 * 1024 * 1024 * 1024,
-        "KERN-35B · UD-IQ4_XS (19.1 GB + 10.7 GB Engram · 32 GB RAM or 24 GB GPU)",
+        "UD-Q3_K_XL",
+        18_464 * 1024 * 1024,
+        "KERN-35B · UD-Q3_K_XL with MTP (18.0 GB + 10.7 GB Engram · 32-36 GB RAM or 24 GB GPU)",
     ),
     (
         "kern@35B",
-        "UD-Q4_K_M",
-        22 * 1024 * 1024 * 1024,
-        "KERN-35B · UD-Q4_K_M (22.0 GB + 10.7 GB Engram · 36 GB RAM or 32 GB GPU)",
-    ),
-    (
-        "kern@35B",
-        "UD-Q5_K_M",
-        25 * 1024 * 1024 * 1024,
-        "KERN-35B · UD-Q5_K_M (25.2 GB + 14.3 GB Engram · 48 GB+ RAM or 48 GB+ GPU)",
+        "UD-Q4_K_XL",
+        23_931 * 1024 * 1024,
+        "KERN-35B · UD-Q4_K_XL with MTP (23.4 GB + 10.7 GB Engram · 48 GB+ RAM or 32 GB+ GPU)",
     ),
 ];
 
@@ -1388,13 +1382,13 @@ mod tests {
             u64::from_ne_bytes(random)
         ));
         fs::create_dir(&directory).unwrap();
-        let gguf = directory.join("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf");
+        let gguf = directory.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
         fs::write(&gguf, b"GGUF onboarding fixture").unwrap();
         let cfg = directory.join("config.toml");
 
         let kern = KernSetup {
             from_file: Some(gguf),
-            ..KernSetup::from_index(4, false)
+            ..KernSetup::from_index(3, false)
         };
         let cancel = AtomicBool::new(false);
         let (config, name) = complete_kern_setup(&cfg, None, &kern, &cancel).unwrap();
@@ -1417,25 +1411,32 @@ mod tests {
     #[test]
     fn recommends_ram_and_gpu_appropriate_kern_model_and_context_labels() {
         assert_eq!(recommended_kern_index(Some(16)), 0); // KERN-9B Q4_K_M with MTP
-        assert_eq!(recommended_kern_index(Some(24)), 1); // KERN-35B UD-Q2_K_XL
-        assert_eq!(recommended_kern_index(Some(32)), 2); // KERN-35B UD-IQ4_XS
-        assert_eq!(recommended_kern_index(Some(36)), 3); // KERN-35B UD-Q4_K_M
-        assert_eq!(recommended_kern_index(Some(48)), 4); // KERN-35B UD-Q5_K_M
-        assert_eq!(recommended_kern_index(Some(64)), 4); // KERN-35B UD-Q5_K_M
+        assert_eq!(recommended_kern_index(Some(24)), 1); // KERN-35B UD-IQ2_XS
+        assert_eq!(recommended_kern_index(Some(32)), 2); // KERN-35B UD-Q3_K_XL
+        assert_eq!(recommended_kern_index(Some(36)), 2); // KERN-35B UD-Q3_K_XL
+        assert_eq!(recommended_kern_index(Some(48)), 3); // KERN-35B UD-Q4_K_XL
+        assert_eq!(recommended_kern_index(Some(64)), 3); // KERN-35B UD-Q4_K_XL
 
-        // RTX 4070 Ti Super (16 GB VRAM) + 32 GB RAM recommends KERN-9B (index 0).
+        // RTX 4070 Ti Super (16 GB VRAM) + 32 GB RAM recommends KERN-35B UD-IQ2_XS (index 1).
         let rtx_16 = crate::hardware::recommend_for_hardware(
             Some(32 * crate::hardware::GIB),
             Some(16_376 * 1024 * 1024),
         );
-        assert_eq!(recommended_kern_index_for(&rtx_16), 0);
+        assert_eq!(recommended_kern_index_for(&rtx_16), 1);
+
+        // 12 GB discrete GPU recommends KERN-9B (index 0).
+        let rtx_12 = crate::hardware::recommend_for_hardware(
+            Some(32 * crate::hardware::GIB),
+            Some(12 * crate::hardware::GIB),
+        );
+        assert_eq!(recommended_kern_index_for(&rtx_12), 0);
 
         let choices_32 = format_kern_model_choices_for(
             &crate::hardware::recommend_for_ram(Some(32 * crate::hardware::GIB)),
             Some(32 * crate::hardware::GIB),
             None,
         );
-        assert!(choices_32[2].contains("UD-IQ4_XS"));
+        assert!(choices_32[2].contains("UD-Q3_K_XL"));
         assert!(choices_32[2].contains("128K ctx"));
         assert!(choices_32[2].contains("[Recommended]"));
         assert!(choices_32.iter().all(|c| !c.contains("KERN-27B")));

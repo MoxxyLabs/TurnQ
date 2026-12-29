@@ -91,16 +91,15 @@ pub fn render_catalog() -> String {
     "\
 TurnQ KERN Local Model Catalog (MoxxyLabs Registry)
 
-Small KERN-9B (Apache-2.0 Qwen3.5-9B · recommended for 16 GB RAM or 16 GB GPUs):
-  kern@9B              Q4_K_M with MTP (5.5 GB · 32K context · fits in 16 GB VRAM, no Engram)
+Small KERN-9B (Apache-2.0 Qwen3.5-9B · recommended for 16 GB laptops or 8-12 GB GPUs):
+  kern@9B              Q4_K_M with MTP (5.5 GB · 32K context · fits in 8-12 GB VRAM, no Engram)
 
-Flagship KERN-35B (Apache-2.0 Qwen4-35B-A3B · 3B active MoE · 24 GB+ GPU or 24-64 GB Mac):
+Flagship KERN-35B (Apache-2.0 Qwen4-35B-A3B · 3B active MoE · Unsloth Dynamic v3.5 + built-in MTP):
   kern@35B             Picks the largest Qwen4 core that fits host memory + CPU Engram shard
                        Optional --quant override:
-                         --quant UD-Q2_K_XL (15.1 GB + 10.7 GB Engram · 24 GB unified RAM)
-                         --quant UD-IQ4_XS  (19.1 GB + 10.7 GB Engram · 32 GB RAM or 24 GB GPU)
-                         --quant UD-Q4_K_M  (22.0 GB + 10.7 GB Engram · 36 GB RAM or 32 GB GPU)
-                         --quant UD-Q5_K_M  (25.2 GB + 14.3 GB Engram · 48 GB+ RAM or 48 GB+ GPU)
+                         --quant UD-IQ2_XS  (12.1 GB + 10.7 GB Engram · 24 GB RAM or 16 GB GPU)
+                         --quant UD-Q3_K_XL (18.0 GB + 10.7 GB Engram · 32-36 GB RAM or 24 GB GPU)
+                         --quant UD-Q4_K_XL (23.4 GB + 10.7 GB Engram · 48 GB+ RAM or 32 GB+ GPU)
 
 Custom Hugging Face GGUF (BYO open weights):
   hf:<org>/<repo>:<file.gguf>
@@ -109,7 +108,7 @@ Examples:
   turnq setup
   turnq install kern@9B
   turnq install kern@35B
-  turnq install kern@35B --quant UD-Q4_K_M
+  turnq install kern@35B --quant UD-Q4_K_XL
 "
     .to_owned()
 }
@@ -159,13 +158,18 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
 
     let normalized = trimmed.to_ascii_lowercase();
     match normalized.as_str() {
-        "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4" | "kern@35b-iq2m"
-        | "kern@35b-q2xl" | "kern@35b-q3xl" | "kern@35b-iq4xs" | "kern@35b-q4ks"
-        | "kern@35b-q4km" | "kern@35b-q4xl" | "kern@35b-q5km" => {
-            let inferred = if normalized.ends_with("-iq2m") {
+        "kern@35b" | "kern-35b" | "kern@qwen4" | "kern-qwen4" | "kern@35b-iq2xs"
+        | "kern@35b-iq2m" | "kern@35b-q2xl" | "kern@35b-iq3s" | "kern@35b-q3xl"
+        | "kern@35b-iq4xs" | "kern@35b-q4ks" | "kern@35b-q4km" | "kern@35b-q4xl"
+        | "kern@35b-q5km" => {
+            let inferred = if normalized.ends_with("-iq2xs") {
+                Some("UD-IQ2_XS")
+            } else if normalized.ends_with("-iq2m") {
                 Some("UD-IQ2_M")
             } else if normalized.ends_with("-q2xl") {
                 Some("UD-Q2_K_XL")
+            } else if normalized.ends_with("-iq3s") {
+                Some("UD-IQ3_S")
             } else if normalized.ends_with("-q3xl") {
                 Some("UD-Q3_K_XL")
             } else if normalized.ends_with("-iq4xs") {
@@ -181,7 +185,7 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
             } else {
                 None
             };
-            let quant = normalize_qwen4_quant(quant_override.or(inferred).unwrap_or("UD-IQ4_XS"))?;
+            let quant = normalize_qwen4_quant(quant_override.or(inferred).unwrap_or("UD-Q3_K_XL"))?;
             let (filename, slug_key, ram_note, ctx, fallbacks): (
                 &str,
                 &str,
@@ -189,65 +193,79 @@ pub fn resolve_spec(spec: &str, quant_override: Option<&str>) -> Result<Resolved
                 u32,
                 &[&str],
             ) = match quant.as_str() {
+                "UD-IQ2_XS" => (
+                    "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+                    "iq2xs",
+                    "12.1 GB core + 10.7 GB CPU Engram · 24 GB RAM or 16 GB GPU",
+                    131_072,
+                    &["kern-qwen4-iq2xs-core", "kern-qwen4-q2xl-core"],
+                ),
                 "UD-IQ2_M" => (
                     "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
                     "iq2m",
-                    "14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs (experimental)",
+                    "14.1 GB core + 10.7 GB CPU Engram · 24 GB Macs",
                     32_768,
-                    &["kern-qwen4-iq2m-core", "kern-qwen4-q2xl-core"],
+                    &["kern-qwen4-iq2m-core", "kern-qwen4-iq2xs-core", "kern-qwen4-q2xl-core"],
                 ),
                 "UD-Q2_K_XL" => (
                     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
                     "q2xl",
-                    "15.1 GB core + 10.7 GB CPU Engram · tight 24-32 GB Macs",
+                    "15.1 GB core + 10.7 GB CPU Engram · 24 GB Macs",
                     32_768,
-                    &["kern-qwen4-q2xl-core", "kern-qwen4-iq2m-core"],
+                    &["kern-qwen4-q2xl-core", "kern-qwen4-iq2xs-core", "kern-qwen4-iq2m-core"],
+                ),
+                "UD-IQ3_S" => (
+                    "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+                    "iq3s",
+                    "17.1 GB core + 10.7 GB CPU Engram · 32 GB RAM or 24 GB GPU",
+                    131_072,
+                    &["kern-qwen4-iq3s-core", "kern-qwen4-q3xl-core", "kern-qwen4-iq2xs-core"],
                 ),
                 "UD-Q3_K_XL" => (
                     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
                     "q3xl",
-                    "18.0 GB core + 10.7 GB CPU Engram · 32 GB Macs (+1 GB headroom)",
-                    65_536,
+                    "18.0 GB core + 10.7 GB CPU Engram · 32-36 GB RAM or 24 GB GPU",
+                    131_072,
                     &["kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"],
                 ),
                 "UD-IQ4_XS" => (
                     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
                     "iq4xs",
-                    "19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs (verified flagship)",
-                    65_536,
-                    &["kern-qwen4-iq4xs-core"],
+                    "19.1 GB core + 10.7 GB CPU Engram · 32 GB Macs (legacy v1)",
+                    131_072,
+                    &["kern-qwen4-iq4xs-core", "kern-qwen4-q3xl-core"],
                 ),
                 "UD-Q4_K_S" => (
                     "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
                     "q4ks",
                     "21.1 GB core + 10.7 GB CPU Engram · 36 GB Macs",
-                    65_536,
-                    &["kern-qwen4-q4ks-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                    131_072,
+                    &["kern-qwen4-q4ks-core", "kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"],
                 ),
                 "UD-Q4_K_M" => (
                     "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
                     "q4km",
                     "22.0 GB core + 10.7 GB CPU Engram · 36 GB+ Macs",
-                    65_536,
-                    &["kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                    131_072,
+                    &["kern-qwen4-q4km-core", "kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"],
                 ),
                 "UD-Q4_K_XL" => (
                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
                     "q4xl",
-                    "23.0 GB core + 10.7 GB CPU Engram · 48 GB+ Macs",
-                    65_536,
-                    &["kern-qwen4-q4xl-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                    "23.4 GB core + 10.7 GB CPU Engram · 48 GB+ RAM or 32 GB+ GPU",
+                    131_072,
+                    &["kern-qwen4-q4xl-core", "kern-qwen4-q3xl-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
                 ),
                 "UD-Q5_K_M" => (
                     "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
                     "q5km",
                     "25.2 GB core + 14.3 GB CPU Engram · 48-64 GB+ Macs",
-                    65_536,
-                    &["kern-qwen4-q5km-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
+                    131_072,
+                    &["kern-qwen4-q5km-core", "kern-qwen4-q4xl-core", "kern-qwen4-q4km-core", "kern-qwen4-iq4xs-core"],
                 ),
                 _ => {
                     return Err(format!(
-                        "Unsupported quant {quant:?} for kern@35B. Choose UD-IQ2_M, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_S, UD-Q4_K_M, UD-Q4_K_XL, or UD-Q5_K_M."
+                        "Unsupported quant {quant:?} for kern@35B. Choose UD-IQ2_XS, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_S, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_S, UD-Q4_K_M, UD-Q4_K_XL, or UD-Q5_K_M."
                     ));
                 }
             };
@@ -437,8 +455,10 @@ fn normalize_quant(raw: &str) -> Result<String, String> {
 fn normalize_qwen4_quant(raw: &str) -> Result<String, String> {
     let up = normalize_quant(raw)?;
     Ok(match up.as_str() {
+        "IQ2XS" | "IQ2_XS" | "UD-IQ2_XS" => "UD-IQ2_XS".into(),
         "IQ2M" | "IQ2_M" | "UD-IQ2_M" => "UD-IQ2_M".into(),
         "Q2XL" | "Q2_K_XL" | "UD-Q2_K_XL" => "UD-Q2_K_XL".into(),
+        "IQ3S" | "IQ3_S" | "UD-IQ3_S" => "UD-IQ3_S".into(),
         "Q3XL" | "Q3_K_XL" | "UD-Q3_K_XL" => "UD-Q3_K_XL".into(),
         "IQ4XS" | "IQ4_XS" | "UD-IQ4_XS" => "UD-IQ4_XS".into(),
         "Q4KS" | "Q4_K_S" | "UD-Q4_K_S" => "UD-Q4_K_S".into(),
@@ -456,8 +476,10 @@ fn is_qwen4_bundle_spec(spec_lower: &str) -> bool {
             | "kern-35b"
             | "kern@qwen4"
             | "kern-qwen4"
+            | "kern@35b-iq2xs"
             | "kern@35b-iq2m"
             | "kern@35b-q2xl"
+            | "kern@35b-iq3s"
             | "kern@35b-q3xl"
             | "kern@35b-iq4xs"
             | "kern@35b-q4ks"
@@ -465,6 +487,22 @@ fn is_qwen4_bundle_spec(spec_lower: &str) -> bool {
             | "kern@35b-q4xl"
             | "kern@35b-q5km"
     )
+}
+
+fn qwen4_engram_args(shard_path: &str) -> Vec<String> {
+    [
+        "--ple",
+        shard_path,
+        "-ot",
+        "per_layer_token_embd=CPU",
+        "--load-mode",
+        "mmap",
+        "--lazy-mode",
+        "on",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn has_explicit_qwen4_quant(spec_lower: &str, quant_override: Option<&str>) -> bool {
@@ -475,10 +513,11 @@ fn has_explicit_qwen4_quant(spec_lower: &str, quant_override: Option<&str>) -> b
         )
 }
 
-fn select_qwen4_bundle_core<'a>(
+fn select_qwen4_bundle_core_for_hardware<'a>(
     releases: &'a [portal::CatalogRelease],
     explicit_slugs: Option<&[String]>,
     ram_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
     spec: &str,
 ) -> Result<&'a portal::CatalogRelease, String> {
     if let Some(slugs) = explicit_slugs {
@@ -497,15 +536,29 @@ fn select_qwen4_bundle_core<'a>(
         }
         return Ok(release);
     }
-    if let Some(core) = portal::qwen4_core_for_ram(releases, ram_bytes) {
+    if let Some(core) = portal::qwen4_core_for_hardware(releases, ram_bytes, vram_bytes) {
         return Ok(core);
     }
-    if let Some(note) = portal::qwen4_memory_note(releases, ram_bytes) {
+    let effective_ram = match (ram_bytes, vram_bytes) {
+        (Some(ram), Some(vram)) => Some(crate::hardware::model_memory_bytes(ram, Some(vram))),
+        _ => ram_bytes,
+    };
+    if let Some(note) = portal::qwen4_memory_note(releases, effective_ram) {
         return Err(note);
     }
     Err(format!(
         "No approved Qwen4-35B-A3B release was found in your MoxxyLabs Registry catalog for {spec:?}. Run `turnq adapter list` to inspect available releases, or pass `--from-file /path/to/model.gguf`."
     ))
+}
+
+#[cfg(test)]
+fn select_qwen4_bundle_core<'a>(
+    releases: &'a [portal::CatalogRelease],
+    explicit_slugs: Option<&[String]>,
+    ram_bytes: Option<u64>,
+    spec: &str,
+) -> Result<&'a portal::CatalogRelease, String> {
+    select_qwen4_bundle_core_for_hardware(releases, explicit_slugs, ram_bytes, None, spec)
 }
 
 fn install_qwen4_bundle(
@@ -534,18 +587,22 @@ fn install_qwen4_bundle(
     }
 
     let catalog = portal::adapter_list(None)?;
-    let core_release = select_qwen4_bundle_core(
+    let core_release = select_qwen4_bundle_core_for_hardware(
         &catalog.releases,
         explicit_slugs.as_deref(),
-        portal::host_ram(),
+        crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test)),
+        crate::gpu::primary_vram_bytes().filter(|_| !cfg!(test)),
         &options.spec,
     )?;
 
     if let Some(vram) = crate::gpu::primary_vram_bytes() {
         let vram_gib = vram as f64 / crate::hardware::GIB as f64;
-        if vram_gib < 22.0 {
+        let core_gib = core_release.size_mb / 1024.0;
+        if core_gib > 0.0 && core_gib + 1.5 > vram_gib {
             eprintln!(
-                "Note: KERN-35B exceeds your {:.0} GB GPU, so part of it will offload to system RAM. For full GPU speed, `turnq install kern@9B` installs the 5.5 GB model.",
+                "Note: {} ({:.1} GB) exceeds your {:.0} GB GPU, so part of it will offload to system RAM. For full GPU speed, pick a smaller quant or `turnq install kern@9B`.",
+                core_release.slug,
+                core_gib,
                 vram_gib.round()
             );
         }
@@ -573,17 +630,8 @@ fn install_qwen4_bundle(
     let engine_args: Vec<String> = pulled_core
         .shard_pull
         .as_deref()
-        .into_iter()
-        .flat_map(|shard| {
-            [
-                "--ple",
-                shard.artifact_path.as_str(),
-                "-ot",
-                "per_layer_token_embd=CPU",
-            ]
-        })
-        .map(str::to_owned)
-        .collect();
+        .map(|shard| qwen4_engram_args(&shard.artifact_path))
+        .unwrap_or_default();
 
     let core_path = PathBuf::from(&pulled_core.artifact_path);
     let core_fname = core_path
@@ -794,8 +842,8 @@ fn infer_profile_spec_for_base(slug: &str, base_model: &str, filename: &str) -> 
             repo: String::new(),
             filename: filename.to_owned(),
             registry_slugs: Vec::new(),
-            // Hardware sizing clamps this to 32K on 24 GB Macs and keeps 64K on 32 GB+.
-            context_tokens: 65_536,
+            // Hardware sizing clamps this per machine up to 128K.
+            context_tokens: 131_072,
             max_output_tokens: 16_384,
             ram_note: "KERN Qwen4-35B-A3B".into(),
         }
@@ -1095,10 +1143,8 @@ pub fn register_pulled_result(
         let whole = !portal::is_shard_slug(&base.slug)
             && (portal::shard_slug(&base.slug).is_none() || shard.is_some());
         let engine_args: Vec<String> = shard
-            .into_iter()
-            .flat_map(|shard| ["--ple", shard.as_str(), "-ot", "per_layer_token_embd=CPU"])
-            .map(str::to_owned)
-            .collect();
+            .map(|shard| qwen4_engram_args(shard))
+            .unwrap_or_default();
         if base_path.extension().and_then(|e| e.to_str()) == Some("gguf")
             && base_path.is_file()
             && whole
@@ -1339,17 +1385,8 @@ fn pull_from_moxxy_registry(
     let engine_args: Vec<String> = pulled
         .shard_pull
         .as_deref()
-        .into_iter()
-        .flat_map(|shard| {
-            [
-                "--ple",
-                shard.artifact_path.as_str(),
-                "-ot",
-                "per_layer_token_embd=CPU",
-            ]
-        })
-        .map(str::to_owned)
-        .collect();
+        .map(|shard| qwen4_engram_args(&shard.artifact_path))
+        .unwrap_or_default();
     Ok((
         PathBuf::from(pulled.artifact_path),
         pulled.sha256,
@@ -1560,17 +1597,8 @@ fn register_in_config(
                     )
                     .min(*context_tokens)
                 };
-                let default_spec = if is_qwen4 {
-                    // Qwen4's 2B MTP head costs 1.87 GiB wired (off on <=36 GB Macs), and
-                    // on real agent steps ngram-simple decoded 6% slower than no speculation
-                    // (paired runs, Mac mini M4, 2026-12-22).
-                    None
-                } else {
-                    Some(crate::hardware::default_spec_for_artifact(
-                        artifact_path,
-                        family,
-                    ))
-                };
+                let default_spec =
+                    crate::hardware::default_spec_for_artifact(artifact_path, family);
                 let mut combined_extra_args = engine_args.to_vec();
                 if is_qwen4 || is_9b {
                     let has_arg = |args: &[String], flag: &str| {
@@ -1791,9 +1819,29 @@ mod tests {
                 ..
             } => {
                 assert_eq!(id, "kern-qwen4");
-                assert_eq!(filename, "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
-                assert_eq!(registry_slugs, vec!["kern-qwen4-iq4xs-core"]);
-                assert_eq!(context_tokens, 65_536);
+                assert_eq!(filename, "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf");
+                assert_eq!(
+                    registry_slugs,
+                    vec!["kern-qwen4-q3xl-core", "kern-qwen4-iq4xs-core"]
+                );
+                assert_eq!(context_tokens, 131_072);
+            }
+            _ => panic!("expected model"),
+        }
+        let m35_iq2 = resolve_spec("kern@35B", Some("iq2xs")).unwrap();
+        match m35_iq2 {
+            ResolvedSpec::Model {
+                filename,
+                registry_slugs,
+                context_tokens,
+                ..
+            } => {
+                assert_eq!(filename, "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf");
+                assert_eq!(
+                    registry_slugs,
+                    vec!["kern-qwen4-iq2xs-core", "kern-qwen4-q2xl-core"]
+                );
+                assert_eq!(context_tokens, 131_072);
             }
             _ => panic!("expected model"),
         }
@@ -1807,7 +1855,7 @@ mod tests {
             } => {
                 assert_eq!(filename, "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
                 assert_eq!(registry_slugs[0], "kern-qwen4-q4km-core");
-                assert_eq!(context_tokens, 65_536);
+                assert_eq!(context_tokens, 131_072);
             }
             _ => panic!("expected model"),
         }
@@ -2382,6 +2430,10 @@ mod tests {
                 engram.artifact_path.as_str(),
                 "-ot",
                 "per_layer_token_embd=CPU",
+                "--load-mode",
+                "mmap",
+                "--lazy-mode",
+                "on",
                 "--reasoning-budget",
                 "1024",
                 "--cache-ram",
@@ -2484,5 +2536,151 @@ mod tests {
             adapters,
             vec!["mod-nextjs16-jsts-qwen4", "mod-python-qwen4"]
         );
+
+        // Mixed legacy + UD3.5 catalog still selects each tier's recommended UD3.5 core
+        // instead of being shadowed by slightly larger legacy v1 cores.
+        let mixed_catalog = vec![
+            release("kern-qwen4-iq2xs-core", "Qwen4-35B-A3B", 12_400.0),
+            release("kern-qwen4-q2xl-core", "Qwen4-35B-A3B", 15_413.0),
+            release("kern-qwen4-q3xl-core", "Qwen4-35B-A3B", 18_464.0),
+            release("kern-qwen4-iq4xs-core", "Qwen4-35B-A3B", 19_566.0),
+            release("kern-qwen4-q4xl-core", "Qwen4-35B-A3B", 23_931.0),
+            release("kern-qwen4-q5km-core", "Qwen4-35B-A3B", 25_764.0),
+            release("kern-qwen4-iq4xs-engram", "Qwen4-35B-A3B", 10_987.0),
+        ];
+        // Unified RAM tiers
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(24 * gib),
+                None,
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-iq2xs-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(32 * gib),
+                None,
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q3xl-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(48 * gib),
+                None,
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q4xl-core"
+        );
+        // Discrete GPU tiers (16 GB RTX 4070 Ti Super, 24 GB RTX 4090, 32 GB RTX 5090)
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(32 * gib),
+                Some(16 * gib),
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-iq2xs-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(32 * gib),
+                Some(24 * gib),
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q3xl-core"
+        );
+        assert_eq!(
+            select_qwen4_bundle_core_for_hardware(
+                &mixed_catalog,
+                None,
+                Some(32 * gib),
+                Some(32 * gib),
+                "kern@35B"
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q4xl-core"
+        );
+        // Low host RAM (6 GB) cannot hold the CPU Engram + OS even with a 16 GB GPU.
+        assert!(crate::hardware::on_card_memory_bytes(6 * gib, 16 * gib).is_none());
+        assert!(select_qwen4_bundle_core_for_hardware(
+            &mixed_catalog,
+            None,
+            Some(6 * gib),
+            Some(16 * gib),
+            "kern@35B"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn qwen4_with_mtp_tensors_enables_draft_mtp_depth_2_automatically() {
+        let mut r = [0u8; 4];
+        let _ = getrandom::fill(&mut r);
+        let root =
+            std::env::temp_dir().join(format!("turnq-qwen4-mtp-{:08x}", u32::from_ne_bytes(r)));
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.toml");
+
+        // Build a minimal GGUF v3 header containing a Qwen4 `.nextn.` MTP tensor.
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend(1u64.to_le_bytes()); // 1 tensor
+        header.extend(0u64.to_le_bytes()); // 0 metadata
+        let tname = b"blk.40.nextn.eh_proj.weight";
+        header.extend((tname.len() as u64).to_le_bytes());
+        header.extend(tname);
+        header.extend(1u32.to_le_bytes());
+        header.extend(4096u64.to_le_bytes());
+        header.extend(0u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        let gguf = root.join("Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf");
+        fs::write(&gguf, header).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run(
+            &InstallOptions {
+                spec: "kern@35B".into(),
+                config_path: cfg_path.clone(),
+                profile_override: None,
+                quant: Some("UD-Q3_K_XL".into()),
+                dir: Some(root.join("models")),
+                from_file: Some(gguf),
+                engine: Some("llama-server".into()),
+                set_default: true,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let loaded = Config::load(Some(cfg_path)).unwrap();
+        let prof = &loaded.profiles["kern-qwen4"];
+        assert_eq!(prof.spec_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(prof.spec_draft_n_max, Some(2));
+        assert_eq!(
+            prof.effective_preserve_thinking_for("kern-qwen4", None),
+            Some(true)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

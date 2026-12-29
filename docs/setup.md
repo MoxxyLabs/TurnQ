@@ -18,20 +18,19 @@ If you do not already have a model running, pick the recommended **KERN** option
 
 | Hardware | Recommended Model | Size | Default Context |
 | --- | --- | --- | --- |
-| 16 GB GPU (e.g. RTX 4070 Ti Super / 4080) or 16 GB laptop | `kern@9B` `Q4_K_M` | 5.5 GB, no Engram | 32K |
-| 24 GB Mac (unified RAM) | `kern@35B` `UD-Q2_K_XL` | 15.1 GB + 10.7 GB CPU Engram | 32K |
-| 24 GB GPU (e.g. RTX 3090 / 4090) or 32 GB Mac | `kern@35B` `UD-IQ4_XS` | 19.1 GB + 10.7 GB CPU Engram | 64K-128K |
-| 32 GB GPU or 36 GB Mac | `kern@35B` `UD-Q4_K_M` | 22.0 GB + 10.7 GB CPU Engram | 64K-128K |
-| 48 GB+ GPU or 48 GB+ Mac | `kern@35B` `UD-Q5_K_M` | 25.2 GB + 14.3 GB CPU Engram | 64K-128K |
+| 8-12 GB GPU or 16 GB laptop | `kern@9B` `Q4_K_M` (MTP) | 5.5 GB, no Engram | 32K |
+| 16 GB GPU (e.g. RTX 4070 Ti Super / 4080) or 24 GB Mac | `kern@35B` `UD-IQ2_XS` (MTP) | 12.1 GB + 10.7 GB CPU Engram | 64K-128K |
+| 24 GB GPU (e.g. RTX 3090 / 4090) or 32-36 GB Mac | `kern@35B` `UD-Q3_K_XL` (MTP) | 18.0 GB + 10.7 GB CPU Engram | 128K |
+| 32 GB+ GPU or 48 GB+ Mac | `kern@35B` `UD-Q4_K_XL` (MTP) | 23.4 GB + 10.7 GB CPU Engram | 128K |
 
-Downloads resume automatically with HTTP `Range` if interrupted and never build per-cartridge model copies during install. On Windows, macOS (Apple Silicon), and Linux (x64/arm64), TurnQ downloads a pinned `llama.cpp` build automatically if `llama-server` is not already on `PATH`.
+Downloads resume automatically with HTTP `Range` if interrupted and never build per-cartridge model copies during install. When a KERN GGUF carries built-in Multi-Token Prediction (`.nextn.`) tensors, TurnQ enables `--spec-type draft-mtp` automatically (depth `2` on KERN-35B, depth `6` on KERN-9B) and uses lazy mmap (`--load-mode mmap --lazy-mode on`) for Qwen4's CPU Engram shard. On Windows, macOS (Apple Silicon), and Linux (x64/arm64), TurnQ downloads a pinned `llama.cpp` build automatically if `llama-server` is not already on `PATH`.
 
 The same from the shell:
 
 ```sh
 turnq install kern@9B
 turnq install kern@35B
-turnq install kern@35B --quant UD-Q4_K_M
+turnq install kern@35B --quant UD-Q4_K_XL
 turnq engine install
 ```
 

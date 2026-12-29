@@ -154,20 +154,39 @@ impl Thinking {
     }
 
     /// Arguments for the chat template. Qwen and KERN templates read
-    /// `enable_thinking`. KERN also reads `reasoning_effort` and rejects any
-    /// value other than low, medium and xhigh.
-    pub fn template_kwargs(self) -> Option<Value> {
+    /// `enable_thinking`. Legacy KERN-27B reads `low`/`medium`/`xhigh`, while
+    /// Qwen4-35B-A3B accepts only `low`, `high`, `xhigh` and `off` (rejecting
+    /// `medium` with a template exception) and supports `preserve_thinking`.
+    pub fn template_kwargs_for(
+        self,
+        family: ModelFamily,
+        preserve_thinking: Option<bool>,
+    ) -> Option<Value> {
+        let is_qwen4 = family == ModelFamily::KernQwen4;
         let effort = match self {
-            Self::Auto => return None,
-            Self::Off => return Some(json!({"enable_thinking": false})),
+            Self::Auto => {
+                return preserve_thinking.map(|preserve| json!({"preserve_thinking": preserve}));
+            }
+            Self::Off => {
+                let mut kwargs = json!({"enable_thinking": false});
+                if let Some(preserve) = preserve_thinking {
+                    kwargs["preserve_thinking"] = json!(preserve);
+                }
+                return Some(kwargs);
+            }
             Self::On => None,
             Self::Low => Some("low"),
+            Self::Medium if is_qwen4 => Some("high"),
             Self::Medium => Some("medium"),
+            Self::High if is_qwen4 => Some("high"),
             Self::High | Self::XHigh => Some("xhigh"),
         };
         let mut kwargs = json!({"enable_thinking": true});
         if let Some(effort) = effort {
             kwargs["reasoning_effort"] = json!(effort);
+        }
+        if let Some(preserve) = preserve_thinking {
+            kwargs["preserve_thinking"] = json!(preserve);
         }
         Some(kwargs)
     }
@@ -316,6 +335,11 @@ pub struct Profile {
     pub escape_control_tags: Option<bool>,
     pub kv_cache_type: Option<String>,
     pub reasoning: Option<String>,
+    /// Keep prior assistant `reasoning_content` across turns and pass
+    /// `preserve_thinking` in `chat_template_kwargs`. Defaults to `true` for
+    /// local Qwen4 / `kern@35B` profiles (`llama.cpp` and `local-openai-compatible`),
+    /// and `false` elsewhere.
+    pub preserve_thinking: Option<bool>,
     pub spec_type: Option<String>,
     pub spec_draft_model: Option<PathBuf>,
     pub spec_draft_sha256: Option<String>,
@@ -976,6 +1000,46 @@ impl Profile {
 
     pub fn effective_max_output_tokens(&self) -> u32 {
         self.max_output_tokens().min(HARD_MAX_STEP_OUTPUT_TOKENS)
+    }
+
+    pub(crate) fn model_family_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> ModelFamily {
+        if self.is_kern_qwen4(profile_name, model_file) {
+            return ModelFamily::KernQwen4;
+        }
+        let from_model = ModelFamily::from_hint(&self.model, None);
+        if from_model != ModelFamily::Other {
+            return from_model;
+        }
+        let from_profile = ModelFamily::from_hint(profile_name, None);
+        if from_profile != ModelFamily::Other {
+            return from_profile;
+        }
+        model_file
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|name| ModelFamily::from_hint(name, None))
+            .unwrap_or(ModelFamily::Other)
+    }
+
+    /// Whether multi-turn reasoning preservation (`preserve_thinking`) is sent
+    /// to the chat template and retained across turns until compaction trims it.
+    pub fn effective_preserve_thinking_for(
+        &self,
+        profile_name: &str,
+        model_file: Option<&Path>,
+    ) -> Option<bool> {
+        if let Some(explicit) = self.preserve_thinking {
+            return Some(explicit);
+        }
+        (matches!(
+            self.provider,
+            ProviderKind::Llama | ProviderKind::LocalCompatible
+        ) && self.is_kern_qwen4(profile_name, model_file))
+        .then_some(true)
     }
 
     fn is_kern_qwen4(&self, profile_name: &str, model_file: Option<&Path>) -> bool {

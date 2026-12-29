@@ -146,6 +146,7 @@ pub(crate) fn run(
             .map_err(CliError::usage)?;
     }
     let mut session = Session::new();
+    session.soft_loop = std::env::var_os("TURNQ_SOFT_LOOP").is_some_and(|value| value == "1");
     session.yolo_mode = initial_yolo;
     let mut meta = SessionMeta::fresh();
     let mut resumed_ui: Option<(Vec<Vec<serde_json::Value>>, Option<terminal::HistoryPager>)> =

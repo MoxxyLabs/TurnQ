@@ -1545,7 +1545,11 @@ fn resolve_base_model_release<'a>(
         if is_base_model_slug(requested_slug) {
             return None;
         }
-        return qwen4_core_for_ram(releases, host_ram());
+        return qwen4_core_for_hardware(
+            releases,
+            crate::provider::daemon::host_ram_bytes().filter(|_| !cfg!(test)),
+            crate::gpu::primary_vram_bytes().filter(|_| !cfg!(test)),
+        );
     }
     let prefer_q3 = !cfg!(test) && crate::provider::daemon::prefers_compact_q3();
     resolve_base_model_release_for_ram(requested_slug, base_model, releases, prefer_q3)
@@ -1565,6 +1569,45 @@ pub(crate) fn qwen4_core_for_ram(
     cores
         .into_iter()
         .find(|core| core.size_mb <= 0.0 || qwen4_memory_needed(core) <= ram_gib)
+}
+
+/// The best published Qwen4 core for this host. Prefers the hardware tier's
+/// recommended UD3.5 core when published and within host memory (preventing
+/// larger legacy cores from shadowing UD3.5 in a mixed catalog). On a discrete
+/// GPU, falls back to the largest VRAM-resident core before shared GPU + RAM.
+pub(crate) fn qwen4_core_for_hardware(
+    releases: &[CatalogRelease],
+    ram_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+) -> Option<&CatalogRelease> {
+    let cores = qwen4_cores(releases);
+    if let Some(preferred_slug) = crate::hardware::recommended_qwen4_slug(ram_bytes, vram_bytes) {
+        let budget_bytes = match (ram_bytes, vram_bytes) {
+            (Some(ram), Some(vram)) => crate::hardware::on_card_memory_bytes(ram, vram)
+                .or_else(|| Some(crate::hardware::model_memory_bytes(ram, Some(vram)))),
+            _ => ram_bytes,
+        };
+        let budget_gib =
+            budget_bytes.map_or(f64::INFINITY, |b| b as f64 / crate::hardware::GIB as f64);
+        if let Some(preferred) = cores.iter().copied().find(|core| {
+            core.slug.eq_ignore_ascii_case(preferred_slug)
+                && (core.size_mb <= 0.0 || qwen4_memory_needed(core) <= budget_gib)
+        }) {
+            return Some(preferred);
+        }
+    }
+    if let (Some(ram), Some(vram)) = (ram_bytes, vram_bytes) {
+        if let Some(on_card) = crate::hardware::on_card_memory_bytes(ram, vram) {
+            if let Some(core) = qwen4_core_for_ram(releases, Some(on_card)) {
+                return Some(core);
+            }
+        }
+        return qwen4_core_for_ram(
+            releases,
+            Some(crate::hardware::model_memory_bytes(ram, Some(vram))),
+        );
+    }
+    qwen4_core_for_ram(releases, ram_bytes)
 }
 
 /// All published VELM LoRA adapters targeting Qwen4, sorted by slug.

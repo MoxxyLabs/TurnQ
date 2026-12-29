@@ -86,35 +86,52 @@ pub(crate) fn recommend_for_hardware(
     // IQ4_XS/Q4_K_M, 14.3 GB for Q5_K_M).
     let ram_gib = ram_bytes.map(|ram| ram as f64 / GIB as f64);
     let ram_fits_engram_11g = ram_gib.is_none_or(|g| g >= 14.0);
-    let ram_fits_engram_14g = ram_gib.is_none_or(|g| g >= 20.0);
-    if vram_gib < 22.0 || !ram_fits_engram_11g {
+    if vram_gib < 14.5 || !ram_fits_engram_11g {
         HardwareRecommendation {
             spec: "kern@9B",
             quant: "Q4_K_M",
             label: "kern-9b Q4_K_M (5.5 GB)",
             default_context_tokens: 32_768,
         }
-    } else if vram_gib < 29.0 {
+    } else if vram_gib < 20.5 {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-IQ4_XS",
-            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
-            default_context_tokens: 131_072,
+            quant: "UD-IQ2_XS",
+            label: "kern-qwen4 UD-IQ2_XS (12.1 GB core + 10.7 GB Engram)",
+            default_context_tokens: 65_536,
         }
-    } else if vram_gib < 35.0 || !ram_fits_engram_14g {
+    } else if vram_gib < 28.0 {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-Q4_K_M",
-            label: "kern-qwen4 UD-Q4_K_M (22.0 GB core + 10.7 GB Engram)",
+            quant: "UD-Q3_K_XL",
+            label: "kern-qwen4 UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram)",
             default_context_tokens: 131_072,
         }
     } else {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-Q5_K_M",
-            label: "kern-qwen4 UD-Q5_K_M (25.2 GB core + 14.3 GB Engram)",
+            quant: "UD-Q4_K_XL",
+            label: "kern-qwen4 UD-Q4_K_XL (23.4 GB core + 10.7 GB Engram)",
             default_context_tokens: 131_072,
         }
+    }
+}
+
+/// Registry core slug recommended for this hardware when `kern@35B` fits, or
+/// `None` when the machine should use `kern@9B`.
+pub(crate) fn recommended_qwen4_slug(
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+) -> Option<&'static str> {
+    let rec = recommend_for_hardware(ram_bytes, primary_vram_bytes);
+    if !rec.spec.eq_ignore_ascii_case("kern@35B") {
+        return None;
+    }
+    match rec.quant {
+        "UD-IQ2_XS" => Some("kern-qwen4-iq2xs-core"),
+        "UD-Q3_K_XL" => Some("kern-qwen4-q3xl-core"),
+        "UD-Q4_K_XL" => Some("kern-qwen4-q4xl-core"),
+        _ => None,
     }
 }
 
@@ -149,18 +166,17 @@ pub(crate) fn context_memory_for_kern(
     )
 }
 
-/// Canonical RAM-to-model recommendation (updated for Qwen4-35B-A3B flagship):
+/// Canonical RAM-to-model recommendation (Unsloth Dynamic v3.5 Qwen4-35B-A3B lineup):
 /// - <= 18 GB (16 GB laptops): KERN-9B Q4_K_M with its MTP head @ 32K (5.5 GB)
-/// - 19..=26 GB (24 GB Macs):  Qwen4-35B-A3B UD-Q2_K_XL @ 32K (15.1 GB core + 10.7 GB CPU Engram)
-/// - 27..=34 GB (32 GB Macs):  Qwen4-35B-A3B UD-IQ4_XS @ 128K (19.1 GB core + 10.7 GB CPU Engram)
-/// - 35..=44 GB (36 GB Macs):  Qwen4-35B-A3B UD-Q4_K_M @ 128K (22.0 GB core + 10.7 GB CPU Engram)
-/// - >= 45 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q5_K_M @ 128K (25.2 GB core + 14.3 GB CPU Engram)
+/// - 19..=26 GB (24 GB Macs):  Qwen4-35B-A3B UD-IQ2_XS @ 128K (12.1 GB core + 10.7 GB CPU Engram)
+/// - 27..=38 GB (32-36 GB):    Qwen4-35B-A3B UD-Q3_K_XL @ 128K (18.0 GB core + 10.7 GB CPU Engram)
+/// - >= 39 GB (48-64+ GB):     Qwen4-35B-A3B UD-Q4_K_XL @ 128K (23.4 GB core + 10.7 GB CPU Engram)
 pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendation {
     let Some(ram) = ram_bytes else {
         return HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-IQ4_XS",
-            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
+            quant: "UD-Q3_K_XL",
+            label: "kern-qwen4 UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram)",
             default_context_tokens: 65_536,
         };
     };
@@ -175,29 +191,22 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
     } else if ram_gb <= 26 {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-Q2_K_XL",
-            label: "kern-qwen4 UD-Q2_K_XL (15.1 GB core + 10.7 GB Engram)",
-            default_context_tokens: 32_768,
-        }
-    } else if ram_gb <= 34 {
-        HardwareRecommendation {
-            spec: "kern@35B",
-            quant: "UD-IQ4_XS",
-            label: "kern-qwen4 UD-IQ4_XS (19.1 GB core + 10.7 GB Engram)",
+            quant: "UD-IQ2_XS",
+            label: "kern-qwen4 UD-IQ2_XS (12.1 GB core + 10.7 GB Engram)",
             default_context_tokens: 131_072,
         }
-    } else if ram_gb <= 44 {
+    } else if ram_gb <= 38 {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-Q4_K_M",
-            label: "kern-qwen4 UD-Q4_K_M (22.0 GB core + 10.7 GB Engram)",
+            quant: "UD-Q3_K_XL",
+            label: "kern-qwen4 UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram)",
             default_context_tokens: 131_072,
         }
     } else {
         HardwareRecommendation {
             spec: "kern@35B",
-            quant: "UD-Q5_K_M",
-            label: "kern-qwen4 UD-Q5_K_M (25.2 GB core + 14.3 GB Engram)",
+            quant: "UD-Q4_K_XL",
+            label: "kern-qwen4 UD-Q4_K_XL (23.4 GB core + 10.7 GB Engram)",
             default_context_tokens: 131_072,
         }
     }
@@ -207,6 +216,7 @@ pub(crate) fn recommend_for_ram(ram_bytes: Option<u64>) -> HardwareRecommendatio
 /// whole context of KV. Qwen4-35B-A3B has 10 attention layers, so a second slot adds
 /// about 0.33 GiB at 32K. Dense models would double their KV. When a second slot
 /// does not fit at this context, the context wins and the engine keeps one slot.
+#[cfg(test)]
 pub(crate) fn default_parallel_sessions(
     family: ModelFamily,
     ram_bytes: Option<u64>,
@@ -214,9 +224,27 @@ pub(crate) fn default_parallel_sessions(
     context_tokens: u32,
     kv_cache_type: Option<&str>,
 ) -> u32 {
+    default_parallel_sessions_with_spec(
+        family,
+        ram_bytes,
+        model_size_bytes,
+        context_tokens,
+        kv_cache_type,
+        None,
+    )
+}
+
+pub(crate) fn default_parallel_sessions_with_spec(
+    family: ModelFamily,
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    context_tokens: u32,
+    kv_cache_type: Option<&str>,
+    spec_type: Option<&str>,
+) -> u32 {
     match (family, ram_bytes, model_size_bytes) {
         (ModelFamily::KernQwen4, Some(ram), Some(core))
-            if !qwen4_fits(ram, core, context_tokens, 2, kv_cache_type) =>
+            if !qwen4_fits_with_spec(ram, core, context_tokens, 2, kv_cache_type, spec_type) =>
         {
             1
         }
@@ -338,6 +366,7 @@ pub(crate) fn recommended_context_tokens(
 
 /// Context the profile setting `context_tokens = "auto"` resolves to: the largest
 /// that fits this host, the model and its KV cache.
+#[cfg(test)]
 pub(crate) fn auto_context_tokens(
     ram_bytes: Option<u64>,
     model_size_bytes: Option<u64>,
@@ -345,13 +374,32 @@ pub(crate) fn auto_context_tokens(
     kv_cache_type: Option<&str>,
     parallel_sessions: Option<u32>,
 ) -> u32 {
+    auto_context_tokens_with_spec(
+        ram_bytes,
+        model_size_bytes,
+        family,
+        kv_cache_type,
+        parallel_sessions,
+        None,
+    )
+}
+
+pub(crate) fn auto_context_tokens_with_spec(
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    family: ModelFamily,
+    kv_cache_type: Option<&str>,
+    parallel_sessions: Option<u32>,
+    spec_type: Option<&str>,
+) -> u32 {
     match (family, ram_bytes, model_size_bytes) {
-        (ModelFamily::KernQwen4, Some(ram), Some(core)) => qwen4_context_cap(
+        (ModelFamily::KernQwen4, Some(ram), Some(core)) => qwen4_context_cap_with_spec(
             ram,
             core,
             family.native_max_context(),
             parallel_sessions.unwrap_or(1),
             kv_cache_type,
+            spec_type,
         ),
         _ => recommended_context_tokens(ram_bytes, model_size_bytes, family),
     }
@@ -366,6 +414,26 @@ pub(crate) fn effective_context_tokens(
     kv_cache_type: Option<&str>,
     parallel_sessions: Option<u32>,
 ) -> u32 {
+    effective_context_tokens_with_spec(
+        configured,
+        ram_bytes,
+        model_size_bytes,
+        family,
+        kv_cache_type,
+        parallel_sessions,
+        None,
+    )
+}
+
+pub(crate) fn effective_context_tokens_with_spec(
+    configured: u32,
+    ram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    family: ModelFamily,
+    kv_cache_type: Option<&str>,
+    parallel_sessions: Option<u32>,
+    spec_type: Option<&str>,
+) -> u32 {
     if cfg!(test) || std::env::var("TURNQ_ALLOW_UNSAFE_CTX").ok().as_deref() == Some("1") {
         return configured;
     }
@@ -374,12 +442,13 @@ pub(crate) fn effective_context_tokens(
         return native_clamped;
     };
     if let (ModelFamily::KernQwen4, Some(core)) = (family, model_size_bytes) {
-        return qwen4_context_cap(
+        return qwen4_context_cap_with_spec(
             ram,
             core,
             native_clamped,
             parallel_sessions.unwrap_or(1),
             kv_cache_type,
+            spec_type,
         );
     }
     let ram_gb = ram / GIB;
@@ -449,6 +518,19 @@ pub(crate) fn model_memory_bytes(ram_bytes: u64, vram_bytes: Option<u64>) -> u64
     (on_card.max(shared) * GIB as f64) as u64
 }
 
+/// Unified-memory equivalent of models that fit entirely inside `vram_bytes`
+/// without spilling weights over PCIe, provided host RAM still holds the CPU
+/// Engram shard and OS reserve.
+pub(crate) fn on_card_memory_bytes(ram_bytes: u64, vram_bytes: u64) -> Option<u64> {
+    let gib = |bytes: u64| bytes as f64 / GIB as f64;
+    let spare_ram = gib(ram_bytes) - QWEN4_SHARD_RESIDENT_GIB - SYSTEM_RESERVE_GIB;
+    if spare_ram < 0.0 {
+        return None;
+    }
+    let card = (gib(vram_bytes) - VRAM_MARGIN_GIB).max(0.0);
+    Some((memory_needed_gib(card) * GIB as f64) as u64)
+}
+
 fn kv_bytes_per_value(kv_cache_type: Option<&str>) -> f64 {
     match kv_cache_type.map(str::to_ascii_lowercase).as_deref() {
         Some("q8_0") => 34.0 / 32.0,
@@ -466,14 +548,24 @@ fn qwen4_kv_gib(context_tokens: u32, kv_cache_type: Option<&str>) -> f64 {
         / GIB as f64
 }
 
-fn qwen4_fits(
+// Extra GPU scratch budget when Qwen4's built-in `draft-mtp` head is active
+// (`blk.40.nextn.*` weights are already included inside `core_bytes`).
+const QWEN4_MTP_SCRATCH_GIB: f64 = 0.60;
+
+fn qwen4_fits_with_spec(
     ram_bytes: u64,
     core_bytes: u64,
     context_tokens: u32,
     slots: u32,
     kv_cache_type: Option<&str>,
+    spec_type: Option<&str>,
 ) -> bool {
-    let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB
+    let mtp_extra = if spec_type == Some("draft-mtp") {
+        QWEN4_MTP_SCRATCH_GIB
+    } else {
+        0.0
+    };
+    let gpu = core_bytes as f64 / GIB as f64 + QWEN4_GPU_EXTRA_GIB + mtp_extra
         - qwen4_kv_gib(QWEN4_MEASURED_CONTEXT, Some("q8_0"))
         + f64::from(slots.max(1)) * qwen4_kv_gib(context_tokens, kv_cache_type);
     memory_needed_gib(gpu) <= ram_bytes as f64 / GIB as f64
@@ -487,9 +579,29 @@ fn qwen4_context_cap(
     slots: u32,
     kv_cache_type: Option<&str>,
 ) -> u32 {
+    qwen4_context_cap_with_spec(ram_bytes, core_bytes, limit, slots, kv_cache_type, None)
+}
+
+fn qwen4_context_cap_with_spec(
+    ram_bytes: u64,
+    core_bytes: u64,
+    limit: u32,
+    slots: u32,
+    kv_cache_type: Option<&str>,
+    spec_type: Option<&str>,
+) -> u32 {
     std::iter::once(limit)
         .chain(CONTEXT_STEPS.into_iter().filter(|&step| step < limit))
-        .find(|&tokens| qwen4_fits(ram_bytes, core_bytes, tokens, slots, kv_cache_type))
+        .find(|&tokens| {
+            qwen4_fits_with_spec(
+                ram_bytes,
+                core_bytes,
+                tokens,
+                slots,
+                kv_cache_type,
+                spec_type,
+            )
+        })
         .unwrap_or_else(|| limit.min(CONTEXT_STEPS[CONTEXT_STEPS.len() - 1]))
 }
 
@@ -601,21 +713,29 @@ fn gguf_skip_value(reader: &mut impl Read, kind: u32, depth: u32) -> Option<()> 
 // Draft length for the KERN-9B MTP head. Paired runs on a Mac mini M4 32 GB
 // (2026-12-22) decoded 36.3 tok/s at 6 and 33.7 at 3, against 18.1 without.
 const KERN_9B_MTP_DRAFT_N_MAX: u32 = 6;
+// Draft length for Qwen4-35B-A3B UD3.5's Dec 7 built-in MTP head (1.57x decode
+// speedup at 78.0% acceptance on RTX 6000 Ada, 2026-12-28).
+const KERN_QWEN4_MTP_DRAFT_N_MAX: u32 = 2;
 
 /// Default speculative decoding configuration for a newly installed GGUF artifact:
-/// - Built-in `draft-mtp` (0 extra download, +29 MB, 2.43x verified) when `nextn` tensors exist;
-/// - `ngram-simple` (0 MB extra RAM, 2.02x on code edits) otherwise.
+/// - Built-in `draft-mtp` when `nextn` tensors exist (depth 6 for KERN-9B, depth 2 for Qwen4);
+/// - `None` for Qwen4 without MTP (ngram-simple decoded 6% slower in paired M4 runs);
+/// - `ngram-simple` (0 MB extra RAM) for other families without MTP.
 pub(crate) fn default_spec_for_artifact(
     path: &Path,
     family: ModelFamily,
-) -> (&'static str, Option<u32>) {
+) -> Option<(&'static str, Option<u32>)> {
     if gguf_has_mtp_tensors(path) {
-        (
-            "draft-mtp",
-            (family == ModelFamily::Kern9B).then_some(KERN_9B_MTP_DRAFT_N_MAX),
-        )
+        let n_max = match family {
+            ModelFamily::Kern9B => Some(KERN_9B_MTP_DRAFT_N_MAX),
+            ModelFamily::KernQwen4 => Some(KERN_QWEN4_MTP_DRAFT_N_MAX),
+            _ => None,
+        };
+        Some(("draft-mtp", n_max))
+    } else if family == ModelFamily::KernQwen4 {
+        None
     } else {
-        ("ngram-simple", Some(16))
+        Some(("ngram-simple", Some(16)))
     }
 }
 
@@ -732,11 +852,11 @@ mod tests {
             16_384
         );
 
-        // 24 GB Mac -> Qwen4 UD-Q2_K_XL @ 32K; legacy 27B Q3 @ 32K, 14B Q4 @ 32K, 27B Q4 clamped to 16K
+        // 24 GB Mac -> Qwen4 UD-IQ2_XS @ 128K; legacy 27B Q3 @ 32K, 14B Q4 @ 32K, 27B Q4 clamped to 16K
         let r24 = recommend_for_ram(Some(24 * GIB));
         assert_eq!(r24.spec, "kern@35B");
-        assert_eq!(r24.quant, "UD-Q2_K_XL");
-        assert_eq!(r24.default_context_tokens, 32_768);
+        assert_eq!(r24.quant, "UD-IQ2_XS");
+        assert_eq!(r24.default_context_tokens, 131_072);
         assert_eq!(
             recommended_context_tokens(Some(24 * GIB), Some(13 * GIB), ModelFamily::Kern27B),
             32_768
@@ -750,10 +870,10 @@ mod tests {
             32_768
         );
 
-        // 32 GB Mac (M1/M2 Max) -> Qwen4 UD-IQ4_XS @ 128K; legacy 27B Q3 @ 64K / Q4 @ 32K
+        // 32 GB Mac (M1/M2 Max) -> Qwen4 UD-Q3_K_XL @ 128K; legacy 27B Q3 @ 64K / Q4 @ 32K
         let r32 = recommend_for_ram(Some(32 * GIB));
         assert_eq!(r32.spec, "kern@35B");
-        assert_eq!(r32.quant, "UD-IQ4_XS");
+        assert_eq!(r32.quant, "UD-Q3_K_XL");
         assert_eq!(r32.default_context_tokens, 131_072);
         assert_eq!(
             recommended_context_tokens(Some(32 * GIB), Some(19 * GIB), ModelFamily::KernQwen4),
@@ -777,14 +897,14 @@ mod tests {
             32_768
         );
 
-        // 36 GB Mac -> Qwen4 UD-Q4_K_M @ 128K; 48 GB+ Mac -> Qwen4 UD-Q5_K_M @ 128K
+        // 36 GB Mac -> Qwen4 UD-Q3_K_XL @ 128K; 48 GB+ Mac -> Qwen4 UD-Q4_K_XL @ 128K
         let r36 = recommend_for_ram(Some(36 * GIB));
         assert_eq!(r36.spec, "kern@35B");
-        assert_eq!(r36.quant, "UD-Q4_K_M");
+        assert_eq!(r36.quant, "UD-Q3_K_XL");
         assert_eq!(r36.default_context_tokens, 131_072);
         let r48 = recommend_for_ram(Some(48 * GIB));
         assert_eq!(r48.spec, "kern@35B");
-        assert_eq!(r48.quant, "UD-Q5_K_M");
+        assert_eq!(r48.quant, "UD-Q4_K_XL");
         assert_eq!(r48.default_context_tokens, 131_072);
         assert_eq!(
             recommended_context_tokens(Some(36 * GIB), Some(22 * GIB), ModelFamily::KernQwen4),
@@ -855,28 +975,29 @@ mod tests {
 
     #[test]
     fn discrete_gpu_recommendations_fit_in_vram_without_pcie_spill() {
-        // RTX 4070 Ti Super (16 GB VRAM reports ~16376 MiB) + 32 GB RAM -> KERN-9B (5.5 GB)
+        // RTX 4070 Ti Super (16 GB VRAM reports ~16376 MiB) + 32 GB RAM -> KERN-35B UD-IQ2_XS (12.1 GB fits VRAM)
         let rtx_4070_ti_super = 16_376 * 1024 * 1024;
         let rec = recommend_for_hardware(Some(32 * GIB), Some(rtx_4070_ti_super));
-        assert_eq!(rec.spec, "kern@9B");
-        assert_eq!(rec.quant, "Q4_K_M");
-        assert_eq!(rec.default_context_tokens, 32_768);
+        assert_eq!(rec.spec, "kern@35B");
+        assert_eq!(rec.quant, "UD-IQ2_XS");
+        assert_eq!(rec.default_context_tokens, 65_536);
 
-        // Even with 64 GB system RAM, a 16 GB card defaults to KERN-9B (no CPU spill).
-        assert_eq!(
-            recommend_for_hardware(Some(64 * GIB), Some(16 * GIB)).spec,
-            "kern@9B"
-        );
+        // 12 GB discrete GPU stays on KERN-9B (no PCIe spill).
         assert_eq!(
             recommend_for_hardware(Some(32 * GIB), Some(12 * GIB)).spec,
             "kern@9B"
         );
+        // 16 GB card with only 8 GB system RAM cannot hold Qwen4 Engram -> KERN-9B.
+        assert_eq!(
+            recommend_for_hardware(Some(8 * GIB), Some(rtx_4070_ti_super)).spec,
+            "kern@9B"
+        );
 
-        // RTX 4090 (24 GB VRAM reports ~24564 MiB) + 32 GB RAM -> KERN-35B UD-IQ4_XS
+        // RTX 4090 (24 GB VRAM reports ~24564 MiB) + 32 GB RAM -> KERN-35B UD-Q3_K_XL
         let rtx_4090 = 24_564 * 1024 * 1024;
         let rec_4090 = recommend_for_hardware(Some(32 * GIB), Some(rtx_4090));
         assert_eq!(rec_4090.spec, "kern@35B");
-        assert_eq!(rec_4090.quant, "UD-IQ4_XS");
+        assert_eq!(rec_4090.quant, "UD-Q3_K_XL");
 
         // 24 GB card with only 8 GB system RAM cannot hold Qwen4 Engram -> falls back to KERN-9B.
         assert_eq!(
@@ -884,19 +1005,18 @@ mod tests {
             "kern@9B"
         );
 
-        // 32 GB card (RTX 5090) -> UD-Q4_K_M; 48 GB card + 64 GB RAM -> UD-Q5_K_M
+        // 32 GB card (RTX 5090) and 48 GB card -> UD-Q4_K_XL (23.4 GB + 10.7 GB shared Engram)
         assert_eq!(
             recommend_for_hardware(Some(32 * GIB), Some(32 * GIB)).quant,
-            "UD-Q4_K_M"
+            "UD-Q4_K_XL"
         );
         assert_eq!(
             recommend_for_hardware(Some(64 * GIB), Some(48 * GIB)).quant,
-            "UD-Q5_K_M"
+            "UD-Q4_K_XL"
         );
-        // 48 GB GPU with only 16 GB system RAM stays on 10.7 GB Engram (UD-Q4_K_M), not 14.3 GB Q5_K_M.
         assert_eq!(
             recommend_for_hardware(Some(16 * GIB), Some(48 * GIB)).quant,
-            "UD-Q4_K_M"
+            "UD-Q4_K_XL"
         );
 
         // 8 GB GPU + 64 GB RAM recommends KERN-9B and sizes its context from 8 GB VRAM (32K, not 64K).
@@ -914,11 +1034,15 @@ mod tests {
         // Unified memory (Apple Silicon, no discrete VRAM) keeps the unified RAM matrix.
         assert_eq!(
             recommend_for_hardware(Some(24 * GIB), None).quant,
-            "UD-Q2_K_XL"
+            "UD-IQ2_XS"
         );
         assert_eq!(
             recommend_for_hardware(Some(32 * GIB), None).quant,
-            "UD-IQ4_XS"
+            "UD-Q3_K_XL"
+        );
+        assert_eq!(
+            recommend_for_hardware(Some(48 * GIB), None).quant,
+            "UD-Q4_K_XL"
         );
         assert_eq!(recommend_for_hardware(Some(16 * GIB), None).spec, "kern@9B");
     }
@@ -973,7 +1097,11 @@ mod tests {
         assert!(!gguf_has_mtp_tensors(&plain));
         assert_eq!(
             default_spec_for_artifact(&plain, ModelFamily::Kern9B),
-            ("ngram-simple", Some(16))
+            Some(("ngram-simple", Some(16)))
+        );
+        assert_eq!(
+            default_spec_for_artifact(&plain, ModelFamily::KernQwen4),
+            None
         );
 
         // The tensor names of a real Qwen3.5 file start 10 MiB in, after its 248K tokens.
@@ -988,11 +1116,15 @@ mod tests {
         assert!(gguf_has_mtp_tensors(&mtp));
         assert_eq!(
             default_spec_for_artifact(&mtp, ModelFamily::Kern27B),
-            ("draft-mtp", None)
+            Some(("draft-mtp", None))
         );
         assert_eq!(
             default_spec_for_artifact(&mtp, ModelFamily::Kern9B),
-            ("draft-mtp", Some(6))
+            Some(("draft-mtp", Some(6)))
+        );
+        assert_eq!(
+            default_spec_for_artifact(&mtp, ModelFamily::KernQwen4),
+            Some(("draft-mtp", Some(2)))
         );
 
         let counted = dir.join("counted.gguf");

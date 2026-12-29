@@ -1003,9 +1003,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
     };
     let cancel = cancel_token()?;
     let mut session = Session::new();
-    session.soft_loop = !goal_mode
-        && candidate_count == 1
-        && std::env::var_os("TURNQ_SOFT_LOOP").is_none_or(|value| value != "0");
+    session.soft_loop = !goal_mode && candidate_count == 1 && Session::soft_loop_run_default();
     session.yolo_mode = args.yolo;
     session.mcp = mcp::Mcp::start(&config.mcp_servers, Some(config.path()));
     if let Some(adapter) = args.adapter {
