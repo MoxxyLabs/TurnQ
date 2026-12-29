@@ -70,7 +70,7 @@ KERN models can reason before they answer. Thinking is slower and helps on hard 
 
 Ctrl+T and `/think` without a word switch between `off` and `medium`. Profiles installed with `turnq install` start with thinking off. Models whose template has no effort setting treat `low`, `medium` and `high` as `on`.
 
-The setting is sent with each request, so changing it never reloads the model. KERN's chat template puts a line about the effort at the start of the prompt for `low`, `high` and `on`, so the first message after switching to or from one of them makes the engine read the whole conversation again. Switching between `off` and `medium` keeps what the engine has already read. While the model reasons the chat shows the reasoning as it arrives. After the reply it is folded away. Press Ctrl+R to read it. With `provider = "llama.cpp"` TurnQ sends the reasoning of earlier replies back to the model, so a plan made before a tool call is still there after it.
+The setting is sent with each request, so changing it never reloads the model. KERN's chat template puts a line about the effort at the start of the prompt when the effort changes (for example switching between `off`, `low`, and `high`; on Qwen4/KERN-35B `medium` uses the template's `high` effort with a 2,048-token cap). While the model reasons the chat shows the reasoning as it arrives. After the reply it is folded away. Press Ctrl+R to read it. With `provider = "llama.cpp"` TurnQ sends the reasoning of earlier replies back to the model, so a plan made before a tool call is still there after it. On KERN-35B / Qwen4 profiles, `preserve_thinking` defaults to `true` so multi-turn reasoning stays intact across follow-up prompts until compaction strips the oldest thoughts first when context fills (set `preserve_thinking = false` in `config.toml` to disable).
 
 For one scripted turn use `turnq run --think low PROMPT`.
 
@@ -331,7 +331,7 @@ Options from earlier versions that no longer exist are reported by name when the
 | `TURNQ_EPHEMERAL_ENGINE=1` | Give each TurnQ its own engine instead of a shared one. |
 | `TURNQ_NO_UPDATE_CHECK=1` | Skip the check for a newer release. |
 | `TURNQ_NO_RTK=1` | Run shell commands directly without `rtk rewrite` output compaction. |
-| `TURNQ_SOFT_LOOP=0` | End a single `turnq run` at the first loop stop, without the two extra tries. |
+| `TURNQ_SOFT_LOOP=0` | End a single `turnq run` at the first loop stop, without the two extra tries (`TURNQ_SOFT_LOOP=1` enables the same recovery in interactive chat). |
 | `TURNQ_SHELL=cmd` | Windows: run the model's commands in `cmd.exe` even when Git Bash is installed. |
 | `TURNQ_LOG=off` | Disable writing to `~/.turnq/turnq.log`. |
 | `TURNQ_LOG_FILE` | Override the path of TurnQ's diagnostic log file. |

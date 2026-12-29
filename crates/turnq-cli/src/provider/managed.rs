@@ -422,12 +422,13 @@ impl Managed {
         );
         effective_options.parallel_sessions =
             Some(options.parallel_sessions.unwrap_or_else(|| {
-                crate::hardware::default_parallel_sessions(
+                crate::hardware::default_parallel_sessions_with_spec(
                     crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size)),
                     daemon::model_memory_bytes(),
                     Some(artifacts[0].stamp.size),
                     effective_ctx,
                     options.kv_cache_type.as_deref(),
+                    effective_options.spec_type.as_deref(),
                 )
             }));
         let persist = daemon::should_persist_engine(engine);
@@ -486,61 +487,78 @@ impl Managed {
             on_status("Starting llama-server");
         }
 
-        match Self::spawn_and_wait(
-            engine,
-            config,
-            model,
-            effective_ctx,
-            artifacts.clone(),
-            &adapter_files,
-            &effective_options,
-            transport,
-            cancel,
-            on_status,
-            persist,
-            &fingerprint,
-        ) {
-            Ok(managed) => Ok(managed),
-            Err(err)
-                if effective_options
-                    .spec_type
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("draft-"))
-                    && is_unsupported_draft_error(&err) =>
-            {
-                on_status(
-                    "Draft spec unsupported by this llama-server, falling back to ngram-simple",
-                );
-                let mut fallback_opts = effective_options.clone();
-                fallback_opts.spec_type = Some("ngram-simple".into());
-                fallback_opts.spec_draft_model = None;
-                fallback_opts.spec_draft_sha256 = None;
-                fallback_opts.spec_draft_n_max = Some(16);
-                let fallback_fp = daemon::compute_fingerprint(
-                    engine,
-                    &artifacts[0].path,
-                    model,
-                    effective_ctx,
-                    &adapter_files,
-                    &fallback_opts,
-                );
-                Self::spawn_and_wait(
-                    engine,
-                    config,
-                    model,
-                    effective_ctx,
-                    artifacts,
-                    &adapter_files,
-                    &fallback_opts,
-                    transport,
-                    cancel,
-                    on_status,
-                    persist,
-                    &fallback_fp,
-                )
+        let mut current_opts = effective_options;
+        let mut current_fp = fingerprint;
+        for _ in 0..3 {
+            match Self::spawn_and_wait(
+                engine,
+                config,
+                model,
+                effective_ctx,
+                artifacts.clone(),
+                &adapter_files,
+                &current_opts,
+                transport,
+                cancel,
+                on_status,
+                persist,
+                &current_fp,
+            ) {
+                Ok(managed) => return Ok(managed),
+                Err(err)
+                    if has_lazy_load_args(&current_opts.extra_args)
+                        && is_unsupported_lazy_load_error(&err) =>
+                {
+                    on_status(
+                        "Lazy mmap flags unsupported by this llama-server, retrying with defaults",
+                    );
+                    current_opts.extra_args = strip_lazy_load_args(&current_opts.extra_args);
+                    current_fp = daemon::compute_fingerprint(
+                        engine,
+                        &artifacts[0].path,
+                        model,
+                        effective_ctx,
+                        &adapter_files,
+                        &current_opts,
+                    );
+                }
+                Err(err)
+                    if current_opts
+                        .spec_type
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("draft-"))
+                        && is_unsupported_draft_error(&err) =>
+                {
+                    if family == crate::hardware::ModelFamily::KernQwen4 {
+                        on_status(
+                            "MTP decoding unsupported by this llama-server, continuing without speculation",
+                        );
+                        current_opts.spec_type = None;
+                        current_opts.spec_draft_model = None;
+                        current_opts.spec_draft_sha256 = None;
+                        current_opts.spec_draft_n_max = None;
+                    } else {
+                        on_status(
+                            "Draft spec unsupported by this llama-server, falling back to ngram-simple",
+                        );
+                        current_opts.spec_type = Some("ngram-simple".into());
+                        current_opts.spec_draft_model = None;
+                        current_opts.spec_draft_sha256 = None;
+                        current_opts.spec_draft_n_max = Some(16);
+                    }
+                    current_fp = daemon::compute_fingerprint(
+                        engine,
+                        &artifacts[0].path,
+                        model,
+                        effective_ctx,
+                        &adapter_files,
+                        &current_opts,
+                    );
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
+        unreachable!("fallback loop returns within 3 attempts")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1290,6 +1308,34 @@ fn is_unsupported_draft_error(err: &Error) -> bool {
         || lower.contains("draft-mtp")
         || lower.contains("mtp")
         || lower.contains("model-draft")
+}
+
+fn has_lazy_load_args(extra_args: &[String]) -> bool {
+    has_flag(extra_args, "--load-mode") || has_flag(extra_args, "--lazy-mode")
+}
+
+fn is_unsupported_lazy_load_error(err: &Error) -> bool {
+    if err.code != "engine_start" {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("load-mode") || lower.contains("lazy-mode")
+}
+
+fn strip_lazy_load_args(extra_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra_args.len());
+    let mut iter = extra_args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--load-mode" || arg == "--lazy-mode" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--load-mode=") || arg.starts_with("--lazy-mode=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub(super) fn isolate_engine_signals(command: &mut Command) {
@@ -2133,5 +2179,45 @@ mod tests {
         assert!(shared_args.windows(2).any(|w| w == ["--ctx-size", "98304"]));
         assert!(shared_args.windows(2).any(|w| w == ["--parallel", "3"]));
         assert!(!shared_args.iter().any(|arg| arg.contains("kv-unified")));
+    }
+
+    #[test]
+    fn strips_lazy_mmap_flags_without_touching_engram_or_budget_args() {
+        let args = vec![
+            "--ple".into(),
+            "/models/engram.gguf".into(),
+            "-ot".into(),
+            "per_layer_token_embd=CPU".into(),
+            "--load-mode".into(),
+            "mmap".into(),
+            "--lazy-mode=on".into(),
+            "--reasoning-budget".into(),
+            "1024".into(),
+        ];
+        assert!(has_lazy_load_args(&args));
+        let stripped = strip_lazy_load_args(&args);
+        assert!(!has_lazy_load_args(&stripped));
+        assert_eq!(
+            stripped,
+            vec![
+                "--ple",
+                "/models/engram.gguf",
+                "-ot",
+                "per_layer_token_embd=CPU",
+                "--reasoning-budget",
+                "1024",
+            ]
+        );
+        // Lazy-load rejection is classified before generic invalid-argument draft errors.
+        let lazy_err = Error::new("engine_start", "error: invalid argument: --lazy-mode");
+        assert!(is_unsupported_lazy_load_error(&lazy_err));
+        let lazy_val_err = Error::new("engine_start", "unsupported lazy-mode value");
+        assert!(is_unsupported_lazy_load_error(&lazy_val_err));
+        let mtp_err = Error::new(
+            "engine_start",
+            "error: invalid argument: --spec-type draft-mtp",
+        );
+        assert!(!is_unsupported_lazy_load_error(&mtp_err));
+        assert!(is_unsupported_draft_error(&mtp_err));
     }
 }

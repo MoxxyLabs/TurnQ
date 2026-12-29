@@ -124,6 +124,8 @@ fn test_request(messages: &[Value]) -> Request<'_> {
         include_usage: false,
         include_reasoning: false,
         thinking: Thinking::Auto,
+        preserve_thinking: None,
+        model_family: crate::hardware::ModelFamily::Other,
         reasoning_budget_tokens: None,
         loop_guard: false,
         escape_control_tags: false,
@@ -554,6 +556,60 @@ fn thinking_switch_travels_with_the_request_and_reasoning_stays_apart_from_the_r
         assert!(!completion.truncated);
         assert!(completion.tokens_per_second.is_none());
     }
+}
+
+#[test]
+fn qwen4_template_kwargs_map_medium_to_high_and_carry_preserve_thinking() {
+    let qwen4 = crate::hardware::ModelFamily::KernQwen4;
+    assert_eq!(
+        Thinking::Medium.template_kwargs_for(qwen4, Some(true)),
+        Some(json!({
+            "enable_thinking": true,
+            "reasoning_effort": "high",
+            "preserve_thinking": true
+        }))
+    );
+    assert_eq!(
+        Thinking::High.template_kwargs_for(qwen4, Some(true)),
+        Some(json!({
+            "enable_thinking": true,
+            "reasoning_effort": "high",
+            "preserve_thinking": true
+        }))
+    );
+    assert_eq!(
+        Thinking::XHigh.template_kwargs_for(qwen4, Some(true)),
+        Some(json!({
+            "enable_thinking": true,
+            "reasoning_effort": "xhigh",
+            "preserve_thinking": true
+        }))
+    );
+    assert_eq!(
+        Thinking::On.template_kwargs_for(qwen4, Some(false)),
+        Some(json!({
+            "enable_thinking": true,
+            "preserve_thinking": false
+        }))
+    );
+    assert_eq!(
+        Thinking::Off.template_kwargs_for(qwen4, Some(true)),
+        Some(json!({
+            "enable_thinking": false,
+            "preserve_thinking": true
+        }))
+    );
+    assert_eq!(
+        Thinking::Off.template_kwargs_for(qwen4, Some(false)),
+        Some(json!({
+            "enable_thinking": false,
+            "preserve_thinking": false
+        }))
+    );
+    assert_eq!(
+        Thinking::Auto.template_kwargs_for(qwen4, Some(true)),
+        Some(json!({"preserve_thinking": true}))
+    );
 }
 
 #[test]

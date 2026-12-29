@@ -302,6 +302,50 @@ impl<'a> Selection<'a> {
         self.profile
             .effective_escape_control_tags_for(self.name, model_file)
     }
+
+    pub(crate) fn model_family(&self) -> crate::hardware::ModelFamily {
+        let model_file = match &self.backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        self.profile.model_family_for(self.name, model_file)
+    }
+
+    pub(crate) fn effective_preserve_thinking(&self) -> Option<bool> {
+        let model_file = match &self.backend {
+            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
+            _ => None,
+        };
+        self.profile
+            .effective_preserve_thinking_for(self.name, model_file)
+    }
+
+    fn reasoning_carry(&self) -> ReasoningCarry {
+        if self.effective_preserve_thinking() == Some(true) {
+            ReasoningCarry::AllTurns
+        } else if self.profile.provider == ProviderKind::Llama {
+            ReasoningCarry::CurrentTurn
+        } else {
+            ReasoningCarry::None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReasoningCarry {
+    None,
+    CurrentTurn,
+    AllTurns,
+}
+
+impl ReasoningCarry {
+    fn keeps_current(self) -> bool {
+        self != Self::None
+    }
+
+    fn keeps_history(self) -> bool {
+        self == Self::AllTurns
+    }
 }
 
 #[derive(Default)]
@@ -491,6 +535,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn soft_loop_run_default() -> bool {
+        std::env::var_os("TURNQ_SOFT_LOOP").is_none_or(|value| value != "0")
+    }
+
     /// Start the engine in the background and have it read what every turn of
     /// this profile begins with. Returns the stage to show while it works.
     pub(crate) fn warm_up(
@@ -500,6 +548,8 @@ impl Session {
         let profile = selection.profile.clone();
         let adapter = selection.adapter.clone();
         let thinking = selection.thinking;
+        let preserve_thinking = selection.effective_preserve_thinking();
+        let model_family = selection.model_family();
         let computer_control = selection.computer_control_enabled();
         let vision_enabled = selection.configured_vision();
         let nav_policy = selection.effective_nav_policy();
@@ -521,6 +571,8 @@ impl Session {
                     project.as_ref(),
                     adapter.as_ref(),
                     thinking,
+                    preserve_thinking,
+                    model_family,
                     computer_control,
                     vision_enabled,
                     nav_policy,
@@ -1022,6 +1074,8 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking: selection.thinking.quiet(),
+                preserve_thinking: selection.effective_preserve_thinking(),
+                model_family: selection.model_family(),
                 reasoning_budget_tokens: None,
                 loop_guard: true,
                 escape_control_tags: selection.effective_escape_control_tags(),
@@ -1089,6 +1143,8 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking: Thinking::On,
+                preserve_thinking: selection.effective_preserve_thinking(),
+                model_family: selection.model_family(),
                 reasoning_budget_tokens: Some(reasoning_budget),
                 loop_guard: true,
                 escape_control_tags: selection.effective_escape_control_tags(),
@@ -1415,7 +1471,7 @@ impl Session {
                 if self.last_attempt_stats.termination_reason.is_none() {
                     self.last_attempt_stats.termination_reason = Some("completed".to_owned());
                 }
-                if strip_reasoning(&mut current) {
+                if !selection.reasoning_carry().keeps_history() && strip_reasoning(&mut current) {
                     self.anchor = None;
                 }
                 self.history.push(current);
@@ -1442,13 +1498,14 @@ impl Session {
         current: &mut Vec<Value>,
         out: &mut TurnOutput<'_>,
     ) -> Result<bool, Failure> {
-        let Some(attempt) = recovery.take(self.soft_loop) else {
+        let Some(attempt) = recovery.take(self.soft_loop && !self.is_goal_running()) else {
             return Ok(false);
         };
         *guard = Default::default();
         self.anchor = None;
         self.step_journal.clear();
         self.last_attempt_stats.guard_steers += 1;
+        let _ = out.status("Loop detected, nudging model to change approach");
         current.push(json!({"role": "user", "content": tool_loop::RECOVERY_STEER}));
         out.event("run.recovered", json!({"guard": kind, "attempt": attempt}))?;
         Ok(true)
@@ -1485,9 +1542,11 @@ impl Session {
         // llama-server always reports usage, which keeps the context meter exact.
         let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
         // KERN and Qwen templates keep reasoning across tool calls within the active
-        // turn so the model keeps its plan and extends the cached KV prefix; completed
-        // turns in `self.history` strip reasoning so stale thoughts never bloat context.
-        let carries_reasoning = profile.provider == ProviderKind::Llama;
+        // turn so the model keeps its plan and extends the cached KV prefix; with
+        // `preserve_thinking` enabled (default on Qwen4), prior turns also retain
+        // reasoning until compaction trims the oldest thoughts first.
+        let reasoning_carry = selection.reasoning_carry();
+        let carries_reasoning = reasoning_carry.keeps_current();
         let shows_reasoning = profile.should_include_reasoning();
 
         // In Goal Mode, deterministic verification is owned by the `goal_finish` gate
@@ -1604,7 +1663,7 @@ impl Session {
                     .min(remaining.min(u32::MAX as u64) as u32)
                     .max(1);
             }
-            let messages = build_messages(system, &self.history, current, carries_reasoning);
+            let messages = build_messages(system, &self.history, current, reasoning_carry);
             let sent_messages = messages.len() - usize::from(system.is_some());
             let sent_bytes: usize = messages.iter().chain(&definitions).map(context_cost).sum();
             let mut text = String::new();
@@ -1626,6 +1685,8 @@ impl Session {
                         include_usage,
                         include_reasoning: carries_reasoning || shows_reasoning,
                         thinking: recovery.thinking(selection.thinking),
+                        preserve_thinking: selection.effective_preserve_thinking(),
+                        model_family: selection.model_family(),
                         reasoning_budget_tokens: None,
                         loop_guard: true,
                         escape_control_tags: selection.effective_escape_control_tags(),
@@ -1716,7 +1777,7 @@ impl Session {
                     continue;
                 }
                 Err(error) if error.code == "loop_detected" => {
-                    if self.soft_loop {
+                    if self.soft_loop && !self.is_goal_running() {
                         if self.recover_loop(
                             &mut recovery,
                             &mut tool_loop,
@@ -2364,9 +2425,9 @@ impl Session {
         out: &mut TurnOutput<'_>,
     ) -> Result<Option<usize>, Failure> {
         let profile = selection.profile;
-        let carries_reasoning = profile.provider == ProviderKind::Llama;
+        let reasoning_carry = selection.reasoning_carry();
         let history = if with_history { &self.history[..] } else { &[] };
-        let messages = build_messages(system, history, current, carries_reasoning);
+        let messages = build_messages(system, history, current, reasoning_carry);
         self.provider
             .count_tokens(
                 &selection.backend,
@@ -2383,6 +2444,8 @@ impl Session {
                     include_usage: false,
                     include_reasoning: false,
                     thinking: selection.thinking,
+                    preserve_thinking: selection.effective_preserve_thinking(),
+                    model_family: selection.model_family(),
                     reasoning_budget_tokens: None,
                     loop_guard: false,
                     escape_control_tags: selection.effective_escape_control_tags(),
@@ -2605,13 +2668,8 @@ impl Session {
         }
         // The request starts exactly as the turn's own requests do, so the
         // engine reads only the question.
-        let carries_reasoning = profile.provider == ProviderKind::Llama;
-        let messages = build_messages(
-            system,
-            covered_history,
-            &current_with_ask,
-            carries_reasoning,
-        );
+        let reasoning_carry = selection.reasoning_carry();
+        let messages = build_messages(system, covered_history, &current_with_ask, reasoning_carry);
         let thinking = selection.thinking.quiet();
         let max_tokens = if thinking == Thinking::Off {
             (reply as u32)
@@ -2636,6 +2694,8 @@ impl Session {
                 include_usage: false,
                 include_reasoning: false,
                 thinking,
+                preserve_thinking: selection.effective_preserve_thinking(),
+                model_family: selection.model_family(),
                 reasoning_budget_tokens: None,
                 loop_guard: true,
                 escape_control_tags: selection.effective_escape_control_tags(),
@@ -2749,6 +2809,8 @@ fn opening(
     project: Option<&instructions::ProjectInstructions>,
     adapter: Option<&AdapterSelection>,
     thinking: Thinking,
+    preserve_thinking: Option<bool>,
+    model_family: crate::hardware::ModelFamily,
     computer_control: bool,
     vision_enabled: bool,
     nav_policy: crate::code_nav::ReadPolicy,
@@ -2795,6 +2857,8 @@ fn opening(
         tools,
         adapter: adapter.map(|adapter| (adapter.alias.clone(), adapter.scale)),
         thinking,
+        preserve_thinking,
+        model_family,
         escape_control_tags,
     })
 }
@@ -2812,7 +2876,7 @@ fn build_messages(
     system: Option<&Value>,
     history: &[Vec<Value>],
     current: &[Value],
-    carries_reasoning: bool,
+    carry: ReasoningCarry,
 ) -> Vec<Value> {
     system
         .into_iter()
@@ -2821,12 +2885,12 @@ fn build_messages(
             history
                 .iter()
                 .flatten()
-                .map(|message| outgoing(message, false)),
+                .map(|message| outgoing(message, carry.keeps_history())),
         )
         .chain(
             current
                 .iter()
-                .map(|message| outgoing(message, carries_reasoning)),
+                .map(|message| outgoing(message, carry.keeps_current())),
         )
         .collect()
 }
@@ -3806,10 +3870,50 @@ system_prompt = "Instructions"
             json!({"role":"tool","tool_call_id":"t1","content":"ok"}),
         ];
 
-        let messages = build_messages(None, &history, &current, true);
+        let messages = build_messages(None, &history, &current, ReasoningCarry::CurrentTurn);
         assert!(messages[1].get("reasoning_content").is_none());
         assert_eq!(messages[1]["content"], "Read it.");
         assert_eq!(messages[3]["reasoning_content"], "live step thought");
+
+        let preserved = build_messages(None, &history, &current, ReasoningCarry::AllTurns);
+        assert_eq!(
+            preserved[1]["reasoning_content"],
+            "stale thought from turn 1"
+        );
+        assert_eq!(preserved[3]["reasoning_content"], "live step thought");
+
+        let stripped = build_messages(None, &history, &current, ReasoningCarry::None);
+        assert!(stripped[1].get("reasoning_content").is_none());
+        assert!(stripped[3].get("reasoning_content").is_none());
+
+        // Goal mode suppresses soft_loop recovery even when soft_loop is enabled on the session.
+        let mut goal_session = Session::new();
+        goal_session.soft_loop = true;
+        let state = crate::goal::GoalState::new(
+            "test-soft-loop-goal".into(),
+            "test objective".into(),
+            std::path::Path::new("."),
+            crate::goal::GoalConfig::default(),
+        );
+        goal_session.goal = Some(crate::goal::ActiveGoal::new(state, false));
+        let mut recovery = tool_loop::Recovery::default();
+        let mut guard = tool_loop::ToolLoopGuard::default();
+        let mut cur = vec![json!({"role":"user","content":"go"})];
+        let mut buf = Vec::new();
+        let mut out = TurnOutput::new(&mut buf, OutputMode::Jsonl, 1);
+        assert!(
+            !goal_session
+                .recover_loop(&mut recovery, &mut guard, "tool_loop", &mut cur, &mut out)
+                .unwrap(),
+            "active goal must suppress soft_loop recovery"
+        );
+        goal_session.goal = None;
+        assert!(
+            goal_session
+                .recover_loop(&mut recovery, &mut guard, "tool_loop", &mut cur, &mut out)
+                .unwrap(),
+            "non-goal turn with soft_loop=true must recover"
+        );
     }
 
     #[test]

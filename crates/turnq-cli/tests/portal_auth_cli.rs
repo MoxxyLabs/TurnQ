@@ -1001,22 +1001,26 @@ fn a_qwen4_adapter_pull_brings_both_base_shards_and_a_ready_profile() {
         .map(|arg| arg.as_str().unwrap())
         .collect();
     assert_eq!(
-        &args[..6],
+        &args[..10],
         [
             "--ple",
             engram.to_str().unwrap(),
             "-ot",
             "per_layer_token_embd=CPU",
+            "--load-mode",
+            "mmap",
+            "--lazy-mode",
+            "on",
             "--reasoning-budget",
             "1024",
         ]
     );
-    assert_eq!(args.len(), 8);
-    assert_eq!(args[6], "--cache-ram");
+    assert_eq!(args.len(), 12);
+    assert_eq!(args[10], "--cache-ram");
     assert!(
-        matches!(args[7], "1024" | "2048" | "4096"),
+        matches!(args[11], "1024" | "2048" | "4096"),
         "unexpected --cache-ram cap: {}",
-        args[7]
+        args[11]
     );
     assert_eq!(
         profile["adapters"].as_array().unwrap()[0].as_str(),

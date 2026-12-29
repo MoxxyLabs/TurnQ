@@ -238,6 +238,8 @@ pub struct Request<'a> {
     pub include_usage: bool,
     pub include_reasoning: bool,
     pub thinking: crate::config::Thinking,
+    pub preserve_thinking: Option<bool>,
+    pub model_family: crate::hardware::ModelFamily,
     pub reasoning_budget_tokens: Option<i64>,
     pub loop_guard: bool,
     pub escape_control_tags: bool,
@@ -250,6 +252,8 @@ pub(crate) struct Opening {
     pub tools: Vec<Value>,
     pub adapter: Option<(String, f64)>,
     pub thinking: crate::config::Thinking,
+    pub preserve_thinking: Option<bool>,
+    pub model_family: crate::hardware::ModelFamily,
     pub escape_control_tags: bool,
 }
 
@@ -271,6 +275,8 @@ impl Opening {
             include_usage: false,
             include_reasoning: false,
             thinking: self.thinking,
+            preserve_thinking: self.preserve_thinking,
+            model_family: self.model_family,
             reasoning_budget_tokens: None,
             loop_guard: false,
             escape_control_tags: self.escape_control_tags,
@@ -1133,7 +1139,10 @@ fn chat_body(model: &str, request: &Request<'_>) -> Value {
     if let Some(seed) = request.seed {
         body["seed"] = json!(seed);
     }
-    if let Some(kwargs) = request.thinking.template_kwargs() {
+    if let Some(kwargs) = request
+        .thinking
+        .template_kwargs_for(request.model_family, request.preserve_thinking)
+    {
         body["chat_template_kwargs"] = kwargs;
     }
     if let Some(budget) = request.reasoning_budget_tokens.or_else(|| {

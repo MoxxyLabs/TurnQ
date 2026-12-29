@@ -813,6 +813,80 @@ fn reasoning_returns_to_the_model_with_the_reply_it_belongs_to() {
 }
 
 #[test]
+fn qwen4_preserves_thinking_across_turns_and_maps_medium_to_high() {
+    const PLAN: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Open the notes.\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    );
+    const ANSWER: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"It names a day.\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Friday\"},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    );
+    // Default Qwen4 profile preserves reasoning across turns and maps `medium` to `high`.
+    let (url, server) = mocked_endpoint("200 OK", vec![PLAN, ANSWER, STREAM]);
+    let config = coding_config(&url);
+    let text = fs::read_to_string(config.path()).unwrap();
+    fs::write(
+        config.path(),
+        text.replace(
+            "model = 'fixture'",
+            "model = 'kern-qwen4'\nreasoning = 'medium'",
+        ),
+    )
+    .unwrap();
+    let chat = run(
+        &config.path(),
+        &[],
+        Some("What do the notes say?\nThanks\n/exit\n"),
+    );
+    assert!(chat.status.success(), "{chat:?}");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[0]["chat_template_kwargs"],
+        json!({
+            "enable_thinking": true,
+            "reasoning_effort": "high",
+            "preserve_thinking": true
+        })
+    );
+    let after = conversation(&requests[2]["messages"]);
+    assert_eq!(after[1]["reasoning_content"], "Open the notes.");
+    assert_eq!(after[3]["reasoning_content"], "It names a day.");
+
+    // Explicit `preserve_thinking = false` strips historical reasoning and passes `false` on wire.
+    let (url2, server2) = mocked_endpoint("200 OK", vec![PLAN, ANSWER, STREAM]);
+    let config2 = coding_config(&url2);
+    let text2 = fs::read_to_string(config2.path()).unwrap();
+    fs::write(
+        config2.path(),
+        text2.replace(
+            "model = 'fixture'",
+            "model = 'kern-qwen4'\npreserve_thinking = false",
+        ),
+    )
+    .unwrap();
+    let chat2 = run(
+        &config2.path(),
+        &[],
+        Some("What do the notes say?\nThanks\n/exit\n"),
+    );
+    assert!(chat2.status.success(), "{chat2:?}");
+    let requests2 = server2.join().unwrap();
+    assert_eq!(
+        requests2[0]["chat_template_kwargs"],
+        json!({
+            "enable_thinking": true,
+            "preserve_thinking": false
+        })
+    );
+    let after2 = conversation(&requests2[2]["messages"]);
+    assert!(after2[1].get("reasoning_content").is_none());
+    assert!(after2[3].get("reasoning_content").is_none());
+}
+
+#[test]
 fn a_reply_cut_at_the_output_limit_says_how_to_get_the_rest() {
     const CUT: &str = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"Half an ans\"},\"finish_reason\":\"length\"}]}\n\n",
