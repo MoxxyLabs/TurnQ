@@ -3419,17 +3419,24 @@ struct ContextBounds {
 
 fn context_bounds(current: &Selection<'_>) -> ContextBounds {
     match &current.backend {
-        Backend::Llama {
+        Backend::Strata {
+            model_file,
+            options,
+            ..
+        }
+        | Backend::Llama {
             model_file,
             options,
             ..
         } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
-            let ram = crate::provider::daemon::model_memory_bytes();
             let family =
                 crate::hardware::ModelFamily::from_hint(&current.profile.model, model_bytes);
+            let is_strata = current.backend.is_strata();
+            let ram = crate::provider::daemon::context_memory_for_backend(is_strata, family);
             let native_max = family.native_max_context();
-            let recommended = crate::provider::daemon::auto_context_tokens_for_model(
+            let recommended = crate::provider::daemon::auto_context_tokens_for_backend(
+                is_strata,
                 model_file,
                 &current.profile.model,
                 options,
@@ -3573,10 +3580,15 @@ fn set_context(
     let bounds = context_bounds(current);
     let current_effective = crate::session::effective_context_tokens(current);
     let effective_requested = match &current.backend {
-        Backend::Llama { options, .. } => {
+        Backend::Strata { options, .. } | Backend::Llama { options, .. } => {
+            let family =
+                crate::hardware::ModelFamily::from_hint(&current.profile.model, bounds.model_bytes);
             crate::provider::daemon::effective_context_tokens_for_model(
                 requested,
-                crate::provider::daemon::model_memory_bytes(),
+                crate::provider::daemon::context_memory_for_backend(
+                    current.backend.is_strata(),
+                    family,
+                ),
                 bounds.model_bytes,
                 &current.profile.model,
                 options,
@@ -3704,14 +3716,19 @@ fn set_context_auto(
     console: &mut Console,
     session_only: bool,
 ) -> io::Result<CommandResult> {
-    let Backend::Llama {
+    let (Backend::Strata {
         model_file,
         options,
         ..
-    } = &current.backend
+    }
+    | Backend::Llama {
+        model_file,
+        options,
+        ..
+    }) = &current.backend
     else {
         console.notice(
-            "Automatic context sizing needs a managed llama.cpp profile. Use /context SIZE here.",
+            "Automatic context sizing needs a managed local profile. Use /context SIZE here.",
         )?;
         return Ok(CommandResult::Continue);
     };
@@ -3851,7 +3868,7 @@ fn manage_adapters(
     session: &mut Session,
     console: &mut Console,
 ) -> io::Result<CommandResult> {
-    let unattached: Vec<String> = if matches!(current.backend, Backend::Llama { .. }) {
+    let unattached: Vec<String> = if current.backend.is_managed() {
         config
             .registered_adapters_with_base()
             .into_iter()
@@ -4045,8 +4062,8 @@ fn enable_adapter(
         return Ok(CommandResult::Continue);
     }
 
-    if !matches!(current.backend, Backend::Llama { .. }) {
-        console.notice("LoRA adapters require a managed llama.cpp profile.")?;
+    if !current.backend.is_managed() {
+        console.notice("LoRA adapters require a managed local profile.")?;
         return Ok(CommandResult::Continue);
     }
 
@@ -4267,12 +4284,15 @@ impl LiveContext {
     fn capture(current: &Selection<'_>, session: &mut Session, session_id: &str) -> Self {
         let profile = current.profile;
         let engine_suffix = match &current.backend {
-            Backend::Llama { .. } if session.provider.is_ready() => " · running".to_owned(),
-            Backend::Llama { .. } => " · starting / running".to_owned(),
+            Backend::Strata { .. } | Backend::Llama { .. } if session.provider.is_ready() => {
+                " · running".to_owned()
+            }
+            Backend::Strata { .. } | Backend::Llama { .. } => " · starting / running".to_owned(),
             _ => String::new(),
         };
         let context = session.context_usage(current, None);
         let vision_label = match &current.backend {
+            Backend::Strata { .. } => "off (text/coding engine)",
             Backend::Llama { .. } if current.supports_vision() => "on",
             Backend::Llama { .. } => "off (add --mmproj to extra_args to enable)",
             Backend::LocalEndpoint { .. } => "server-managed",
@@ -4695,8 +4715,10 @@ impl LiveContext {
 fn status(current: &Selection<'_>, session: &mut Session) -> String {
     let profile = current.profile;
     let engine = match &current.backend {
-        Backend::Llama { .. } if session.provider.is_ready() => " · running",
-        Backend::Llama { .. } => " · starts with the first message",
+        Backend::Strata { .. } | Backend::Llama { .. } if session.provider.is_ready() => {
+            " · running"
+        }
+        Backend::Strata { .. } | Backend::Llama { .. } => " · starts with the first message",
         _ => "",
     };
     let context = session.context_usage(current, None);
@@ -4728,6 +4750,7 @@ fn status(current: &Selection<'_>, session: &mut Session) -> String {
         .project_instructions_summary()
         .map_or_else(String::new, |files| format!("\n  Project  {files}"));
     let vision = match &current.backend {
+        Backend::Strata { .. } => "off (text/coding engine)",
         Backend::Llama { .. } if current.supports_vision() => "on",
         Backend::Llama { .. } => "off (add --mmproj to extra_args to enable)",
         Backend::LocalEndpoint { .. } => "server-managed",

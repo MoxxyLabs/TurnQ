@@ -16,14 +16,16 @@ When Ollama (`127.0.0.1:11434`), LM Studio (`127.0.0.1:1234`), or a local `llama
 
 If you do not already have a model running, pick the recommended **KERN** option right on the first screen. Setup sizes the default recommendation to your **GPU VRAM** on PCs (Windows and Linux) or **unified RAM** on Apple Silicon:
 
-| Hardware | Recommended Model | Size | Default Context |
-| --- | --- | --- | --- |
-| 8-12 GB GPU or 16 GB laptop | `kern@9B` `Q4_K_M` (MTP) | 5.5 GB, no Engram | 32K |
-| 16 GB GPU (e.g. RTX 4070 Ti Super / 4080) or 24 GB Mac | `kern@35B` `UD-IQ2_XS` (MTP) | 12.1 GB + 10.7 GB CPU Engram | 64K-128K |
-| 24 GB GPU (e.g. RTX 3090 / 4090) or 32-36 GB Mac | `kern@35B` `UD-Q3_K_XL` (MTP) | 18.0 GB + 10.7 GB CPU Engram | 128K |
-| 32 GB+ GPU or 48 GB+ Mac | `kern@35B` `UD-Q4_K_XL` (MTP) | 23.4 GB + 10.7 GB CPU Engram | 128K |
+| Hardware | Engine | Recommended Model | Size | Default Context |
+| --- | --- | --- | --- | --- |
+| 16 GB laptop (no 6 GB+ GPU) | Built-in Strata (Win/Linux) / Metal (Mac) | `kern@9B` `Q4_K_M` (MTP) | 5.5 GB, no Engram | 32K |
+| 6-12 GB GPU + 16 GB+ RAM (Win/Linux) | Built-in TurnQ Engine (CUDA/Vulkan hybrid MoE) | `kern@35B` `UD-IQ2_XS` (MTP) | 12.1 GB + 10.7 GB Engram | 32K-64K |
+| 24 GB Mac (Apple Silicon) | Metal `llama.cpp` | `kern@35B` `UD-IQ2_XS` (MTP) | 12.1 GB + 10.7 GB Engram | 128K |
+| 16 GB GPU + 24 GB+ RAM (Win/Linux) | Built-in TurnQ Engine (CUDA/Vulkan hybrid MoE) | `kern@35B` `UD-Q3_K_XL` (MTP) | 18.0 GB + 10.7 GB Engram | 64K |
+| 32-36 GB Mac (Apple Silicon) | Metal `llama.cpp` | `kern@35B` `UD-Q3_K_XL` (MTP) | 18.0 GB + 10.7 GB Engram | 128K |
+| 24-32 GB+ GPU (Win/Linux) or 48 GB+ Mac | Built-in TurnQ Engine / Metal `llama.cpp` | `kern@35B` `UD-Q4_K_XL` (MTP) | 23.4 GB + 10.7 GB Engram | 128K |
 
-Downloads resume automatically with HTTP `Range` if interrupted and never build per-cartridge model copies during install. When a KERN GGUF carries built-in Multi-Token Prediction (`.nextn.`) tensors, TurnQ enables `--spec-type draft-mtp` automatically (depth `2` on KERN-35B, depth `6` on KERN-9B) and uses lazy mmap (`--load-mode mmap --lazy-mode on`) for Qwen4's CPU Engram shard. On Windows, macOS (Apple Silicon), and Linux (x64/arm64), TurnQ downloads a pinned `llama.cpp` build automatically if `llama-server` is not already on `PATH`.
+Downloads resume automatically with HTTP `Range` if interrupted and never build per-cartridge model copies during install. On **Windows x64** and **Linux x64**, TurnQ's built-in RustingStrata engine (Uses RustingStrata by Vasyl Trefilov) is compiled straight into `turnq` — no external Ollama or `llama-server` install is needed. Hot MoE experts stay resident in VRAM while overflow experts execute in parallel on CPU, Qwen4's Engram table stays out of VRAM (`--ple` / `--ple-rows`), and built-in MTP drafting runs automatically when `.nextn.` tensors are present. On NVIDIA GPUs without a local CUDA Toolkit, TurnQ automatically fetches NVIDIA's official CUDA 12.9 NVRTC runtime (~76 MB on Windows, SHA-256 verified) and seamlessly falls back to built-in Vulkan if offline. On **macOS Apple Silicon** and **Linux ARM64**, TurnQ automatically downloads a pinned Metal/Vulkan `llama.cpp` build if `llama-server` is not already on `PATH`.
 
 The same from the shell:
 
@@ -38,7 +40,7 @@ turnq engine install
 
 ## GGUF file
 
-Choose **GGUF file** and enter the path to a GGUF chat model. TurnQ uses `llama-server` from `PATH`, or downloads a pinned `llama.cpp` build automatically on Windows, macOS (Apple Silicon), and Linux.
+Choose **GGUF file** and enter the path to a GGUF chat model. On Windows x64 and Linux x64, TurnQ runs supported GGUF models directly with its built-in RustingStrata engine (`provider = "strata"`). On macOS Apple Silicon and Linux ARM64 (or when you pass `--engine llama-server`), TurnQ uses `llama-server` from `PATH` or downloads a pinned `llama.cpp` build automatically.
 
 ## Local or LAN server
 

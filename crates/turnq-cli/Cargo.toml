@@ -1,6 +1,6 @@
 [package]
 name = "turnq-cli"
-description = "Local chat and coding terminal for KERN models"
+description = "Local chat and coding terminal for KERN models with built-in RustingStrata engine. Uses RustingStrata by Vasyl Trefilov."
 repository = "https://github.com/MoxxyLabs/TurnQ"
 keywords = ["cli", "llm", "local-models", "terminal-chat"]
 categories = ["command-line-utilities"]
@@ -31,8 +31,11 @@ smart-nav-treesitter = [
     "dep:tree-sitter-typescript",
 ]
 
+[target.'cfg(all(target_arch = "x86_64", any(target_os = "windows", target_os = "linux")))'.dependencies]
+turnq-engine = { path = "../turnq-engine" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-# Keep these versions within the workspace's Rust 1.85 MSRV.
+# Keep Linux desktop control dependencies pinned for reproducible locked builds.
 async-recursion = { version = "1", optional = true }
 atspi = { version = "=0.30.0", default-features = false, features = ["connection", "proxies"], optional = true }
 enigo = { version = "=0.6.1", default-features = false, features = ["x11rb", "wayland", "libei_tokio"], optional = true }
@@ -45,7 +48,7 @@ ctrlc = "3.4"
 crossterm = "0.29"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 getrandom = "0.3"
-# Newer versions require Rust 1.88 / 1.96; keep compatible with MSRV 1.85.1.
+# Pinned versions for reproducible locked builds.
 grep-matcher = "=0.1.8"
 grep-regex = "=0.1.14"
 grep-searcher = "=0.1.16"
@@ -53,7 +56,6 @@ ignore = "=0.4.25"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 0.11.1 and later need Rust 1.88.
 sha2 = "=0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 toml = "0.8"

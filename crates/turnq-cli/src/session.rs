@@ -5,7 +5,7 @@ mod tools;
 
 use crate::compaction;
 use crate::completion_check;
-use crate::config::{AdapterSelection, Config, Profile, ProviderKind, Thinking};
+use crate::config::{AdapterSelection, Config, Profile, Thinking};
 use crate::events::TurnOutput;
 use crate::paths::PathExt;
 use crate::provider::{self, Backend, Provider, Request, StreamDelta};
@@ -122,10 +122,7 @@ impl<'a> Selection<'a> {
             .get(name)
             .ok_or_else(|| format!("Unknown profile {name:?}."))?;
         let backend = config.backend(profile)?;
-        let model_file = match &backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = backend.managed_model_file();
         let thinking = profile.effective_thinking_for(name, model_file);
         let cartridge = config.cartridge_of(&backend).map(str::to_owned);
         Ok(Self {
@@ -220,7 +217,7 @@ impl<'a> Selection<'a> {
             ));
         }
         self.context_tokens_override = Some(tokens);
-        if let Backend::Llama { context_tokens, .. } = &mut self.backend {
+        if let Some(context_tokens) = self.backend.managed_context_tokens_mut() {
             *context_tokens = tokens;
         }
         Ok(())
@@ -268,54 +265,36 @@ impl<'a> Selection<'a> {
     }
 
     pub(crate) fn effective_temperature(&self) -> Option<f64> {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile
             .effective_temperature_for(self.name, model_file)
     }
 
     pub(crate) fn effective_presence_penalty(&self) -> Option<f64> {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile
             .effective_presence_penalty_for(self.name, model_file)
     }
 
     pub(crate) fn effective_dry_multiplier(&self) -> Option<f64> {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile
             .effective_dry_multiplier_for(self.name, model_file)
     }
 
     pub(crate) fn effective_escape_control_tags(&self) -> bool {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile
             .effective_escape_control_tags_for(self.name, model_file)
     }
 
     pub(crate) fn model_family(&self) -> crate::hardware::ModelFamily {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile.model_family_for(self.name, model_file)
     }
 
     pub(crate) fn effective_preserve_thinking(&self) -> Option<bool> {
-        let model_file = match &self.backend {
-            Backend::Llama { model_file, .. } => Some(model_file.as_path()),
-            _ => None,
-        };
+        let model_file = self.backend.managed_model_file();
         self.profile
             .effective_preserve_thinking_for(self.name, model_file)
     }
@@ -323,7 +302,7 @@ impl<'a> Selection<'a> {
     fn reasoning_carry(&self) -> ReasoningCarry {
         if self.effective_preserve_thinking() == Some(true) {
             ReasoningCarry::AllTurns
-        } else if self.profile.provider == ProviderKind::Llama {
+        } else if self.profile.provider.is_local_managed() {
             ReasoningCarry::CurrentTurn
         } else {
             ReasoningCarry::None
@@ -1539,8 +1518,8 @@ impl Session {
         let mut transient_retries = 0;
         let mut tool_loop = tool_loop::ToolLoopGuard::default();
         let mut recovery = tool_loop::Recovery::default();
-        // llama-server always reports usage, which keeps the context meter exact.
-        let include_usage = profile.include_usage || profile.provider == ProviderKind::Llama;
+        // Local managed engines always report usage, which keeps the context meter exact.
+        let include_usage = profile.include_usage || profile.provider.is_local_managed();
         // KERN and Qwen templates keep reasoning across tool calls within the active
         // turn so the model keeps its plan and extends the cached KV prefix; with
         // `preserve_thinking` enabled (default on Qwen4), prior turns also retain
@@ -3477,16 +3456,24 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
 
 pub(crate) fn effective_context_tokens(selection: &Selection<'_>) -> u32 {
     match &selection.backend {
-        Backend::Llama {
+        Backend::Strata {
+            model_file,
+            context_tokens,
+            options,
+            ..
+        }
+        | Backend::Llama {
             model_file,
             context_tokens,
             options,
             ..
         } => {
             let model_bytes = model_file.metadata().ok().map(|m| m.len());
+            let family =
+                crate::hardware::ModelFamily::from_hint(&selection.profile.model, model_bytes);
             provider::daemon::effective_context_tokens_for_model(
                 *context_tokens,
-                provider::daemon::model_memory_bytes(),
+                provider::daemon::context_memory_for_backend(selection.backend.is_strata(), family),
                 model_bytes,
                 &selection.profile.model,
                 options,

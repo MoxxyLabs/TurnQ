@@ -4,7 +4,7 @@ Run `turnq` in a terminal to open the chat. The first run sets up a model. See t
 
 ## The chat screen
 
-The header shows the model, the engine and how full the context is, for example `◆ TurnQ  kern-27b-q3 · llama.cpp` on the left and `context ━━┄┄┄┄┄┄┄┄ 20%` on the right. The meter turns from green to gold to red as the context fills. While the model loads or answers, the header says what is happening next to the meter. The footer shows the thinking setting, the speed of the last reply in tokens per second and the active LoRA adapter.
+The header shows the model, the engine and how full the context is, for example `◆ TurnQ  kern-qwen4 · strata` on the left and `context ━━┄┄┄┄┄┄┄┄ 20%` on the right. The meter turns from green to gold to red as the context fills. While the model loads or answers, the header says what is happening next to the meter. The footer shows the thinking setting, the speed of the last reply in tokens per second and the active LoRA adapter.
 
 Your messages sit on a panel with a bar on the left. A reply starts with `◆ TurnQ` and the time it took. Session notices are dimmed behind a thin bar.
 
@@ -41,7 +41,7 @@ TurnQ reads the mouse for this. The terminal's own selection still works while y
 | `/reasoning` | Show or hide the reasoning behind a reply. |
 | `/model [NAME]` | Switch to another installed model, or add one. The conversation is kept. |
 | `/adapter [NAME [SCALE]\|off\|auto]` | Pin a LoRA adapter, use the base weights, or return to automatic routing. |
-| `/engine [status\|stop]` | Show or stop the local `llama-server`. |
+| `/engine [status\|stop]` | Show or stop the local managed engine (`TurnQ Engine` or `llama-server`). |
 | `/logs [engine\|clear]` | Show recent lines from `~/.turnq/turnq.log` (or `engine.log`), or clear TurnQ's log. |
 | `/tools` | List the tools the model can call. |
 | `/mcp [load NAME \| unload NAME \| login NAME \| reload]` | Show MCP servers, connect or disconnect one on demand, sign in, or reload after editing the config. |
@@ -70,7 +70,7 @@ KERN models can reason before they answer. Thinking is slower and helps on hard 
 
 Ctrl+T and `/think` without a word switch between `off` and `medium`. Profiles installed with `turnq install` start with thinking off. Models whose template has no effort setting treat `low`, `medium` and `high` as `on`.
 
-The setting is sent with each request, so changing it never reloads the model. KERN's chat template puts a line about the effort at the start of the prompt when the effort changes (for example switching between `off`, `low`, and `high`; on Qwen4/KERN-35B `medium` uses the template's `high` effort with a 2,048-token cap). While the model reasons the chat shows the reasoning as it arrives. After the reply it is folded away. Press Ctrl+R to read it. With `provider = "llama.cpp"` TurnQ sends the reasoning of earlier replies back to the model, so a plan made before a tool call is still there after it. On KERN-35B / Qwen4 profiles, `preserve_thinking` defaults to `true` so multi-turn reasoning stays intact across follow-up prompts until compaction strips the oldest thoughts first when context fills (set `preserve_thinking = false` in `config.toml` to disable).
+The setting is sent with each request, so changing it never reloads the model. KERN's chat template puts a line about the effort at the start of the prompt when the effort changes (for example switching between `off`, `low`, and `high`; on Qwen4/KERN-35B `medium` uses the template's `high` effort with a 2,048-token cap). While the model reasons the chat shows the reasoning as it arrives. After the reply it is folded away. Press Ctrl+R to read it. With `provider = "strata"` or `provider = "llama.cpp"` TurnQ sends the reasoning of earlier replies back to the model, so a plan made before a tool call is still there after it. On KERN-35B / Qwen4 profiles, `preserve_thinking` defaults to `true` so multi-turn reasoning stays intact across follow-up prompts until compaction strips the oldest thoughts first when context fills (set `preserve_thinking = false` in `config.toml` to disable).
 
 For one scripted turn use `turnq run --think low PROMPT`.
 
@@ -78,7 +78,7 @@ For one scripted turn use `turnq run --think low PROMPT`.
 
 `context_tokens` in the profile is the size of the model's context window. The header meter and `/status` show how much of it the conversation uses. After the first reply the numbers come from the engine's own token count. Before that they are an estimate.
 
-You can resize the window on the fly with `/context` (opens a size picker) or `/context 32k` in the chat, or override it for one launch with `--context 32k` (alias `--ctx`) on `turnq`, `turnq run`, and `turnq eval`. `/context SIZE` updates the active profile in `config.toml` (add `--session` to change only the current chat). For a managed local `llama-server`, changing the active size restarts the engine with the new `--ctx-size` while keeping the conversation history.
+You can resize the window on the fly with `/context` (opens a size picker) or `/context 32k` in the chat, or override it for one launch with `--context 32k` (alias `--ctx`) on `turnq`, `turnq run`, and `turnq eval`. `/context SIZE` updates the active profile in `config.toml` (add `--session` to change only the current chat). For a managed local engine (`strata` or `llama.cpp`), changing the active size restarts the engine with the new `--ctx-size` while keeping the conversation history.
 
 ## Sessions
 
@@ -105,13 +105,16 @@ Before it sends a request that might not fit, TurnQ has the engine count its tok
 
 ## The engine
 
-A profile with `provider = "llama.cpp"` and an `engine` runs its own `llama-server` on a loopback port with a private key. TurnQ starts it when the chat opens, so the model loads while you type the first message.
+TurnQ manages its local engine automatically on a loopback port with a private per-launch key, starting it when the chat opens so the model loads while you type the first message:
 
-TurnQ windows share one engine. It stops when the last of them closes, and within a few seconds when TurnQ was killed. It also stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. With `TURNQ_PERSIST_ENGINE=1` the engine stays in memory after TurnQ closes, and the next start reuses it, including the prompt it has already processed. Only one engine runs at a time: switching to a different model stops the previous one first.
+- **Windows x64 & Linux x64 (`provider = "strata"`):** TurnQ's built-in RustingStrata engine runs directly inside TurnQ (`turnq __engine-serve`) with CUDA, Vulkan, and CPU support plus adaptive hybrid VRAM+CPU expert caching for MoE models (`KERN-35B` runs from 6 GB VRAM + 16 GB RAM).
+- **macOS Apple Silicon & ARM64 (`provider = "llama.cpp"`):** TurnQ manages `llama-server` with Metal acceleration (or CPU on Intel/ARM64 Linux). You can also use `provider = "llama.cpp"` on Windows or Linux x64 whenever you prefer an external `llama-server`.
 
-The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file. TurnQ itself writes diagnostic events, errors and crash backtraces to `~/.turnq/turnq.log` (rotated at 5 MiB). Read either log with `turnq logs` (`turnq logs --engine` for `llama-server`) or `/logs` inside the chat.
+TurnQ windows share one local engine daemon. It stops when the last of them closes, and within a few seconds when TurnQ was killed. It also stops after 30 minutes without use. Set `TURNQ_ENGINE_IDLE_SECS` to change that. With `TURNQ_PERSIST_ENGINE=1` the engine stays in memory after TurnQ closes, and the next start reuses it, including the prompt it has already processed. Only one engine runs at a time: switching to a different model stops the previous one first.
 
-On Windows the engine decides how much of the model goes to the graphics card and keeps the rest in system memory, so a card smaller than the model still helps. `turnq engine install` downloads the engine. See the [installation guide](install.md#the-engine-on-windows).
+The engine writes its own messages to `~/.turnq/engine.log`. Each start replaces the file. TurnQ itself writes diagnostic events, errors and crash backtraces to `~/.turnq/turnq.log` (rotated at 5 MiB). Read either log with `turnq logs` (`turnq logs --engine` for the inference engine) or `/logs` inside the chat.
+
+On Windows and Linux x64, the built-in engine splits MoE experts between your GPU and system RAM automatically, adapting the VRAM cache to hot experts while running overflow experts in parallel on the CPU. See the [installation guide](install.md#the-built-in-engine-on-windows-and-linux-x64).
 
 If the GPU runs out of memory during a reply, TurnQ says how much memory is free, stops the engine and starts it again with the next message. Close other apps that hold a lot of memory, or choose a smaller model with `/model`.
 
@@ -294,9 +297,9 @@ coding_tools = true
 
 | Profile option | Meaning |
 | --- | --- |
-| `provider` | `llama.cpp` for a model TurnQ runs itself or a `llama-server` you started, `local-openai-compatible` for another server on this machine or your network. |
+| `provider` | `strata` for TurnQ's built-in RustingStrata engine (Windows/Linux x64), `llama.cpp` for a managed or external `llama-server` (macOS Metal default, optional on Windows/Linux), or `local-openai-compatible` for another server on this machine or your network. |
 | `model` | A name from `[models]`, or the model name a server expects. |
-| `engine` | The `llama-server` command or path. A bare name is found on `PATH`. |
+| `engine` | Optional with `provider = "strata"`; for `provider = "llama.cpp"`, the `llama-server` command or path (a bare name is found on `PATH`). |
 | `base_url` | The URL of a server that is already running on this machine or your private network (loopback, private and link-local addresses, `.local` hostnames). Use it in place of `engine`. |
 | `allow_remote` | Set `true` to allow a `base_url` on any other host. It must use `https://`. |
 | `api_key_env` | The name of an environment variable that holds the server's key. |
@@ -304,14 +307,14 @@ coding_tools = true
 | `context_tokens`, `max_output_tokens` | Context window (a token count, or `"auto"` to size it for the machine) and the room kept for a reply. |
 | `reasoning` | `off`, `low`, `medium`, `high`, `on` or `auto`. See [Thinking](#thinking). |
 | `include_reasoning` | Set `false` to never show reasoning text. |
-| `escape_control_tags` | `true` or `false` to override bijective `U+2060` escaping of Qwen4/ChatML control tags on wire payloads and unescaping on replies. Unset, defaults to `true` for local/managed `llama.cpp` Qwen4/KERN-35B profiles (`allow_remote = false`) and `false` elsewhere. |
+| `escape_control_tags` | `true` or `false` to override bijective `U+2060` escaping of Qwen4/ChatML control tags on wire payloads and unescaping on replies. Unset, defaults to `true` for local/managed `strata` and `llama.cpp` Qwen4/KERN-35B profiles (`allow_remote = false`) and `false` elsewhere. |
 | `system_prompt`, `temperature`, `seed` | Passed to the model with each request. |
 | `coding_tools`, `max_tool_output_bytes` | See [Coding tools](#coding-tools). |
 | `environment_preamble` | Set `false` to omit the short host OS, workspace, and `PATH` tool summary appended to the system prompt when `coding_tools` is enabled (default `true`). |
 | `completion_check`, `completion_check_timeout_secs`, `completion_check_before_secs` | `true`, `false` or a list of `typecheck`, `lint` and `test`, the seconds one check may take, and the seconds a turn may spend on checks before an edit. See [Completion check](#completion-check). |
 | `adapters`, `lora_routing` | See [automatic LoRA routing](lora.md). |
 | `[mcp_servers.NAME]` | A top-level table per MCP server. See [MCP servers](#mcp-servers). |
-| `kv_cache_type` | Quantized KV cache such as `q8_0`, which lowers memory use. |
+| `kv_cache_type` | Quantized KV cache such as `q8_0` (`q8`) or `q4_0` (`q4`), which lowers memory use. Automatically set to `q4_0` on <= 6 GB VRAM GPUs under `strata`. |
 | `parallel_sessions` | How many TurnQ sessions the shared `llama-server` serves at once, 1 to 8. Each one keeps the full `context_tokens` and its own KV cache. Defaults to 2 for KERN-35B, or 1 when the context does not fit twice, and 1 for other models. A session over the limit waits for a free one. |
 | `spec_type`, `spec_draft_model`, `spec_draft_n_max` | Speculative decoding. A KERN-35B install leaves it off. `turnq engine dflash` attaches the DFlash 2 drafter to a KERN-27B profile. |
 | `extra_args` | More arguments for `llama-server`. |

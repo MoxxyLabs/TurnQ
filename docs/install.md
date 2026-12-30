@@ -4,7 +4,7 @@ TurnQ's release installers put a single executable in your user directory. They 
 
 The shell installer looks up the latest stable release when you omit the version; for a prerelease, pass the full tag, including the leading `v`. The Windows installer does the same and takes the newest prerelease while there is no stable release. The examples that set `version` look up the newest release tag and download the installer from the matching source tag. To install another release, set `version` to its tag.
 
-After installing, run `turnq` in a terminal to [set up a model](setup.md). TurnQ runs models with `llama-server` from llama.cpp and uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. On Windows, TurnQ downloads `llama.cpp` itself. With the shell installer, install `llama.cpp` yourself (`brew install llama.cpp` on macOS) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
+After installing, run `turnq` in a terminal to [set up a model](setup.md). On Windows x64 and Linux x64, TurnQ ships with its own built-in inference engine (powered by RustingStrata, with CUDA, Vulkan, and CPU support) so you do not need to install Ollama or llama.cpp separately. On macOS (Apple Silicon and Intel) and ARM64 Linux, TurnQ runs models with Metal/CPU `llama-server` from llama.cpp. TurnQ also uses `rtk` (when installed) to compact noisy shell output. Homebrew installs both `llama.cpp` and `rtk` together with TurnQ. With the shell installer on macOS, install `llama.cpp` (`brew install llama.cpp`) and optionally install `rtk`. To try changes made after the last release, [build the current checkout](../README.md#build-and-contribute).
 
 ## Homebrew (macOS and Linux)
 
@@ -64,17 +64,14 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File "$env:TEMP\turnq-insta
 
 To choose a different location, add `-InstallDir 'path\to\bin'`. `-NoPathUpdate` leaves `Path` alone.
 
-### The engine on Windows
+### The built-in engine on Windows and Linux x64
 
-The first run of `turnq` downloads llama.cpp when setup finishes. From the shell:
+On Windows x64 and Linux x64, TurnQ compiles its own local inference engine (powered by RustingStrata by Vasyl Trefilov) directly into the `turnq` executable. No separate server installation is required.
 
-```powershell
-turnq engine install
-```
-
-TurnQ picks the build for this machine: CUDA for an NVIDIA card (about 780 MB with the CUDA runtime), Vulkan for an AMD or Intel card with its own memory (about 30 MB), and a processor-only build otherwise. `turnq engine install cuda`, `vulkan` or `cpu` forces one. The files go to `%LOCALAPPDATA%\TurnQ\engine` and are checked against the SHA-256 of the llama.cpp release that TurnQ pins, the same version Homebrew installs on macOS. A profile with `engine = "llama-server"` uses this build. Set `engine` to a path to run your own.
-
-An NVIDIA card needs a current driver. Nothing else has to be installed: the CUDA runtime comes with the download.
+- **NVIDIA GPUs:** On the first run, TurnQ downloads NVIDIA's official CUDA 12.9 NVRTC runtime (~76 MB on Windows, ~90 MB on Linux, SHA-256 verified) if no local CUDA Toolkit is installed, and caches compiled kernels locally. If you are offline, TurnQ automatically falls back to Vulkan. You can also pre-fetch it anytime with `turnq engine install nvrtc`.
+- **AMD and Intel GPUs:** TurnQ uses its built-in Vulkan backend automatically with no extra runtime downloads.
+- **6 GB+ VRAM hybrid MoE:** For `KERN-35B` (`Qwen4-35B-A3B`), TurnQ keeps hot experts and KV cache on your GPU and runs overflow experts in parallel on the CPU, so cards from 6 GB VRAM (with 16 GB+ system RAM) up to 24–32 GB+ run `KERN-35B` directly.
+- **Optional external `llama.cpp`:** Profiles that explicitly set `provider = "llama.cpp"` and `engine = "llama-server"` are still supported. On Windows, `turnq engine install cuda`, `turnq engine install vulkan`, or `turnq engine install cpu` downloads a pinned `llama.cpp` build into `%LOCALAPPDATA%\TurnQ\engine`.
 
 ### Git for Windows
 
@@ -86,6 +83,6 @@ Use Windows Terminal, the default on Windows 11, or the terminal in VS Code. The
 
 ## Upgrade or uninstall
 
-`turnq update` installs the newest release in place, on Windows too. With Homebrew it runs `brew upgrade`. You can also rerun the same installer: use the same install directory and choose the desired release tag, or omit the version to install the default release. After an update on Windows, `turnq doctor` says when `turnq engine install` has a newer llama.cpp to fetch.
+`turnq update` installs the newest release in place, on Windows too. With Homebrew it runs `brew upgrade`. You can also rerun the same installer: use the same install directory and choose the desired release tag, or omit the version to install the default release. If you use an optional `llama.cpp` profile on Windows, `turnq doctor` says when `turnq engine install` has a newer `llama.cpp` build to fetch.
 
 To uninstall, delete `turnq` or `turnq.exe` from that directory. On Windows also delete `%LOCALAPPDATA%\TurnQ` (engine and models), `%APPDATA%\TurnQ` (configuration) and `%USERPROFILE%\.turnq` (sessions and logs).

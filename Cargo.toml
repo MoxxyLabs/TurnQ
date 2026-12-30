@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/turnq-cli"]
+members = ["crates/turnq-cli", "crates/turnq-engine"]
 exclude = ["toolkit"]
 resolver = "2"
 
@@ -8,9 +8,17 @@ version = "0.1.0-alpha.82"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [profile.release]
 opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+# Keep TurnQ's embedded inference engine and RustingStrata's CPU MoE / SIMD
+# matvec kernels at full speed while keeping the CLI binary compact.
+[profile.release.package.rusting_strata]
+opt-level = 3
+
+[profile.release.package.turnq-engine]
+opt-level = 3

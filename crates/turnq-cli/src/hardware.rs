@@ -70,22 +70,88 @@ pub(crate) struct HardwareRecommendation {
 
 /// Default model recommendation sized for the host's hardware:
 /// - Unified memory (`primary_vram_bytes == None`, e.g. Apple Silicon): uses `recommend_for_ram`.
-/// - Discrete GPU (`Some(vram)`): recommends the best model that fits completely
-///   inside the largest single card's VRAM without spilling layers over PCIe into
-///   system RAM. Cards often report slightly below nominal size (e.g. 15.99 GiB
-///   for 16 GB, 23.99 GiB for 24 GB), so thresholds leave margin.
+/// - Discrete GPU (`Some(vram)`):
+///   - With TurnQ's built-in RustingStrata engine (Windows/Linux x64), hybrid
+///     adaptive VRAM expert caching + parallel CPU MoE unlocks `kern@35B` down
+///     to **6 GB VRAM + 16 GB system RAM** (`UD-IQ2_XS`), `UD-Q3_K_XL` on
+///     16 GB VRAM + 24 GB+ RAM, and `UD-Q4_K_XL` on 24 GB+ VRAM.
+///   - Without Strata (llama.cpp VRAM-resident fallback), recommends the best
+///     model that fits inside the largest single card's VRAM without PCIe spill.
 pub(crate) fn recommend_for_hardware(
     ram_bytes: Option<u64>,
     primary_vram_bytes: Option<u64>,
+) -> HardwareRecommendation {
+    recommend_for_hardware_with_engine(
+        ram_bytes,
+        primary_vram_bytes,
+        crate::embedded_engine::supported_on_this_platform(),
+    )
+}
+
+pub(crate) fn recommend_for_hardware_with_engine(
+    ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+    strata_hybrid: bool,
 ) -> HardwareRecommendation {
     let Some(vram) = primary_vram_bytes else {
         return recommend_for_ram(ram_bytes);
     };
     let vram_gib = vram as f64 / GIB as f64;
-    // Qwen4 keeps its Engram shard in system memory alongside the OS (10.7 GB for
-    // IQ4_XS/Q4_K_M, 14.3 GB for Q5_K_M).
+    // Qwen4 keeps its Engram shard out of VRAM via page cache or direct SSD reads.
     let ram_gib = ram_bytes.map(|ram| ram as f64 / GIB as f64);
     let ram_fits_engram_11g = ram_gib.is_none_or(|g| g >= 14.0);
+
+    if strata_hybrid {
+        if vram_gib < 5.5 || !ram_fits_engram_11g {
+            return HardwareRecommendation {
+                spec: "kern@9B",
+                quant: "Q4_K_M",
+                label: "kern-9b Q4_K_M (5.5 GB)",
+                default_context_tokens: 32_768,
+            };
+        }
+        if vram_gib < 14.5 {
+            // 6 GB - 12 GB discrete GPUs: hot experts resident in VRAM, overflow experts in parallel on CPU.
+            let default_context_tokens = if vram_gib < 10.0 { 32_768 } else { 65_536 };
+            return HardwareRecommendation {
+                spec: "kern@35B",
+                quant: "UD-IQ2_XS",
+                label: "kern-qwen4 UD-IQ2_XS (12.1 GB core + 10.7 GB Engram · 6-12 GB GPU hybrid)",
+                default_context_tokens,
+            };
+        }
+        if vram_gib < 22.0 {
+            if ram_gib.is_some_and(|g| g < 22.0) {
+                return HardwareRecommendation {
+                    spec: "kern@35B",
+                    quant: "UD-IQ2_XS",
+                    label: "kern-qwen4 UD-IQ2_XS (12.1 GB core + 10.7 GB Engram)",
+                    default_context_tokens: 65_536,
+                };
+            }
+            return HardwareRecommendation {
+                spec: "kern@35B",
+                quant: "UD-Q3_K_XL",
+                label: "kern-qwen4 UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram · 16 GB GPU hybrid)",
+                default_context_tokens: 65_536,
+            };
+        }
+        if vram_gib < 28.0 && ram_gib.is_some_and(|g| g < 30.0) {
+            return HardwareRecommendation {
+                spec: "kern@35B",
+                quant: "UD-Q3_K_XL",
+                label: "kern-qwen4 UD-Q3_K_XL (18.0 GB core + 10.7 GB Engram)",
+                default_context_tokens: 131_072,
+            };
+        }
+        return HardwareRecommendation {
+            spec: "kern@35B",
+            quant: "UD-Q4_K_XL",
+            label: "kern-qwen4 UD-Q4_K_XL (23.4 GB core + 10.7 GB Engram)",
+            default_context_tokens: 131_072,
+        };
+    }
+
     if vram_gib < 14.5 || !ram_fits_engram_11g {
         HardwareRecommendation {
             spec: "kern@9B",
@@ -119,11 +185,12 @@ pub(crate) fn recommend_for_hardware(
 
 /// Registry core slug recommended for this hardware when `kern@35B` fits, or
 /// `None` when the machine should use `kern@9B`.
-pub(crate) fn recommended_qwen4_slug(
+pub(crate) fn recommended_qwen4_slug_with_engine(
     ram_bytes: Option<u64>,
     primary_vram_bytes: Option<u64>,
+    strata_hybrid: bool,
 ) -> Option<&'static str> {
-    let rec = recommend_for_hardware(ram_bytes, primary_vram_bytes);
+    let rec = recommend_for_hardware_with_engine(ram_bytes, primary_vram_bytes, strata_hybrid);
     if !rec.spec.eq_ignore_ascii_case("kern@35B") {
         return None;
     }
@@ -405,6 +472,44 @@ pub(crate) fn auto_context_tokens_with_spec(
     }
 }
 
+pub(crate) fn auto_context_tokens_for_strata(
+    ram_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+    model_size_bytes: Option<u64>,
+    family: ModelFamily,
+    kv_cache_type: Option<&str>,
+    parallel_sessions: Option<u32>,
+    spec_type: Option<&str>,
+) -> u32 {
+    let effective_mem = match (ram_bytes, vram_bytes) {
+        (Some(ram), vram) if family != ModelFamily::Kern9B => {
+            Some(model_memory_bytes_for_strata(ram, vram))
+        }
+        _ => context_memory_for_family(ram_bytes, vram_bytes, family),
+    };
+    let mut ctx = auto_context_tokens_with_spec(
+        effective_mem,
+        model_size_bytes,
+        family,
+        kv_cache_type,
+        parallel_sessions,
+        spec_type,
+    );
+    // Keep hot MoE experts resident in VRAM on 6-16 GB cards instead of letting
+    // KV cache crowd out the adaptive expert cache.
+    if family == ModelFamily::KernQwen4 {
+        if let Some(vram) = vram_bytes {
+            let vram_gib = vram as f64 / GIB as f64;
+            if vram_gib < 10.0 {
+                ctx = ctx.min(32_768);
+            } else if vram_gib < 22.0 {
+                ctx = ctx.min(65_536);
+            }
+        }
+    }
+    ctx
+}
+
 /// Clamp configured context to hardware-safe & native-model limits unless explicitly bypassed.
 pub(crate) fn effective_context_tokens(
     configured: u32,
@@ -490,6 +595,8 @@ fn memory_needed_gib(gpu_gib: f64) -> f64 {
 
 // What the engine leaves free on a graphics card (1 GiB), plus the desktop's share.
 const VRAM_MARGIN_GIB: f64 = 1.5;
+// RustingStrata reserves 512 MiB (`--vram-margin 512`) and streams Engram rows out of VRAM.
+const STRATA_VRAM_MARGIN_GIB: f64 = 0.5;
 // A model that the card cannot hold entirely runs partly on the processor. It is
 // then sized as on a 32 GB machine, which gets the verified UD-IQ4_XS.
 const SHARED_MEMORY_CAP_GIB: f64 = 32.0;
@@ -504,6 +611,27 @@ const SHARED_MEMORY_CAP_GIB: f64 = 32.0;
 /// the reserve, up to `SHARED_MEMORY_CAP_GIB`. `memory_needed_gib` is inverted
 /// for both amounts.
 pub(crate) fn model_memory_bytes(ram_bytes: u64, vram_bytes: Option<u64>) -> u64 {
+    model_memory_bytes_with_margin(
+        ram_bytes,
+        vram_bytes,
+        VRAM_MARGIN_GIB,
+        Some(SHARED_MEMORY_CAP_GIB),
+    )
+}
+
+/// Strata hybrid memory budget using `--vram-margin 512` (0.5 GiB) without the
+/// legacy 32 GiB llama.cpp shared-memory ceiling so 6 GB VRAM + 16 GB RAM fits
+/// `UD-IQ2_XS` at 32K and 24 GB VRAM + 32 GB RAM fits `UD-Q4_K_XL` at 128K.
+pub(crate) fn model_memory_bytes_for_strata(ram_bytes: u64, vram_bytes: Option<u64>) -> u64 {
+    model_memory_bytes_with_margin(ram_bytes, vram_bytes, STRATA_VRAM_MARGIN_GIB, None)
+}
+
+fn model_memory_bytes_with_margin(
+    ram_bytes: u64,
+    vram_bytes: Option<u64>,
+    vram_margin_gib: f64,
+    shared_cap_gib: Option<f64>,
+) -> u64 {
     let Some(vram) = vram_bytes else {
         return ram_bytes;
     };
@@ -512,9 +640,10 @@ pub(crate) fn model_memory_bytes(ram_bytes: u64, vram_bytes: Option<u64>) -> u64
     if spare_ram < 0.0 {
         return ram_bytes;
     }
-    let card = (gib(vram) - VRAM_MARGIN_GIB).max(0.0);
+    let card = (gib(vram) - vram_margin_gib).max(0.0);
     let on_card = memory_needed_gib(card);
-    let shared = memory_needed_gib(card + spare_ram).min(SHARED_MEMORY_CAP_GIB);
+    let raw_shared = memory_needed_gib(card + spare_ram);
+    let shared = shared_cap_gib.map_or(raw_shared, |cap| raw_shared.min(cap));
     (on_card.max(shared) * GIB as f64) as u64
 }
 
@@ -533,11 +662,13 @@ pub(crate) fn on_card_memory_bytes(ram_bytes: u64, vram_bytes: u64) -> Option<u6
 
 fn kv_bytes_per_value(kv_cache_type: Option<&str>) -> f64 {
     match kv_cache_type.map(str::to_ascii_lowercase).as_deref() {
-        Some("q8_0") => 34.0 / 32.0,
+        Some("q8_0" | "q8") => 34.0 / 32.0,
         Some("q5_1") => 24.0 / 32.0,
-        Some("q5_0") => 22.0 / 32.0,
+        Some("q5_0" | "q5") => 22.0 / 32.0,
         Some("q4_1") => 20.0 / 32.0,
-        Some("q4_0" | "iq4_nl") => 18.0 / 32.0,
+        Some("q4_0" | "q4" | "iq4_nl" | "turbo4") => 18.0 / 32.0,
+        Some("turbo3") => 14.0 / 32.0,
+        Some("q2" | "turbo2") => 10.0 / 32.0,
         Some("f32") => 4.0,
         _ => 2.0,
     }
@@ -974,54 +1105,88 @@ mod tests {
     }
 
     #[test]
-    fn discrete_gpu_recommendations_fit_in_vram_without_pcie_spill() {
-        // RTX 4070 Ti Super (16 GB VRAM reports ~16376 MiB) + 32 GB RAM -> KERN-35B UD-IQ2_XS (12.1 GB fits VRAM)
+    fn discrete_gpu_recommendations_cover_strata_6gb_and_llama_vram_resident() {
         let rtx_4070_ti_super = 16_376 * 1024 * 1024;
-        let rec = recommend_for_hardware(Some(32 * GIB), Some(rtx_4070_ti_super));
+        let rtx_4090 = 24_564 * 1024 * 1024;
+
+        // --- Built-in RustingStrata hybrid MoE (Windows/Linux x64) ---
+        // 6 GB GTX 1660 / RTX 2060 + 16 GB RAM -> KERN-35B UD-IQ2_XS @ 32K!
+        let rec_6g = recommend_for_hardware_with_engine(Some(16 * GIB), Some(6 * GIB), true);
+        assert_eq!(rec_6g.spec, "kern@35B");
+        assert_eq!(rec_6g.quant, "UD-IQ2_XS");
+        assert_eq!(rec_6g.default_context_tokens, 32_768);
+
+        // 8 GB GPU + 16 GB RAM -> KERN-35B UD-IQ2_XS @ 32K; 12 GB GPU -> 64K.
+        let rec_8g = recommend_for_hardware_with_engine(Some(16 * GIB), Some(8 * GIB), true);
+        assert_eq!(rec_8g.spec, "kern@35B");
+        assert_eq!(rec_8g.quant, "UD-IQ2_XS");
+        assert_eq!(rec_8g.default_context_tokens, 32_768);
+
+        let rec_12g = recommend_for_hardware_with_engine(Some(32 * GIB), Some(12 * GIB), true);
+        assert_eq!(rec_12g.spec, "kern@35B");
+        assert_eq!(rec_12g.quant, "UD-IQ2_XS");
+        assert_eq!(rec_12g.default_context_tokens, 65_536);
+
+        // 16 GB RTX 4070 Ti Super + 32 GB RAM -> KERN-35B UD-Q3_K_XL @ 64K (hybrid MoE)!
+        let rec_16g =
+            recommend_for_hardware_with_engine(Some(32 * GIB), Some(rtx_4070_ti_super), true);
+        assert_eq!(rec_16g.spec, "kern@35B");
+        assert_eq!(rec_16g.quant, "UD-Q3_K_XL");
+        assert_eq!(rec_16g.default_context_tokens, 65_536);
+
+        // 24 GB RTX 4090 + 32 GB RAM -> UD-Q4_K_XL @ 128K.
+        let rec_24g = recommend_for_hardware_with_engine(Some(32 * GIB), Some(rtx_4090), true);
+        assert_eq!(rec_24g.spec, "kern@35B");
+        assert_eq!(rec_24g.quant, "UD-Q4_K_XL");
+
+        // 4 GB GPU or 8 GB host RAM -> falls back safely to KERN-9B.
+        assert_eq!(
+            recommend_for_hardware_with_engine(Some(16 * GIB), Some(4 * GIB), true).spec,
+            "kern@9B"
+        );
+        assert_eq!(
+            recommend_for_hardware_with_engine(Some(8 * GIB), Some(rtx_4070_ti_super), true).spec,
+            "kern@9B"
+        );
+
+        // --- llama.cpp VRAM-resident fallback (non-Strata hosts) ---
+        let rec =
+            recommend_for_hardware_with_engine(Some(32 * GIB), Some(rtx_4070_ti_super), false);
         assert_eq!(rec.spec, "kern@35B");
         assert_eq!(rec.quant, "UD-IQ2_XS");
         assert_eq!(rec.default_context_tokens, 65_536);
 
-        // 12 GB discrete GPU stays on KERN-9B (no PCIe spill).
         assert_eq!(
-            recommend_for_hardware(Some(32 * GIB), Some(12 * GIB)).spec,
+            recommend_for_hardware_with_engine(Some(32 * GIB), Some(12 * GIB), false).spec,
             "kern@9B"
         );
-        // 16 GB card with only 8 GB system RAM cannot hold Qwen4 Engram -> KERN-9B.
         assert_eq!(
-            recommend_for_hardware(Some(8 * GIB), Some(rtx_4070_ti_super)).spec,
+            recommend_for_hardware_with_engine(Some(8 * GIB), Some(rtx_4070_ti_super), false).spec,
             "kern@9B"
         );
 
-        // RTX 4090 (24 GB VRAM reports ~24564 MiB) + 32 GB RAM -> KERN-35B UD-Q3_K_XL
-        let rtx_4090 = 24_564 * 1024 * 1024;
-        let rec_4090 = recommend_for_hardware(Some(32 * GIB), Some(rtx_4090));
+        let rec_4090 = recommend_for_hardware_with_engine(Some(32 * GIB), Some(rtx_4090), false);
         assert_eq!(rec_4090.spec, "kern@35B");
         assert_eq!(rec_4090.quant, "UD-Q3_K_XL");
 
-        // 24 GB card with only 8 GB system RAM cannot hold Qwen4 Engram -> falls back to KERN-9B.
         assert_eq!(
-            recommend_for_hardware(Some(8 * GIB), Some(rtx_4090)).spec,
+            recommend_for_hardware_with_engine(Some(8 * GIB), Some(rtx_4090), false).spec,
             "kern@9B"
         );
-
-        // 32 GB card (RTX 5090) and 48 GB card -> UD-Q4_K_XL (23.4 GB + 10.7 GB shared Engram)
         assert_eq!(
-            recommend_for_hardware(Some(32 * GIB), Some(32 * GIB)).quant,
+            recommend_for_hardware_with_engine(Some(32 * GIB), Some(32 * GIB), false).quant,
             "UD-Q4_K_XL"
         );
         assert_eq!(
-            recommend_for_hardware(Some(64 * GIB), Some(48 * GIB)).quant,
+            recommend_for_hardware_with_engine(Some(64 * GIB), Some(48 * GIB), false).quant,
             "UD-Q4_K_XL"
         );
         assert_eq!(
-            recommend_for_hardware(Some(16 * GIB), Some(48 * GIB)).quant,
+            recommend_for_hardware_with_engine(Some(16 * GIB), Some(48 * GIB), false).quant,
             "UD-Q4_K_XL"
         );
 
-        // 8 GB GPU + 64 GB RAM recommends KERN-9B and sizes its context from 8 GB VRAM (32K, not 64K).
-        let rec_8g = recommend_for_hardware(Some(64 * GIB), Some(8 * GIB));
-        assert_eq!(rec_8g.spec, "kern@9B");
+        // 8 GB GPU + 64 GB RAM sizes KERN-9B context from 8 GB VRAM (32K, not 64K).
         assert_eq!(
             recommended_context_tokens(
                 context_memory_for_kern(Some(64 * GIB), Some(8 * GIB), "kern@9B"),
@@ -1177,5 +1342,55 @@ mod tests {
             recommended_context_tokens(mem_24g, model_bytes, fam),
             65_536
         );
+    }
+
+    #[test]
+    fn strata_6gb_vram_16gb_ram_auto_context_gives_32k_and_preserves_vram_headroom() {
+        let iq2xs = 12_400 * 1024 * 1024;
+        let q3xl = 18_464 * 1024 * 1024;
+        let q4xl = 23_931 * 1024 * 1024;
+        // 6 GB VRAM + 16 GB RAM with Q4 KV cache gets 32K (never clamped down to 16K).
+        assert_eq!(
+            auto_context_tokens_for_strata(
+                Some(16 * GIB),
+                Some(6 * GIB),
+                Some(iq2xs),
+                ModelFamily::KernQwen4,
+                Some("q4"),
+                Some(1),
+                None,
+            ),
+            32_768
+        );
+        // 16 GB VRAM + 32 GB RAM with Q3_K_XL gets 64K to keep hot experts in VRAM.
+        assert_eq!(
+            auto_context_tokens_for_strata(
+                Some(32 * GIB),
+                Some(16 * GIB),
+                Some(q3xl),
+                ModelFamily::KernQwen4,
+                Some("q8"),
+                Some(1),
+                None,
+            ),
+            65_536
+        );
+        // 24 GB VRAM + 32 GB RAM with Q4_K_XL gets 128K.
+        assert_eq!(
+            auto_context_tokens_for_strata(
+                Some(32 * GIB),
+                Some(24 * GIB),
+                Some(q4xl),
+                ModelFamily::KernQwen4,
+                Some("q8"),
+                Some(1),
+                None,
+            ),
+            131_072
+        );
+        // Strata short KV cache names map to compact byte rates rather than falling back to f16.
+        assert!(kv_bytes_per_value(Some("q4")) < kv_bytes_per_value(Some("q8")));
+        assert!(kv_bytes_per_value(Some("q8")) < kv_bytes_per_value(None));
+        assert!(kv_bytes_per_value(Some("q2")) < kv_bytes_per_value(Some("q4")));
     }
 }

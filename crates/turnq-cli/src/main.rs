@@ -12,6 +12,7 @@ mod config;
 mod config_store;
 mod doctor;
 mod download;
+mod embedded_engine;
 mod engine_install;
 mod eval;
 mod events;
@@ -164,6 +165,11 @@ fn main() -> ExitCode {
 }
 
 fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
+    if raw_args.first().and_then(|arg| arg.to_str()) == Some("__engine-serve") {
+        let engine_args: Vec<OsString> = raw_args.into_iter().skip(1).collect();
+        embedded_engine::run_serve_subcommand(&engine_args).map_err(CliError::runtime)?;
+        return Ok(());
+    }
     match raw_args
         .iter()
         .map(|arg| arg.to_str().unwrap_or("\0"))
@@ -1686,7 +1692,9 @@ fn print_pull_ready_footer(config_path: &std::path::Path, profile: Option<&str>)
             prof,
             config_path.display()
         );
-        if engine_install::available("llama-server") {
+        if embedded_engine::supported_on_this_platform()
+            || engine_install::available("llama-server")
+        {
             println!("Ready! Start coding locally with:\n  turnq");
         } else {
             println!(
@@ -2147,11 +2155,97 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             }
             Ok(())
         }
+        [_, action] if action == "licenses" => {
+            if args.json {
+                write_pretty_json(&serde_json::json!({
+                    "attribution": embedded_engine::ATTRIBUTION,
+                    "licenses": embedded_engine::THIRD_PARTY_LICENSES,
+                }))?;
+            } else {
+                print!("{}", embedded_engine::THIRD_PARTY_LICENSES);
+            }
+            Ok(())
+        }
         [_, action, backend @ ..] if action == "install" && backend.len() <= 1 => {
+            if let Some(arg) = backend.first() {
+                if arg.eq_ignore_ascii_case("nvrtc") {
+                    let cancel = cancel_token()?;
+                    let nvrtc = embedded_engine::install_nvrtc_wheel(true, false, &cancel)
+                        .map_err(CliError::runtime)?;
+                    if args.json {
+                        write_pretty_json(&serde_json::json!({
+                            "engine": "turnq-strata",
+                            "backend": "cuda-nvrtc",
+                            "nvrtc": nvrtc.path,
+                            "downloaded": nvrtc.downloaded,
+                            "attribution": embedded_engine::ATTRIBUTION,
+                        }))?;
+                    } else {
+                        println!(
+                            "Installed NVIDIA CUDA 12.9 NVRTC for TurnQ's built-in engine:\n  {}\n  ({})",
+                            nvrtc.path.display(),
+                            embedded_engine::ATTRIBUTION
+                        );
+                    }
+                    return Ok(());
+                }
+            } else {
+                let active_uses_llama = Config::load(args.config.clone())
+                    .ok()
+                    .and_then(|cfg| {
+                        let name = cfg
+                            .initial_profile(args.profile.as_deref())
+                            .ok()?
+                            .to_owned();
+                        let prof = cfg.profiles.get(&name)?;
+                        Some(
+                            prof.provider == config::ProviderKind::Llama
+                                && prof
+                                    .engine
+                                    .as_deref()
+                                    .is_some_and(|e| !embedded_engine::is_builtin_engine(e)),
+                        )
+                    })
+                    .unwrap_or(false);
+                if embedded_engine::supported_on_this_platform()
+                    && !active_uses_llama
+                    && engine_install::installed().is_none()
+                {
+                    let cancel = cancel_token()?;
+                    let nvrtc = embedded_engine::ensure_nvrtc_if_nvidia(false, false, &cancel)
+                        .map_err(CliError::runtime)?;
+                    if args.json {
+                        write_pretty_json(&serde_json::json!({
+                            "engine": "turnq-strata",
+                            "built_in": true,
+                            "nvrtc": nvrtc.as_ref().map(|n| &n.path),
+                            "downloaded": nvrtc.as_ref().is_some_and(|n| n.downloaded),
+                            "attribution": embedded_engine::ATTRIBUTION,
+                        }))?;
+                    } else if let Some(nvrtc) = nvrtc {
+                        println!(
+                            "{} NVIDIA CUDA 12.9 NVRTC for TurnQ's built-in engine:\n  {}\n  ({})\n  (Pass `turnq engine install cuda|vulkan|cpu` to install optional llama.cpp instead.)",
+                            if nvrtc.downloaded {
+                                "Installed"
+                            } else {
+                                "Ready with"
+                            },
+                            nvrtc.path.display(),
+                            embedded_engine::ATTRIBUTION
+                        );
+                    } else {
+                        println!(
+                            "TurnQ's inference engine is built in (Vulkan/CPU, zero download needed).\n  ({})\n  (Pass `turnq engine install cuda|vulkan|cpu` to install optional llama.cpp instead.)",
+                            embedded_engine::ATTRIBUTION
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             let backend = match backend.first() {
                 Some(name) => Some(engine_install::Backend::parse(name).ok_or_else(|| {
                     CliError::usage(format!(
-                        "`turnq engine install` takes {}.",
+                        "`turnq engine install` takes nvrtc, {}.",
                         engine_install::Backend::CHOICES
                     ))
                 })?),
@@ -2180,7 +2274,7 @@ fn run_engine(args: Args) -> Result<(), CliError> {
             Ok(())
         }
         _ => Err(CliError::usage(
-            "Use `turnq engine status|stop|install|dflash [--profile NAME] [--json]`.",
+            "Use `turnq engine status|stop|install|dflash|licenses [--profile NAME] [--json]`.",
         )),
     }
 }

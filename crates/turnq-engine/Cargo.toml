@@ -1,0 +1,15 @@
+[package]
+name = "turnq-engine"
+description = "Embedded RustingStrata GGUF inference daemon for TurnQ. Uses RustingStrata by Vasyl Trefilov."
+repository = "https://github.com/MoxxyLabs/TurnQ"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+rusting_strata = "1.9.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -232,6 +232,7 @@ fn infer_engine_stage(line: &str) -> Option<&'static str> {
     if lower.contains("llama_kv_cache")
         || lower.contains("constructing llama_context")
         || lower.contains("kv_self")
+        || lower.contains("allocating kv context cache")
     {
         return Some("Allocating KV context cache");
     }
@@ -241,14 +242,18 @@ fn infer_engine_stage(line: &str) -> Option<&'static str> {
     if lower.contains("load_tensors")
         || lower.contains("llama_model_load")
         || lower.contains("loading model tensors")
+        || lower.contains("loading model weights into gpu/ram")
     {
         return Some("Loading model weights into GPU/RAM");
     }
     if lower.contains("ggml_metal") {
         return Some("Initializing Metal GPU");
     }
-    if lower.contains("ggml_cuda") {
+    if lower.contains("ggml_cuda") || lower.contains("initializing cuda") {
         return Some("Initializing CUDA GPU");
+    }
+    if lower.contains("initializing vulkan") {
+        return Some("Initializing Vulkan GPU");
     }
     if lower.contains("server is listening on") || lower.contains("starting the main loop") {
         return Some("Connecting to local engine");
@@ -319,6 +324,7 @@ pub(super) struct Managed {
     process: EngineProcess,
     config: Backend,
     model: String,
+    strata_lora: Option<(String, u64)>,
     endpoint: Endpoint,
     origin: Url,
     key: String,
@@ -330,6 +336,21 @@ pub(super) struct Managed {
 }
 
 impl Managed {
+    pub(super) fn normalize_strata_lora(
+        backend: &Backend,
+        selection: Option<(&str, f64)>,
+    ) -> Option<(String, u64)> {
+        if !backend.is_strata() {
+            return None;
+        }
+        let (alias, scale) = selection?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let milli = ((scale * 1000.0).round() as u64).max(1);
+        Some((alias.to_owned(), milli))
+    }
+
     pub(super) fn start(
         config: &Backend,
         model: &str,
@@ -337,16 +358,66 @@ impl Managed {
         cancel: &AtomicBool,
         on_status: &mut dyn FnMut(&str),
     ) -> Result<Self, Error> {
-        let Backend::Llama {
-            engine,
-            model_file,
-            model_digest,
-            context_tokens,
-            adapters,
-            options,
-        } = config
-        else {
-            unreachable!("called managed provider with an endpoint backend");
+        Self::start_with_strata_lora(config, model, None, transport, cancel, on_status)
+    }
+
+    pub(super) fn start_with_strata_lora(
+        config: &Backend,
+        model: &str,
+        strata_lora: Option<(String, u64)>,
+        transport: &Transport,
+        cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
+    ) -> Result<Self, Error> {
+        let is_strata = config.is_strata();
+        let strata_exe: PathBuf;
+        let (engine, model_file, model_digest, context_tokens, adapters, options) = match config {
+            Backend::Llama {
+                engine,
+                model_file,
+                model_digest,
+                context_tokens,
+                adapters,
+                options,
+            } => (
+                engine.as_path(),
+                model_file,
+                model_digest,
+                context_tokens,
+                adapters,
+                options,
+            ),
+            Backend::Strata {
+                model_file,
+                model_digest,
+                context_tokens,
+                adapters,
+                options,
+            } => {
+                if !crate::embedded_engine::supported_on_this_platform() && !cfg!(test) {
+                    return Err(Error::new(
+                        "engine_start",
+                        "TurnQ's built-in RustingStrata engine targets Windows and Linux x86_64. On macOS Apple Silicon, use `provider = \"llama.cpp\"` with Metal llama-server.",
+                    ));
+                }
+                strata_exe = std::env::current_exe().map_err(|err| {
+                    Error::new(
+                        "engine_start",
+                        format!(
+                            "Could not locate the TurnQ executable for the built-in engine: {err}."
+                        ),
+                    )
+                })?;
+                (
+                    strata_exe.as_path(),
+                    model_file,
+                    model_digest,
+                    context_tokens,
+                    adapters,
+                    options,
+                )
+            }
+            _ => unreachable!("called managed provider with an endpoint backend"),
         };
         let calculate_base_digest =
             model_digest.is_some() || adapters.iter().any(|entry| entry.base_digest.is_some());
@@ -415,12 +486,14 @@ impl Managed {
         let family = crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size));
         let effective_ctx = daemon::effective_context_tokens_for_model(
             *context_tokens,
-            daemon::context_memory_for_family(family),
+            daemon::context_memory_for_backend(is_strata, family),
             Some(artifacts[0].stamp.size),
             model,
             options,
         );
-        effective_options.parallel_sessions =
+        effective_options.parallel_sessions = if is_strata {
+            Some(1)
+        } else {
             Some(options.parallel_sessions.unwrap_or_else(|| {
                 crate::hardware::default_parallel_sessions_with_spec(
                     crate::hardware::ModelFamily::from_hint(model, Some(artifacts[0].stamp.size)),
@@ -430,25 +503,67 @@ impl Managed {
                     options.kv_cache_type.as_deref(),
                     effective_options.spec_type.as_deref(),
                 )
-            }));
-        let persist = daemon::should_persist_engine(engine);
+            }))
+        };
+        let persist = if is_strata {
+            daemon::should_persist_strata()
+        } else {
+            daemon::should_persist_engine(engine)
+        };
+        let fingerprint_engine = if is_strata {
+            Path::new("turnq-strata-builtin")
+        } else {
+            engine
+        };
+        let active_strata_lora = if is_strata {
+            match strata_lora {
+                Some((alias, scale_milli)) => {
+                    let path = adapter_files.get(&alias).cloned().ok_or_else(|| {
+                        Error::new("adapter_unsupported", format!("Unknown adapter '{alias}'."))
+                    })?;
+                    Some((alias, path, scale_milli))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let strata_lora_key = active_strata_lora
+            .as_ref()
+            .map(|(alias, _, scale_milli)| (alias.clone(), *scale_milli));
+        let fingerprint_adapters: BTreeMap<String, PathBuf> = if is_strata {
+            active_strata_lora
+                .as_ref()
+                .map(|(alias, path, scale_milli)| (format!("{alias}@{scale_milli}"), path.clone()))
+                .into_iter()
+                .collect()
+        } else {
+            adapter_files.clone()
+        };
         let fingerprint = daemon::compute_fingerprint(
-            engine,
+            fingerprint_engine,
             &artifacts[0].path,
             model,
             effective_ctx,
-            &adapter_files,
+            &fingerprint_adapters,
             &effective_options,
         );
+
+        let engine_label = if is_strata {
+            "TurnQ Engine"
+        } else {
+            "llama-server"
+        };
 
         if persist {
             if let Some(record) = daemon::read_record() {
                 if record.fingerprint == fingerprint && daemon::is_pid_alive(record.pid) {
-                    on_status("Connecting to resident llama-server");
+                    on_status(&format!("Connecting to resident {engine_label}"));
                     if let Some(attached) = Self::try_attach_daemon(
                         &record,
                         config,
                         model,
+                        strata_lora_key.clone(),
                         artifacts.clone(),
                         &adapter_files,
                         effective_options.cache_prompt,
@@ -466,34 +581,65 @@ impl Managed {
                 // Never keep two multi-GB models competing for unified RAM. That
                 // includes a daemon for this model that no longer answers.
                 if daemon::is_pid_alive(record.pid) {
-                    on_status("Stopping previous llama-server");
+                    on_status(&format!("Stopping previous {engine_label}"));
                     let _ = daemon::terminate_pid(record.pid);
                 }
                 daemon::remove_if_pid(record.pid);
             }
         }
 
+        if is_strata && !cfg!(test) {
+            if crate::gpu::dedicated().iter().any(|gpu| gpu.nvidia)
+                && crate::embedded_engine::find_nvrtc().is_none()
+            {
+                let mb = if cfg!(windows) {
+                    crate::embedded_engine::NVRTC_WIN_DOWNLOAD_MB
+                } else {
+                    crate::embedded_engine::NVRTC_LINUX_DOWNLOAD_MB
+                };
+                on_status(&format!(
+                    "Downloading NVIDIA CUDA runtime ({mb} MB, Vulkan fallback if offline)"
+                ));
+                if let Err(err) =
+                    crate::embedded_engine::ensure_nvrtc_if_nvidia(false, true, cancel)
+                {
+                    crate::logging::warn(
+                        "engine",
+                        &format!(
+                            "NVRTC auto-download failed ({err}); continuing with Vulkan fallback"
+                        ),
+                    );
+                    on_status("CUDA NVRTC unavailable, starting TurnQ Engine on Vulkan");
+                }
+            }
+        }
+
         if effective_ctx < *context_tokens {
             on_status(&format!(
-                "Starting llama-server (ctx {effective_ctx} for host RAM)"
+                "Starting {engine_label} (ctx {effective_ctx} for host RAM)"
             ));
         } else if effective_options
             .spec_type
             .as_deref()
             .is_some_and(|s| s.starts_with("draft-dflash"))
         {
-            on_status("Starting llama-server (DFlash 2)");
+            on_status(&format!("Starting {engine_label} (DFlash 2)"));
         } else {
-            on_status("Starting llama-server");
+            on_status(&format!("Starting {engine_label}"));
         }
 
         let mut current_opts = effective_options;
         let mut current_fp = fingerprint;
+        let active_lora_arg = active_strata_lora
+            .as_ref()
+            .map(|(_, path, scale_milli)| (path.as_path(), *scale_milli as f64 / 1000.0));
         for _ in 0..3 {
             match Self::spawn_and_wait(
                 engine,
                 config,
                 model,
+                strata_lora_key.clone(),
+                active_lora_arg,
                 effective_ctx,
                 artifacts.clone(),
                 &adapter_files,
@@ -514,11 +660,11 @@ impl Managed {
                     );
                     current_opts.extra_args = strip_lazy_load_args(&current_opts.extra_args);
                     current_fp = daemon::compute_fingerprint(
-                        engine,
+                        fingerprint_engine,
                         &artifacts[0].path,
                         model,
                         effective_ctx,
-                        &adapter_files,
+                        &fingerprint_adapters,
                         &current_opts,
                     );
                 }
@@ -547,11 +693,11 @@ impl Managed {
                         current_opts.spec_draft_n_max = Some(16);
                     }
                     current_fp = daemon::compute_fingerprint(
-                        engine,
+                        fingerprint_engine,
                         &artifacts[0].path,
                         model,
                         effective_ctx,
-                        &adapter_files,
+                        &fingerprint_adapters,
                         &current_opts,
                     );
                 }
@@ -566,6 +712,8 @@ impl Managed {
         engine: &Path,
         config: &Backend,
         model: &str,
+        strata_lora: Option<(String, u64)>,
+        active_strata_lora: Option<(&Path, f64)>,
         effective_ctx: u32,
         artifacts: Vec<Artifact>,
         adapter_files: &BTreeMap<String, PathBuf>,
@@ -581,6 +729,8 @@ impl Managed {
                 engine,
                 config,
                 model,
+                strata_lora.clone(),
+                active_strata_lora,
                 effective_ctx,
                 artifacts.clone(),
                 adapter_files,
@@ -612,6 +762,8 @@ impl Managed {
         engine: &Path,
         config: &Backend,
         model: &str,
+        strata_lora: Option<(String, u64)>,
+        active_strata_lora: Option<(&Path, f64)>,
         effective_ctx: u32,
         artifacts: Vec<Artifact>,
         adapter_files: &BTreeMap<String, PathBuf>,
@@ -636,21 +788,44 @@ impl Managed {
         let origin = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL");
         let endpoint = Endpoint::new(&format!("http://127.0.0.1:{port}/v1"))?;
         let key = engine_key()?;
+        let is_strata = config.is_strata();
         let mut command = Command::new(engine);
-        command.args(build_llama_args(
-            port,
-            &artifacts[0].path,
-            model,
-            effective_ctx,
-            adapter_files,
-            options,
-        ));
+        let strata_nvrtc_path = if is_strata {
+            let nvrtc_path = crate::embedded_engine::find_nvrtc().map(|s| s.path);
+            command.arg("__engine-serve");
+            command.args(build_strata_args(
+                port,
+                &artifacts[0].path,
+                model,
+                effective_ctx,
+                active_strata_lora,
+                options,
+                nvrtc_path.as_deref(),
+                daemon::host_ram_bytes(),
+                crate::gpu::primary_vram_bytes(),
+            ));
+            nvrtc_path
+        } else {
+            command.args(build_llama_args(
+                port,
+                &artifacts[0].path,
+                model,
+                effective_ctx,
+                adapter_files,
+                options,
+            ));
+            None
+        };
         command.env_clear();
         for name in [
             "PATH",
             "HOME",
             "SystemRoot",
             "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
             "TEMP",
             "TMP",
             "TMPDIR",
@@ -660,10 +835,18 @@ impl Managed {
             "DYLD_LIBRARY_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH",
             "GGML_METAL_PATH_RESOURCES",
+            "CUDA_PATH",
+            "CUDA_HOME",
             "CUDA_VISIBLE_DEVICES",
             "HIP_VISIBLE_DEVICES",
             "ROCR_VISIBLE_DEVICES",
             "GGML_VK_VISIBLE_DEVICES",
+            "VK_ICD_FILENAMES",
+            "STRATA_NVRTC",
+            "STRATA_BACKEND",
+            "STRATA_RAM_FLOOR_MB",
+            "STRATA_DIRECT_ROWS",
+            "STRATA_PRELOAD_PLE",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -677,13 +860,36 @@ impl Managed {
             }
             None => Stdio::piped(),
         };
+        if is_strata {
+            command.env("TURNQ_ENGINE_API_KEY", &key);
+            // On Linux, `libnvrtc.so.12` dynamically loads `libnvrtc-builtins.so.12.9`
+            // from the library search path; prepend TurnQ's NVRTC cache directory.
+            #[cfg(target_os = "linux")]
+            if let Some(nvrtc_dir) = strata_nvrtc_path.as_deref().and_then(Path::parent) {
+                let mut paths = vec![nvrtc_dir.to_path_buf()];
+                if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    command.env("LD_LIBRARY_PATH", joined);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &strata_nvrtc_path;
+        } else {
+            command.env("LLAMA_API_KEY", &key);
+        }
         command
-            .env("LLAMA_API_KEY", &key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
         isolate_engine_signals(&mut command);
         drop(listener);
+        let engine_label = if is_strata {
+            "TurnQ Engine"
+        } else {
+            "llama-server"
+        };
         let mut child = command.spawn().map_err(|error| {
             crate::logging::error(
                 "engine",
@@ -692,7 +898,7 @@ impl Managed {
             Error::new(
                 "engine_start",
                 format!(
-                    "Could not start llama-server at '{}': {error}.",
+                    "Could not start {engine_label} at '{}': {error}.",
                     engine.display()
                 ),
             )
@@ -700,7 +906,7 @@ impl Managed {
         crate::logging::info(
             "engine",
             &format!(
-                "spawned llama-server pid={} port={} model={model} ctx={effective_ctx}",
+                "spawned {engine_label} pid={} port={} model={model} ctx={effective_ctx}",
                 child.id(),
                 port
             ),
@@ -713,6 +919,7 @@ impl Managed {
             process: EngineProcess::Owned(child),
             config: config.clone(),
             model: model.to_owned(),
+            strata_lora,
             endpoint,
             origin,
             key,
@@ -803,6 +1010,7 @@ impl Managed {
         record: &daemon::DaemonRecord,
         config: &Backend,
         model: &str,
+        strata_lora: Option<(String, u64)>,
         artifacts: Vec<Artifact>,
         adapter_files: &BTreeMap<String, PathBuf>,
         cache_prompt: bool,
@@ -820,6 +1028,7 @@ impl Managed {
             },
             config: config.clone(),
             model: model.to_owned(),
+            strata_lora,
             endpoint,
             origin,
             key: record.key.clone(),
@@ -869,7 +1078,7 @@ impl Managed {
                     }) {
                         return Err(Error::new("engine_start", "daemon auth mismatch"));
                     }
-                    if adapter_files.is_empty() {
+                    if adapter_files.is_empty() || config.is_strata() {
                         return Ok(BTreeMap::new());
                     }
                     let lora_url = candidate.origin.join("lora-adapters").expect("valid URL");
@@ -919,9 +1128,14 @@ impl Managed {
                     .recent_error_summary()
                     .map(|summary| format!(" Last engine output: {summary}"))
                     .unwrap_or_default();
+                let label = if self.config.is_strata() {
+                    "TurnQ Engine"
+                } else {
+                    "llama-server"
+                };
                 return Err(Error::new(
                     "engine_not_ready",
-                    format!("llama-server did not become ready within three minutes.{tail}"),
+                    format!("{label} did not become ready within three minutes.{tail}"),
                 ));
             }
             let response = client
@@ -957,12 +1171,17 @@ impl Managed {
             )
         }) || !authenticated.is_ok_and(|response| response.status().is_success())
         {
+            let label = if self.config.is_strata() {
+                "TurnQ Engine"
+            } else {
+                "llama-server"
+            };
             return Err(Error::new(
                 "engine_start",
-                "llama-server did not provide an authenticated slot endpoint.",
+                format!("{label} did not provide an authenticated slot endpoint."),
             ));
         }
-        if adapter_files.is_empty() {
+        if adapter_files.is_empty() || self.config.is_strata() {
             return Ok(BTreeMap::new());
         }
         on_status("Checking VELM LoRA adapter");
@@ -993,6 +1212,11 @@ impl Managed {
     }
 
     fn check_running(&mut self) -> Result<(), Error> {
+        let label = if self.config.is_strata() {
+            "TurnQ Engine"
+        } else {
+            "llama-server"
+        };
         match self.process.try_exited() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
@@ -1009,12 +1233,12 @@ impl Managed {
                 };
                 Err(Error::new(
                     "engine_start",
-                    format!("llama-server exited during startup ({status}){detail}"),
+                    format!("{label} exited during startup ({status}){detail}"),
                 ))
             }
             Err(()) => Err(Error::new(
                 "engine_start",
-                "Could not inspect the llama-server process.",
+                format!("Could not inspect the {label} process."),
             )),
         }
     }
@@ -1025,6 +1249,10 @@ impl Managed {
 
     pub(super) fn matches(&self, config: &Backend) -> bool {
         &self.config == config
+    }
+
+    pub(super) fn matches_strata_lora(&self, want: &Option<(String, u64)>) -> bool {
+        !self.config.is_strata() || &self.strata_lora == want
     }
 
     pub(super) fn has_model(&self, model: &str) -> bool {
@@ -1047,7 +1275,7 @@ impl Managed {
     }
 
     pub(super) fn scales(&self, selection: Option<(&str, f64)>) -> Option<Value> {
-        if self.adapters.is_empty() {
+        if self.adapters.is_empty() || self.config.is_strata() {
             return None;
         }
         let scales = self
@@ -1165,6 +1393,156 @@ fn has_flag(extra_args: &[String], flag: &str) -> bool {
     extra_args
         .iter()
         .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_strata_args(
+    port: u16,
+    model_path: &Path,
+    model_alias: &str,
+    context_tokens: u32,
+    active_lora: Option<(&Path, f64)>,
+    options: &LlamaOptions,
+    nvrtc_path: Option<&Path>,
+    host_ram_bytes: Option<u64>,
+    primary_vram_bytes: Option<u64>,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--host"),
+        OsString::from("127.0.0.1"),
+        OsString::from("--port"),
+        OsString::from(port.to_string()),
+        OsString::from("--model"),
+        model_path.as_os_str().to_owned(),
+        OsString::from("--alias"),
+        OsString::from(model_alias),
+        OsString::from("--ctx-size"),
+        OsString::from(context_tokens.to_string()),
+        OsString::from("--vram-margin"),
+        OsString::from("512"),
+        OsString::from("--watchdog"),
+    ];
+    if !options.cache_prompt {
+        args.push(OsString::from("--no-cache-prompt"));
+    }
+    let vram_gib = primary_vram_bytes.map(|b| b as f64 / crate::hardware::GIB as f64);
+    let default_kv = if vram_gib.is_some_and(|g| g <= 6.5) {
+        "q4"
+    } else {
+        "q8"
+    };
+    let kv = options.kv_cache_type.as_deref().unwrap_or(default_kv);
+    args.push(OsString::from("--kv"));
+    args.push(OsString::from(kv));
+
+    if options.spec_type.as_deref() == Some("draft-mtp") {
+        // On discrete GPUs with offloaded MoE experts, RustingStrata benchmarks show
+        // `--mtp 1` gives the best net throughput without draft verification stall.
+        let mtp_n = if vram_gib.is_some_and(|g| g < 22.0) {
+            1
+        } else {
+            options.spec_draft_n_max.unwrap_or(1).clamp(1, 2)
+        };
+        args.push(OsString::from("--mtp"));
+        args.push(OsString::from(mtp_n.to_string()));
+    }
+
+    let mut has_ple_rows = false;
+    let mut has_cache_ram = false;
+    let mut extras = options.extra_args.iter().peekable();
+    while let Some(extra) = extras.next() {
+        match extra.as_str() {
+            "--ple" => {
+                if let Some(val) = extras.next() {
+                    args.push(OsString::from("--ple"));
+                    args.push(OsString::from(val));
+                }
+            }
+            "--ple-rows" => {
+                if let Some(val) = extras.next() {
+                    has_ple_rows = true;
+                    args.push(OsString::from("--ple-rows"));
+                    args.push(OsString::from(val));
+                }
+            }
+            "--cache-ram" => {
+                if let Some(val) = extras.next() {
+                    has_cache_ram = true;
+                    args.push(OsString::from("--cache-ram"));
+                    args.push(OsString::from(val));
+                }
+            }
+            "--reasoning-budget" | "--thinking-budget" => {
+                if let Some(val) = extras.next() {
+                    args.push(OsString::from("--reasoning-budget"));
+                    args.push(OsString::from(val));
+                }
+            }
+            "--backend" | "--chunk" => {
+                if let Some(val) = extras.next() {
+                    args.push(OsString::from(extra));
+                    args.push(OsString::from(val));
+                }
+            }
+            s if s.starts_with("--ple=")
+                || s.starts_with("--ple-rows=")
+                || s.starts_with("--cache-ram=")
+                || s.starts_with("--reasoning-budget=")
+                || s.starts_with("--backend=") =>
+            {
+                if s.starts_with("--ple-rows=") {
+                    has_ple_rows = true;
+                }
+                if s.starts_with("--cache-ram=") {
+                    has_cache_ram = true;
+                }
+                if let Some((flag, val)) = s.split_once('=') {
+                    args.push(OsString::from(flag));
+                    args.push(OsString::from(val));
+                }
+            }
+            // Drop llama.cpp-only flags (`-ot per_layer_token_embd=CPU`, `--load-mode`, etc.).
+            "-ot" | "--override-tensor" | "--load-mode" | "--lazy-mode" | "--reasoning"
+            | "--flash-attn" | "-fa" | "--top-k" | "--n-gpu-layers" | "-ngl" => {
+                let _ = extras.next();
+            }
+            _ => {}
+        }
+    }
+
+    if !has_ple_rows {
+        let ram_gb = host_ram_bytes.map(|b| b / crate::hardware::GIB);
+        let mode = if cfg!(target_os = "linux") && ram_gb.is_some_and(|g| g <= 18) {
+            "disk"
+        } else {
+            "auto"
+        };
+        args.push(OsString::from("--ple-rows"));
+        args.push(OsString::from(mode));
+    }
+
+    if !has_cache_ram {
+        let cache_mib = crate::hardware::qwen4_cache_ram_mib(host_ram_bytes);
+        args.push(OsString::from("--cache-ram"));
+        args.push(OsString::from(cache_mib.to_string()));
+    }
+
+    if let Some((path, scale)) = active_lora {
+        args.push(OsString::from("--lora"));
+        if (scale - 1.0).abs() < 1e-6 {
+            args.push(path.as_os_str().to_owned());
+        } else {
+            let mut spec = path.as_os_str().to_owned();
+            spec.push(format!(":{scale}"));
+            args.push(spec);
+        }
+    }
+
+    if let Some(nvrtc) = nvrtc_path {
+        args.push(OsString::from("--nvrtc"));
+        args.push(nvrtc.as_os_str().to_owned());
+    }
+    args
 }
 
 fn build_llama_args(
@@ -2219,5 +2597,105 @@ mod tests {
         );
         assert!(!is_unsupported_lazy_load_error(&mtp_err));
         assert!(is_unsupported_draft_error(&mtp_err));
+    }
+
+    #[test]
+    fn builds_strata_args_for_6gb_vram_engram_mtp_nvrtc_and_strips_llama_flags() {
+        let model = PathBuf::from("/models/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf");
+        let nvrtc = PathBuf::from("/cache/nvrtc/nvrtc64_120_0.dll");
+        let adapter = PathBuf::from("/adapters/nextjs16.gguf");
+        let opts = LlamaOptions {
+            cache_prompt: true,
+            kv_cache_type: None,
+            spec_type: Some("draft-mtp".into()),
+            spec_draft_n_max: Some(2),
+            extra_args: vec![
+                "--ple".into(),
+                "/models/engram.gguf".into(),
+                "-ot".into(),
+                "per_layer_token_embd=CPU".into(),
+                "--load-mode".into(),
+                "mmap".into(),
+                "--lazy-mode".into(),
+                "on".into(),
+                "--reasoning-budget".into(),
+                "1024".into(),
+            ],
+            ..LlamaOptions::default()
+        };
+
+        let args: Vec<String> = build_strata_args(
+            18080,
+            &model,
+            "kern-qwen4",
+            32_768,
+            Some((&adapter, 1.0)),
+            &opts,
+            Some(&nvrtc),
+            Some(16 * crate::hardware::GIB),
+            Some(6 * crate::hardware::GIB),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(args.windows(2).any(|w| w == ["--port", "18080"]));
+        assert!(args.windows(2).any(|w| w == ["--ctx-size", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "q4"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--mtp", "1"]), "{args:?}");
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ple", "/models/engram.gguf"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "1024"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--lora", "/adapters/nextjs16.gguf"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--nvrtc", "/cache/nvrtc/nvrtc64_120_0.dll"]));
+        assert!(args.iter().any(|a| a == "--watchdog"));
+        // llama.cpp-only overrides must not reach turnq-engine.
+        assert!(!args
+            .iter()
+            .any(|a| a == "-ot" || a == "--load-mode" || a == "--lazy-mode"));
+
+        // Scaled adapter appends `:scale`.
+        let scaled_args: Vec<String> = build_strata_args(
+            18082,
+            &model,
+            "kern-qwen4",
+            32_768,
+            Some((&adapter, 0.75)),
+            &opts,
+            None,
+            Some(16 * crate::hardware::GIB),
+            Some(6 * crate::hardware::GIB),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(scaled_args
+            .windows(2)
+            .any(|w| w == ["--lora", "/adapters/nextjs16.gguf:0.75"]));
+
+        // 24 GB VRAM with no active adapter emits zero --lora flags (pure base weights),
+        // keeps default q8 KV cache, and preserves MTP depth 2.
+        let args_24g: Vec<String> = build_strata_args(
+            18081,
+            &model,
+            "kern-qwen4",
+            131_072,
+            None,
+            &opts,
+            None,
+            Some(32 * crate::hardware::GIB),
+            Some(24 * crate::hardware::GIB),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(!args_24g.iter().any(|a| a == "--lora"));
+        assert!(args_24g.windows(2).any(|w| w == ["--kv", "q8"]));
+        assert!(args_24g.windows(2).any(|w| w == ["--mtp", "2"]));
     }
 }

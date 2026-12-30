@@ -20,25 +20,25 @@ const KERN_MODELS: &[(&str, &str, u64, &str)] = &[
         "kern@9B",
         "Q4_K_M",
         5_597 * 1024 * 1024,
-        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB RAM or 8-12 GB GPU)",
+        "KERN-9B · Q4_K_M with MTP (5.5 GB · 16 GB laptops without 6 GB+ GPU)",
     ),
     (
         "kern@35B",
         "UD-IQ2_XS",
         12_400 * 1024 * 1024,
-        "KERN-35B · UD-IQ2_XS with MTP (12.1 GB + 10.7 GB Engram · 24 GB RAM or 16 GB GPU)",
+        "KERN-35B · UD-IQ2_XS with MTP (12.1 GB + 10.7 GB Engram · 6-12 GB GPU or 24 GB Mac)",
     ),
     (
         "kern@35B",
         "UD-Q3_K_XL",
         18_464 * 1024 * 1024,
-        "KERN-35B · UD-Q3_K_XL with MTP (18.0 GB + 10.7 GB Engram · 32-36 GB RAM or 24 GB GPU)",
+        "KERN-35B · UD-Q3_K_XL with MTP (18.0 GB + 10.7 GB Engram · 16-24 GB GPU or 32-36 GB Mac)",
     ),
     (
         "kern@35B",
         "UD-Q4_K_XL",
         23_931 * 1024 * 1024,
-        "KERN-35B · UD-Q4_K_XL with MTP (23.4 GB + 10.7 GB Engram · 48 GB+ RAM or 32 GB+ GPU)",
+        "KERN-35B · UD-Q4_K_XL with MTP (23.4 GB + 10.7 GB Engram · 24-32 GB+ GPU or 48 GB+ Mac)",
     ),
 ];
 
@@ -165,7 +165,11 @@ fn hardware_readiness_lines(engine: &str, rec: &HardwareRecommendation) -> Vec<S
         ),
         None => "Safe default context: auto-sized for your machine to prevent swapping".into(),
     };
-    let engine_note = if install::is_engine_on_path(engine) {
+    let engine_note = if crate::embedded_engine::is_builtin_engine(Path::new(engine))
+        && crate::embedded_engine::supported_on_this_platform()
+    {
+        format!("Local engine: {}", crate::embedded_engine::status_summary())
+    } else if install::is_engine_on_path(engine) {
         format!("Local engine: {engine} found on PATH (ready)")
     } else if engine_install::available(engine) {
         format!("Local engine: {engine} installed by TurnQ (ready)")
@@ -236,7 +240,7 @@ impl KernSetup {
             approx_bytes,
             label,
             from_file: None,
-            engine: "llama-server".into(),
+            engine: crate::embedded_engine::default_engine_name().into(),
             from_recommended_shortcut,
         }
     }
@@ -275,7 +279,7 @@ impl Answers {
     fn new(source: Source) -> Self {
         Self {
             source,
-            engine: "llama-server".into(),
+            engine: crate::embedded_engine::default_engine_name().into(),
             gguf: String::new(),
             base_url: "http://127.0.0.1:11434/v1".into(),
             model: String::new(),
@@ -442,14 +446,27 @@ fn run_wizard(
     }
 }
 
-/// Whether setup can go on without asking where the engine is: it is there, or
-/// setup downloads it at the end.
+/// Whether setup can go on without asking where the engine is: built in,
+/// already present, or setup downloads it at the end.
 fn engine_settled(engine: &str) -> bool {
-    engine_install::available(engine) || engine_install::supported()
+    (crate::embedded_engine::is_builtin_engine(Path::new(engine))
+        && crate::embedded_engine::supported_on_this_platform())
+        || engine_install::available(engine)
+        || engine_install::supported()
 }
 
-/// Whether `engine` can run, after downloading it where TurnQ installs it.
+/// Whether `engine` can run, after preparing built-in CUDA NVRTC or downloading llama.cpp.
 fn ensure_engine(engine: &str) -> bool {
+    if crate::embedded_engine::is_builtin_engine(Path::new(engine))
+        && crate::embedded_engine::supported_on_this_platform()
+    {
+        if let Err(err) =
+            crate::embedded_engine::ensure_nvrtc_if_nvidia(false, false, &AtomicBool::new(false))
+        {
+            eprintln!("CUDA NVRTC unavailable ({err}); built-in engine will use Vulkan fallback.");
+        }
+        return true;
+    }
     if engine_install::available(engine) {
         return true;
     }
@@ -540,7 +557,10 @@ fn guide(
     loop {
         step = match step {
             Step::Source => {
-                let mut details = hardware_readiness_lines("llama-server", &rec);
+                let mut details = hardware_readiness_lines(
+                    crate::embedded_engine::default_engine_name(),
+                    &rec,
+                );
                 if !found.is_empty() {
                     let has_ollama = found.iter().any(|m| m.kind == ServerKind::Ollama);
                     let notice = if has_ollama {
@@ -703,7 +723,11 @@ fn guide(
                     ),
                     None => format!("Memory: {}K safe context + q8_0 KV cache", safe_ctx / 1024),
                 };
-                let engine_line = if install::is_engine_on_path(&kern.engine) {
+                let engine_line = if crate::embedded_engine::is_builtin_engine(Path::new(&kern.engine))
+                    && crate::embedded_engine::supported_on_this_platform()
+                {
+                    format!("Engine: {}", crate::embedded_engine::status_summary())
+                } else if install::is_engine_on_path(&kern.engine) {
                     format!("Engine: {} (found on PATH)", terminal_text(&kern.engine))
                 } else if engine_install::available(&kern.engine) {
                     format!(
@@ -736,10 +760,17 @@ fn guide(
                 if kern.spec.eq_ignore_ascii_case("kern@35B") {
                     if let Some(vram) = crate::gpu::primary_vram_bytes() {
                         if (vram as f64 / crate::hardware::GIB as f64) < 22.0 {
-                            details.push(format!(
-                                "Note: KERN-35B exceeds your {} GB GPU, so part of it offloads to system RAM. KERN-9B (5.5 GB) fits fully in VRAM.",
-                                (vram + crate::hardware::GIB / 2) / crate::hardware::GIB
-                            ));
+                            if crate::embedded_engine::supported_on_this_platform() {
+                                details.push(format!(
+                                    "Hybrid GPU+CPU MoE: TurnQ's built-in engine keeps hot experts on your {} GB GPU and runs overflow experts in parallel on CPU.",
+                                    (vram + crate::hardware::GIB / 2) / crate::hardware::GIB
+                                ));
+                            } else {
+                                details.push(format!(
+                                    "Note: KERN-35B exceeds your {} GB GPU, so part of it offloads to system RAM. KERN-9B (5.5 GB) fits fully in VRAM.",
+                                    (vram + crate::hardware::GIB / 2) / crate::hardware::GIB
+                                ));
+                            }
                         }
                     }
                 }
@@ -899,7 +930,16 @@ fn guide(
                 ];
                 match answers.source {
                     Source::Gguf => {
-                        details.push("Engine: managed llama-server".into());
+                        if crate::embedded_engine::is_builtin_engine(Path::new(&answers.engine))
+                            && crate::embedded_engine::supported_on_this_platform()
+                        {
+                            details.push(format!(
+                                "Engine: {}",
+                                crate::embedded_engine::status_summary()
+                            ));
+                        } else {
+                            details.push("Engine: managed llama-server".into());
+                        }
                         details.push(format!("Model: {}", terminal_text(&answers.gguf)));
                     }
                     Source::Server | Source::Discovered(_) => {
@@ -1181,14 +1221,20 @@ fn add_profile(
     profile.insert("include_reasoning", value(true));
     match answers.source {
         Source::Gguf => {
-            profile.insert("provider", value(ProviderKind::Llama.config_id()));
             let models = table(document, "models")?;
             let alias = free_name(Some(models), &format!("{name}-model"));
             let mut model = Table::new();
             model.insert("file", value(answers.gguf));
             models.insert(&alias, Item::Table(model));
             profile.insert("model", value(&alias));
-            profile.insert("engine", value(answers.engine));
+            if crate::embedded_engine::is_builtin_engine(Path::new(&answers.engine))
+                && crate::embedded_engine::supported_on_this_platform()
+            {
+                profile.insert("provider", value(ProviderKind::Strata.config_id()));
+            } else {
+                profile.insert("provider", value(ProviderKind::Llama.config_id()));
+                profile.insert("engine", value(answers.engine));
+            }
         }
         Source::Server | Source::Discovered(_) => {
             profile.insert("provider", value(ProviderKind::LocalCompatible.config_id()));
@@ -1417,19 +1463,45 @@ mod tests {
         assert_eq!(recommended_kern_index(Some(48)), 3); // KERN-35B UD-Q4_K_XL
         assert_eq!(recommended_kern_index(Some(64)), 3); // KERN-35B UD-Q4_K_XL
 
-        // RTX 4070 Ti Super (16 GB VRAM) + 32 GB RAM recommends KERN-35B UD-IQ2_XS (index 1).
-        let rtx_16 = crate::hardware::recommend_for_hardware(
-            Some(32 * crate::hardware::GIB),
-            Some(16_376 * 1024 * 1024),
+        // Built-in Strata hybrid MoE tiers (Windows/Linux x64):
+        // 6 GB GPU + 16 GB RAM and 12 GB GPU + 32 GB RAM -> KERN-35B UD-IQ2_XS (index 1).
+        let strata_6 = crate::hardware::recommend_for_hardware_with_engine(
+            Some(16 * crate::hardware::GIB),
+            Some(6 * crate::hardware::GIB),
+            true,
         );
-        assert_eq!(recommended_kern_index_for(&rtx_16), 1);
+        assert_eq!(recommended_kern_index_for(&strata_6), 1);
 
-        // 12 GB discrete GPU recommends KERN-9B (index 0).
-        let rtx_12 = crate::hardware::recommend_for_hardware(
+        let strata_12 = crate::hardware::recommend_for_hardware_with_engine(
             Some(32 * crate::hardware::GIB),
             Some(12 * crate::hardware::GIB),
+            true,
         );
-        assert_eq!(recommended_kern_index_for(&rtx_12), 0);
+        assert_eq!(recommended_kern_index_for(&strata_12), 1);
+
+        // RTX 4070 Ti Super (16 GB VRAM) + 32 GB RAM -> UD-Q3_K_XL (index 2) under Strata,
+        // UD-IQ2_XS (index 1) under llama.cpp VRAM-resident fallback.
+        let strata_16 = crate::hardware::recommend_for_hardware_with_engine(
+            Some(32 * crate::hardware::GIB),
+            Some(16_376 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(recommended_kern_index_for(&strata_16), 2);
+
+        let llama_16 = crate::hardware::recommend_for_hardware_with_engine(
+            Some(32 * crate::hardware::GIB),
+            Some(16_376 * 1024 * 1024),
+            false,
+        );
+        assert_eq!(recommended_kern_index_for(&llama_16), 1);
+
+        // 12 GB discrete GPU under llama.cpp VRAM-resident fallback recommends KERN-9B (index 0).
+        let llama_12 = crate::hardware::recommend_for_hardware_with_engine(
+            Some(32 * crate::hardware::GIB),
+            Some(12 * crate::hardware::GIB),
+            false,
+        );
+        assert_eq!(recommended_kern_index_for(&llama_12), 0);
 
         let choices_32 = format_kern_model_choices_for(
             &crate::hardware::recommend_for_ram(Some(32 * crate::hardware::GIB)),
@@ -1442,12 +1514,13 @@ mod tests {
         assert!(choices_32.iter().all(|c| !c.contains("KERN-27B")));
 
         // 8 GB discrete GPU + 64 GB RAM sizes KERN-9B context from VRAM (32K, not 64K).
-        let gpu_8_ram_64 = crate::hardware::recommend_for_hardware(
+        let gpu_8_ram_64_llama = crate::hardware::recommend_for_hardware_with_engine(
             Some(64 * crate::hardware::GIB),
             Some(8 * crate::hardware::GIB),
+            false,
         );
         let choices_8g = format_kern_model_choices_for(
-            &gpu_8_ram_64,
+            &gpu_8_ram_64_llama,
             Some(64 * crate::hardware::GIB),
             Some(8 * crate::hardware::GIB),
         );

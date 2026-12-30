@@ -1,19 +1,19 @@
 //! Top-level CLI help and per-command `--help` pages.
 
 pub const PRIMARY_HELP: &str = "\
-TurnQ | Local coding terminal for Ollama, LM Studio, llama.cpp and KERN
+TurnQ | Local coding terminal with built-in inference engine for KERN models
 
 Start:
-  turnq                              Open chat (first run connects Ollama/LM Studio or installs KERN)
+  turnq                              Open chat (first run sets up KERN or connects a local server)
   turnq setup                        Add or switch models with guided setup
   turnq --continue (-c)              Continue the most recent session
   turnq run PROMPT                   Answer one prompt and exit (pass - for stdin)
   turnq goal OBJECTIVE               Run autonomous Goal Mode until checks pass
 
 Models & Engine:
-  turnq install kern@9B | kern@35B   Install a KERN model (--list shows sizes)
+  turnq install kern@9B | kern@35B   Install a KERN model (--list shows sizes; 6 GB+ GPU supported)
   turnq models [list | rm | prune]   Inspect or clean up local model files
-  turnq engine [status|stop|install] Manage the local llama-server engine
+  turnq engine [status|stop|install] Manage the local inference engine (built-in Strata / Metal)
   turnq doctor                       Check config, model, engine and GPU/RAM sizing
 
 Tools & Docs:
@@ -29,7 +29,8 @@ Options:
   -h, --help          Show this help (turnq COMMAND --help, or turnq --help-all for every command)
   -V, --version       Print the version
 
-In chat, type / for commands. /think sets reasoning depth, /model switches models.";
+In chat, type / for commands. /think sets reasoning depth, /model switches models.
+Uses RustingStrata by Vasyl Trefilov.";
 
 pub const FULL_HELP: &str = "\
 TurnQ | Local chat and coding terminal for KERN models (all commands)
@@ -177,7 +178,7 @@ Options:
   --quant NAME        Override quant (e.g. UD-IQ4_XS, UD-Q4_K_M, UD-Q5_K_M)
   --from-file PATH    Register a local GGUF file without downloading
   --dir PATH          Target directory for downloaded weights
-  --engine PATH       Path to llama-server binary (default: llama-server)
+  --engine PATH       Override engine (`builtin` on Win/Linux x64, or path to llama-server)
   --profile NAME      Custom profile name
   --no-default        Do not change default_profile
   --config FILE       Configuration file path",
@@ -279,24 +280,27 @@ Options:
         ),
         "engine" => Some(
             "\
-Usage: turnq engine <status|stop|install|dflash> [OPTIONS]
+Usage: turnq engine <status|stop|install|dflash|licenses> [OPTIONS]
 
-Inspect or control the persistent local llama-server daemon.
+Inspect or control TurnQ's local inference engine daemon (built-in RustingStrata on
+Windows/Linux x64, Metal llama-server on macOS Apple Silicon).
 
 Subcommands:
-  status [--json]                     Show live PID, port, context, and RAM recommendation
+  status [--json]                     Show live PID, port, context, and RAM/GPU recommendation
   stop [--json]                       Stop the resident daemon cleanly
-  install [metal|cuda|vulkan|cpu] [--json]
-                                      Download llama.cpp for this machine and use it as the engine.
-                                      Without a build, picks the one for this OS and graphics card
-  dflash [--profile NAME] [--dir DIR] Opt-in: attach Apache-2.0 DFlash 2 drafter (1.06 GB)",
+  install [nvrtc|metal|cuda|vulkan|cpu] [--json]
+                                      On Windows/Linux x64, prepares built-in CUDA NVRTC (or uses
+                                      built-in Vulkan/CPU). Pass cuda|vulkan|cpu|metal to download
+                                      an optional llama.cpp build instead
+  dflash [--profile NAME] [--dir DIR] Opt-in: attach Apache-2.0 DFlash 2 drafter (1.06 GB, llama.cpp)
+  licenses [--json]                   Show third-party inference engine license notices (RustingStrata)",
         ),
         "doctor" => Some(
             "\
 Usage: turnq doctor [--config FILE] [--profile NAME] [--json]
 
-Run read-only, offline diagnostics on config.toml, active profile backend, host RAM
-vs context sizing, GGUF/MTP capabilities, llama-server binary, daemon PID, and cached auth.
+Run read-only, offline diagnostics on config.toml, active profile backend, host RAM/GPU
+vs context sizing, GGUF/MTP capabilities, built-in/llama-server engine, daemon PID, and cached auth.
 
 Options:
   --config FILE       Configuration file path (or TURNQ_CONFIG)

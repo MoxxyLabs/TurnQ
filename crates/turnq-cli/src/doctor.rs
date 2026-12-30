@@ -209,7 +209,7 @@ pub fn run(explicit_config: Option<PathBuf>, profile_override: Option<&str>) -> 
         checks.push(ok(
             "daemon",
             format!(
-                "Resident llama-server running (pid {}, port {}, model {}, ctx {}).",
+                "Resident local engine running (pid {}, port {}, model {}, ctx {}).",
                 st.pid.unwrap_or(0),
                 st.port.unwrap_or(0),
                 st.model.as_deref().unwrap_or("?"),
@@ -277,60 +277,79 @@ fn inspect_backend(
     backend: &Backend,
     ram_bytes: Option<u64>,
 ) {
-    let Backend::Llama {
-        engine,
-        model_file,
-        context_tokens,
-        adapters,
-        options,
-        ..
-    } = backend
-    else {
-        return;
-    };
-
-    // Engine binary presence & version probe
-    let engine_str = engine.to_string_lossy();
-    if install::is_engine_on_path(&engine_str) {
-        let ver = Command::new(engine)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .and_then(|o| {
-                let raw = if !o.stdout.is_empty() {
-                    String::from_utf8_lossy(&o.stdout).into_owned()
-                } else {
-                    String::from_utf8_lossy(&o.stderr).into_owned()
-                };
-                raw.lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map(|l| l.trim().to_owned())
-            })
-            .unwrap_or_else(|| "found".into());
-        checks.push(ok("engine", format!("{} ({ver})", engine.display())));
-        if let Some(record) = crate::engine_install::installed() {
-            if record.server == *engine && !record.is_current() {
+    let (model_file, context_tokens, adapters, options) = match backend {
+        Backend::Strata {
+            model_file,
+            context_tokens,
+            adapters,
+            options,
+            ..
+        } => {
+            if crate::embedded_engine::supported_on_this_platform() {
+                checks.push(ok("engine", crate::embedded_engine::status_summary()));
+            } else {
                 checks.push(warn(
-                    "engine_version",
-                    format!(
-                        "The engine TurnQ installed is older than llama.cpp {}.",
-                        crate::engine_install::LLAMA_VERSION
-                    ),
-                    "Run `turnq engine install` to update it.",
+                    "engine",
+                    "Profile uses `provider = \"strata\"`, which targets Windows and Linux x86_64.",
+                    "On macOS Apple Silicon, use `provider = \"llama.cpp\"` with Metal llama-server (`turnq engine install`).",
                 ));
             }
+            (model_file, context_tokens, adapters, options)
         }
-    } else {
-        checks.push(fail(
-            "engine",
-            format!("Managed engine binary not found: {}", engine.display()),
-            format!(
-                "Install llama.cpp (`{}`) or update `engine` in config.toml.",
-                crate::engine_install::install_hint()
-            ),
-        ));
-    }
+        Backend::Llama {
+            engine,
+            model_file,
+            context_tokens,
+            adapters,
+            options,
+            ..
+        } => {
+            // Engine binary presence & version probe
+            let engine_str = engine.to_string_lossy();
+            if install::is_engine_on_path(&engine_str) {
+                let ver = Command::new(engine)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        let raw = if !o.stdout.is_empty() {
+                            String::from_utf8_lossy(&o.stdout).into_owned()
+                        } else {
+                            String::from_utf8_lossy(&o.stderr).into_owned()
+                        };
+                        raw.lines()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| l.trim().to_owned())
+                    })
+                    .unwrap_or_else(|| "found".into());
+                checks.push(ok("engine", format!("{} ({ver})", engine.display())));
+                if let Some(record) = crate::engine_install::installed() {
+                    if record.server == *engine && !record.is_current() {
+                        checks.push(warn(
+                            "engine_version",
+                            format!(
+                                "The engine TurnQ installed is older than llama.cpp {}.",
+                                crate::engine_install::LLAMA_VERSION
+                            ),
+                            "Run `turnq engine install` to update it.",
+                        ));
+                    }
+                }
+            } else {
+                checks.push(fail(
+                    "engine",
+                    format!("Managed engine binary not found: {}", engine.display()),
+                    format!(
+                        "Install llama.cpp (`{}`) or update `engine` in config.toml.",
+                        crate::engine_install::install_hint()
+                    ),
+                ));
+            }
+            (model_file, context_tokens, adapters, options)
+        }
+        _ => return,
+    };
 
     // Model file existence, size, hardware context check, and MTP tensor capability
     match model_file.metadata() {
@@ -348,9 +367,11 @@ fn inspect_backend(
                 ),
             ));
 
+            let effective_ram =
+                daemon::context_memory_for_backend(backend.is_strata(), family).or(ram_bytes);
             let eff_ctx = hardware::effective_context_tokens(
                 *context_tokens,
-                ram_bytes,
+                effective_ram,
                 Some(bytes),
                 family,
                 options.kv_cache_type.as_deref(),
@@ -477,6 +498,34 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.id == "profile_backend" && c.status == "ok"));
+
+        // Built-in Strata profile with an existing GGUF model passes config/artifact checks.
+        let gguf = dir.join("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf");
+        fs::write(&gguf, b"GGUF doctor strata fixture").unwrap();
+        let strata_cfg = dir.join("strata.toml");
+        let gguf_escaped = gguf.display().to_string().replace('\\', "\\\\");
+        fs::write(
+            &strata_cfg,
+            format!(
+                "schema = 1\ndefault_profile = \"kern\"\n\n[models.kern-qwen4]\nfile = \"{gguf_escaped}\"\n\n[profiles.kern]\nprovider = \"strata\"\nmodel = \"kern-qwen4\"\ncontext_tokens = 32768\nkv_cache_type = \"q4\"\n"
+            ),
+        )
+        .unwrap();
+        let strata_report = run(Some(strata_cfg), None);
+        assert!(
+            strata_report.ok,
+            "unexpected failure: {:?}",
+            strata_report.checks
+        );
+        assert!(strata_report
+            .checks
+            .iter()
+            .any(|c| c.id == "profile_backend" && c.status == "ok"));
+        assert!(strata_report.checks.iter().any(|c| c.id == "engine"));
+        assert!(strata_report
+            .checks
+            .iter()
+            .any(|c| c.id == "model_artifact" && c.status == "ok"));
 
         let _ = fs::remove_dir_all(&dir);
     }
