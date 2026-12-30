@@ -4,7 +4,7 @@
     <img src="assets/turnq-on-light.svg" alt="TurnQ" width="272">
   </picture>
 
-  <p>TurnQ is a local chat and coding terminal for KERN models. It installs the KERN model that fits your machine from the MoxxyLabs registry, runs it with llama.cpp, and keeps the engine warm between sessions. Nothing you type leaves the computer.</p>
+  <p>TurnQ is a local chat and coding terminal for KERN models on macOS, Windows, and Linux. On Windows and Linux x64 it ships with a built-in RustingStrata inference engine (CUDA/Vulkan hybrid MoE, running KERN-35B on 6 GB+ VRAM); on macOS Apple Silicon it runs natively with Metal llama.cpp. Nothing you type leaves the computer.</p>
 
   <p>
     <a href="https://github.com/MoxxyLabs/TurnQ/actions/workflows/ci.yml">
@@ -31,7 +31,7 @@ brew install moxxylabs/tap/turnq
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/MoxxyLabs/TurnQ/main/install.ps1 | iex"
 ```
 
-TurnQ runs models with `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp), or connects directly to an Ollama, LM Studio, or local OpenAI-compatible server you already run. If `llama-server` is not on `PATH`, TurnQ downloads a pinned build for your machine automatically (Windows, macOS Apple Silicon, Linux x64/arm64), and `turnq engine install` does the same from the shell. See the [installation guide](docs/install.md) for executable locations and release selection.
+On **Windows x64** and **Linux x64**, the inference engine is **built directly into the `turnq` binary** (no external Ollama, LM Studio, or llama.cpp install required). It uses adaptive VRAM expert caching and parallel CPU MoE execution so flagship `KERN-35B` runs even on **6 GB VRAM + 16 GB RAM** GPUs. On Windows/Linux NVIDIA cards without the CUDA Toolkit, TurnQ automatically downloads NVIDIA's official CUDA 12.9 NVRTC runtime (~76 MB on Windows, SHA-256 verified) and falls back to built-in Vulkan if offline or on AMD/Intel GPUs. On **macOS Apple Silicon** and **Linux ARM64**, TurnQ uses a pinned Metal/Vulkan `llama-server` build from [llama.cpp](https://github.com/ggml-org/llama.cpp) (`17 MB` on macOS, downloaded automatically if needed). You can also connect any running OpenAI-compatible local or LAN server. See the [installation guide](docs/install.md) for details. Uses RustingStrata by Vasyl Trefilov ([third-party licenses](THIRD_PARTY_LICENSES.md)).
 
 ## Start
 
@@ -45,8 +45,8 @@ The same steps from the shell:
 
 ```sh
 turnq login
-turnq install kern@9B         # 5.5 GB · recommended for 16 GB GPUs & laptops
-turnq install kern@35B        # flagship · 24 GB+ GPUs & 24-64 GB Macs
+turnq install kern@35B        # flagship · 6 GB+ VRAM GPUs (Win/Linux) & 24-64 GB Macs
+turnq install kern@9B         # 5.5 GB · 16 GB laptops without a 6 GB+ GPU
 ```
 
 `turnq install kern@9B` and `turnq install kern@35B` download the model sized for your GPU VRAM or unified RAM without building patch cartridges locally. The [setup guide](docs/setup.md) shows which model each memory tier gets.
@@ -72,7 +72,7 @@ KERN profiles let the model read, search and edit files in the directory where y
 
 ## Speed and memory
 
-TurnQ starts `llama-server` when the chat opens, so the model loads while you type. The engine stops when the last TurnQ window closes, and on its own after 30 minutes without use. Only one engine runs at a time.
+TurnQ starts its local inference daemon when the chat opens, so the model loads while you type. The engine stops when the last TurnQ window closes, and on its own after 30 minutes without use. Only one engine runs at a time.
 
 ```sh
 turnq engine status
@@ -98,4 +98,4 @@ cargo build --release --locked
 ./target/release/turnq
 ```
 
-Build with Rust 1.85 or newer from the TurnQ checkout. Desktop control on Linux is an optional feature, because it links desktop libraries that servers do not have: run `scripts/install-linux-computer-control-deps.sh`, then build with `--features linux-computer-control`. On Windows the executable is `target\release\turnq.exe`. The public build and tests run independently of the private `toolkit/` submodule. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE)
+Build with Rust 1.95 or newer from the TurnQ checkout. Desktop control on Linux is an optional feature, because it links desktop libraries that servers do not have: run `scripts/install-linux-computer-control-deps.sh`, then build with `--features linux-computer-control`. On Windows the executable is `target\release\turnq.exe`. The public build and tests run independently of the private `toolkit/` submodule. Uses RustingStrata by Vasyl Trefilov. [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/MoxxyLabs/TurnQ/releases) · [MIT license](LICENSE) · [Third-party licenses](THIRD_PARTY_LICENSES.md)

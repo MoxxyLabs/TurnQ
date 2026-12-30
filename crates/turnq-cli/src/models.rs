@@ -1,7 +1,7 @@
 //! Inspect, delete, and prune locally installed GGUF models, VELM adapters,
 //! optional drafters, and orphaned/partial downloads (`turnq models`).
 
-use crate::config::{self, Config, ProviderKind};
+use crate::config::{self, Config};
 use crate::config_store;
 use crate::install;
 use crate::portal;
@@ -318,7 +318,7 @@ pub fn list(explicit_config: Option<PathBuf>) -> Result<ModelsListReport, String
             let profiles: Vec<String> = cfg
                 .profiles
                 .iter()
-                .filter(|(_, p)| p.provider == ProviderKind::Llama && p.model == id)
+                .filter(|(_, p)| p.provider.is_local_managed() && p.model == id)
                 .map(|(n, _)| n.clone())
                 .collect();
             let is_default = default_prof.is_some_and(|d| profiles.iter().any(|p| p == d));
@@ -455,13 +455,13 @@ pub fn remove(
     {
         TargetKind::Adapter(target.to_owned())
     } else if let Some(prof) = cfg.profiles.get(target) {
-        if prof.provider == ProviderKind::Llama
+        if prof.provider.is_local_managed()
             && registered_models.iter().any(|(id, _)| id == &prof.model)
         {
             TargetKind::Model(prof.model.clone())
         } else {
             return Err(format!(
-                "Profile {target:?} is not a local managed llama.cpp model profile."
+                "Profile {target:?} is not a local managed model profile."
             ));
         }
     } else {
@@ -482,7 +482,7 @@ pub fn remove(
                 candidate_files.push(p.clone());
             }
             for (pname, prof) in &cfg.profiles {
-                if prof.provider == ProviderKind::Llama && prof.model == *model_id {
+                if prof.provider.is_local_managed() && prof.model == *model_id {
                     removed_profiles.push(pname.clone());
                     candidate_files.extend(prof.shard_paths());
                 }
@@ -944,7 +944,7 @@ pub fn render_remove(res: &RemoveResult) -> String {
         out.push_str(&format!("  Active default_profile: {def}\n"));
     }
     if res.stopped_daemon {
-        out.push_str("  Stopped resident llama-server daemon.\n");
+        out.push_str("  Stopped resident local engine daemon.\n");
     }
     for f in &res.deleted_files {
         out.push_str(&format!(

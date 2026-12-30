@@ -1573,15 +1573,46 @@ pub(crate) fn qwen4_core_for_ram(
 
 /// The best published Qwen4 core for this host. Prefers the hardware tier's
 /// recommended UD3.5 core when published and within host memory (preventing
-/// larger legacy cores from shadowing UD3.5 in a mixed catalog). On a discrete
-/// GPU, falls back to the largest VRAM-resident core before shared GPU + RAM.
+/// larger legacy cores from shadowing UD3.5 in a mixed catalog). On platforms
+/// with TurnQ's built-in Strata engine (Windows/Linux x64), hybrid VRAM+CPU MoE
+/// lets 6-16 GB cards run their recommended Qwen4 core directly; on llama.cpp,
+/// falls back to the largest VRAM-resident core before shared GPU + RAM.
 pub(crate) fn qwen4_core_for_hardware(
     releases: &[CatalogRelease],
     ram_bytes: Option<u64>,
     vram_bytes: Option<u64>,
 ) -> Option<&CatalogRelease> {
+    qwen4_core_for_hardware_with_engine(
+        releases,
+        ram_bytes,
+        vram_bytes,
+        crate::embedded_engine::supported_on_this_platform(),
+    )
+}
+
+pub(crate) fn qwen4_core_for_hardware_with_engine(
+    releases: &[CatalogRelease],
+    ram_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+    strata_supported: bool,
+) -> Option<&CatalogRelease> {
     let cores = qwen4_cores(releases);
-    if let Some(preferred_slug) = crate::hardware::recommended_qwen4_slug(ram_bytes, vram_bytes) {
+    let strata_hybrid = strata_supported && vram_bytes.is_some();
+    let preferred_slug = crate::hardware::recommended_qwen4_slug_with_engine(
+        ram_bytes,
+        vram_bytes,
+        strata_supported,
+    );
+    if let Some(preferred_slug) = preferred_slug {
+        if strata_hybrid {
+            if let Some(preferred) = cores
+                .iter()
+                .copied()
+                .find(|core| core.slug.eq_ignore_ascii_case(preferred_slug))
+            {
+                return Some(preferred);
+            }
+        }
         let budget_bytes = match (ram_bytes, vram_bytes) {
             (Some(ram), Some(vram)) => crate::hardware::on_card_memory_bytes(ram, vram)
                 .or_else(|| Some(crate::hardware::model_memory_bytes(ram, Some(vram)))),
@@ -1597,9 +1628,11 @@ pub(crate) fn qwen4_core_for_hardware(
         }
     }
     if let (Some(ram), Some(vram)) = (ram_bytes, vram_bytes) {
-        if let Some(on_card) = crate::hardware::on_card_memory_bytes(ram, vram) {
-            if let Some(core) = qwen4_core_for_ram(releases, Some(on_card)) {
-                return Some(core);
+        if !strata_hybrid {
+            if let Some(on_card) = crate::hardware::on_card_memory_bytes(ram, vram) {
+                if let Some(core) = qwen4_core_for_ram(releases, Some(on_card)) {
+                    return Some(core);
+                }
             }
         }
         return qwen4_core_for_ram(

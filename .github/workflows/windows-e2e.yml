@@ -12,12 +12,14 @@ on:
       - tests/test_terminal_conpty.py
       - tests/test_terminal_pty.py
       - crates/turnq-cli/src/engine_install.rs
+      - crates/turnq-cli/src/embedded_engine.rs
       - crates/turnq-cli/src/download.rs
       - crates/turnq-cli/src/gpu.rs
       - crates/turnq-cli/src/provider/managed.rs
       - crates/turnq-cli/src/provider/daemon.rs
       - crates/turnq-cli/src/terminal.rs
       - crates/turnq-cli/src/terminal/**
+      - crates/turnq-engine/**
       - Cargo.lock
 
 permissions:
@@ -39,8 +41,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - run: rustup toolchain install 1.85.1 --profile minimal
-      - run: cargo +1.85.1 build --workspace --locked
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: cargo +1.95.0 build --workspace --locked
       - name: Chat in a Windows console
         env:
           TURNQ_BIN: ${{ github.workspace }}\target\debug\turnq.exe

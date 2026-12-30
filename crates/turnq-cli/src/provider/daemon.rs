@@ -144,10 +144,24 @@ pub(crate) fn model_memory_bytes() -> Option<u64> {
 /// Memory budget used to size context for `family` (e.g., VRAM-only for `kern@9B`
 /// on discrete GPUs so KV cache stays inside VRAM on 8-16 GB cards with 64 GB RAM).
 pub(crate) fn context_memory_for_family(family: crate::hardware::ModelFamily) -> Option<u64> {
+    context_memory_for_backend(false, family)
+}
+
+/// Memory budget used to size context for a specific managed backend (`Strata` uses
+/// a 512 MiB VRAM margin vs llama.cpp's 1.5 GiB margin).
+pub(crate) fn context_memory_for_backend(
+    is_strata: bool,
+    family: crate::hardware::ModelFamily,
+) -> Option<u64> {
     if family == crate::hardware::ModelFamily::Kern9B {
         if let Some(vram) = crate::gpu::primary_vram_bytes() {
             return Some(vram);
         }
+    }
+    if is_strata {
+        return host_ram_bytes().map(|ram| {
+            crate::hardware::model_memory_bytes_for_strata(ram, crate::gpu::dedicated_vram_bytes())
+        });
     }
     model_memory_bytes()
 }
@@ -350,8 +364,33 @@ pub(crate) fn auto_context_tokens_for_model(
     model_hint: &str,
     options: &LlamaOptions,
 ) -> u32 {
+    auto_context_tokens_for_backend(
+        crate::embedded_engine::supported_on_this_platform(),
+        model_file,
+        model_hint,
+        options,
+    )
+}
+
+pub(crate) fn auto_context_tokens_for_backend(
+    is_strata: bool,
+    model_file: &Path,
+    model_hint: &str,
+    options: &LlamaOptions,
+) -> u32 {
     let model_bytes = model_file.metadata().ok().map(|m| m.len());
     let family = crate::hardware::ModelFamily::from_hint(model_hint, model_bytes);
+    if is_strata {
+        return crate::hardware::auto_context_tokens_for_strata(
+            host_ram_bytes(),
+            crate::gpu::primary_vram_bytes(),
+            model_bytes,
+            family,
+            options.kv_cache_type.as_deref(),
+            Some(1),
+            options.spec_type.as_deref(),
+        );
+    }
     crate::hardware::auto_context_tokens_with_spec(
         context_memory_for_family(family),
         model_bytes,
@@ -395,6 +434,18 @@ pub(crate) fn idle_timeout_secs() -> u64 {
 /// next start attaches in <50 ms instead of cold-loading 16+ GB from SSD.
 pub(crate) fn keeps_engine_resident() -> bool {
     std::env::var("TURNQ_PERSIST_ENGINE").ok().as_deref() == Some("1")
+}
+
+/// Run TurnQ's built-in RustingStrata engine as a per-user local daemon that
+/// every TurnQ process shares.
+pub(crate) fn should_persist_strata() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if std::env::var("TURNQ_EPHEMERAL_ENGINE").ok().as_deref() == Some("1") {
+        return false;
+    }
+    true
 }
 
 /// Run real `llama-server` binaries as a per-user local daemon that every
@@ -854,7 +905,7 @@ pub fn stop() -> Result<StopResult, String> {
         return Ok(StopResult {
             stopped: false,
             pid: None,
-            message: "No persistent local llama-server daemon is running.".into(),
+            message: "No local engine daemon is running.".into(),
         });
     };
     let stopped = terminate_pid(record.pid);
@@ -864,7 +915,7 @@ pub fn stop() -> Result<StopResult, String> {
             stopped: true,
             pid: Some(record.pid),
             message: format!(
-                "Stopped local llama-server daemon (pid {}, model '{}').",
+                "Stopped local engine daemon (pid {}, model '{}').",
                 record.pid, record.model
             ),
         })

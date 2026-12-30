@@ -93,6 +93,14 @@ pub enum Backend {
         /// Optional declared adapters served by a local llama-server endpoint.
         adapters: Vec<EndpointAdapter>,
     },
+    /// Built-in RustingStrata GGUF engine daemon (`turnq __engine-serve`, Windows/Linux x86_64).
+    Strata {
+        model_file: PathBuf,
+        model_digest: Option<String>,
+        context_tokens: u32,
+        adapters: Vec<LocalAdapter>,
+        options: LlamaOptions,
+    },
     Llama {
         engine: PathBuf,
         model_file: PathBuf,
@@ -104,13 +112,40 @@ pub enum Backend {
 }
 
 impl Backend {
+    pub(crate) fn is_managed(&self) -> bool {
+        matches!(self, Self::Strata { .. } | Self::Llama { .. })
+    }
+
+    pub(crate) fn is_strata(&self) -> bool {
+        matches!(self, Self::Strata { .. })
+    }
+
+    pub(crate) fn managed_model_file(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Strata { model_file, .. } | Self::Llama { model_file, .. } => {
+                Some(model_file.as_path())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn managed_context_tokens_mut(&mut self) -> Option<&mut u32> {
+        match self {
+            Self::Strata { context_tokens, .. } | Self::Llama { context_tokens, .. } => {
+                Some(context_tokens)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this backend can accept multimodal `image_url` inputs.
     ///
     /// Managed `llama-server` profiles need `--mmproj` (or `-mm`) to enable visual
-    /// recognition. External endpoints use the profile's `vision` setting, else what
-    /// llama-server reports in `/props`, else assume images are accepted.
+    /// recognition. Built-in Strata currently runs text/coding models. External endpoints
+    /// use the profile's `vision` setting, else what `/props` reports, else assume images are accepted.
     pub fn supports_vision(&self) -> bool {
         match self {
+            Self::Strata { .. } => false,
             Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
             Self::LocalEndpoint {
                 base_url,
@@ -129,6 +164,7 @@ impl Backend {
     /// attached on managed llama.cpp or `vision = true` is explicitly set.
     pub fn configured_vision(&self) -> bool {
         match self {
+            Self::Strata { .. } => false,
             Self::Llama { options, .. } => has_mmproj_flag(&options.extra_args),
             Self::LocalEndpoint { vision, .. } => vision.unwrap_or(false),
             Self::Demo => false,
@@ -440,7 +476,7 @@ impl Provider {
         model: &str,
         opening: impl FnOnce(&AtomicBool) -> Option<Opening> + Send + 'static,
     ) -> Option<Arc<Mutex<Option<String>>>> {
-        if cfg!(test) || !matches!(backend, Backend::Llama { .. }) {
+        if cfg!(test) || !backend.is_managed() {
             return None;
         }
         if !self
@@ -505,15 +541,22 @@ impl Provider {
                     *guard = None;
                 }
             });
-        if let (Ok(thread), Backend::Llama { engine, .. }) = (thread, backend) {
-            self.warm_ups
-                .retain(|warm_up| !warm_up.thread.is_finished());
-            self.warm_ups.push(WarmUp {
-                cancel,
-                stage: Arc::clone(&status),
-                thread,
-                resident: daemon::should_persist_engine(engine) && daemon::keeps_engine_resident(),
-            });
+        if let Ok(thread) = thread {
+            let persist = match backend {
+                Backend::Strata { .. } => daemon::should_persist_strata(),
+                Backend::Llama { engine, .. } => daemon::should_persist_engine(engine),
+                _ => false,
+            };
+            if backend.is_managed() {
+                self.warm_ups
+                    .retain(|warm_up| !warm_up.thread.is_finished());
+                self.warm_ups.push(WarmUp {
+                    cancel,
+                    stage: Arc::clone(&status),
+                    thread,
+                    resident: persist && daemon::keeps_engine_resident(),
+                });
+            }
         }
         Some(status)
     }
@@ -537,7 +580,7 @@ impl Provider {
         emit: impl FnMut(StreamDelta<'_>) -> io::Result<()>,
     ) -> Result<Completion, Error> {
         check_cancel(cancel)?;
-        if !matches!(backend, Backend::Llama { .. }) {
+        if !backend.is_managed() {
             self.stop();
             return self
                 .direct
@@ -558,7 +601,7 @@ impl Provider {
         mut on_status: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Option<usize>, Error> {
         check_cancel(cancel)?;
-        if !matches!(backend, Backend::Llama { .. }) {
+        if !backend.is_managed() {
             return Ok(None);
         }
         let mut connection = self.engine(backend, model, cancel, &mut on_status)?;
@@ -645,7 +688,7 @@ impl Connection {
         cancel: &AtomicBool,
         on_status: &mut dyn FnMut(&str),
     ) -> Result<(), Error> {
-        if !matches!(backend, Backend::Llama { .. }) {
+        if !backend.is_managed() {
             return Ok(());
         }
         validate_backend(backend)?;
@@ -679,7 +722,13 @@ impl Connection {
 
     pub fn validate_adapter(&self, backend: &Backend, alias: &str) -> Result<(), Error> {
         match backend {
-            Backend::Llama {
+            Backend::Strata {
+                model_file,
+                model_digest,
+                adapters,
+                ..
+            }
+            | Backend::Llama {
                 model_file,
                 model_digest,
                 adapters,
@@ -759,7 +808,7 @@ impl Connection {
                 ));
             }
             let backend_has_adapter = match backend {
-                Backend::Llama { adapters, .. } => {
+                Backend::Strata { adapters, .. } | Backend::Llama { adapters, .. } => {
                     adapters.iter().any(|entry| entry.alias == alias)
                 }
                 Backend::LocalEndpoint { adapters, .. } => {
@@ -781,7 +830,7 @@ impl Connection {
             });
         }
         validate_backend(backend)?;
-        if matches!(backend, Backend::Llama { .. }) {
+        if backend.is_managed() {
             self.finish_recovery(cancel)?;
         } else {
             self.stop();
@@ -816,9 +865,14 @@ impl Connection {
                 (endpoint, key, scales)
             }
             Backend::Demo => unreachable!("handled without HTTP transport"),
-            Backend::Llama { .. } => {
+            Backend::Strata { .. } | Backend::Llama { .. } => {
+                let requested_strata_lora =
+                    Managed::normalize_strata_lora(backend, request.adapter);
                 if !self.managed.as_mut().is_some_and(|engine| {
-                    engine.matches(backend) && engine.has_model(model) && engine.is_running()
+                    engine.matches(backend)
+                        && engine.has_model(model)
+                        && engine.matches_strata_lora(&requested_strata_lora)
+                        && engine.is_running()
                 }) {
                     self.managed.take();
                     let mut report = |stage: &str| {
@@ -826,9 +880,10 @@ impl Connection {
                             cb(stage);
                         }
                     };
-                    self.managed = Some(Managed::start(
+                    self.managed = Some(Managed::start_with_strata_lora(
                         backend,
                         model,
+                        requested_strata_lora,
                         transport,
                         cancel,
                         &mut report,
@@ -944,13 +999,15 @@ pub fn validate_backend(backend: &Backend) -> Result<(), Error> {
                 ));
             }
         }
-        Backend::Llama { context_tokens, .. } if *context_tokens == 0 => {
+        Backend::Strata { context_tokens, .. } | Backend::Llama { context_tokens, .. }
+            if *context_tokens == 0 =>
+        {
             return Err(Error::new(
                 "configuration",
-                "Managed llama-server context_tokens must be greater than zero.",
+                "Managed local engine context_tokens must be greater than zero.",
             ));
         }
-        Backend::Demo | Backend::Llama { .. } => {}
+        Backend::Demo | Backend::Strata { .. } | Backend::Llama { .. } => {}
     }
     Ok(())
 }

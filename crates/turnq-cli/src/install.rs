@@ -91,15 +91,16 @@ pub fn render_catalog() -> String {
     "\
 TurnQ KERN Local Model Catalog (MoxxyLabs Registry)
 
-Small KERN-9B (Apache-2.0 Qwen3.5-9B · recommended for 16 GB laptops or 8-12 GB GPUs):
-  kern@9B              Q4_K_M with MTP (5.5 GB · 32K context · fits in 8-12 GB VRAM, no Engram)
+Small KERN-9B (Apache-2.0 Qwen3.5-9B · recommended for 16 GB laptops without a 6 GB+ GPU):
+  kern@9B              Q4_K_M with MTP (5.5 GB · 32K context · no Engram)
 
 Flagship KERN-35B (Apache-2.0 Qwen4-35B-A3B · 3B active MoE · Unsloth Dynamic v3.5 + built-in MTP):
-  kern@35B             Picks the largest Qwen4 core that fits host memory + CPU Engram shard
+  kern@35B             Runs on 6 GB+ VRAM PCs via TurnQ's built-in engine (CUDA/Vulkan hybrid MoE)
+                       and on 24 GB+ Macs via Metal. Picks the best core for your hardware:
                        Optional --quant override:
-                         --quant UD-IQ2_XS  (12.1 GB + 10.7 GB Engram · 24 GB RAM or 16 GB GPU)
-                         --quant UD-Q3_K_XL (18.0 GB + 10.7 GB Engram · 32-36 GB RAM or 24 GB GPU)
-                         --quant UD-Q4_K_XL (23.4 GB + 10.7 GB Engram · 48 GB+ RAM or 32 GB+ GPU)
+                         --quant UD-IQ2_XS  (12.1 GB + 10.7 GB Engram · 6-12 GB GPU or 24 GB Mac)
+                         --quant UD-Q3_K_XL (18.0 GB + 10.7 GB Engram · 16-24 GB GPU or 32-36 GB Mac)
+                         --quant UD-Q4_K_XL (23.4 GB + 10.7 GB Engram · 24-32 GB+ GPU or 48 GB+ Mac)
 
 Custom Hugging Face GGUF (BYO open weights):
   hf:<org>/<repo>:<file.gguf>
@@ -599,12 +600,21 @@ fn install_qwen4_bundle(
         let vram_gib = vram as f64 / crate::hardware::GIB as f64;
         let core_gib = core_release.size_mb / 1024.0;
         if core_gib > 0.0 && core_gib + 1.5 > vram_gib {
-            eprintln!(
-                "Note: {} ({:.1} GB) exceeds your {:.0} GB GPU, so part of it will offload to system RAM. For full GPU speed, pick a smaller quant or `turnq install kern@9B`.",
-                core_release.slug,
-                core_gib,
-                vram_gib.round()
-            );
+            if crate::embedded_engine::supported_on_this_platform() {
+                eprintln!(
+                    "Note: {} ({:.1} GB) exceeds your {:.0} GB VRAM; TurnQ's built-in engine keeps hot experts on GPU and runs overflow experts in parallel on CPU.",
+                    core_release.slug,
+                    core_gib,
+                    vram_gib.round()
+                );
+            } else {
+                eprintln!(
+                    "Note: {} ({:.1} GB) exceeds your {:.0} GB GPU, so part of it will offload to system RAM. For full GPU speed, pick a smaller quant or `turnq install kern@9B`.",
+                    core_release.slug,
+                    core_gib,
+                    vram_gib.round()
+                );
+            }
         }
     }
 
@@ -640,7 +650,10 @@ fn install_qwen4_bundle(
         .unwrap_or("model.gguf");
     let base_spec =
         infer_profile_spec_for_base(&pulled_core.slug, &pulled_core.base_model, core_fname);
-    let engine_bin = options.engine.as_deref().unwrap_or("llama-server");
+    let engine_bin = options
+        .engine
+        .as_deref()
+        .unwrap_or_else(|| crate::embedded_engine::default_engine_name());
 
     let mut result = register_in_config(
         &options.config_path,
@@ -706,6 +719,13 @@ fn install_qwen4_bundle(
 }
 
 pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResult, String> {
+    if let Some(engine) = options.engine.as_deref() {
+        if crate::embedded_engine::is_builtin_engine(Path::new(engine))
+            && !crate::embedded_engine::supported_on_this_platform()
+        {
+            return Err("TurnQ's built-in RustingStrata engine is only supported on Windows and Linux x86_64. On macOS Apple Silicon and Linux ARM64, omit `--engine` to use llama-server.".into());
+        }
+    }
     let spec_lower = options.spec.trim().to_ascii_lowercase();
     if options.from_file.is_none() && is_qwen4_bundle_spec(&spec_lower) {
         return install_qwen4_bundle(options, &spec_lower, cancel);
@@ -779,7 +799,10 @@ pub fn run(options: &InstallOptions, cancel: &AtomicBool) -> Result<InstallResul
         (dest, digest, Vec::new(), Vec::new())
     };
 
-    let engine = options.engine.as_deref().unwrap_or("llama-server");
+    let engine = options
+        .engine
+        .as_deref()
+        .unwrap_or_else(|| crate::embedded_engine::default_engine_name());
     let mut result = register_in_config(
         &options.config_path,
         &resolved,
@@ -1154,13 +1177,14 @@ pub fn register_pulled_result(
                 .and_then(|s| s.to_str())
                 .unwrap_or("adapter.gguf");
             let spec = infer_profile_spec_for_base(&base.slug, &base.base_model, fname);
+            let default_engine = crate::embedded_engine::default_engine_name();
             let reg = register_in_config(
                 config_path,
                 &spec,
                 base_path,
                 &base.sha256,
                 None,
-                "llama-server",
+                default_engine,
                 true,
                 &engine_args,
             )?;
@@ -1170,7 +1194,12 @@ pub fn register_pulled_result(
 
     // 2. If the primary pull is a GGUF LoRA adapter, register it onto its base profile
     if !portal::is_base_model_slug(&pulled.slug) {
-        if let Some(reg) = attach_or_explain(config_path, pulled, None, "llama-server") {
+        if let Some(reg) = attach_or_explain(
+            config_path,
+            pulled,
+            None,
+            crate::embedded_engine::default_engine_name(),
+        ) {
             configured_profile = Some(reg.profile_name);
         }
     }
@@ -1187,7 +1216,12 @@ pub fn register_pulled_result(
         if portal::is_base_model_slug(&adapter.slug) {
             continue;
         }
-        attach_or_explain(config_path, adapter, None, "llama-server");
+        attach_or_explain(
+            config_path,
+            adapter,
+            None,
+            crate::embedded_engine::default_engine_name(),
+        );
     }
 
     if configured_profile.is_some() {
@@ -1622,9 +1656,16 @@ fn register_in_config(
                         combined_extra_args.push("20".into());
                     }
                 }
+                let use_builtin_strata =
+                    crate::embedded_engine::is_builtin_engine(Path::new(engine))
+                        && crate::embedded_engine::supported_on_this_platform();
                 let mut prof = Table::new();
-                prof["provider"] = value("llama.cpp");
-                prof["engine"] = value(engine.to_owned());
+                if use_builtin_strata {
+                    prof["provider"] = value("strata");
+                } else {
+                    prof["provider"] = value("llama.cpp");
+                    prof["engine"] = value(engine.to_owned());
+                }
                 prof["model"] = value(id.clone());
                 prof["context_tokens"] = if is_qwen4 {
                     value("auto")
@@ -1636,7 +1677,11 @@ fn register_in_config(
                 prof["coding_tools"] = value(true);
                 prof["max_tool_output_bytes"] = value(16_384_i64);
                 prof["cache_prompt"] = value(true);
-                prof["kv_cache_type"] = value("q8_0");
+                let tight_vram = !cfg!(test)
+                    && use_builtin_strata
+                    && crate::gpu::primary_vram_bytes()
+                        .is_some_and(|v| (v as f64 / crate::hardware::GIB as f64) <= 6.5);
+                prof["kv_cache_type"] = value(if tight_vram { "q4_0" } else { "q8_0" });
                 if let Some(temp) = existing_temperature {
                     prof.insert("temperature", temp);
                 } else if is_qwen4 {
@@ -2272,7 +2317,7 @@ mod tests {
         assert!(adapter_res.is_adapter);
         assert_eq!(adapter_res.model_or_adapter, "nextjs16");
 
-        let loaded = Config::load(Some(cfg_path)).unwrap();
+        let loaded = Config::load(Some(cfg_path.clone())).unwrap();
         assert_eq!(loaded.default_profile.as_deref(), Some("kern-27b"));
         let prof = &loaded.profiles["kern-27b"];
         assert!(prof.coding_tools);
@@ -2328,17 +2373,23 @@ mod tests {
         assert_eq!(loaded_pull.default_profile.as_deref(), Some("kern-27b"));
         let p2 = &loaded_pull.profiles["kern-27b"];
         assert_eq!(p2.adapters, vec!["nextjs16"]);
+        let expected_provider = if crate::embedded_engine::supported_on_this_platform() {
+            crate::config::ProviderKind::Strata
+        } else {
+            crate::config::ProviderKind::Llama
+        };
+        assert_eq!(p2.provider, expected_provider);
         loaded_pull.backend(p2).unwrap();
 
-        // Verify DFlash 2 drafter wiring writes valid config.toml accepted by Config::load.
+        // Verify DFlash 2 drafter wiring writes valid config.toml on a managed llama.cpp profile.
         let draft_gguf = root.join("Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
         fs::write(&draft_gguf, b"GGUF fake dflash2 drafter").unwrap();
         let df_res =
-            attach_dflash2_in_config(&cfg_pull, "kern-27b", &draft_gguf, DFLASH2_27B_SHA256)
+            attach_dflash2_in_config(&cfg_path, "kern-27b", &draft_gguf, DFLASH2_27B_SHA256)
                 .unwrap();
         assert_eq!(df_res.spec_type, "draft-dflash");
         assert_eq!(df_res.spec_draft_n_max, 7);
-        let loaded_df = Config::load(Some(cfg_pull.clone())).unwrap();
+        let loaded_df = Config::load(Some(cfg_path.clone())).unwrap();
         let p3 = &loaded_df.profiles["kern-27b"];
         assert_eq!(p3.spec_type.as_deref(), Some("draft-dflash"));
         assert_eq!(p3.spec_draft_n_max, Some(7));
@@ -2585,7 +2636,80 @@ mod tests {
             .slug,
             "kern-qwen4-q4xl-core"
         );
-        // Discrete GPU tiers (16 GB RTX 4070 Ti Super, 24 GB RTX 4090, 32 GB RTX 5090)
+        // Discrete GPU tiers under llama.cpp VRAM-resident sizing (16/24/32 GB):
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(32 * gib),
+                Some(16 * gib),
+                false
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-iq2xs-core"
+        );
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(32 * gib),
+                Some(24 * gib),
+                false
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q3xl-core"
+        );
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(32 * gib),
+                Some(32 * gib),
+                false
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q4xl-core"
+        );
+        // Discrete GPU tiers under built-in Strata hybrid MoE (6/16/24/32 GB):
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(16 * gib),
+                Some(6 * gib),
+                true
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-iq2xs-core"
+        );
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(32 * gib),
+                Some(16 * gib),
+                true
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q3xl-core"
+        );
+        assert_eq!(
+            portal::qwen4_core_for_hardware_with_engine(
+                &mixed_catalog,
+                Some(32 * gib),
+                Some(24 * gib),
+                true
+            )
+            .unwrap()
+            .slug,
+            "kern-qwen4-q4xl-core"
+        );
+        // Platform default helper stays consistent with `supported_on_this_platform()`.
+        let expected_16g = if crate::embedded_engine::supported_on_this_platform() {
+            "kern-qwen4-q3xl-core"
+        } else {
+            "kern-qwen4-iq2xs-core"
+        };
         assert_eq!(
             select_qwen4_bundle_core_for_hardware(
                 &mixed_catalog,
@@ -2596,19 +2720,7 @@ mod tests {
             )
             .unwrap()
             .slug,
-            "kern-qwen4-iq2xs-core"
-        );
-        assert_eq!(
-            select_qwen4_bundle_core_for_hardware(
-                &mixed_catalog,
-                None,
-                Some(32 * gib),
-                Some(24 * gib),
-                "kern@35B"
-            )
-            .unwrap()
-            .slug,
-            "kern-qwen4-q3xl-core"
+            expected_16g
         );
         assert_eq!(
             select_qwen4_bundle_core_for_hardware(
@@ -2673,7 +2785,7 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        let loaded = Config::load(Some(cfg_path)).unwrap();
+        let loaded = Config::load(Some(cfg_path.clone())).unwrap();
         let prof = &loaded.profiles["kern-qwen4"];
         assert_eq!(prof.spec_type.as_deref(), Some("draft-mtp"));
         assert_eq!(prof.spec_draft_n_max, Some(2));

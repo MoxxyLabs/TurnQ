@@ -63,8 +63,8 @@ impl Routing {
     pub(crate) fn validate(&self, profile: &Profile, backend: &Backend) -> Result<(), String> {
         let supports_lora = matches!(
             backend,
-            Backend::Llama { .. } | Backend::LocalEndpoint { .. }
-        ) && profile.provider == crate::config::ProviderKind::Llama;
+            Backend::Strata { .. } | Backend::Llama { .. } | Backend::LocalEndpoint { .. }
+        ) && profile.provider.is_local_managed();
         if !supports_lora {
             return Err("Automatic LoRA routing requires a llama.cpp model profile.".into());
         }

@@ -239,6 +239,8 @@ impl Thinking {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ProviderKind {
+    #[serde(rename = "strata", alias = "turnq", alias = "builtin")]
+    Strata,
     #[serde(rename = "llama.cpp")]
     Llama,
     #[serde(rename = "openai-compatible")]
@@ -252,6 +254,7 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub(crate) fn config_id(self) -> &'static str {
         match self {
+            Self::Strata => "strata",
             Self::Llama => "llama.cpp",
             Self::OpenAi => "openai-compatible",
             Self::LocalCompatible => "local-openai-compatible",
@@ -261,10 +264,17 @@ impl ProviderKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Strata => "TurnQ Engine (Strata)",
             Self::Llama => "llama.cpp",
             Self::OpenAi | Self::LocalCompatible => "local server",
             Self::Demo => "demo",
         }
+    }
+
+    /// True when TurnQ manages the local GGUF engine lifecycle directly
+    /// (built-in RustingStrata daemon or managed `llama-server`).
+    pub(crate) fn is_local_managed(self) -> bool {
+        matches!(self, Self::Strata | Self::Llama)
     }
 }
 
@@ -305,7 +315,7 @@ impl TryFrom<RawContextSetting> for ContextSetting {
 pub struct Profile {
     pub provider: ProviderKind,
     pub model: String,
-    engine: Option<PathBuf>,
+    pub(crate) engine: Option<PathBuf>,
     base_url: Option<String>,
     api_key_env: Option<String>,
     #[serde(default)]
@@ -514,7 +524,19 @@ impl Config {
     pub fn backend(&self, profile: &Profile) -> Result<Backend, String> {
         profile.validate()?;
         let backend = match profile.provider {
+            ProviderKind::Strata => {
+                if profile.base_url.is_some() {
+                    return Err(
+                        "Built-in strata profiles run local GGUF models directly without base_url."
+                            .into(),
+                    );
+                }
+                self.managed_strata_backend(profile)?
+            }
             ProviderKind::Llama => match (&profile.engine, &profile.base_url) {
+                (Some(engine), None) if crate::embedded_engine::is_builtin_engine(engine) => {
+                    self.managed_strata_backend(profile)?
+                }
                 (Some(engine), None) => self.managed_backend(profile, engine)?,
                 (None, Some(base_url)) => Backend::LocalEndpoint {
                     base_url: base_url.clone(),
@@ -670,12 +692,10 @@ impl Config {
 
     /// The name of the cartridge `backend` runs, if it runs one.
     pub(crate) fn cartridge_of(&self, backend: &Backend) -> Option<&str> {
-        let Backend::Llama { model_file, .. } = backend else {
-            return None;
-        };
+        let model_file = backend.managed_model_file()?;
         self.cartridges
             .iter()
-            .find(|(_, cartridge)| &cartridge.file == model_file)
+            .find(|(_, cartridge)| cartridge.file.as_path() == model_file)
             .map(|(name, _)| name.as_str())
     }
 
@@ -703,7 +723,45 @@ impl Config {
             .map(|model| (model.file.as_path(), model.sha256.as_deref()))
     }
 
+    fn managed_strata_backend(&self, profile: &Profile) -> Result<Backend, String> {
+        let (model_file, model_digest, context_tokens, adapters, options) =
+            self.resolve_managed_parts(profile, true)?;
+        Ok(Backend::Strata {
+            model_file,
+            model_digest,
+            context_tokens,
+            adapters,
+            options,
+        })
+    }
+
     fn managed_backend(&self, profile: &Profile, engine: &Path) -> Result<Backend, String> {
+        let (model_file, model_digest, context_tokens, adapters, options) =
+            self.resolve_managed_parts(profile, false)?;
+        Ok(Backend::Llama {
+            engine: crate::engine_install::resolve(engine),
+            model_file,
+            model_digest,
+            context_tokens,
+            adapters,
+            options,
+        })
+    }
+
+    fn resolve_managed_parts(
+        &self,
+        profile: &Profile,
+        is_strata: bool,
+    ) -> Result<
+        (
+            PathBuf,
+            Option<String>,
+            u32,
+            Vec<LocalAdapter>,
+            LlamaOptions,
+        ),
+        String,
+    > {
         let model = self.models.get(&profile.model).ok_or_else(|| {
             format!(
                 "Register model {:?} under [models] with its GGUF file.",
@@ -757,21 +815,25 @@ impl Config {
             extra_args: profile.extra_args.clone(),
         };
         let context_tokens = if profile.context_is_auto() {
-            provider::daemon::auto_context_tokens_for_model(&model.file, &profile.model, &options)
+            provider::daemon::auto_context_tokens_for_backend(
+                is_strata,
+                &model.file,
+                &profile.model,
+                &options,
+            )
         } else {
             profile.context_tokens()
         };
-        Ok(Backend::Llama {
-            engine: crate::engine_install::resolve(engine),
-            model_file: cartridge.map_or(&model.file, |c| &c.file).clone(),
-            model_digest: match cartridge {
+        Ok((
+            cartridge.map_or(&model.file, |c| &c.file).clone(),
+            match cartridge {
                 Some(cartridge) => Some(cartridge.sha256.clone()),
                 None => model.sha256.clone(),
             },
             context_tokens,
             adapters,
             options,
-        })
+        ))
     }
 }
 
@@ -837,7 +899,7 @@ impl Profile {
         {
             return Err("Set dry_multiplier between 0 and 4.".into());
         }
-        if self.provider == ProviderKind::Llama && self.api_key_env.is_some() {
+        if self.provider.is_local_managed() && self.api_key_env.is_some() {
             return Err("api_key_env is available on OpenAI-compatible profiles.".into());
         }
         if self.api_key_env.as_ref().is_some_and(|key| {
@@ -858,11 +920,13 @@ impl Profile {
             || self.spec_draft_n_max.is_some()
             || self.parallel_sessions.is_some()
             || !self.extra_args.is_empty();
-        if has_llama_options && (self.provider != ProviderKind::Llama || self.engine.is_none()) {
-            return Err("Managed llama.cpp options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, parallel_sessions, extra_args) require a managed llama.cpp profile with engine.".into());
+        let is_managed_engine = self.provider == ProviderKind::Strata
+            || (self.provider == ProviderKind::Llama && self.engine.is_some());
+        if has_llama_options && !is_managed_engine {
+            return Err("Managed engine options (cache_prompt, kv_cache_type, spec_type, spec_draft_model, spec_draft_n_max, parallel_sessions, extra_args) require a built-in strata profile or a managed llama.cpp profile with engine.".into());
         }
         if self.vision.is_some() && self.base_url.is_none() {
-            return Err("vision applies to profiles with base_url. A managed llama.cpp profile takes images when extra_args has --mmproj.".into());
+            return Err("vision applies to profiles with base_url. A managed local profile takes images when extra_args has --mmproj.".into());
         }
         if self
             .parallel_sessions
@@ -873,10 +937,24 @@ impl Profile {
         if let Some(kv) = self.kv_cache_type.as_deref() {
             if !matches!(
                 kv,
-                "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1"
+                "f16"
+                    | "bf16"
+                    | "q8"
+                    | "q8_0"
+                    | "q4"
+                    | "q4_0"
+                    | "q4_1"
+                    | "iq4_nl"
+                    | "q5"
+                    | "q5_0"
+                    | "q5_1"
+                    | "q2"
+                    | "turbo4"
+                    | "turbo3"
+                    | "turbo2"
             ) {
                 return Err(
-                    "kv_cache_type must be one of f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1."
+                    "kv_cache_type must be one of f16, bf16, q8_0, q8, q4_0, q4, q4_1, iq4_nl, q5_0, q5, q5_1, q2, turbo4, turbo3, or turbo2."
                         .into(),
                 );
             }
@@ -983,7 +1061,7 @@ impl Profile {
         match self.context_tokens {
             Some(ContextSetting::Tokens(tokens)) => tokens,
             Some(ContextSetting::Auto) | None => match self.provider {
-                ProviderKind::Llama | ProviderKind::Demo => 4096,
+                ProviderKind::Strata | ProviderKind::Llama | ProviderKind::Demo => 4096,
                 _ => 32768,
             },
         }
@@ -1037,7 +1115,7 @@ impl Profile {
         }
         (matches!(
             self.provider,
-            ProviderKind::Llama | ProviderKind::LocalCompatible
+            ProviderKind::Strata | ProviderKind::Llama | ProviderKind::LocalCompatible
         ) && self.is_kern_qwen4(profile_name, model_file))
         .then_some(true)
     }
@@ -1052,7 +1130,7 @@ impl Profile {
     }
 
     /// Whether bijective U+2060 control-tag escaping is enabled for this profile.
-    /// Defaults to `true` only for local/managed `llama.cpp` Qwen4/KERN-35B profiles
+    /// Defaults to `true` only for local/managed `strata` or `llama.cpp` Qwen4/KERN-35B profiles
     /// (detected by `is_kern_qwen4`, with `allow_remote = false`), and `false` for
     /// `openai-compatible`, `local-openai-compatible`, remote endpoints, and other models.
     pub fn effective_escape_control_tags_for(
@@ -1063,7 +1141,7 @@ impl Profile {
         if let Some(explicit) = self.escape_control_tags {
             return explicit;
         }
-        self.provider == ProviderKind::Llama
+        self.provider.is_local_managed()
             && !self.allow_remote
             && self.is_kern_qwen4(profile_name, model_file)
     }
@@ -1096,7 +1174,7 @@ impl Profile {
             .then_some(KERN_QWEN4_DEFAULT_PRESENCE_PENALTY)
     }
 
-    /// Default DRY repetition-breaker (`0.5`) for managed `llama-server` Qwen4 / `kern@35B`
+    /// Default DRY repetition-breaker (`0.5`) for managed local Qwen4 / `kern@35B`
     /// profiles (`dry_allowed_length = 4` preserves code identifiers and JSON syntax).
     pub fn effective_dry_multiplier_for(
         &self,
@@ -1106,7 +1184,7 @@ impl Profile {
         if let Some(dry) = self.dry_multiplier {
             return (dry > 0.0).then_some(dry);
         }
-        (self.provider == ProviderKind::Llama && self.is_kern_qwen4(profile_name, model_file))
+        (self.provider.is_local_managed() && self.is_kern_qwen4(profile_name, model_file))
             .then_some(KERN_QWEN4_DEFAULT_DRY_MULTIPLIER)
     }
 
@@ -1477,5 +1555,72 @@ mod tests {
         assert_eq!(format_context_tokens(32768), "32K");
         assert_eq!(format_context_tokens(4000), "4000");
         assert_eq!(format_context_tokens(512), "512");
+    }
+
+    #[test]
+    fn parses_strata_provider_aliases_kv_types_and_builtin_llama_bridge() {
+        for provider in ["strata", "turnq", "builtin"] {
+            let raw = format!(
+                r#"schema = 1
+default_profile = "kern"
+
+[models.kern35b]
+file = "/models/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"
+
+[profiles.kern]
+provider = "{provider}"
+model = "kern35b"
+context_tokens = 32768
+kv_cache_type = "q4"
+"#
+            );
+            let cfg = Config::from_toml(PathBuf::from("config.toml"), &raw).unwrap();
+            let prof = &cfg.profiles["kern"];
+            assert_eq!(prof.provider, ProviderKind::Strata);
+            assert!(prof.provider.is_local_managed());
+            let backend = cfg.backend(prof).unwrap();
+            assert!(backend.is_strata());
+            assert!(backend.is_managed());
+        }
+
+        // Legacy `provider = "llama.cpp"` with `engine = "builtin"` also bridges to Strata.
+        let bridged = Config::from_toml(
+            PathBuf::from("config.toml"),
+            r#"schema = 1
+default_profile = "kern"
+
+[models.kern35b]
+file = "/models/Qwen4-35B-A3B.gguf"
+
+[profiles.kern]
+provider = "llama.cpp"
+engine = "builtin"
+model = "kern35b"
+kv_cache_type = "turbo4"
+"#,
+        )
+        .unwrap();
+        assert!(bridged
+            .backend(&bridged.profiles["kern"])
+            .unwrap()
+            .is_strata());
+
+        // Strata profiles reject base_url.
+        let invalid = Config::from_toml(
+            PathBuf::from("config.toml"),
+            r#"schema = 1
+default_profile = "kern"
+
+[models.kern35b]
+file = "/models/Qwen4-35B-A3B.gguf"
+
+[profiles.kern]
+provider = "strata"
+model = "kern35b"
+base_url = "http://127.0.0.1:8080/v1"
+"#,
+        )
+        .unwrap();
+        assert!(invalid.backend(&invalid.profiles["kern"]).is_err());
     }
 }
