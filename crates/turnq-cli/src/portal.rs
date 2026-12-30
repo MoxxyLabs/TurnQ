@@ -235,6 +235,8 @@ pub struct CatalogRelease {
     pub semver_range: Option<String>,
     #[serde(default)]
     pub packages: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
     #[serde(default, alias = "recommendedPacks")]
     pub recommended_packs: Vec<String>,
     #[serde(default, alias = "recommendedAdapters")]
@@ -2850,7 +2852,12 @@ pub fn pack_sync(
     let remote_packs = pack_list(portal_override)?;
     let mut matched_slugs: Vec<String> = Vec::new();
     for rel in &remote_packs {
-        if catalog_pack_matches_deps(rel, &deps) {
+        if catalog_pack_matches_deps(rel, &deps)
+            || rel
+                .files
+                .iter()
+                .any(|pat| crate::foundry_packs::workspace_matches_pattern(workspace, pat))
+        {
             let spec = format!("{}@{}", rel.slug, rel.version);
             if !matched_slugs.contains(&spec) {
                 matched_slugs.push(spec);

@@ -324,7 +324,7 @@ fn load_custom_packs() -> Vec<DocPack> {
     out
 }
 
-/// Returns all available doc packs: the 34 built-in public starter packs plus
+/// Returns all available doc packs: the 35 built-in public starter packs plus
 /// locally installed packs from `~/.turnq/foundry/packs/*.json` (signed registry
 /// packs or custom offline packs). Installed packs override built-in packs of
 /// the same name.
@@ -783,6 +783,10 @@ fn is_error_signal_line(line: &str) -> bool {
         "fail ",
         "failed",
         "panic",
+        "blood trap:",
+        "blood failure:",
+        "rejected",
+        "unsupported construct",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -891,6 +895,7 @@ pub(crate) fn collect_workspace_deps(workspace: &Path) -> Vec<WorkspaceDep> {
         collect_pypi_deps(&dir, &mut deps);
         collect_cargo_deps(&dir, &mut deps);
         collect_go_deps(&dir, &mut deps);
+        collect_blood_deps(&dir, &mut deps);
     }
     // A peer range states what a published package tolerates, not what the repo runs.
     // When any manifest declares the package directly, that version wins; a peer-only
@@ -1220,6 +1225,42 @@ fn parse_go_require_pair(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((module.to_owned(), version.to_owned()))
+}
+
+fn collect_blood_deps(dir: &Path, out: &mut Vec<WorkspaceDep>) {
+    let manifest = if dir.join("workspace.blood").is_file() {
+        dir.join("workspace.blood")
+    } else if dir.join("package.blood").is_file() {
+        dir.join("package.blood")
+    } else {
+        return;
+    };
+    if out
+        .iter()
+        .any(|d| d.ecosystem == "native" && d.name == "blood")
+    {
+        return;
+    }
+    let version_spec = fs::File::open(&manifest)
+        .ok()
+        .and_then(|file| {
+            let mut text = String::new();
+            file.take(1 << 16).read_to_string(&mut text).ok()?;
+            text.lines().find_map(|line| {
+                let trimmed = line.split("//").next().unwrap_or("").trim();
+                let pos = trimmed.find("toolchain:")?;
+                let rest = trimmed[pos + "toolchain:".len()..].trim();
+                let quoted = rest.strip_prefix('"')?;
+                let end = quoted.find('"')?;
+                Some(quoted[..end].trim().to_owned())
+            })
+        })
+        .unwrap_or_default();
+    out.push(WorkspaceDep {
+        ecosystem: "native".to_owned(),
+        name: "blood".to_owned(),
+        version_spec,
+    });
 }
 
 fn normalize_pypi_name(name: &str) -> String {
@@ -1711,6 +1752,8 @@ fn dir_has_manifest(dir: &Path) -> bool {
         || dir.join("requirements.txt").is_file()
         || dir.join("Cargo.toml").is_file()
         || dir.join("go.mod").is_file()
+        || dir.join("package.blood").is_file()
+        || dir.join("workspace.blood").is_file()
     {
         return true;
     }
@@ -1761,7 +1804,7 @@ fn project_dirs(workspace: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn workspace_matches_pattern(workspace: &Path, pattern: &str) -> bool {
+pub(crate) fn workspace_matches_pattern(workspace: &Path, pattern: &str) -> bool {
     let normalized = pattern.replace('\\', "/");
     if !normalized.contains('*') && !normalized.contains('?') {
         return workspace.join(&normalized).exists();
@@ -1813,6 +1856,8 @@ const EMBEDDED_WAVE1B_WAVE2_PACKS: &[(&str, &str)] = &[
     ("react-router7", include_str!("../packs/react-router7.json")),
     ("typescript58", include_str!("../packs/typescript58.json")),
     ("zustand5", include_str!("../packs/zustand5.json")),
+    // Native systems languages (1 pack)
+    ("blood", include_str!("../packs/blood.json")),
 ];
 
 fn builtin_packs() -> Vec<DocPack> {
@@ -3061,5 +3106,164 @@ SQLAlchemy = "^2.0.35"
             active.contains(&"vitest3".to_owned()),
             "a peer-only vitest >=3 still activates vitest3: {active:?}"
         );
+    }
+
+    #[test]
+    fn blood_pack_auto_detects_retrieves_at_100pct_recall_and_hints_compiler_errors() {
+        let env = TempPacksEnv::new("blood-pack");
+        // 1. Auto-detects across package.blood, workspace.blood, root *.blood, and src/*.blood.
+        for (case, rel_path, content) in [
+            (
+                "pkg-manifest",
+                "package.blood",
+                "Package { name: \"demo\", toolchain: \"0.0.28\" }\n",
+            ),
+            (
+                "ws-manifest",
+                "workspace.blood",
+                "Workspace { members: [\"app\"] }\n",
+            ),
+            ("single-script", "main.blood", "pub fn main() -> u8 { 0 }\n"),
+            (
+                "src-blood",
+                "src/lib.blood",
+                "namespace demo\npub fn hi() -> str { \"ok\" }\n",
+            ),
+        ] {
+            let repo = env.root.join(case);
+            let file = repo.join(rel_path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, content).unwrap();
+            let active = resolve_active_packs(&repo, &DocPacksMode::Auto);
+            assert!(
+                active.contains(&"blood".to_owned()),
+                "expected blood pack to activate for {case}, got {active:?}"
+            );
+        }
+
+        // Manifest scanner also emits native:blood dependency with optional toolchain version.
+        let deps = collect_workspace_deps(&env.root.join("pkg-manifest"));
+        assert!(
+            deps.iter().any(|d| d.ecosystem == "native"
+                && d.name == "blood"
+                && d.version_spec == "0.0.28"),
+            "expected native:blood@0.0.28 dep, got {deps:?}"
+        );
+
+        // Does NOT activate on unrelated TS/Python workspaces.
+        let ts_repo = env.root.join("plain-ts");
+        fs::create_dir_all(&ts_repo).unwrap();
+        fs::write(ts_repo.join("package.json"), r#"{"name":"plain"}"#).unwrap();
+        assert!(!resolve_active_packs(&ts_repo, &DocPacksMode::Auto).contains(&"blood".to_owned()));
+
+        // 2. 100% Recall@2 across Blood syntax, ownership, effects, concurrency, testing, packages, batteries & FFI.
+        let scope = vec!["blood".to_owned()];
+        let queries = [
+            ("blood let mut old_syntax loop continue recur", "old_syntax"),
+            (
+                "blood ownership move view linear ?Discard moved_read_param",
+                "ownership",
+            ),
+            (
+                "blood service layer needs provide Host service_wiring",
+                "service",
+            ),
+            (
+                "blood fails try catch defer errdefer unhandled_failure",
+                "fails",
+            ),
+            (
+                "blood brace closure trailing closure fn(T) -> R second_class_closure",
+                "closure",
+            ),
+            (
+                "blood @derive Copy Eq Clone trait blanket_impl derive_attr",
+                "@derive",
+            ),
+            (
+                "blood std.bytes.Bytes Reader Arena region_escape_return",
+                "Bytes",
+            ),
+            (
+                "blood Vec Map SecureMap get_view append_move shift_remove",
+                "SecureMap",
+            ),
+            (
+                "blood std.tasks PoolTasks scope fork race Channel Mutex",
+                "std.tasks",
+            ),
+            (
+                "blood test MemFs TempDir std.Tape verify.property",
+                "verify.property",
+            ),
+            (
+                "blood package.blood workspace.blood blood pkg Grant caps undeclared_dep",
+                "package.blood",
+            ),
+            (
+                "blood @derive(http.Api) sql.Row sql.sqlite.Memory ui.app.run",
+                "http.Api",
+            ),
+            (
+                "blood extern service @export @repr(C) wasm32-wasip1",
+                "extern service",
+            ),
+        ];
+        for (query, expected_substr) in queries {
+            let hits = search_packs(&scope, query, 2);
+            assert!(
+                hits.iter().any(|h| h.symbol.contains(expected_substr)),
+                "query {query:?} missed {expected_substr:?}; top2={:?}",
+                hits.iter()
+                    .map(|h| (&h.symbol, h.score))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                prefetch_doc_pack(query, &scope).is_some(),
+                "expected prefetch hit for {query:?}"
+            );
+        }
+
+        // 3. Zero false positives on neutral prompts.
+        for neutral in [
+            "fix typo in changelog",
+            "update readme title",
+            "bump version number",
+        ] {
+            assert!(
+                prefetch_doc_pack(neutral, &scope).is_none(),
+                "unexpected prefetch on neutral prompt {neutral:?}"
+            );
+        }
+
+        // 4. Error-driven mid-turn doc hints trigger on Blood compiler errors.
+        for (stderr, expected_substr) in [
+            (
+                "error[old_syntax]: `let mut` is rejected in Blood; use `let` and `mut` only on params",
+                "old_syntax",
+            ),
+            (
+                "[access] rejected moved_read_param at src/main.blood:14:9: cannot move out of borrowed parameter",
+                "moved_read_param",
+            ),
+            (
+                "error[unhandled_failure]: function fails { std.sys.IoError } not handled by try/catch",
+                "unhandled_failure",
+            ),
+            (
+                "error[region_escape_return]: slice returned out of provide { std.mem.Arena } block",
+                "region_escape_return",
+            ),
+        ] {
+            let mut seen = BTreeSet::new();
+            let hint = error_driven_doc_hint(stderr, "", &scope, &mut seen)
+                .unwrap_or_else(|| panic!("expected Blood doc hint for stderr: {stderr}"));
+            assert_eq!(hint.pack, "blood");
+            assert!(
+                hint.symbol.contains(expected_substr),
+                "stderr {stderr:?} matched wrong card: {}",
+                hint.symbol
+            );
+        }
     }
 }

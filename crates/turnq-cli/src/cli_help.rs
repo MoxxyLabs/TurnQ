@@ -143,7 +143,7 @@ Usage: turnq pack [list] [--remote] [--portal URL] [--json]
 
 Manage zero-GPU Foundry Doc Packs (Ed25519-signed registry and local offline cache packs).
 Packs auto-match workspace dependencies across package.json, pyproject.toml,
-requirements.txt, Cargo.toml, and go.mod with semver awareness.
+requirements.txt, Cargo.toml, go.mod, and package.blood with semver awareness.
 
 Options:
   --remote            For `list`: query signed Doc Packs published in the registry
