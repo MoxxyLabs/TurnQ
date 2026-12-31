@@ -787,6 +787,9 @@ impl Session {
                                         arguments.get("path").and_then(Value::as_str)
                                     {
                                         self.memory.record_verified_edit(path);
+                                        if let Some(active) = self.goal.as_mut() {
+                                            active.state.record_touched_file(&workspace, path);
+                                        }
                                         self.nav_cache.invalidate_path(path);
                                         if let Some(canon) = &resolved_edit_path {
                                             if let Ok(root) = workspace.canonical() {
@@ -806,6 +809,20 @@ impl Session {
                                     {
                                         if looks_like_verification_command(cmd) {
                                             self.memory.record_verified_check(cmd, ok);
+                                        }
+                                        if !ok {
+                                            if let Some(active) = self.goal.as_mut() {
+                                                let exit = output
+                                                    .payload
+                                                    .get("exit_code")
+                                                    .and_then(Value::as_i64)
+                                                    .map(|c| format!(" (exit {c})"))
+                                                    .unwrap_or_default();
+                                                active.record_failure_hint(format!(
+                                                    "run_command `{}`{exit}",
+                                                    cmd.trim()
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -827,6 +844,13 @@ impl Session {
                                         message.push_str(" Note: you only viewed an outline of this file. Call read_file with a symbol or offset/limit to read the exact source lines before editing.");
                                     }
                                 }
+                            }
+                            if let Some(active) = self.goal.as_mut() {
+                                active.record_failure_hint(format!(
+                                    "{}: {}",
+                                    builtin.name(),
+                                    message.trim()
+                                ));
                             }
                             (json!({"error": message}), Vec::new())
                         }

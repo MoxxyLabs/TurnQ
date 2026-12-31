@@ -55,7 +55,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -115,6 +115,7 @@ struct Args {
     max_iters: Option<usize>,
     max_mins: Option<u64>,
     review: bool,
+    qa: bool,
     no_review: bool,
     no_auto_check: bool,
     persistent: bool,
@@ -319,12 +320,13 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.max_iters.is_some()
             || args.max_mins.is_some()
             || args.review
+            || args.qa
             || args.no_review
             || args.no_auto_check
             || args.persistent)
     {
         return Err(CliError::usage(
-            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --no-review, --no-auto-check and --persistent require turnq run or turnq goal.",
+            "--goal, --candidates, --verify, --max-iters, --max-mins, --review, --qa, --no-review, --no-auto-check and --persistent require turnq run or turnq goal.",
         ));
     }
     if args.persistent && args.candidates.is_some_and(|count| count > 1) {
@@ -375,13 +377,13 @@ fn execute(raw_args: Vec<OsString>) -> Result<(), CliError> {
             || args.attempts_out.is_some()
             || args.baseline.is_some()
             || args.export_traces.is_some()
-            || args.export_trajectories.is_some()
+            || (args.export_trajectories.is_some() && !is_goal && !args.goal)
             || args.max_trace_chars.is_some()
             || args.min_net.is_some()
             || args.no_regressions)
     {
         return Err(CliError::usage(
-            "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval.",
+            "--suite, --repo, --k, --check, --allow-test-edits, --check-timeout, --out, --baseline, --export-traces, --max-trace-chars, --min-net and --no-regressions require turnq eval (--export-trajectories also works with turnq goal / turnq run --goal).",
         ));
     }
     if !is_install
@@ -881,6 +883,10 @@ fn parse_args(raw_args: Vec<OsString>) -> Result<Args, CliError> {
                     args.review = true;
                     continue;
                 }
+                Some("--qa") if !args.qa => {
+                    args.qa = true;
+                    continue;
+                }
                 Some("--no-review") if !args.no_review => {
                     args.no_review = true;
                     continue;
@@ -1050,8 +1056,13 @@ fn run_once(args: Args) -> Result<(), CliError> {
             if args.review {
                 g.self_review = true;
             }
+            if args.qa {
+                g.self_review = true;
+                g.qa_review = true;
+            }
             if args.no_review {
                 g.self_review = false;
+                g.qa_review = false;
             }
             if args.no_auto_check {
                 g.auto_detect_checks = false;
@@ -1094,8 +1105,13 @@ fn run_once(args: Args) -> Result<(), CliError> {
         if args.review {
             goal_cfg.self_review = true;
         }
+        if args.qa {
+            goal_cfg.self_review = true;
+            goal_cfg.qa_review = true;
+        }
         if args.no_review {
             goal_cfg.self_review = false;
+            goal_cfg.qa_review = false;
         }
         if args.no_auto_check {
             goal_cfg.auto_detect_checks = false;
@@ -1106,6 +1122,7 @@ fn run_once(args: Args) -> Result<(), CliError> {
             &prompt,
             goal_cfg,
             args.jsonl,
+            args.export_trajectories.as_deref(),
             &cancel,
         );
     }
@@ -1134,18 +1151,38 @@ fn run_once(args: Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn append_goal_trajectory_row(path: &Path, first: &mut bool, record: &serde_json::Value) {
+    if *first {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(mut file) = fs::File::create(path) {
+            let _ = serde_json::to_writer(&mut file, record);
+            let _ = file.write_all(b"\n");
+            *first = false;
+        }
+    } else if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = serde_json::to_writer(&mut file, record);
+        let _ = file.write_all(b"\n");
+    }
+}
+
 fn run_goal_headless(
     session: &mut Session,
     selection: &Selection<'_>,
     objective: &str,
     goal_cfg: goal::GoalConfig,
     jsonl: bool,
+    export_trajectories: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<(), CliError> {
     let workspace = session
         .workspace_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
     let session_id = session_store::generate_id();
+    let mut traj_first_write = true;
     // A persistent goal rewinds when it stalls, so its turns are recorded.
     let rewinds = goal_cfg.persistent.then(|| session_id.clone());
     if let Some(id) = &rewinds {
@@ -1175,6 +1212,7 @@ fn run_goal_headless(
                 "max_iterations": session.goal.as_ref().map(|g| g.state.config.max_iterations),
                 "max_minutes": session.goal.as_ref().map(|g| g.state.config.max_minutes),
                 "persistent": session.goal.as_ref().map(|g| g.state.config.persistent),
+                "qa_review": session.goal.as_ref().map(|g| g.state.config.qa_review),
             }),
         );
     }
@@ -1214,10 +1252,19 @@ fn run_goal_headless(
                 handoff_notice,
             } => {
                 if let Some(summary) = handoff_summary {
-                    if let Some(notice) = handoff_notice {
-                        if !jsonl {
-                            eprintln!("\n[goal] {notice}");
-                        }
+                    if jsonl {
+                        let mut ev =
+                            TurnOutput::new(&mut out, OutputMode::Jsonl, session.next_turn());
+                        let _ = ev.event(
+                            "goal.handoff",
+                            serde_json::json!({
+                                "handoff": session.goal.as_ref().map(|g| g.state.handoffs),
+                                "notice": handoff_notice,
+                                "lessons": session.goal.as_ref().map(|g| g.state.lessons.len()),
+                            }),
+                        );
+                    } else if let Some(notice) = handoff_notice {
+                        eprintln!("\n[goal] {notice}");
                     }
                     session.handoff_for_goal(&summary);
                 }
@@ -1249,6 +1296,31 @@ fn run_goal_headless(
                     eprintln!("turnq: {}", terminal_text(&failure));
                 }
                 let err_pair = res.as_ref().err().map(|e| (e.code, e.message.as_str()));
+                if let Some(traj_path) = export_trajectories {
+                    let handoffs = session.goal.as_ref().map_or(0, |g| g.state.handoffs);
+                    let stats = &session.last_attempt_stats;
+                    append_goal_trajectory_row(
+                        traj_path,
+                        &mut traj_first_write,
+                        &serde_json::json!({
+                            "kind": "goal_episode",
+                            "session_id": session.goal.as_ref().map(|g| g.state.session_id.as_str()),
+                            "objective": objective,
+                            "iteration": iteration,
+                            "handoffs": handoffs,
+                            "model": selection.profile.model,
+                            "ok": res.is_ok(),
+                            "error_code": err_pair.map(|(code, _)| code),
+                            "termination_reason": stats.termination_reason,
+                            "model_steps": stats.model_steps,
+                            "prompt_tokens": stats.prompt_tokens,
+                            "generated_tokens": stats.generated_tokens,
+                            "tool_calls": stats.tool_calls,
+                            "elapsed_ms": elapsed_ms,
+                            "messages": session.last_attempt_messages,
+                        }),
+                    );
+                }
                 let outcome = {
                     let active = session.goal.as_mut().expect("goal active");
                     goal::evaluate_iteration(active, &workspace, err_pair, elapsed_ms)
@@ -1309,6 +1381,26 @@ fn run_goal_headless(
                             &mut review_events,
                         ) {
                             Ok(verdict) => {
+                                if let Some(traj_path) = export_trajectories {
+                                    let verdict_label = match &verdict {
+                                        goal::ReviewVerdict::Pass(_) => "pass",
+                                        goal::ReviewVerdict::NeedsWork(_) => "needs_work",
+                                    };
+                                    append_goal_trajectory_row(
+                                        traj_path,
+                                        &mut traj_first_write,
+                                        &serde_json::json!({
+                                            "kind": "goal_qa_review",
+                                            "session_id": session.goal.as_ref().map(|g| g.state.session_id.as_str()),
+                                            "objective": objective,
+                                            "round": round,
+                                            "qa": session.goal.as_ref().is_some_and(|g| g.state.config.qa_review),
+                                            "verdict": verdict_label,
+                                            "model": selection.profile.model,
+                                            "messages": session.last_review_messages,
+                                        }),
+                                    );
+                                }
                                 let decision = {
                                     let active = session.goal.as_mut().expect("goal active");
                                     goal::evaluate_review(

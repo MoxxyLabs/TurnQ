@@ -52,11 +52,16 @@ const MAX_ENGINE_RETRIES: usize = 8;
 const MAX_ENGINE_BACKOFF_MS: u64 = 300_000;
 const MAX_MARKS: usize = 24;
 const MAX_LESSONS: usize = 12;
+const MAX_TOUCHED_FILES: usize = 128;
+const MAX_RECENT_FAILURES: usize = 4;
 const MAX_PROGRESS_LOG: usize = 40;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_DIFF_CHARS_FOR_REVIEW: usize = 20_000;
 const MAX_GIT_STATUS_CHARS: usize = 4_000;
 const MAX_FINGERPRINT_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_NON_GIT_FINGERPRINT_FILES: usize = 512;
+const MAX_NON_GIT_HASH_BYTES: u64 = 64 * 1024;
+const MAX_REVIEW_WORKSPACE_ENTRIES: usize = 40;
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +177,11 @@ pub struct GoalConfig {
     pub max_minutes: u64,
     pub max_stalled: usize,
     pub self_review: bool,
+    /// When true (implies `self_review`), the independent review runs as a
+    /// bounded tool-enabled adversarial QA pass (`read_file`, `glob_files`,
+    /// `grep_files`, and non-destructive `run_command` checks; no file edits).
+    #[serde(default)]
+    pub qa_review: bool,
     pub max_review_rounds: usize,
     pub auto_detect_checks: bool,
     pub handoff_percent: usize,
@@ -205,6 +215,7 @@ impl Default for GoalConfig {
             max_minutes: DEFAULT_MAX_MINUTES,
             max_stalled: DEFAULT_MAX_STALLED,
             self_review: false,
+            qa_review: false,
             max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
             auto_detect_checks: true,
             handoff_percent: DEFAULT_HANDOFF_PERCENT,
@@ -275,9 +286,12 @@ pub struct GoalState {
     pub blocked_reason: Option<String>,
     #[serde(default)]
     pub marks: Vec<IterationMark>,
-    /// Why earlier work was rewound. Shown to the model so it does not repeat it.
+    /// Why earlier approaches failed or were rewound. Shown so the model pivots instead of repeating them.
     #[serde(default)]
     pub lessons: Vec<String>,
+    /// Workspace-relative paths written or edited during this goal (supports non-git workspaces).
+    #[serde(default)]
+    pub touched_files: Vec<String>,
     #[serde(default)]
     pub rewinds: usize,
     #[serde(default)]
@@ -308,6 +322,9 @@ pub struct ActiveGoal {
     pub rewind_request: Option<RewindRequest>,
     /// The running turn was cut at the step cap of a persistent goal.
     pub step_cap_hit: bool,
+    /// Brief summaries of recent failing commands/edits in the current iteration,
+    /// captured into `state.lessons` if the iteration recovers from a loop.
+    pub recent_failures: Vec<String>,
 }
 
 impl ActiveGoal {
@@ -319,6 +336,28 @@ impl ActiveGoal {
             persist,
             rewind_request: None,
             step_cap_hit: false,
+            recent_failures: Vec::new(),
+        }
+    }
+
+    pub fn record_failure_hint(&mut self, hint: impl Into<String>) {
+        let trimmed = hint.into();
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped = clip_chars(trimmed, 140);
+        if self
+            .recent_failures
+            .last()
+            .is_some_and(|last| last == &clipped)
+        {
+            return;
+        }
+        self.recent_failures.push(clipped);
+        if self.recent_failures.len() > MAX_RECENT_FAILURES {
+            let drain = self.recent_failures.len() - MAX_RECENT_FAILURES;
+            self.recent_failures.drain(..drain);
         }
     }
 
@@ -378,6 +417,7 @@ impl GoalState {
             blocked_reason: None,
             marks: Vec::new(),
             lessons: Vec::new(),
+            touched_files: Vec::new(),
             rewinds: 0,
             engine_retries: 0,
             created_at_ms: now,
@@ -512,6 +552,50 @@ impl GoalState {
 
     pub fn is_iter_exceeded(&self) -> bool {
         self.config.max_iterations > 0 && self.iteration >= self.config.max_iterations
+    }
+
+    pub fn record_touched_file(&mut self, workspace: &Path, raw_path: &str) {
+        let candidate = Path::new(raw_path);
+        let rel = if candidate.is_absolute() {
+            candidate
+                .strip_prefix(workspace)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        } else {
+            Some(raw_path.trim_start_matches("./").replace('\\', "/"))
+        };
+        let Some(rel) = rel.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(pos) = self.touched_files.iter().position(|p| p == &rel) {
+            // Move most recently touched file to the end.
+            let item = self.touched_files.remove(pos);
+            self.touched_files.push(item);
+        } else {
+            self.touched_files.push(rel);
+            if self.touched_files.len() > MAX_TOUCHED_FILES {
+                let drain = self.touched_files.len() - MAX_TOUCHED_FILES;
+                self.touched_files.drain(..drain);
+            }
+        }
+        self.updated_at_ms = session_store::now_ms();
+    }
+
+    pub fn record_lesson(&mut self, lesson: String) {
+        let trimmed = lesson.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped = clip_chars(trimmed, 300);
+        if self.lessons.last().is_some_and(|last| last == &clipped) {
+            return;
+        }
+        self.lessons.push(clipped);
+        if self.lessons.len() > MAX_LESSONS {
+            let drain = self.lessons.len() - MAX_LESSONS;
+            self.lessons.drain(..drain);
+        }
+        self.updated_at_ms = session_store::now_ms();
     }
 
     pub fn record_progress(
@@ -653,7 +737,7 @@ impl GoalState {
             }
         }
         if !self.lessons.is_empty() {
-            s.push_str("Rewound approaches, do not take them again:\n");
+            s.push_str("Failed or rewound approaches, do not repeat them:\n");
             for lesson in &self.lessons {
                 s.push_str(&format!("- {lesson}\n"));
             }
@@ -664,6 +748,11 @@ impl GoalState {
                 s.push_str(&diff_stat);
                 s.push('\n');
             }
+        } else if !self.touched_files.is_empty() {
+            s.push_str(&format!(
+                "Touched files: {}\n",
+                self.touched_files.join(", ")
+            ));
         }
         if !self.last_verify.is_empty() {
             let failing: Vec<_> = self.last_verify.iter().filter(|v| !v.passed).collect();
@@ -690,12 +779,13 @@ pub fn system_guidance() -> String {
 GOAL MODE (Autonomous Long-Horizon Execution):
 You are operating in autonomous Goal Mode. Work continuously until the entire objective is fully completed and verified, without stopping early to ask the user for confirmation or handing off remaining steps.
 Rules:
-1. On your first step, inspect the workspace as needed and call `goal_update` to establish a concrete, numbered checklist of acceptance criteria covering every part of the objective.
+1. On your first step, inspect the workspace as needed and call `goal_update` to establish a concrete, numbered checklist covering EVERY explicit and implicit requirement in the objective (output paths, formats, edge cases, error/crash recovery, and performance limits).
 2. Execute the work methodically using your tools. Keep `goal_update` current as you finish items, discover new requirements, or pivot strategy.
-3. Never leave TODOs, placeholder stubs, commented-out code, or unverified edits. Run tests, builds, linters, or checks directly to verify your changes.
-4. Do NOT stop with a partial progress message. If you end a turn without calling `goal_finish`, TurnQ will automatically continue the loop.
-5. Call `goal_finish(status=\"done\", summary=..., evidence=...)` ONLY after every checklist item is `done` and verified. TurnQ will automatically run deterministic verification checks and an independent diff review before accepting completion; if anything fails, fix it and call `goal_finish` again.
-6. Call `goal_finish(status=\"blocked\", summary=...)` ONLY for genuine external blockers you cannot resolve (missing credentials, unreachable service, ambiguous destructive requirement, or tool approval denied)."
+3. Never leave TODOs, placeholder stubs, commented-out code, or unverified edits. Before finishing, actively test boundary and edge cases (empty/large inputs, error paths, exact CLI/output contract, and restart/idempotency where relevant), not just a single happy path.
+4. If an approach stalls or after a context handoff, read the failed/rewound approaches listed in `[GOAL STATE]` and change strategy instead of repeating the same command.
+5. Do NOT stop with a partial progress message. If you end a turn without calling `goal_finish`, TurnQ will automatically continue the loop.
+6. Call `goal_finish(status=\"done\", summary=..., evidence=...)` ONLY after every checklist item is `done` and verified. TurnQ will automatically run deterministic verification checks and, when review is enabled, an independent fresh-context QA pass before accepting completion; if anything fails, fix it and call `goal_finish` again.
+7. Call `goal_finish(status=\"blocked\", summary=...)` ONLY for genuine external blockers you cannot resolve (missing credentials, unreachable service, ambiguous destructive requirement, or tool approval denied)."
         .to_owned()
 }
 
@@ -1095,7 +1185,11 @@ pub fn run_verification(
         .collect();
 
     if plan.is_empty() && state.config.auto_detect_checks {
-        for cmd in detect_workspace_checks(workspace, state.start_git_head.as_deref()) {
+        for cmd in detect_workspace_checks_with_touched(
+            workspace,
+            state.start_git_head.as_deref(),
+            &state.touched_files,
+        ) {
             plan.push((cmd, true));
         }
     }
@@ -1226,7 +1320,20 @@ pub(crate) fn run_shell_check(
 
 /// Auto-detect sensible project verification commands only for languages touched by workspace edits.
 pub(crate) fn detect_workspace_checks(workspace: &Path, start_head: Option<&str>) -> Vec<String> {
-    let changed = git_changed_files(workspace, start_head);
+    detect_workspace_checks_with_touched(workspace, start_head, &[])
+}
+
+pub(crate) fn detect_workspace_checks_with_touched(
+    workspace: &Path,
+    start_head: Option<&str>,
+    touched_files: &[String],
+) -> Vec<String> {
+    let mut changed = git_changed_files(workspace, start_head);
+    for path in touched_files {
+        if !changed.iter().any(|existing| existing == path) {
+            changed.push(path.clone());
+        }
+    }
     if changed.is_empty() {
         return Vec::new();
     }
@@ -1413,13 +1520,32 @@ pub fn handoff_summary(state: &GoalState, workspace: &Path) -> String {
     )
 }
 
-/// Independent, fresh-context critic prompt (Stage 2).
+/// Independent, fresh-context critic prompt (Stage 2, no tools).
 pub fn review_system_prompt() -> &'static str {
     "You are a strict, independent technical reviewer verifying whether an autonomous agent genuinely completed a user's goal. \
      Check for missing requirements, subtle bugs, stub/placeholder code, TODOs, skipped tests, or unverified claims. \
      Do NOT nitpick formatting or style if all requirements are met. \
      Start your reply with EXACTLY one line: either `VERDICT: PASS` or `VERDICT: NEEDS_WORK`. \
      If `VERDICT: NEEDS_WORK`, list only concrete, actionable gaps that must be fixed."
+}
+
+/// Independent, fresh-context adversarial QA prompt when inspection/command tools are exposed.
+pub fn review_system_prompt_with_tools(can_run_commands: bool) -> &'static str {
+    if can_run_commands {
+        "You are an independent, fresh-context QA verifier checking whether an autonomous agent truly satisfied EVERY requirement of a user's goal. \
+         You have read-only file tools plus `run_command` to run non-destructive verification checks. \
+         Rules:\n\
+         1. Do NOT modify or delete project files. Put any temporary test script under `/tmp` and remove it when done, or run inline checks (`python3 -c`, `sh -c`).\n\
+         2. Inspect the modified/created files and run 2 to 6 targeted adversarial checks covering boundary inputs, error/edge cases, exact output paths/formats, exit codes, and any performance or persistence requirements in the Original Objective.\n\
+         3. Never nitpick formatting, naming, or style. Report ONLY concrete, observed gaps or failing checks that violate the Original Objective.\n\
+         4. End (or begin) your final reply with EXACTLY one verdict line: `VERDICT: PASS` if all requirements hold, or `VERDICT: NEEDS_WORK` followed by the exact failing check command, observed output, and concrete fix required."
+    } else {
+        "You are an independent, fresh-context technical reviewer verifying whether an autonomous agent genuinely completed a user's goal. \
+         You may use read-only file tools (`read_file`, `glob_files`, `grep_files`) to inspect implementation and tests directly before judging. \
+         Check for missing requirements, subtle edge-case bugs, stub/placeholder code, TODOs, or unverified claims. \
+         Do NOT nitpick formatting or style if all requirements are met. \
+         Begin or end your final reply with EXACTLY one line: `VERDICT: PASS` or `VERDICT: NEEDS_WORK`, listing only concrete, actionable gaps."
+    }
 }
 
 pub fn review_user_prompt(
@@ -1463,23 +1589,49 @@ pub fn review_user_prompt(
         }
         s.push('\n');
     }
-    if let Some(status) = git_status_short(workspace) {
+    let has_git_status = if let Some(status) = git_status_short(workspace) {
         if !status.is_empty() {
             s.push_str(&format!(
                 "Workspace `git status --short`:\n{}\n\n",
                 head_tail_truncate(&status, MAX_GIT_STATUS_CHARS)
             ));
+            true
+        } else {
+            false
         }
-    }
-    if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref()) {
+    } else {
+        false
+    };
+    let has_git_diff = if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref())
+    {
         if !diff.is_empty() {
             s.push_str(&format!(
                 "Workspace Diff:\n```diff\n{}\n```\n\n",
                 head_tail_truncate(&diff, MAX_DIFF_CHARS_FOR_REVIEW)
             ));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !has_git_status && !has_git_diff {
+        if !state.touched_files.is_empty() {
+            s.push_str(&format!(
+                "Touched files during goal:\n- {}\n\n",
+                state.touched_files.join("\n- ")
+            ));
+        }
+        let listing = list_workspace_entries(workspace, MAX_REVIEW_WORKSPACE_ENTRIES);
+        if !listing.is_empty() {
+            s.push_str(&format!(
+                "Workspace files (non-git snapshot):\n- {}\n\n",
+                listing.join("\n- ")
+            ));
         }
     }
-    s.push_str("Evaluate strictly against the Original Objective and Checklist. Begin with `VERDICT: PASS` or `VERDICT: NEEDS_WORK`.");
+    s.push_str("Evaluate strictly against the Original Objective and Checklist. Include `VERDICT: PASS` or `VERDICT: NEEDS_WORK`.");
     s
 }
 
@@ -1491,30 +1643,44 @@ pub enum ReviewVerdict {
 
 pub fn parse_review_verdict(reply: &str) -> ReviewVerdict {
     let trimmed = reply.trim();
-    for line in trimmed.lines().take(5) {
+    let check_line = |line: &str| -> Option<ReviewVerdict> {
         let upper = line.trim().to_ascii_uppercase();
         if upper.contains("VERDICT: NEEDS_WORK") || upper.contains("VERDICT: FAIL") {
-            return ReviewVerdict::NeedsWork(trimmed.to_owned());
+            return Some(ReviewVerdict::NeedsWork(trimmed.to_owned()));
         }
         if upper.contains("VERDICT: PASS") {
-            return ReviewVerdict::Pass(trimmed.to_owned());
+            return Some(ReviewVerdict::Pass(trimmed.to_owned()));
+        }
+        None
+    };
+    for line in trimmed.lines().take(5) {
+        if let Some(verdict) = check_line(line) {
+            return verdict;
+        }
+    }
+    for line in trimmed.lines().rev().take(5) {
+        if let Some(verdict) = check_line(line) {
+            return verdict;
         }
     }
     // Fail-open on ambiguous review reply so a quirky phrasing never traps the loop.
     ReviewVerdict::Pass(trimmed.to_owned())
 }
 
-/// Compute a macro-stall fingerprint across git diff, checklist, and verification failures.
+/// Compute a macro-stall fingerprint across git diff (or bounded non-git files), checklist, and verification failures.
 pub fn compute_stall_fingerprint(state: &GoalState, workspace: &Path) -> String {
     let mut hasher = Sha256::new();
-    if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref()) {
-        hasher.update(diff.as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(status) = git_status_short(workspace) {
+    let git_status = git_status_short(workspace);
+    if let Some(status) = git_status {
+        if let Some(diff) = git_diff_full(workspace, state.start_git_head.as_deref()) {
+            hasher.update(diff.as_bytes());
+        }
+        hasher.update(b"\0");
         hasher.update(status.as_bytes());
+        hash_untracked(workspace, &mut hasher);
+    } else {
+        hash_non_git_workspace(workspace, &state.touched_files, &mut hasher);
     }
-    hash_untracked(workspace, &mut hasher);
     hasher.update(b"\0");
     if let Ok(criteria_json) = serde_json::to_string(&state.criteria) {
         hasher.update(criteria_json.as_bytes());
@@ -1527,6 +1693,145 @@ pub fn compute_stall_fingerprint(state: &GoalState, workspace: &Path) -> String 
     }
     let digest: [u8; 32] = hasher.finalize().into();
     crate::hex::encode(&digest)
+}
+
+fn is_ignored_walk_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | "target" | "__pycache__" | ".venv" | "venv" | ".turnq" | ".next"
+    )
+}
+
+fn turnq_state_root() -> Option<PathBuf> {
+    let dir = session_store::sessions_dir()?.parent()?.to_path_buf();
+    Some(fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+fn is_turnq_internal_path(path: &Path, state_root: Option<&Path>) -> bool {
+    if let Some(root) = state_root {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if canon.starts_with(root) {
+            return true;
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".goal.json")
+                || name.ends_with(".goal.json.tmp")
+                || name.starts_with("sessions.db")
+        })
+}
+
+fn hash_file_entry(workspace: &Path, path: &Path, max_hash_bytes: u64, hasher: &mut Sha256) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let rel = path
+        .strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    hasher.update(rel.as_bytes());
+    hasher.update(b"\0");
+    if meta.len() <= max_hash_bytes {
+        if let Ok(bytes) = fs::read(path) {
+            hasher.update(Sha256::digest(&bytes));
+            return;
+        }
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(modified.map_or(0, |at| at.as_millis()).to_le_bytes());
+}
+
+fn hash_non_git_workspace(workspace: &Path, touched_files: &[String], hasher: &mut Sha256) {
+    let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+    let state_root = turnq_state_root();
+    let walker = ignore::WalkBuilder::new(workspace)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .max_depth(Some(4))
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_turnq_internal_path(entry.path(), state_root.as_deref()) {
+                return false;
+            }
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !is_ignored_walk_dir(name))
+        })
+        .build();
+    for entry in walker.flatten() {
+        if seen.len() >= MAX_NON_GIT_FINGERPRINT_FILES {
+            break;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+            let p = entry.into_path();
+            if seen.insert(p.clone()) {
+                hash_file_entry(workspace, &p, MAX_NON_GIT_HASH_BYTES, hasher);
+            }
+        }
+    }
+    let state_root = turnq_state_root();
+    for rel in touched_files {
+        let p = workspace.join(rel);
+        if !is_turnq_internal_path(&p, state_root.as_deref()) && seen.insert(p.clone()) {
+            hash_file_entry(workspace, &p, MAX_NON_GIT_HASH_BYTES, hasher);
+        }
+    }
+}
+
+fn list_workspace_entries(workspace: &Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let state_root = turnq_state_root();
+    let walker = ignore::WalkBuilder::new(workspace)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .max_depth(Some(2))
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_turnq_internal_path(entry.path(), state_root.as_deref()) {
+                return false;
+            }
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !is_ignored_walk_dir(name))
+        })
+        .build();
+    for entry in walker.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        if entry.depth() > 0 && entry.file_type().is_some_and(|ft| ft.is_file()) {
+            let rel = entry
+                .path()
+                .strip_prefix(workspace)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    out
 }
 
 /// `git diff` and `git status` name an untracked file without showing what is in
@@ -1685,8 +1990,15 @@ fn parse_command(raw_args: &str, persistent: bool) -> Result<GoalCommand, String
                     i += 1;
                     continue;
                 }
+                "--qa" => {
+                    config.self_review = true;
+                    config.qa_review = true;
+                    i += 1;
+                    continue;
+                }
                 "--no-review" => {
                     config.self_review = false;
+                    config.qa_review = false;
                     i += 1;
                     continue;
                 }
@@ -1702,7 +2014,7 @@ fn parse_command(raw_args: &str, persistent: bool) -> Result<GoalCommand, String
                 }
                 other => {
                     return Err(format!(
-                        "Unknown /{command} option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --review, --no-review."
+                        "Unknown /{command} option {other:?}. Supported: --verify CMD, --max-iters N, --max-mins M, --plan, --review, --qa, --no-review."
                     ));
                 }
             }
@@ -1749,6 +2061,7 @@ pub fn help_text() -> &'static str {
        /persistent <objective>            The same without budgets, for runs of days: retries engine\n\
                                           errors and rewinds files and conversation when it stalls\n\
        /goal --review <objective>         Enable optional fresh-context diff review before finishing\n\
+       /goal --qa <objective>             Enable fresh-context adversarial QA pass with read/test tools\n\
        /goal status                       Show checklist, progress, elapsed time, and last checks\n\
        /goal resume                       Continue a paused, stalled, or saved goal\n\
        /goal stop                         Cancel and clear the current goal\n\
@@ -2098,6 +2411,7 @@ pub fn prepare_iteration(
     active.state.updated_at_ms = session_store::now_ms();
     active.finish_claim = None;
     active.updated_this_turn = false;
+    active.recent_failures.clear();
     active.save_if_enabled();
 
     let prompt = match pending_prompt {
@@ -2196,16 +2510,17 @@ pub fn evaluate_iteration(
                 ),
             };
         }
+        let recent_failures = std::mem::take(&mut active.recent_failures);
         active.state.record_progress(
             format!("Recovering from {code}: {}", clip_chars(msg, 120)),
             git_changed_file_count(workspace),
             None,
         );
-        active.save_if_enabled();
-        let next_prompt = continuation_prompt(&active.state, workspace, Some(msg));
         if let Some((plan, force_handoff)) =
             active.state.plan_stall_rewind(workspace, msg.to_owned())
         {
+            active.save_if_enabled();
+            let next_prompt = continuation_prompt(&active.state, workspace, Some(msg));
             return IterationOutcome::Continue {
                 next_prompt,
                 notice: Some(format!(
@@ -2219,6 +2534,23 @@ pub fn evaluate_iteration(
                 wait_ms: 0,
             };
         }
+        let lesson = if recent_failures.is_empty() {
+            format!(
+                "iter {} ({code}): {}",
+                active.state.iteration,
+                clip_chars(msg, 180)
+            )
+        } else {
+            format!(
+                "iter {} ({code}): {} | failed: {}",
+                active.state.iteration,
+                clip_chars(msg, 120),
+                recent_failures.join("; ")
+            )
+        };
+        active.state.record_lesson(lesson);
+        active.save_if_enabled();
+        let next_prompt = continuation_prompt(&active.state, workspace, Some(msg));
         return IterationOutcome::Continue {
             next_prompt,
             notice: Some(format!(
@@ -2227,7 +2559,7 @@ pub fn evaluate_iteration(
                 active.state.stalled_streak,
                 active.state.config.max_stalled
             )),
-            force_handoff: matches!(code, "context_limit" | "tool_loop"),
+            force_handoff: matches!(code, "context_limit" | "tool_loop" | "loop_detected"),
             rewind: None,
             wait_ms: 0,
         };
@@ -3054,5 +3386,132 @@ mod tests {
         assert!(!fail.passed, "expected non-match to fail: {fail:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_git_workspace_progress_checks_and_review_snapshot_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-goal-nongit-{}-{}",
+            std::process::id(),
+            session_store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        assert!(git_status_short(&dir).is_none());
+
+        let mut state = GoalState::new(
+            "sess-ng".to_owned(),
+            "Implement parser without git".to_owned(),
+            &dir,
+            GoalConfig::default(),
+        );
+        let fp0 = compute_stall_fingerprint(&state, &dir);
+        fs::write(dir.join("src/app.py"), "def f(x): return x\n").unwrap();
+        state.record_touched_file(&dir, "src/app.py");
+        let fp1 = compute_stall_fingerprint(&state, &dir);
+        assert_ne!(
+            fp0, fp1,
+            "creating a file in non-git workspace must change fingerprint"
+        );
+
+        fs::write(dir.join("src/app.py"), "def f(x): return x + 1\n").unwrap();
+        let fp2 = compute_stall_fingerprint(&state, &dir);
+        assert_ne!(
+            fp1, fp2,
+            "editing a file in non-git workspace must change fingerprint"
+        );
+
+        // Auto-detected checks use touched_files when git is unavailable.
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"x\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        state.record_touched_file(&dir, "src/lib.rs");
+        let checks = detect_workspace_checks_with_touched(&dir, None, &state.touched_files);
+        if binary_exists("cargo") {
+            assert!(checks.iter().any(|c| c == "cargo test"), "{checks:?}");
+        }
+
+        // Review prompt exposes non-git touched files and workspace snapshot.
+        let prompt = review_user_prompt(&state, "Done", Some("ran smoke"), &dir);
+        assert!(prompt.contains("Touched files during goal:"), "{prompt}");
+        assert!(prompt.contains("src/app.py"), "{prompt}");
+        assert!(
+            prompt.contains("Workspace files (non-git snapshot):"),
+            "{prompt}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_loop_recovery_records_failed_approach_lesson_for_handoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "turnq-goal-lesson-{}-{}",
+            std::process::id(),
+            session_store::now_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let mut active = ActiveGoal::new(
+            GoalState::new(
+                "sess-loop".to_owned(),
+                "Fix failing recovery test".to_owned(),
+                &dir,
+                GoalConfig::default(),
+            ),
+            false,
+        );
+        prepare_iteration(&mut active, &dir, None, 10, false, false);
+        active.record_failure_hint("run_command `pytest tests/test_wal.py` (exit 1)");
+
+        let IterationOutcome::Continue {
+            next_prompt,
+            force_handoff,
+            ..
+        } = evaluate_iteration(
+            &mut active,
+            &dir,
+            Some(("tool_loop", "The model kept repeating the same tool calls.")),
+            100,
+        )
+        else {
+            panic!("expected recoverable continue");
+        };
+        assert!(force_handoff);
+        assert_eq!(active.state.lessons.len(), 1);
+        assert!(active.state.lessons[0].contains("pytest tests/test_wal.py"));
+        assert!(next_prompt.contains("Failed or rewound approaches, do not repeat them:"));
+        assert!(next_prompt.contains("pytest tests/test_wal.py"));
+
+        let handoff = handoff_summary(&active.state, &dir);
+        assert!(handoff.contains("pytest tests/test_wal.py"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_flag_and_tail_verdict_parsing_work() {
+        let GoalCommand::Start { config, .. } =
+            parse_slash_command("--qa Verify edge cases").unwrap()
+        else {
+            panic!("expected start");
+        };
+        assert!(config.self_review);
+        assert!(config.qa_review);
+
+        let GoalCommand::Start { config, .. } =
+            parse_slash_command("--qa --no-review Verify edge cases").unwrap()
+        else {
+            panic!("expected start");
+        };
+        assert!(!config.self_review);
+        assert!(!config.qa_review);
+
+        let tail_needs_work = "Checked 4 boundary cases:\n1. empty input ok\n2. large input ok\n3. zero crashed with ZeroDivisionError\n4. permissions ok\n5. cleanup ok\n\nVERDICT: NEEDS_WORK\n- Handle input 0 without crashing.";
+        assert!(matches!(
+            parse_review_verdict(tail_needs_work),
+            ReviewVerdict::NeedsWork(_)
+        ));
     }
 }
