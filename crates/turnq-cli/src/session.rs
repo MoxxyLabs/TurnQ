@@ -335,6 +335,7 @@ pub struct Session {
     pub(crate) last_usage: ReportedUsage,
     pub(crate) last_attempt_stats: AttemptStats,
     pub(crate) last_attempt_messages: Vec<Value>,
+    pub(crate) last_review_messages: Vec<Value>,
     applied_adapter: Option<routing::Decision>,
     pub(crate) workspace_root: Option<PathBuf>,
     project_instructions: Option<(PathBuf, Option<instructions::ProjectInstructions>)>,
@@ -1012,7 +1013,9 @@ impl Session {
     }
 
     /// Run a clean, independent fresh-context review pass for Goal Mode without touching
-    /// `self.history` or exposing tool definitions.
+    /// `self.history`. When `qa_review` is enabled on the active goal, exposes bounded
+    /// read-only inspection tools plus `run_command` (when auto-approve is active) so the
+    /// reviewer can execute adversarial edge-case checks without modifying workspace files.
     pub(crate) fn run_goal_review(
         &mut self,
         selection: &Selection<'_>,
@@ -1020,15 +1023,65 @@ impl Session {
         cancel: &AtomicBool,
         out: &mut TurnOutput<'_>,
     ) -> Result<crate::goal::ReviewVerdict, Failure> {
+        const MAX_REVIEW_STEPS: usize = 8;
+        const REVIEW_MAX_TOOL_OUTPUT_BYTES: usize = 4 * 1024;
+
         if matches!(selection.backend, Backend::Demo) {
+            self.last_review_messages.clear();
             return Ok(crate::goal::ReviewVerdict::Pass(
                 "VERDICT: PASS (demo backend)".to_owned(),
             ));
         }
         check_cancel(cancel)?;
-        let _ = out.status("Running independent diff review");
-        let messages = vec![
-            json!({"role": "system", "content": crate::goal::review_system_prompt()}),
+        self.last_review_messages.clear();
+
+        let qa_enabled = self.goal.as_ref().is_some_and(|g| g.state.config.qa_review);
+        let workspace = if qa_enabled && selection.profile.coding_tools {
+            self.workspace_dir().ok()
+        } else {
+            None
+        };
+        let can_run_commands = workspace.is_some() && self.auto_approve_active();
+        let nav_policy = selection.effective_nav_policy();
+
+        let qa_builtins: Vec<crate::coding_tools::BuiltinTool> = if workspace.is_some() {
+            let mut list = vec![
+                crate::coding_tools::BuiltinTool::ReadFile,
+                crate::coding_tools::BuiltinTool::GlobFiles,
+                crate::coding_tools::BuiltinTool::GrepFiles,
+            ];
+            if can_run_commands {
+                list.push(crate::coding_tools::BuiltinTool::RunCommand);
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        let tool_defs: Vec<Value> = qa_builtins
+            .iter()
+            .map(|tool| tool.definition_for(nav_policy))
+            .collect();
+        let system_prompt = if tool_defs.is_empty() {
+            crate::goal::review_system_prompt()
+        } else {
+            crate::goal::review_system_prompt_with_tools(can_run_commands)
+        };
+
+        let _ = out.status(if tool_defs.is_empty() {
+            "Running independent diff review"
+        } else {
+            "Running fresh-context adversarial QA pass"
+        });
+        let _ = out.event(
+            "goal.review.started",
+            json!({
+                "qa": !tool_defs.is_empty(),
+                "can_run_commands": can_run_commands,
+            }),
+        );
+
+        let mut messages = vec![
+            json!({"role": "system", "content": system_prompt}),
             json!({"role": "user", "content": user_prompt}),
         ];
         let adapter = self
@@ -1036,51 +1089,181 @@ impl Session {
             .as_ref()
             .and_then(|d| d.adapter.as_ref())
             .or(selection.adapter.as_ref());
-        let max_tokens = selection.effective_max_output_tokens().clamp(256, 768);
-        let mut text = String::new();
-        let result = self.provider.generate_with_status(
-            &selection.backend,
-            &selection.profile.model,
-            Request {
-                messages: &messages,
-                tools: &[],
-                adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
-                max_tokens: Some(max_tokens),
-                temperature: Some(0.1),
-                presence_penalty: None,
-                dry_multiplier: None,
-                seed: selection.profile.seed,
-                include_usage: false,
-                include_reasoning: false,
-                thinking: selection.thinking.quiet(),
-                preserve_thinking: selection.effective_preserve_thinking(),
-                model_family: selection.model_family(),
-                reasoning_budget_tokens: None,
-                loop_guard: true,
-                escape_control_tags: selection.effective_escape_control_tags(),
-            },
-            cancel,
-            None,
-            |delta| {
-                if let StreamDelta::Text(chunk) = delta {
-                    text.push_str(chunk);
+        let max_tokens = if tool_defs.is_empty() {
+            selection.effective_max_output_tokens().clamp(256, 768)
+        } else {
+            selection.effective_max_output_tokens().clamp(512, 1536)
+        };
+        let review_thinking = if tool_defs.is_empty() {
+            selection.thinking.quiet()
+        } else {
+            selection.thinking
+        };
+        let review_reasoning_budget = (!tool_defs.is_empty()).then_some(512);
+        let max_steps = if tool_defs.is_empty() {
+            0
+        } else {
+            MAX_REVIEW_STEPS
+        };
+        let mut seen_ids = BTreeSet::new();
+
+        for step in 0..=max_steps {
+            check_cancel(cancel)?;
+            if max_steps > 0 && step == max_steps {
+                messages.push(json!({
+                    "role": "user",
+                    "content": "You reached the QA tool check budget. Reply now with your final verdict line (`VERDICT: PASS` or `VERDICT: NEEDS_WORK`) based only on what you verified."
+                }));
+            }
+            let step_tools: &[Value] = if step < max_steps { &tool_defs } else { &[] };
+            let mut text = String::new();
+            let result = self.provider.generate_with_status(
+                &selection.backend,
+                &selection.profile.model,
+                Request {
+                    messages: &messages,
+                    tools: step_tools,
+                    adapter: adapter.map(|a| (a.alias.as_str(), a.scale)),
+                    max_tokens: Some(max_tokens),
+                    temperature: Some(0.1),
+                    presence_penalty: None,
+                    dry_multiplier: None,
+                    seed: selection.profile.seed,
+                    include_usage: false,
+                    include_reasoning: false,
+                    thinking: review_thinking,
+                    preserve_thinking: selection.effective_preserve_thinking(),
+                    model_family: selection.model_family(),
+                    reasoning_budget_tokens: review_reasoning_budget,
+                    loop_guard: true,
+                    escape_control_tags: selection.effective_escape_control_tags(),
+                },
+                cancel,
+                None,
+                |delta| {
+                    if let StreamDelta::Text(chunk) = delta {
+                        text.push_str(chunk);
+                    }
+                    Ok(())
+                },
+            );
+            let completion = match result {
+                Ok(completion) => completion,
+                Err(error) if error.code == "cancelled" => return Err(error.into()),
+                Err(error) => {
+                    crate::logging::warn(
+                        "goal",
+                        &format!("independent review skipped due to error: {}", error.message),
+                    );
+                    let verdict = crate::goal::ReviewVerdict::Pass(
+                        "VERDICT: PASS (review unavailable)".to_owned(),
+                    );
+                    let _ = out.event(
+                        "goal.review.completed",
+                        json!({"verdict": "pass", "steps": step, "skipped": true}),
+                    );
+                    return Ok(verdict);
                 }
-                Ok(())
-            },
-        );
-        match result {
-            Ok(_) => Ok(crate::goal::parse_review_verdict(&text)),
-            Err(error) if error.code == "cancelled" => Err(error.into()),
-            Err(error) => {
-                crate::logging::warn(
-                    "goal",
-                    &format!("independent review skipped due to error: {}", error.message),
+            };
+
+            if completion.tool_calls.is_empty() || step == max_steps {
+                messages.push(json!({"role": "assistant", "content": text}));
+                self.last_review_messages = messages;
+                let verdict = crate::goal::parse_review_verdict(&text);
+                let label = match &verdict {
+                    crate::goal::ReviewVerdict::Pass(_) => "pass",
+                    crate::goal::ReviewVerdict::NeedsWork(_) => "needs_work",
+                };
+                let _ = out.event(
+                    "goal.review.completed",
+                    json!({"verdict": label, "steps": step}),
                 );
-                Ok(crate::goal::ReviewVerdict::Pass(
-                    "VERDICT: PASS (review unavailable)".to_owned(),
-                ))
+                return Ok(verdict);
+            }
+
+            let Some(ref ws) = workspace else {
+                let verdict = crate::goal::parse_review_verdict(&text);
+                return Ok(verdict);
+            };
+            let mut tool_calls = completion.tool_calls;
+            normalize_tool_call_ids(&mut tool_calls, &seen_ids);
+            let mut assistant = json!({
+                "role": "assistant",
+                "content": if text.is_empty() { Value::Null } else { json!(text) },
+                "tool_calls": tool_calls.iter().map(replayable).collect::<Vec<_>>(),
+            });
+            if assistant["content"].is_null() && tool_calls.is_empty() {
+                assistant["content"] = json!("");
+            }
+            messages.push(assistant);
+
+            for call in &tool_calls {
+                check_cancel(cancel)?;
+                let id = call["id"].as_str().unwrap_or("qa_call").to_owned();
+                seen_ids.insert(id.clone());
+                let name = call["function"]["name"].as_str().unwrap_or("");
+                let args = tools::arguments(call).unwrap_or_else(|| json!({}));
+                let allowed = qa_builtins.iter().copied().find(|b| b.name() == name);
+                let _ = out.event("tool.started", json!({"name": name, "review": true}));
+                let (payload, ok) = match allowed {
+                    None => (
+                        json!({
+                            "error": format!(
+                                "Independent QA reviewer cannot call `{name}`. Allowed tools: {}.",
+                                qa_builtins
+                                    .iter()
+                                    .map(|b| b.name())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }),
+                        false,
+                    ),
+                    Some(builtin) => {
+                        let nav_ctx = crate::coding_tools::SmartNavContext {
+                            policy: nav_policy,
+                            cache: &mut self.nav_cache,
+                            workspace_index: Some(&self.workspace_index),
+                        };
+                        match crate::coding_tools::execute_with_nav(
+                            builtin,
+                            ws,
+                            &args,
+                            REVIEW_MAX_TOOL_OUTPUT_BYTES,
+                            cancel,
+                            Some(nav_ctx),
+                        ) {
+                            Ok(output) => {
+                                let ok = output.payload.get("error").is_none()
+                                    && output
+                                        .payload
+                                        .get("exit_code")
+                                        .and_then(Value::as_i64)
+                                        .is_none_or(|c| c == 0);
+                                (output.payload, ok)
+                            }
+                            Err(msg) if msg.starts_with("cancelled:") => {
+                                return Err(Failure::cancelled());
+                            }
+                            Err(msg) => (json!({"error": msg}), false),
+                        }
+                    }
+                };
+                let _ = out.event(
+                    "tool.completed",
+                    json!({"name": name, "ok": ok, "review": true}),
+                );
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": payload.to_string(),
+                }));
             }
         }
+
+        Ok(crate::goal::ReviewVerdict::Pass(
+            "VERDICT: PASS (review budget reached)".to_owned(),
+        ))
     }
 
     /// Run a single fresh-context pairwise candidate judge call (Verifier v2: 4,096 output /

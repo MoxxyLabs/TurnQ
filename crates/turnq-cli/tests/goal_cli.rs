@@ -591,3 +591,167 @@ fn repl_persistent_goal_rewinds_and_goes_on() {
     assert_eq!(requests.len(), 5);
     assert_eq!(requests[2]["messages"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn goal_mode_qa_critic_runs_adversarial_checks_blocks_edits_and_drives_fix() {
+    let responses = vec![
+        // Iter 1: agent establishes checklist, writes buggy calc.py (fails on 0), finishes
+        sse_tool_call(
+            "a1",
+            "goal_update",
+            &json!({
+                "summary": "Checklist created",
+                "criteria": [{"id": "1", "title": "Handle all integers including 0 in calc.py", "status": "done"}]
+            }),
+        ),
+        sse_tool_call(
+            "a2",
+            "write_file",
+            &json!({
+                "path": "calc.py",
+                "content": "import sys\nn = int(sys.argv[1])\nif n == 0:\n    sys.exit(1)\nprint(n * 2)\n"
+            }),
+        ),
+        sse_tool_call(
+            "a3",
+            "goal_finish",
+            &json!({"status": "done", "summary": "Wrote calc.py", "evidence": "python3 calc.py 5 printed 10"}),
+        ),
+        sse_text("Wrote calc.py and verified positive inputs."),
+        // Fresh-context QA Round 1:
+        // Step 1: reads calc.py
+        sse_tool_call("q1", "read_file", &json!({"path": "calc.py"})),
+        // Step 2: attempts disallowed write_file -> TurnQ must block it cleanly!
+        sse_tool_call(
+            "q2",
+            "write_file",
+            &json!({"path": "calc.py", "content": "TAMPERED"}),
+        ),
+        // Step 3: runs adversarial boundary check on input 0 via run_command
+        sse_tool_call("q3", "run_command", &json!({"command": "python3 calc.py 0"})),
+        // Step 4: emits NEEDS_WORK at the end of its findings
+        sse_text("Ran boundary tests against calc.py:\n1. read_file showed explicit sys.exit(1) on n==0.\n2. `python3 calc.py 0` exited with code 1.\n\nVERDICT: NEEDS_WORK\n- Fix calc.py to print 0 and exit 0 when input is 0."),
+        // Iter 2: agent fixes calc.py and calls goal_finish
+        sse_tool_call(
+            "a4",
+            "write_file",
+            &json!({
+                "path": "calc.py",
+                "content": "import sys\nn = int(sys.argv[1])\nprint(n * 2)\n"
+            }),
+        ),
+        sse_tool_call(
+            "a5",
+            "goal_finish",
+            &json!({"status": "done", "summary": "Fixed calc.py for 0", "evidence": "python3 calc.py 0 prints 0"}),
+        ),
+        sse_text("Fixed calc.py to handle 0."),
+        // Fresh-context QA Round 2: re-runs boundary check and approves
+        sse_tool_call("q4", "run_command", &json!({"command": "python3 calc.py 0"})),
+        sse_text("Verified `python3 calc.py 0` printed 0 and exited 0.\nVERDICT: PASS"),
+    ];
+
+    let (url, server) = mocked_endpoint(responses);
+    let fixture = Fixture::new(&local_config(&url));
+    let traj_path = fixture.root.join("state/episodes.jsonl");
+    let traj_arg = traj_path.to_string_lossy().into_owned();
+
+    let out = run_turnq(
+        &fixture.config_path(),
+        &[
+            "goal",
+            "--qa",
+            "--no-auto-check",
+            "--export-trajectories",
+            &traj_arg,
+            "--jsonl",
+            "Write calc.py that prints 2*n for every integer n including 0",
+        ],
+        None,
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    let final_code = fs::read_to_string(fixture.root.join("calc.py")).unwrap();
+    assert!(!final_code.contains("TAMPERED"));
+    assert!(!final_code.contains("sys.exit(1)"));
+
+    let events = jsonl_events(&out);
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.started" && e["qa_review"] == true));
+    assert!(events.iter().any(|e| e["type"] == "goal.review.started"
+        && e["qa"] == true
+        && e["can_run_commands"] == true));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.review.completed" && e["verdict"] == "needs_work"));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.review.completed" && e["verdict"] == "pass"));
+    assert!(events.iter().any(|e| e["type"] == "tool.completed"
+        && e["name"] == "write_file"
+        && e["ok"] == false
+        && e["review"] == true));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "goal.completed" && e["status"] == "done"));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 13);
+    // QA request #4 must expose ONLY read/search/run_command (no edit_file/write_file/goal_*)
+    let qa_tools: Vec<&str> = requests[4]["tools"]
+        .as_array()
+        .expect("qa request exposes bounded tools")
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(qa_tools.contains(&"read_file"), "{qa_tools:?}");
+    assert!(qa_tools.contains(&"glob_files"), "{qa_tools:?}");
+    assert!(qa_tools.contains(&"grep_files"), "{qa_tools:?}");
+    assert!(qa_tools.contains(&"run_command"), "{qa_tools:?}");
+    assert!(!qa_tools.contains(&"write_file"), "{qa_tools:?}");
+    assert!(!qa_tools.contains(&"edit_file"), "{qa_tools:?}");
+    assert!(!qa_tools.contains(&"goal_finish"), "{qa_tools:?}");
+    // QA request #4 started fresh (only 2 messages: system + user) and includes non-git touched files
+    assert_eq!(requests[4]["messages"].as_array().unwrap().len(), 2);
+    let qa_user = requests[4]["messages"][1]["content"].as_str().unwrap();
+    assert!(qa_user.contains("calc.py"), "{qa_user}");
+    // Step 6 received the blocked write_file tool error
+    let blocked_tool_msg = requests[6]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        blocked_tool_msg.contains("cannot call `write_file`"),
+        "{blocked_tool_msg}"
+    );
+
+    // Verify --export-trajectories wrote both bounded goal episodes and fresh QA passes!
+    let traj_rows: Vec<Value> = fs::read_to_string(&traj_path)
+        .expect("read exported goal trajectories")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+        .collect();
+    assert_eq!(
+        traj_rows.len(),
+        4,
+        "2 goal episodes + 2 QA review passes: {traj_rows:?}"
+    );
+    assert_eq!(traj_rows[0]["kind"], "goal_episode");
+    assert_eq!(traj_rows[0]["iteration"], 1);
+    assert!(traj_rows[0]["messages"].as_array().unwrap().len() >= 4);
+    assert_eq!(traj_rows[1]["kind"], "goal_qa_review");
+    assert_eq!(traj_rows[1]["qa"], true);
+    assert_eq!(traj_rows[1]["verdict"], "needs_work");
+    assert!(traj_rows[1]["messages"].as_array().unwrap().len() >= 6);
+    assert_eq!(traj_rows[2]["kind"], "goal_episode");
+    assert_eq!(traj_rows[2]["iteration"], 2);
+    assert_eq!(traj_rows[3]["kind"], "goal_qa_review");
+    assert_eq!(traj_rows[3]["verdict"], "pass");
+}

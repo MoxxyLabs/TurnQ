@@ -39,8 +39,8 @@ Chat:
   turnq [--config FILE] [--profile NAME] [--context TOKENS] [--yolo] [--continue|-c]
   turnq resume [ID | --last] [--config FILE] [--profile NAME] [--context TOKENS] [--yolo]
   turnq sessions [list | rm ID | clear] [--all] [--json]
-  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--file FILE]... [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review] [--jsonl] PROMPT
-  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--persistent] [--review] [--no-auto-check] [--jsonl] OBJECTIVE
+  turnq run [--config FILE] [--profile NAME] [--context TOKENS] [--think off|low|medium|high|on|auto] [--adapter NAME [--scale N]] [--candidates 1..8] [--file FILE]... [--yolo] [--goal] [--verify CMD] [--max-iters N] [--max-mins M] [--review | --qa] [--jsonl] PROMPT
+  turnq goal [--config FILE] [--profile NAME] [--context TOKENS] [--think MODE] [--candidates 1..8] [--verify CMD]... [--max-iters N] [--max-mins M] [--persistent] [--review | --qa] [--no-auto-check] [--jsonl] OBJECTIVE
   turnq eval --suite FILE [--repo DIR] [--k 1..8] [--check CMD] [--allow-test-edits] [--context TOKENS] [--adapter NAME [--scale N]] [--think MODE] [--baseline FILE] [--min-net N] [--no-regressions] [--out FILE] [--export-traces FILE] [--json | --jsonl]
 
 Models:
@@ -208,6 +208,7 @@ Options:
   --max-iters N       Maximum autonomous iterations (default 100, 0 = unlimited)
   --max-mins M        Wall-clock time limit in minutes (default 240, 0 = unlimited)
   --review            Enable optional independent fresh-context diff review pass
+  --qa                Enable fresh-context adversarial QA pass with read/test tools (no edits)
   --no-auto-check     Skip auto-detected project checks
   --jsonl             Emit versioned JSONL event stream",
         ),
@@ -236,7 +237,9 @@ Options:
                       rewound (files and conversation) before it stops the goal.
                       --max-iters and --max-mins still apply when given
   --review            Enable optional independent fresh-context diff review pass
+  --qa                Enable fresh-context adversarial QA pass with read/test tools (no edits)
   --no-auto-check     Disable auto-detected workspace checks
+  --export-trajectories FILE  Write bounded goal episodes and QA review chats to JSONL
   --jsonl             Emit versioned JSONL event stream",
         ),
         "eval" => Some(
