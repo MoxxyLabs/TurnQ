@@ -324,7 +324,7 @@ fn load_custom_packs() -> Vec<DocPack> {
     out
 }
 
-/// Returns all available doc packs: the 35 built-in public starter packs plus
+/// Returns all available doc packs: the 36 built-in public starter packs plus
 /// locally installed packs from `~/.turnq/foundry/packs/*.json` (signed registry
 /// packs or custom offline packs). Installed packs override built-in packs of
 /// the same name.
@@ -896,7 +896,9 @@ pub(crate) fn collect_workspace_deps(workspace: &Path) -> Vec<WorkspaceDep> {
         collect_cargo_deps(&dir, &mut deps);
         collect_go_deps(&dir, &mut deps);
         collect_blood_deps(&dir, &mut deps);
+        collect_blender_deps(&dir, &mut deps);
     }
+    collect_blender_py_import(workspace, &mut deps);
     // A peer range states what a published package tolerates, not what the repo runs.
     // When any manifest declares the package directly, that version wins; a peer-only
     // package keeps its peer range as the only signal.
@@ -1261,6 +1263,81 @@ fn collect_blood_deps(dir: &Path, out: &mut Vec<WorkspaceDep>) {
         name: "blood".to_owned(),
         version_spec,
     });
+}
+
+fn collect_blender_deps(dir: &Path, out: &mut Vec<WorkspaceDep>) {
+    let manifest = dir.join("blender_manifest.toml");
+    if !manifest.is_file() {
+        return;
+    }
+    if out.iter().any(|d| d.ecosystem == "pypi" && d.name == "bpy") {
+        return;
+    }
+    let version_spec = fs::File::open(&manifest)
+        .ok()
+        .and_then(|file| {
+            let mut text = String::new();
+            file.take(1 << 16).read_to_string(&mut text).ok()?;
+            let doc = text.parse::<toml::Value>().ok()?;
+            doc.get("blender_version_min")
+                .and_then(toml::Value::as_str)
+                .map(|v| format!(">={}", v.trim()))
+        })
+        .unwrap_or_default();
+    out.push(WorkspaceDep {
+        ecosystem: "pypi".to_owned(),
+        name: "bpy".to_owned(),
+        version_spec,
+    });
+}
+
+fn collect_blender_py_import(workspace: &Path, out: &mut Vec<WorkspaceDep>) {
+    if out.iter().any(|d| {
+        d.ecosystem == "pypi"
+            && matches!(
+                d.name.as_str(),
+                "bpy" | "fake-bpy-module" | "blender-mcp" | "blender"
+            )
+    }) {
+        return;
+    }
+    let candidate_dirs = [workspace.to_path_buf(), workspace.join("scripts")];
+    for dir in candidate_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok).take(32) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("py")
+                || !entry.file_type().is_ok_and(|k| k.is_file())
+            {
+                continue;
+            }
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut text = String::new();
+            if file.take(4096).read_to_string(&mut text).is_err() {
+                continue;
+            }
+            let imports_bpy = text.lines().any(|raw| {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                line == "import bpy"
+                    || line.starts_with("import bpy,")
+                    || line.starts_with("import bpy ")
+                    || line.starts_with("from bpy ")
+                    || line.starts_with("from bpy.")
+            });
+            if imports_bpy {
+                out.push(WorkspaceDep {
+                    ecosystem: "pypi".to_owned(),
+                    name: "bpy".to_owned(),
+                    version_spec: String::new(),
+                });
+                return;
+            }
+        }
+    }
 }
 
 fn normalize_pypi_name(name: &str) -> String {
@@ -1754,6 +1831,7 @@ fn dir_has_manifest(dir: &Path) -> bool {
         || dir.join("go.mod").is_file()
         || dir.join("package.blood").is_file()
         || dir.join("workspace.blood").is_file()
+        || dir.join("blender_manifest.toml").is_file()
     {
         return true;
     }
@@ -1858,6 +1936,8 @@ const EMBEDDED_WAVE1B_WAVE2_PACKS: &[(&str, &str)] = &[
     ("zustand5", include_str!("../packs/zustand5.json")),
     // Native systems languages (1 pack)
     ("blood", include_str!("../packs/blood.json")),
+    // 3D & creative toolchains (1 pack)
+    ("blender", include_str!("../packs/blender.json")),
 ];
 
 fn builtin_packs() -> Vec<DocPack> {
@@ -2733,8 +2813,8 @@ mod tests {
         let env = TempPacksEnv::new("builtin-and-override");
         let base_packs = all_packs();
         assert!(
-            base_packs.len() >= 34,
-            "expected >= 34 built-in public starter packs, got {}",
+            base_packs.len() >= 36,
+            "expected >= 36 built-in public starter packs, got {}",
             base_packs.len()
         );
         env.install_pack(&fixture_vitest3(), true);
@@ -3259,6 +3339,223 @@ SQLAlchemy = "^2.0.35"
             let hint = error_driven_doc_hint(stderr, "", &scope, &mut seen)
                 .unwrap_or_else(|| panic!("expected Blood doc hint for stderr: {stderr}"));
             assert_eq!(hint.pack, "blood");
+            assert!(
+                hint.symbol.contains(expected_substr),
+                "stderr {stderr:?} matched wrong card: {}",
+                hint.symbol
+            );
+        }
+    }
+
+    #[test]
+    fn blender_pack_auto_detects_retrieves_at_100pct_recall_and_hints_bpy_errors() {
+        let env = TempPacksEnv::new("blender-pack");
+        // 1. Auto-detects across blender_manifest.toml, *.blend, scenes/*.blend,
+        // pyproject.toml (bpy / blender-mcp), requirements.txt (fake-bpy-module),
+        // and standalone Python scripts importing bpy.
+        for (case, rel_path, content) in [
+            (
+                "ext-manifest",
+                "blender_manifest.toml",
+                "schema_version = \"1.0.0\"\nid = \"studio\"\nblender_version_min = \"4.2.0\"\n",
+            ),
+            (
+                "nested-ext-manifest",
+                "addon/blender_manifest.toml",
+                "schema_version = \"1.0.0\"\nid = \"nested\"\nblender_version_min = \"5.0.0\"\n",
+            ),
+            ("root-blend", "hero.blend", "BLENDER"),
+            ("scenes-blend", "scenes/stage.blend", "BLENDER"),
+            (
+                "pyproject-bpy",
+                "pyproject.toml",
+                "[project]\nname = \"scene-gen\"\ndependencies = [\"blender-mcp>=1.0\"]\n",
+            ),
+            (
+                "req-fake-bpy",
+                "requirements-dev.txt",
+                "fake-bpy-module>=20250101\n",
+            ),
+            (
+                "script-import-bpy",
+                "build_scene.py",
+                "import math\nimport bpy\nprint(bpy.app.version)\n",
+            ),
+            (
+                "scripts-subdir-bpy",
+                "scripts/export_glb.py",
+                "from bpy import data, ops\n",
+            ),
+        ] {
+            let repo = env.root.join(case);
+            let file = repo.join(rel_path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, content).unwrap();
+            let active = resolve_active_packs(&repo, &DocPacksMode::Auto);
+            assert!(
+                active.contains(&"blender".to_owned()),
+                "expected blender pack to activate for {case}, got {active:?}"
+            );
+        }
+
+        // Manifest scanner emits pypi:bpy with blender_version_min.
+        let deps = collect_workspace_deps(&env.root.join("ext-manifest"));
+        assert!(
+            deps.iter()
+                .any(|d| d.ecosystem == "pypi" && d.name == "bpy" && d.version_spec == ">=4.2.0"),
+            "expected pypi:bpy@>=4.2.0 dep, got {deps:?}"
+        );
+
+        // Does NOT activate on unrelated Python or TypeScript workspaces.
+        let py_repo = env.root.join("plain-py");
+        fs::create_dir_all(&py_repo).unwrap();
+        fs::write(
+            py_repo.join("pyproject.toml"),
+            "[project]\nname = \"api\"\ndependencies = [\"fastapi>=0.115.0\"]\n",
+        )
+        .unwrap();
+        fs::write(py_repo.join("app.py"), "from fastapi import FastAPI\n").unwrap();
+        assert!(
+            !resolve_active_packs(&py_repo, &DocPacksMode::Auto).contains(&"blender".to_owned())
+        );
+
+        let ts_repo = env.root.join("plain-ts");
+        fs::create_dir_all(&ts_repo).unwrap();
+        fs::write(ts_repo.join("package.json"), r#"{"name":"plain"}"#).unwrap();
+        assert!(
+            !resolve_active_packs(&ts_repo, &DocPacksMode::Auto).contains(&"blender".to_owned())
+        );
+
+        // 2. 100% Recall@2 across all 15 Blender 4.2-5.2 bpy cards.
+        let scope = vec!["blender".to_owned()];
+        let queries = [
+            (
+                "blender headless background factory-startup python-exit-code orphans_purge save_as_mainfile",
+                "orphans_purge",
+            ),
+            (
+                "blender bpy.context.temp_override operator poll RuntimeError mode_set active_object",
+                "temp_override",
+            ),
+            (
+                "blender bpy.data.objects.new collections matrix_world view_layer.update evaluated_depsgraph_get to_mesh",
+                "evaluated_depsgraph_get",
+            ),
+            (
+                "blender bmesh create_cube bevel recalc_face_normals ensure_lookup_table non-manifold mesh.validate",
+                "bmesh",
+            ),
+            (
+                "blender mesh use_auto_smooth calc_normals_split shade_smooth_by_angle Smooth by Angle normals_split_custom_set",
+                "use_auto_smooth",
+            ),
+            (
+                "blender Principled BSDF Specular IOR Level Subsurface Weight Transmission Weight Coat Weight Emission Color Thin Wall",
+                "Principled BSDF",
+            ),
+            (
+                "blender ShaderNodeMix ShaderNodeMixRGB data_type RGBA ShaderNodeTexNoise ShaderNodeTexImage Non-Color ShaderNodeBump",
+                "ShaderNodeMix",
+            ),
+            (
+                "blender GeometryNodeTree interface.new_socket modifier properties.inputs id properties not supported GeometryNodeDistributePointsOnFaces",
+                "GeometryNodeTree",
+            ),
+            (
+                "blender modifiers SUBSURF BEVEL SOLIDIFY BOOLEAN modifier_apply cutter hide_render",
+                "modifiers",
+            ),
+            (
+                "blender camera lens dof to_track_quat AREA light ShaderNodeTexSky SINGLE_SCATTERING aerosol_density NISHITA",
+                "ShaderNodeTexSky",
+            ),
+            (
+                "blender render CYCLES BLENDER_EEVEE METAL OPENIMAGEDENOISE compositing_node_group CompositorNodeComposite NodeGroupOutput write_still",
+                "compositing_node_group",
+            ),
+            (
+                "blender animation keyframe_insert Action slots action_slot channelbag action_get_channelbag_for_slot fcurves",
+                "channelbag",
+            ),
+            (
+                "blender Armature BoneCollections armature.collections armature.layers edit_bones IK constraint vertex_groups",
+                "BoneCollections",
+            ),
+            (
+                "blender export_scene.gltf wm.obj_export wm.usd_export wm.fbx_import wm.stl_export GLB transform_apply",
+                "export_scene.gltf",
+            ),
+            (
+                "blender blender_manifest.toml schema_version blender_version_min permissions extension build validate blender-mcp",
+                "blender_manifest.toml",
+            ),
+        ];
+        for (query, expected_substr) in queries {
+            let hits = search_packs(&scope, query, 2);
+            assert!(
+                hits.iter().any(|h| h.symbol.contains(expected_substr)),
+                "query {query:?} missed {expected_substr:?}; top2={:?}",
+                hits.iter()
+                    .map(|h| (&h.symbol, h.score))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                prefetch_doc_pack(query, &scope).is_some(),
+                "expected prefetch hit for {query:?}"
+            );
+        }
+
+        // 3. Zero false positives on neutral prompts.
+        for neutral in [
+            "fix typo in changelog",
+            "update readme title",
+            "bump version number",
+        ] {
+            assert!(
+                prefetch_doc_pack(neutral, &scope).is_none(),
+                "unexpected prefetch on neutral prompt {neutral:?}"
+            );
+        }
+
+        // 4. Error-driven mid-turn doc hints trigger on verbatim Blender 3.x -> 4.x/5.x tracebacks.
+        for (stderr, expected_substr) in [
+            (
+                "AttributeError: 'Mesh' object has no attribute 'use_auto_smooth'",
+                "use_auto_smooth",
+            ),
+            (
+                "KeyError: 'bpy_prop_collection[key]: key \"Specular\" not found'",
+                "Principled BSDF",
+            ),
+            (
+                "TypeError: bpy_struct[key] = val: id properties not supported for this type",
+                "GeometryNodeTree",
+            ),
+            (
+                "AttributeError: 'GeometryNodeTree' object has no attribute 'inputs'",
+                "GeometryNodeTree",
+            ),
+            (
+                "AttributeError: 'Action' object has no attribute 'fcurves'",
+                "channelbag",
+            ),
+            (
+                "AttributeError: 'Armature' object has no attribute 'layers'",
+                "BoneCollections",
+            ),
+            (
+                "AttributeError: 'SceneEEVEE' object has no attribute 'use_bloom'",
+                "compositing_node_group",
+            ),
+            (
+                "RuntimeError: Operator bpy.ops.object.join.poll() failed, context is incorrect",
+                "temp_override",
+            ),
+        ] {
+            let mut seen = BTreeSet::new();
+            let hint = error_driven_doc_hint(stderr, "", &scope, &mut seen)
+                .unwrap_or_else(|| panic!("expected Blender doc hint for stderr: {stderr}"));
+            assert_eq!(hint.pack, "blender");
             assert!(
                 hint.symbol.contains(expected_substr),
                 "stderr {stderr:?} matched wrong card: {}",
